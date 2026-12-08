@@ -22,6 +22,10 @@ pub struct JournalResume {
     run_id: String,
     out_dir: Option<PathBuf>,
     trusted: bool,
+    /// Invalid user-input attempts already spent, per stage id. A resumed run continues the same
+    /// three-attempt sequence; a passing finish clears the count because that stage is complete
+    /// and any later run of the same id is a new attempt sequence (usually a changed key).
+    prior_attempts: BTreeMap<String, u32>,
 }
 
 impl JournalResume {
@@ -37,6 +41,7 @@ impl JournalResume {
             run_id: String::new(),
             out_dir: None,
             trusted: false,
+            prior_attempts: BTreeMap::new(),
         };
         for (index, line) in text.lines().enumerate() {
             if line.trim().is_empty() {
@@ -81,7 +86,13 @@ impl JournalResume {
                     resume.run_id = run_id;
                     resume.out_dir = out_dir.map(PathBuf::from);
                 }
-                JournalEvent::StageAttempt { .. } => {}
+                JournalEvent::StageAttempt { stage_id, .. } => {
+                    // The journal is only trusted after its away `run_started`; an attempt in a
+                    // foreign or truncated journal is not evidence of user interference.
+                    if resume.trusted {
+                        *resume.prior_attempts.entry(stage_id).or_insert(0) += 1;
+                    }
+                }
                 JournalEvent::StageFinished {
                     run_id,
                     stage_id,
@@ -94,6 +105,12 @@ impl JournalResume {
                     evidence,
                     ..
                 } => {
+                    if resume.trusted && matches!(outcome, StageOutcome::Pass) {
+                        // This stage finished. A later run of the same id (for example after its
+                        // key changed) starts a new attempt sequence rather than inheriting the
+                        // disturbances of the run that passed it.
+                        resume.prior_attempts.remove(&stage_id);
+                    }
                     let Some(key) = key else {
                         continue;
                     };
@@ -148,6 +165,12 @@ impl JournalResume {
         self.out_dir.as_deref()
     }
 
+    /// Invalid user-input attempts already recorded, per stage id, for a runner that resumes
+    /// this journal. Empty until the away `run_started` is seen.
+    pub fn prior_attempts(&self) -> BTreeMap<String, u32> {
+        self.prior_attempts.clone()
+    }
+
     /// Problems found while reading. The first lookup returns them; later lookups do not
     /// repeat the same lines in the report.
     pub fn ignored(&self) -> &[IgnoredEntry] {
@@ -170,6 +193,10 @@ impl StoredVerdicts for JournalResume {
                 .flatten(),
             ignored,
         })
+    }
+
+    fn prior_attempts(&self) -> BTreeMap<String, u32> {
+        self.prior_attempts.clone()
     }
 
     fn record(&mut self, _pass: StoredPass) -> Result<(), StoreError> {
@@ -446,6 +473,86 @@ mod tests {
                 .ignored
                 .iter()
                 .any(|entry| entry.reason.contains("schema"))
+        );
+        drop(std::fs::remove_file(&path));
+    }
+
+    fn attempt(stage_id: &str, attempt: u32) -> JournalEvent {
+        JournalEvent::StageAttempt {
+            schema: JOURNAL_SCHEMA_VERSION,
+            run_id: "old".to_owned(),
+            stage_id: stage_id.to_owned(),
+            sequence: 1,
+            attempt,
+            outcome: StageOutcome::Invalid {
+                reason: crate::run::USER_INPUT_INVALID.to_owned(),
+            },
+            checks: Vec::new(),
+            duration_ms: 1,
+            time_ms: u64::from(attempt),
+        }
+    }
+
+    #[test]
+    fn two_invalid_attempts_are_counted_for_the_resumed_stage() {
+        let path = temp();
+        std::fs::write(
+            &path,
+            [
+                line(&started()),
+                line(&attempt("stage", 1)),
+                line(&attempt("stage", 2)),
+            ]
+            .join("\n")
+                + "\n",
+        )
+        .expect("journal");
+        let resume = JournalResume::read(&path).expect("read");
+        assert_eq!(resume.prior_attempts().get("stage"), Some(&2));
+        drop(std::fs::remove_file(&path));
+    }
+
+    #[test]
+    fn a_passing_finish_clears_the_prior_attempt_count() {
+        let path = temp();
+        std::fs::write(
+            &path,
+            [
+                line(&started()),
+                line(&attempt("stage", 1)),
+                line(&attempt("stage", 2)),
+                line(&finished(Some("k"), StageOutcome::Pass, true, false)),
+            ]
+            .join("\n")
+                + "\n",
+        )
+        .expect("journal");
+        let resume = JournalResume::read(&path).expect("read");
+        let prior = resume.prior_attempts();
+        assert!(
+            !prior.contains_key("stage"),
+            "a stage that finished with a pass starts a new attempt sequence: {prior:?}"
+        );
+        drop(std::fs::remove_file(&path));
+    }
+
+    #[test]
+    fn a_foreign_journal_counts_no_attempts() {
+        let path = temp();
+        let mut event = started();
+        if let JournalEvent::RunStarted { mode, .. } = &mut event {
+            *mode = "hidden".to_owned();
+        }
+        std::fs::write(
+            &path,
+            [line(&event), line(&attempt("stage", 1))].join("\n") + "\n",
+        )
+        .expect("journal");
+        let resume = JournalResume::read(&path).expect("read");
+        assert!(
+            resume.prior_attempts().is_empty(),
+            "{:?}",
+            resume.prior_attempts()
         );
         drop(std::fs::remove_file(&path));
     }

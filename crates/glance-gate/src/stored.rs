@@ -283,6 +283,13 @@ pub trait StoredVerdicts {
     fn lookup(&mut self, key: &StageKey) -> Result<Lookup, StoreError>;
     fn record(&mut self, pass: StoredPass) -> Result<(), StoreError>;
     fn remove(&mut self, key: &StageKey) -> Result<(), StoreError>;
+
+    /// Invalid user-input attempts the journal being resumed already recorded, per stage id. A
+    /// resumed run continues the same attempt sequence, so the runner seeds its three-attempt
+    /// cap from this. The cross-run store has no attempt history; its default is empty.
+    fn prior_attempts(&self) -> BTreeMap<String, u32> {
+        BTreeMap::new()
+    }
 }
 
 /// One JSON file per key in a directory. Writes go to a temporary file, are flushed, and are

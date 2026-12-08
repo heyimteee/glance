@@ -22,6 +22,10 @@ struct ChildRecord {
     handle: ProcessHandle,
     done: bool,
     finished: Option<ExitStatus>,
+    /// The start time written with this child's watch-runner start record. `None` when no watch
+    /// file is configured or `ps` could not read the child. The end record carries the exact
+    /// same value, so a reused pid is never protected by another process's end.
+    watch_start: Option<String>,
 }
 
 /// The hidden-stage background lane. `nice` adjusts the inherited value upward, so this is the
@@ -200,12 +204,12 @@ impl ProcessExecutor {
     }
 
     /// The one environment a spawned stage gets: the allowlisted parent environment, the stage's
-    /// declared values, and the run's single user-input watch file. `Priority::Normal` and
-    /// `Priority::Background` both build their command here, so the `nice` branch cannot silently
-    /// drop a name the normal branch adds. The watch is added after the declared values: the
-    /// runner's live detector is the authority, and a declared copy cannot point a stage at
-    /// another file. `resolve` deliberately does not use this helper, so the watch stays out of
-    /// every stage key.
+    /// declared values, the run's single user-input watch file, and the stage's own spawn
+    /// instant. `Priority::Normal` and `Priority::Background` both build their command here, so
+    /// the `nice` branch cannot silently drop a name the normal branch adds. The watch is added
+    /// after the declared values: the runner's live detector is the authority, and a declared
+    /// copy cannot point a stage at another file. `resolve` deliberately does not use this
+    /// helper, so the watch and the timestamp stay out of every stage key.
     fn apply_spawn_environment(
         &mut self,
         command: &mut Command,
@@ -218,6 +222,14 @@ impl ProcessExecutor {
             // A path, not a lossy string: an unusual checkout can hold non-UTF-8 bytes.
             command.env("GLANCE_USER_INPUT_WATCH", watch);
         }
+        // `Scenarios.swift` filters detector events from this Unix epoch millisecond timestamp.
+        // Without it the scenario falls back to its own `Date()`, which is later than the stage
+        // spawn, so a detector event between spawn and scenario start is invisible. Every
+        // spawned stage gets its own instant, captured here immediately before `spawn`.
+        command.env(
+            "GLANCE_STAGE_STARTED_MS",
+            crate::watch::now_unix_ms().to_string(),
+        );
     }
 
     /// One stage process at either priority. Normal stages run directly; background stages run
@@ -709,11 +721,13 @@ impl Executor for ProcessExecutor {
         };
         self.outputs.insert(token, output);
         let pid = child.id();
-        if let Some(path) = &self.watch_stages {
-            // The detached watch helper acts on this log when the runner dies. It is written at
-            // spawn, before the stage can become the process the helper must end.
-            crate::watch::append_stage(path, pid, &command.program);
-        }
+        // The detached watch helper acts on this log when the runner dies. It is written at
+        // spawn, before the stage can become the process the helper must end. The returned
+        // start time is kept on the record so the end line names the same (pid, start).
+        let watch_start = self
+            .watch_stages
+            .as_ref()
+            .and_then(|path| crate::watch::append_stage(path, pid, &command.program));
         let handle = ProcessHandle {
             token,
             pid,
@@ -726,6 +740,7 @@ impl Executor for ProcessExecutor {
                 handle,
                 done: false,
                 finished: None,
+                watch_start,
             },
         );
         Ok(handle)
@@ -744,6 +759,7 @@ impl Executor for ProcessExecutor {
                 let finished = status_from(status);
                 record.done = true;
                 record.finished = Some(finished);
+                append_watch_end(&self.watch_stages, record.handle.pid, &record.watch_start);
                 Ok(Poll::Finished(finished))
             }
             Ok(None) => Ok(Poll::Running),
@@ -856,6 +872,7 @@ impl Executor for ProcessExecutor {
             .children
             .remove(&handle.token)
             .ok_or_else(|| ExecutorError::new("refusing to stop an unknown process"))?;
+        let was_done = record.done;
         if !record.done {
             send_signal(handle, mode, "TERM");
             let deadline =
@@ -896,6 +913,11 @@ impl Executor for ProcessExecutor {
                     }
                 }
             }
+        }
+        // A child reaped here, including by `cleanup_all`, writes its end record exactly once.
+        // A child already reaped by `poll` wrote it there.
+        if !was_done && record.done {
+            append_watch_end(&self.watch_stages, record.handle.pid, &record.watch_start);
         }
         Ok(())
     }
@@ -951,6 +973,15 @@ fn optional_fact(key: &str, value: &Option<String>, missing: &str) -> ResolvedIn
     }
 }
 
+/// Write the watch-runner end record for a child the executor reaped. `watch_start` is the exact
+/// value the start record carries; when no watch file is configured or `ps` could not read the
+/// start there is nothing to match, so no end is written (the helper ignores empty starts too).
+fn append_watch_end(watch_stages: &Option<PathBuf>, pid: u32, watch_start: &Option<String>) {
+    if let (Some(path), Some(start)) = (watch_stages, watch_start) {
+        crate::watch::append_stage_end(path, pid, start);
+    }
+}
+
 fn next_instance() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -1000,6 +1031,7 @@ impl Drop for ProcessExecutor {
                 mut child,
                 handle,
                 done,
+                watch_start,
                 ..
             } = record;
             if done {
@@ -1007,6 +1039,7 @@ impl Drop for ProcessExecutor {
             }
             send_signal(&handle, StopMode::ProcessGroup, "TERM");
             let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+            let mut reaped = false;
             loop {
                 match child.try_wait() {
                     Ok(Some(_)) => {
@@ -1018,6 +1051,7 @@ impl Drop for ProcessExecutor {
                                 send_signal(&handle, StopMode::ProcessGroup, "KILL");
                             }
                         }
+                        reaped = true;
                         break;
                     }
                     Ok(None) if std::time::Instant::now() < deadline => {
@@ -1025,12 +1059,19 @@ impl Drop for ProcessExecutor {
                     }
                     Ok(None) => {
                         send_signal(&handle, StopMode::ProcessGroup, "KILL");
-                        let _killed = child.kill();
-                        let _reaped = child.wait();
+                        let killed = child.kill().is_ok();
+                        let waited = child.wait().is_ok();
+                        reaped = killed || waited;
                         break;
                     }
                     Err(_) => break,
                 }
+            }
+            // The drop reaped the child; a helper that acts after this process is gone must not
+            // end a different process that later reuses the pid. A child we could not reap is
+            // left without an end record, so the helper still cleans it up.
+            if reaped {
+                append_watch_end(&self.watch_stages, handle.pid, &watch_start);
             }
         }
         // Kept failures were removed from `outputs` by `retire`; everything still here belongs

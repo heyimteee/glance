@@ -3,7 +3,10 @@
 //! exact pid and start time), reopens Glance in the background and restarts the hidden watcher.
 //!
 //! The helper is a separate process in its own nohup session. It never guesses a pid: a stage
-//! line is acted on only when the process's start time still matches. It ends after 40 minutes.
+//! line is acted on only when the process's start time still matches, and only when no later
+//! end record matches the same recorded stage. The end record matters because `ps -o lstart=`
+//! has one-second resolution: a pid reused inside that second has the same identity as the stage
+//! that ended. It ends after 40 minutes.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -112,8 +115,10 @@ pub fn now_unix_ms() -> u64 {
 }
 
 /// Record one started stage with its exact start time. The helper compares the time again
-/// before it ends the pid, so a reused pid is never touched.
-pub fn append_stage(path: &Path, pid: u32, stage: &str) {
+/// before it ends the pid, so a reused pid is never touched. The returned start time is kept on
+/// the executor's child record and written back by [`append_stage_end`]; `None` when `ps` could
+/// not read it.
+pub fn append_stage(path: &Path, pid: u32, stage: &str) -> Option<String> {
     let start = process_start_time(pid, Path::new("/bin/ps")).unwrap_or_default();
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
@@ -121,9 +126,32 @@ pub fn append_stage(path: &Path, pid: u32, stage: &str) {
         .open(path)
     {
         let line = serde_json::json!({
+            "kind": "start",
             "pid": pid,
             "start": start,
             "stage": stage,
+        });
+        drop(writeln!(file, "{line}"));
+    }
+    (!start.is_empty()).then_some(start)
+}
+
+/// Record that the stage with this exact `(pid, start)` ended. The helper pairs records in file
+/// order, so this only excuses the start it belongs to, never a later stage that reuses the same
+/// pid inside the same start-time second. An empty start cannot be matched and is not written.
+pub fn append_stage_end(path: &Path, pid: u32, start: &str) {
+    if start.is_empty() {
+        return;
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let line = serde_json::json!({
+            "kind": "end",
+            "pid": pid,
+            "start": start,
         });
         drop(writeln!(file, "{line}"));
     }
@@ -198,6 +226,13 @@ pub fn run_watch_runner(options: &WatchRunnerOptions) -> i32 {
     0
 }
 
+/// One start line from `watch-stages.jsonl` and whether a later end line matched it.
+struct RecordedStage {
+    pid: u32,
+    start: String,
+    ended: bool,
+}
+
 fn act(options: &WatchRunnerOptions) -> i32 {
     let state: WatchState = match std::fs::read_to_string(&options.state)
         .ok()
@@ -209,8 +244,13 @@ fn act(options: &WatchRunnerOptions) -> i32 {
     if state.restored {
         return 0;
     }
-    // End only the stages whose pid and start time both still match.
+    // End only the stages whose pid and start time both still match and which never wrote an
+    // end record. Records are paired in file order: an end marks the most recent unmatched start
+    // with the same `(pid, start)`. That keeps a legitimate end from protecting a later stage
+    // that reuses the same pid inside the same start-time second, and an end written before any
+    // start (a forged line) cannot excuse a stage at all.
     if let Ok(text) = std::fs::read_to_string(&options.stages) {
+        let mut stages: Vec<RecordedStage> = Vec::new();
         for line in text.lines() {
             let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
                 continue;
@@ -219,10 +259,30 @@ fn act(options: &WatchRunnerOptions) -> i32 {
                 continue;
             };
             let pid = pid as u32;
-            let recorded = value
+            let start = value
                 .get("start")
                 .and_then(serde_json::Value::as_str)
-                .unwrap_or_default();
+                .unwrap_or_default()
+                .to_owned();
+            if value.get("kind").and_then(serde_json::Value::as_str) == Some("end") {
+                if let Some(stage) = stages
+                    .iter_mut()
+                    .rev()
+                    .find(|stage| !stage.ended && stage.pid == pid && stage.start == start)
+                {
+                    stage.ended = true;
+                }
+                continue;
+            }
+            stages.push(RecordedStage {
+                pid,
+                start,
+                ended: false,
+            });
+        }
+        for stage in stages.iter().filter(|stage| !stage.ended) {
+            let pid = stage.pid;
+            let recorded = stage.start.as_str();
             if recorded.is_empty()
                 || process_start_time(pid, &options.ps).as_deref() != Some(recorded)
             {

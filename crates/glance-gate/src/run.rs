@@ -1258,7 +1258,24 @@ pub fn run_prepared_with_lanes(
     let mut next_guard = clock.now_ms().saturating_add(GUARD_INTERVAL_MS);
     let mut watch_tick = 0u32;
     let mut stopping: Option<Verdict> = None;
-    let mut attempts: std::collections::BTreeMap<usize, u32> = std::collections::BTreeMap::new();
+    // A resumed run continues the same attempt sequence: the journal's invalid user-input
+    // attempts are already spent. Seeding the per-stage counter keeps the three-attempt cap
+    // across `--resume`; a stage with two prior attempts turns its next invalid attempt into
+    // environment (attempt 3 of 3) instead of buying another retry. The cross-run store has no
+    // attempt history, so its default is empty.
+    let mut attempts: std::collections::BTreeMap<usize, u32> = options
+        .stored
+        .as_ref()
+        .map(|stored| stored.prior_attempts())
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(stage_id, count)| {
+            plan.stages
+                .iter()
+                .position(|planned| planned.stage.id == stage_id)
+                .map(|index| (index, count))
+        })
+        .collect();
     let mut invalid_attempts: std::collections::BTreeMap<usize, Vec<StageAttempt>> =
         std::collections::BTreeMap::new();
 
