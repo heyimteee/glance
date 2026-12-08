@@ -485,6 +485,7 @@ fn construct_actions(records: &[LiveAction]) -> Vec<PlatformCommand> {
                 "probe-media" => PlatformCommand::ProbeMediaNowPlaying,
                 "request-overlay-keys" => PlatformCommand::RequestOverlayKeys,
                 "release-overlay-keys" => PlatformCommand::ReleaseOverlayKeys,
+                "resync-overlay-pointer" => PlatformCommand::ResyncOverlayPointer,
                 "read-pasteboard" => PlatformCommand::ReadShelfPasteboard,
                 "set-paste-shortcut" => PlatformCommand::SetShelfPasteShortcut {
                     enabled: detail["enabled"].as_bool().unwrap_or(false),

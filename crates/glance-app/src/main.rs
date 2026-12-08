@@ -1741,6 +1741,18 @@ fn wire_overlay_command_sink(
             cmd_overlay.release_keys();
             sync_open_settings_from_overlay(&cmd_overlay, &cmd_settings);
         }
+        PlatformCommand::ResyncOverlayPointer => {
+            #[cfg(target_os = "macos")]
+            if cmd_phase.load(Ordering::Relaxed) == encode_phase(NotchPhase::ExpandedNotch) {
+                let phase = Arc::clone(&cmd_phase);
+                glance_macos::window::schedule_resync_overlay_pointer(
+                    cmd_overlay.window_number(),
+                    move || {
+                        phase.load(Ordering::Relaxed) == encode_phase(NotchPhase::ExpandedNotch)
+                    },
+                );
+            }
+        }
         PlatformCommand::SetShelfPasteShortcut { enabled } => {
             #[cfg(target_os = "macos")]
             {

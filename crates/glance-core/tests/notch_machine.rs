@@ -1392,3 +1392,99 @@ fn compact_pill_layout_minimal_sizes_tight_wings_and_follows_live_config_changes
         .expect("full pill focus");
     assert!((full_focus.width - full.total_width()).abs() < 0.01);
 }
+
+#[test]
+fn overlay_focus_loss_while_expanded_requests_pointer_resync_and_stays_open_when_inside() {
+    let config = NotchConfig {
+        hover_delay: Duration::ZERO,
+        leave_delay: Duration::from_millis(300),
+        deep_dormant_timeout: Duration::from_secs(60),
+        hover_wake_in_fullscreen: true,
+    };
+    let mut session = NotchSession::start(config, FakePlatform::new(vec![macbook_display()]));
+    session.dispatch(PlatformEvent::PointerEnteredNotch);
+    assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
+
+    // Switch Now -> Shelf -> Now: returning to Home emits ReleaseOverlayKeys.
+    session.dispatch(PlatformEvent::SelectTab(NotchTab::Shelf));
+    session.platform_mut().clear_commands();
+    session.dispatch(PlatformEvent::SelectTab(NotchTab::Home));
+    assert!(
+        session
+            .platform()
+            .commands()
+            .contains(&PlatformCommand::ReleaseOverlayKeys)
+    );
+
+    // AppKit delivers resignKey -> Rune cancels pointer (PointerLeftNotch) then delivers
+    // OverlayFocusLost in the same frame. The machine asks the host to re-sync the live pointer.
+    session.platform_mut().clear_commands();
+    session.dispatch(PlatformEvent::PointerLeftNotch);
+    session.dispatch(PlatformEvent::OverlayFocusLost);
+    assert!(
+        session
+            .platform()
+            .commands()
+            .contains(&PlatformCommand::ResyncOverlayPointer),
+        "focus loss while expanded must ask the host to re-sync the live pointer"
+    );
+
+    // Host sees cursor still over Now and re-delivers hover entry, canceling HoverLeave.
+    session.dispatch(PlatformEvent::PointerEnteredNotch);
+    assert!(
+        session
+            .platform_mut()
+            .fire_timer(TimerKind::HoverLeave)
+            .is_none(),
+        "re-synced pointer entry must cancel the pending HoverLeave timer"
+    );
+    assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
+    assert_eq!(session.machine().active_tab(), NotchTab::Home);
+}
+
+#[test]
+fn overlay_focus_loss_outside_expanded_or_when_settings_open_emits_no_pointer_resync() {
+    let config = NotchConfig {
+        hover_delay: Duration::ZERO,
+        leave_delay: Duration::from_millis(300),
+        deep_dormant_timeout: Duration::from_secs(60),
+        hover_wake_in_fullscreen: true,
+    };
+    let mut session = NotchSession::start(config, FakePlatform::new(vec![macbook_display()]));
+
+    // WarmDormant: no resync.
+    session.platform_mut().clear_commands();
+    session.dispatch(PlatformEvent::OverlayFocusLost);
+    assert!(
+        !session
+            .platform()
+            .commands()
+            .contains(&PlatformCommand::ResyncOverlayPointer)
+    );
+
+    // CompactPill: no resync.
+    session.dispatch(PlatformEvent::MediaActivityChanged { active: true });
+    assert_eq!(session.machine().phase(), NotchPhase::CompactPill);
+    session.platform_mut().clear_commands();
+    session.dispatch(PlatformEvent::OverlayFocusLost);
+    assert!(
+        !session
+            .platform()
+            .commands()
+            .contains(&PlatformCommand::ResyncOverlayPointer)
+    );
+
+    // After Escape collapses from Shelf: already collapsed, so resignKey emits no resync.
+    session.dispatch(PlatformEvent::PointerEnteredNotch);
+    session.dispatch(PlatformEvent::SelectTab(NotchTab::Shelf));
+    session.dispatch(PlatformEvent::EscapePressed);
+    assert_ne!(session.machine().phase(), NotchPhase::ExpandedNotch);
+    session.platform_mut().clear_commands();
+    session.dispatch(PlatformEvent::OverlayFocusLost);
+    assert!(
+        !session
+            .platform()
+            .commands()
+            .contains(&PlatformCommand::ResyncOverlayPointer)
+    );
+}

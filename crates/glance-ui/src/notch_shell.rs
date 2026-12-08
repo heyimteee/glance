@@ -1263,6 +1263,7 @@ impl NotchShellState {
             | PlatformCommand::SetPassiveEdgeMonitor { .. }
             | PlatformCommand::SetPassiveEdgeFocus(_)
             | PlatformCommand::RequestOverlayKeys
+            | PlatformCommand::ResyncOverlayPointer
             | PlatformCommand::SetShelfPasteShortcut { .. }
             | PlatformCommand::InitCalendar
             | PlatformCommand::RequestCalendarAccess
@@ -1723,13 +1724,21 @@ pub fn view(state: &NotchShellState, cx: &mut Cx<NotchShellState>) -> El {
         .child(core)
         .child(right_shoulder);
 
-    col()
+    let mut root = col()
         .key(KEY_NOTCH_ROOT)
         .w_full()
         .h_full()
         .items_center()
         .justify_start()
-        .child(silhouette)
+        .child(silhouette);
+    if expanded {
+        root = root.on_window_focus(|s: &mut NotchShellState, focused, tx| {
+            if !focused {
+                s.dispatch(PlatformEvent::OverlayFocusLost, tx);
+            }
+        });
+    }
+    root
 }
 
 /// One plain Home/Shelf nav slot. The active slot mounts one matched 1 px glacier underline,

@@ -117,6 +117,7 @@ pub fn record_action(command: &PlatformCommand) {
             guard.keyboard_owned = false;
             record.kind = "release-overlay-keys";
         }
+        PlatformCommand::ResyncOverlayPointer => record.kind = "resync-overlay-pointer",
         PlatformCommand::SetShelfPasteShortcut { enabled } => {
             guard.paste_shortcut = *enabled;
             record.kind = "set-paste-shortcut";

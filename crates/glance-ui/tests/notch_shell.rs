@@ -596,3 +596,126 @@ fn multimonitor_switch_and_fullscreen_auto_hide_recalculate_bounds_stop_live_tic
     assert_eq!(rt.state.machine().phase(), NotchPhase::CompactPill);
     assert!(rt.presented(KEY_NOTCH_SILHOUETTE).is_some());
 }
+
+#[test]
+fn switching_now_to_shelf_to_now_with_stationary_pointer_resyncs_hover_and_stays_expanded() {
+    let config = NotchConfig {
+        hover_delay: Duration::ZERO,
+        leave_delay: Duration::from_millis(300),
+        deep_dormant_timeout: Duration::from_secs(60),
+        hover_wake_in_fullscreen: true,
+    };
+    let (mut rt, commands) = make_runtime(config, NotchGeometry::macbook_pro_default());
+    rt.update(|state, tx| {
+        let _ = state.start_dormant(tx);
+        let _ = state.dispatch(PlatformEvent::PointerEnteredNotch, tx);
+    });
+    step_seconds(&mut rt, 0.6);
+    assert_eq!(rt.state.machine().phase(), NotchPhase::ExpandedNotch);
+    assert_eq!(rt.state.machine().active_tab(), NotchTab::Home);
+
+    // Move onto Shelf and click it: emits RequestOverlayKeys; host makes the panel key.
+    let (shelf_x, shelf_y) = rt.find("tab-shelf").expect("tab-shelf present");
+    rt.pointer_move(shelf_x, shelf_y);
+    rt.frame(1.0 / 60.0);
+    commands.lock().expect("commands lock").clear();
+    rt.pointer_down(shelf_x, shelf_y);
+    rt.pointer_up(shelf_x, shelf_y);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.machine().active_tab(), NotchTab::Shelf);
+    assert!(
+        commands
+            .lock()
+            .expect("commands lock")
+            .contains(&PlatformCommand::RequestOverlayKeys)
+    );
+    rt.window_focus(true);
+    rt.frame(1.0 / 60.0);
+
+    // Move onto Now and click it: emits ReleaseOverlayKeys; host resigns the panel key.
+    let (now_x, now_y) = rt.find("tab-home").expect("tab-home present");
+    rt.pointer_move(now_x, now_y);
+    rt.frame(1.0 / 60.0);
+    commands.lock().expect("commands lock").clear();
+    rt.pointer_down(now_x, now_y);
+    rt.pointer_up(now_x, now_y);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.machine().active_tab(), NotchTab::Home);
+    assert!(
+        commands
+            .lock()
+            .expect("commands lock")
+            .contains(&PlatformCommand::ReleaseOverlayKeys)
+    );
+
+    // Panel resigns key -> Rune cancels pointer/hover state and delivers on_window_focus(false).
+    commands.lock().expect("commands lock").clear();
+    rt.window_focus(false);
+    rt.frame(1.0 / 60.0);
+    assert!(
+        commands
+            .lock()
+            .expect("commands lock")
+            .contains(&PlatformCommand::ResyncOverlayPointer),
+        "resigning key on Now must request a native pointer resync while expanded"
+    );
+
+    // Host re-delivers the stationary live pointer position inside the expanded notch.
+    rt.pointer_move(now_x, now_y);
+    step_seconds(&mut rt, 1.0);
+    assert_eq!(
+        rt.state.machine().phase(),
+        NotchPhase::ExpandedNotch,
+        "keeping the cursor stationary on Now after Now -> Shelf -> Now must not collapse the notch"
+    );
+    assert_eq!(rt.state.machine().active_tab(), NotchTab::Home);
+
+    // A single-frame fast flick directly outside the notch silhouette must still collapse cleanly
+    // (proving Rune's hover_within was truly restored, not merely masked in NotchMachine).
+    rt.pointer_move(2.0, 2.0);
+    step_seconds(&mut rt, 0.5);
+    assert_eq!(
+        rt.state.machine().phase(),
+        NotchPhase::WarmDormant,
+        "moving straight outside the silhouette after resync must still collapse the notch"
+    );
+}
+
+#[test]
+fn resigning_key_while_pointer_is_outside_still_collapses_notch() {
+    let config = NotchConfig {
+        hover_delay: Duration::ZERO,
+        leave_delay: Duration::from_millis(300),
+        deep_dormant_timeout: Duration::from_secs(60),
+        hover_wake_in_fullscreen: true,
+    };
+    let (mut rt, commands) = make_runtime(config, NotchGeometry::macbook_pro_default());
+    rt.update(|state, tx| {
+        let _ = state.start_dormant(tx);
+        let _ = state.dispatch(PlatformEvent::PointerEnteredNotch, tx);
+    });
+    step_seconds(&mut rt, 0.6);
+
+    let (shelf_x, shelf_y) = rt.find("tab-shelf").expect("tab-shelf present");
+    rt.pointer_move(shelf_x, shelf_y);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_down(shelf_x, shelf_y);
+    rt.pointer_up(shelf_x, shelf_y);
+    rt.frame(1.0 / 60.0);
+    rt.window_focus(true);
+    rt.frame(1.0 / 60.0);
+
+    // Panel resigns key while the real cursor is outside the overlay: host resync sends no move,
+    // so the normal leave_delay collapses the notch.
+    commands.lock().expect("commands lock").clear();
+    rt.window_focus(false);
+    rt.frame(1.0 / 60.0);
+    assert!(
+        commands
+            .lock()
+            .expect("commands lock")
+            .contains(&PlatformCommand::ResyncOverlayPointer)
+    );
+    step_seconds(&mut rt, 0.5);
+    assert_eq!(rt.state.machine().phase(), NotchPhase::WarmDormant);
+}

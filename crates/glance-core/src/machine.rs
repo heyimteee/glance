@@ -667,6 +667,7 @@ impl NotchMachine {
             }
             PlatformEvent::PointerEnteredNotch => self.on_pointer_entered(),
             PlatformEvent::PointerLeftNotch => self.on_pointer_left(),
+            PlatformEvent::OverlayFocusLost => self.on_overlay_focus_lost(),
             PlatformEvent::PointerWakeArmed { pointer_inside } => {
                 self.on_pointer_wake_armed(pointer_inside)
             }
@@ -1263,6 +1264,14 @@ impl NotchMachine {
             NotchPhase::ExpandedNotch => self.maybe_schedule_collapse(),
         });
         effects
+    }
+
+    fn on_overlay_focus_lost(&mut self) -> Effects<PlatformCommand> {
+        if self.phase == NotchPhase::ExpandedNotch && !self.settings_open {
+            Effects::one(PlatformCommand::ResyncOverlayPointer)
+        } else {
+            Effects::none()
+        }
     }
 
     /// Passive top-edge drag wake. It must never downgrade an already zone-accurate session

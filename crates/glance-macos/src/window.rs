@@ -15,6 +15,20 @@ pub fn centered_origin(display: (f64, f64, f64, f64), size: (f64, f64)) -> (f64,
     (x + (w - sw) * 0.5, y + (h - sh) * 0.5)
 }
 
+/// Converts a screen-space AppKit point `(cx, cy)` to window-local AppKit coordinates
+/// `(wx, wy)` (bottom-left origin) when the cursor lies inside `frame = (x, y, w, h)`.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn window_local_point(cursor: (f64, f64), frame: (f64, f64, f64, f64)) -> Option<(f64, f64)> {
+    let (cx, cy) = cursor;
+    let (fx, fy, fw, fh) = frame;
+    if fw <= 0.0 || fh <= 0.0 {
+        return None;
+    }
+    let wx = cx - fx;
+    let wy = cy - fy;
+    (wx >= 0.0 && wy >= 0.0 && wx < fw && wy < fh).then_some((wx, wy))
+}
+
 #[cfg(target_os = "macos")]
 mod imp {
     use std::ffi::CString;
@@ -294,6 +308,83 @@ mod imp {
         unsafe { NSOperationQueue::mainQueue().addOperationWithBlock(&block) };
     }
 
+    /// Re-delivers the live cursor position as a single in-process `mouseMoved:` event when the
+    /// cursor is still inside the overlay window's frame.
+    ///
+    /// Called after `NSWindowDidResignKeyNotification` (for example, switching from Shelf back to
+    /// Now resigns the nonactivating panel's key status): Rune clears `pointer.pos` and queues a
+    /// hover leave on focus loss, while macOS's overlay pointer sampler caches the unchanged
+    /// cursor position and never re-emits a move while the pointer stays stationary. Re-delivering
+    /// the real cursor position restores Rune's hover state without moving the OS cursor and
+    /// leaves genuine pointer-leave untouched when the cursor is outside the overlay.
+    pub fn resync_overlay_pointer_if_inside(window_number: Option<u32>) -> bool {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return false;
+        };
+        let Some(window) = resolve_window(mtm, window_number) else {
+            return false;
+        };
+        if !window.isVisible() {
+            return false;
+        }
+        let Some(view) = window.contentView() else {
+            return false;
+        };
+        let cursor = NSEvent::mouseLocation();
+        let frame = window.frame();
+        let Some((wx, wy)) = super::window_local_point(
+            (cursor.x, cursor.y),
+            (
+                frame.origin.x,
+                frame.origin.y,
+                frame.size.width,
+                frame.size.height,
+            ),
+        ) else {
+            return false;
+        };
+        let location = NSPoint::new(wx, wy);
+        let modifiers = NSEvent::modifierFlags_class();
+        let Some(event) = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+            NSEventType::MouseMoved,
+            location,
+            modifiers,
+            0.0,
+            window.windowNumber(),
+            None,
+            0,
+            0,
+            0.0,
+        ) else {
+            return false;
+        };
+        // SAFETY: `event` is a live `NSEvent` and `view` is the overlay content view; `mouseMoved:`
+        // takes one object argument and returns void on the main thread.
+        unsafe {
+            let _: () = objc2::msg_send![&view, mouseMoved: &*event];
+        }
+        true
+    }
+
+    /// Schedules [`resync_overlay_pointer_if_inside`] on the main queue after the current Rune
+    /// state borrow ends, guarded by `should_run` so a concurrent collapse never re-syncs.
+    pub fn schedule_resync_overlay_pointer(
+        window_number: Option<u32>,
+        should_run: impl Fn() -> bool + 'static,
+    ) {
+        let Some(_mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let block = RcBlock::new(move || {
+            if should_run() {
+                let _ = resync_overlay_pointer_if_inside(window_number);
+            }
+        });
+        // SAFETY: the main NSOperationQueue is process-wide and `block` is a valid `block2`
+        // closure; AppKit copies it for the queued operation.
+        unsafe { NSOperationQueue::mainQueue().addOperationWithBlock(&block) };
+    }
+
     /// Delivers a synthesized key event to the overlay content view in process.
     pub fn send_overlay_key(
         window_number: Option<u32>,
@@ -445,8 +536,9 @@ pub use imp::{
     OverlayKeyModifiers, OverlayMouseKind, OverlayWindowStatus, capture_window_png,
     deactivate_glance, enable_settings_window_movement, enable_window_movement,
     main_screen_visible_origin, move_window_by, overlay_first_mouse_pinned, overlay_window_status,
-    pin_overlay_first_mouse, schedule_overlay_mouse, send_overlay_key, send_overlay_mouse,
-    window_frame, window_movement_flags,
+    pin_overlay_first_mouse, resync_overlay_pointer_if_inside, schedule_overlay_mouse,
+    schedule_resync_overlay_pointer, send_overlay_key, send_overlay_mouse, window_frame,
+    window_movement_flags,
 };
 
 #[cfg(not(target_os = "macos"))]
@@ -514,6 +606,18 @@ pub fn schedule_overlay_mouse(
 }
 
 #[cfg(not(target_os = "macos"))]
+pub fn resync_overlay_pointer_if_inside(_window_number: Option<u32>) -> bool {
+    false
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn schedule_resync_overlay_pointer(
+    _window_number: Option<u32>,
+    _should_run: impl Fn() -> bool + 'static,
+) {
+}
+
+#[cfg(not(target_os = "macos"))]
 pub fn send_overlay_key(
     _window_number: Option<u32>,
     _key_code: u16,
@@ -565,7 +669,7 @@ pub fn overlay_first_mouse_pinned(_window_number: Option<u32>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::centered_origin;
+    use super::{centered_origin, window_local_point};
 
     #[test]
     fn centered_origin_centers_on_primary_and_offset_displays() {
@@ -581,6 +685,26 @@ mod tests {
         assert_eq!(
             centered_origin((100.0, 50.0, 200.0, 100.0), (0.0, 0.0)),
             (200.0, 100.0)
+        );
+    }
+
+    #[test]
+    fn window_local_point_maps_inside_and_rejects_outside_bounds() {
+        let frame = (560.0, 949.0, 680.0, 220.0);
+        // Cursor over the expanded Now tab in AppKit screen coordinates.
+        assert_eq!(
+            window_local_point((629.0, 1143.0), frame),
+            Some((69.0, 194.0))
+        );
+        // Inclusive bottom-left corner, half-open top-right boundary.
+        assert_eq!(window_local_point((560.0, 949.0), frame), Some((0.0, 0.0)));
+        assert_eq!(window_local_point((1240.0, 1143.0), frame), None);
+        assert_eq!(window_local_point((629.0, 1169.0), frame), None);
+        assert_eq!(window_local_point((559.0, 1143.0), frame), None);
+        assert_eq!(window_local_point((629.0, 948.0), frame), None);
+        assert_eq!(
+            window_local_point((629.0, 1143.0), (560.0, 949.0, 0.0, 220.0)),
+            None
         );
     }
 }
