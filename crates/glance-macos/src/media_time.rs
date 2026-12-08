@@ -55,6 +55,18 @@ pub fn local_layer_y(top: f64, height: f64, view_height: f64) -> f64 {
     view_height - top - height
 }
 
+/// Returns true when the live view's AppKit frame has drifted away from the expected native frame.
+///
+/// Even with autoresizing disabled, comparing the current frame against the expected one makes
+/// `apply_compact` self-healing if anything mutates the superview or frame between updates.
+pub fn overlay_frame_drifted(current: [f64; 4], expected: [f64; 4]) -> bool {
+    const EPS: f64 = 0.01;
+    (current[0] - expected[0]).abs() > EPS
+        || (current[1] - expected[1]).abs() > EPS
+        || (current[2] - expected[2]).abs() > EPS
+        || (current[3] - expected[3]).abs() > EPS
+}
+
 /// Downward optical nudge (in top-down points) so a digit row's cap-height centre aligns with
 /// its `line_height` box (and the synth bars) instead of sitting high by half its unused
 /// descender space. Applied identically to elapsed, slash and duration so all three share one
@@ -266,8 +278,8 @@ mod imp {
         COMPACT, COMPACT_TIMER_ARMED, EXPECTED_VIEW_Y_BITS, HIDES, INSTALLED, INSTALLS,
         LAST_DURATION_MS, LAST_ELAPSED_MS, LAST_PROGRESS_BP, PARENT_FLIPPED, PARENT_HEIGHT_BITS,
         ROW_TOP_BITS, SHOWS, SYNTH_ANIMATING, UPDATES, VIEW_FRAME_Y_BITS, VISIBLE,
-        compact_text_optical_nudge, local_layer_y, overlay_frame_origin_y, store_f32,
-        thumb_origin_x,
+        compact_text_optical_nudge, local_layer_y, overlay_frame_drifted, overlay_frame_origin_y,
+        store_f32, thumb_origin_x,
     };
 
     /// Row height of the Rune scrubber row, used for vertically centering native labels.
@@ -736,11 +748,48 @@ mod imp {
             let text_changed = self.ivars().frame.borrow().as_ref() != Some(frame);
             let synth_changed = self.ivars().synth.borrow().as_ref() != Some(synth);
             let time_visibility_changed = self.ivars().compact_time_visible.get() != time_visible;
+
+            let row = geometry.native_frame();
+            // SAFETY: the view is attached to the live panel's content view on the main thread.
+            let parent = unsafe { self.superview() };
+            let parent_height = parent
+                .as_ref()
+                .map(|parent| parent.bounds().size.height)
+                .unwrap_or(row.height as f64);
+            let parent_flipped = parent.as_ref().is_some_and(|parent| parent.isFlipped());
+            let assigned_y =
+                overlay_frame_origin_y(row.y, row.height, parent_height, parent_flipped);
+            let expected_y = if parent_flipped {
+                f64::from(row.y)
+            } else {
+                parent_height - f64::from(row.y + row.height)
+            };
+            let expected_frame = NSRect::new(
+                NSPoint::new(row.x as f64, assigned_y),
+                NSSize::new(row.width as f64, row.height as f64),
+            );
+            let current = self.frame();
+            let frame_drifted = overlay_frame_drifted(
+                [
+                    current.origin.x,
+                    current.origin.y,
+                    current.size.width,
+                    current.size.height,
+                ],
+                [
+                    expected_frame.origin.x,
+                    expected_frame.origin.y,
+                    expected_frame.size.width,
+                    expected_frame.size.height,
+                ],
+            );
+
             // A text-only tick is one `CATextLayer.string` write: no layer is re-framed and
             // nothing animates, so it needs neither a transaction nor a layout pass.
             let needs_transaction = mode_changed
                 || style_changed
                 || geometry_changed
+                || frame_drifted
                 || text_changed
                 || synth_changed
                 || time_visibility_changed;
@@ -755,7 +804,7 @@ mod imp {
             }
             let ivars = self.ivars();
             ivars.compact_time_visible.set(time_visible);
-            if geometry_changed || style_changed {
+            if geometry_changed || style_changed || frame_drifted {
                 ivars.fill.setHidden(true);
                 ivars.thumb.setHidden(true);
                 ivars
@@ -768,30 +817,12 @@ mod imp {
                     bar.setHidden(false);
                 }
 
-                let row = geometry.native_frame();
-                // SAFETY: the view is attached to the live panel's content view on the main thread.
-                let parent = unsafe { self.superview() };
-                let parent_height = parent
-                    .as_ref()
-                    .map(|parent| parent.bounds().size.height)
-                    .unwrap_or(row.height as f64);
-                let parent_flipped = parent.as_ref().is_some_and(|parent| parent.isFlipped());
-                let assigned_y =
-                    overlay_frame_origin_y(row.y, row.height, parent_height, parent_flipped);
-                let expected_y = if parent_flipped {
-                    f64::from(row.y)
-                } else {
-                    parent_height - f64::from(row.y + row.height)
-                };
                 store_f32(&ROW_TOP_BITS, row.y);
                 store_f32(&PARENT_HEIGHT_BITS, parent_height as f32);
                 store_f32(&VIEW_FRAME_Y_BITS, assigned_y as f32);
                 store_f32(&EXPECTED_VIEW_Y_BITS, expected_y as f32);
                 PARENT_FLIPPED.store(parent_flipped, Ordering::Relaxed);
-                self.setFrame(NSRect::new(
-                    NSPoint::new(row.x as f64, assigned_y),
-                    NSSize::new(row.width as f64, row.height as f64),
-                ));
+                self.setFrame(expected_frame);
 
                 let scale = self
                     .window()
@@ -881,11 +912,16 @@ mod imp {
                 for glyph in &ivars.compact_glyphs {
                     glyph.setHidden(true);
                 }
-            } else if text_changed || geometry_changed || style_changed || time_visibility_changed {
-                // A pure text tick lays out from the changed string; a geometry/style change
+            } else if text_changed
+                || geometry_changed
+                || style_changed
+                || frame_drifted
+                || time_visibility_changed
+            {
+                // A pure text tick lays out from the changed string; a geometry/style/frame change
                 // must re-frame every visible slot even when the string is byte-identical
                 // (`0:05` -> `0:00`), or the glyphs keep the previous track's frame (#154-3).
-                let force_layout = geometry_changed || style_changed;
+                let force_layout = geometry_changed || style_changed || frame_drifted;
                 self.update_compact_glyphs(&frame.elapsed_text, force_layout);
                 if geometry.duration.is_some() {
                     set_text(&ivars.duration, &frame.duration_text);
@@ -1530,10 +1566,12 @@ mod imp {
         VIEW.with_borrow_mut(|slot| *slot = None);
 
         let view = GlanceMediaTimeOverlayView::new(mtm, content.bounds());
-        view.setAutoresizingMask(
-            NSAutoresizingMaskOptions::ViewWidthSizable
-                | NSAutoresizingMaskOptions::ViewHeightSizable,
-        );
+        // The native row is placed with explicit coordinates on every mode/geometry update. Never
+        // let AppKit autoresizing stretch or squash its height when the overlay panel resizes
+        // between 44 pt (dormant), 52 pt (compact) and 220 pt (expanded): because this view is
+        // unflipped, a stretched height drops the bottom-aligned synth bars and timer straight to
+        // the floor of the compact pill, and a squashed height pins them to the ceiling (#154).
+        view.setAutoresizingMask(NSAutoresizingMaskOptions::empty());
         content.addSubview(&view);
         VIEW.with_borrow_mut(|slot| *slot = Some(view));
         INSTALLED.store(true, Ordering::Relaxed);
@@ -1912,8 +1950,20 @@ pub fn media_time_overlay_snapshot() -> Option<MediaTimeOverlaySnapshot> {
 #[cfg(test)]
 mod tests {
     use super::{
-        compact_text_optical_nudge, local_layer_y, overlay_frame_origin_y, thumb_origin_x,
+        compact_text_optical_nudge, local_layer_y, overlay_frame_drifted, overlay_frame_origin_y,
+        thumb_origin_x,
     };
+
+    #[test]
+    fn overlay_frame_drifted_catches_height_and_origin_mutations() {
+        let expected = [128.0, 12.5, 177.0, 13.0];
+        assert!(!overlay_frame_drifted(expected, expected));
+        // Simulates a 44 -> 52 pt panel resize stretching height by +8 pt (floor drop).
+        assert!(overlay_frame_drifted([128.0, 12.5, 177.0, 21.0], expected));
+        // Simulates a 220 -> 52 pt panel resize squashing height to 0 (ceiling jump).
+        assert!(overlay_frame_drifted([128.0, 12.5, 177.0, 0.0], expected));
+        assert!(overlay_frame_drifted([128.0, 20.5, 177.0, 13.0], expected));
+    }
 
     #[test]
     fn compact_text_optical_nudge_centres_cap_height_and_is_bounded() {

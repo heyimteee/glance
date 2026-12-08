@@ -326,7 +326,12 @@ impl NotchShellState {
     /// Rune cluster only reports where the wing's inset lands and how tall the line is; its
     /// child boxes are never used as a second source of truth.
     pub fn compact_media_geometry(&self, frame: &MediaTimeFrame) -> Option<CompactMediaGeometry> {
-        let spectrum = self.native_compact_spectrum?;
+        let mut spectrum = self.native_compact_spectrum?;
+        // Anchor both the synth bars and the clock row to the pill's authoritative vertical centre
+        // (`dims.height * 0.5`) rather than Rune's transient `on_layout_tx` y (which can report a
+        // stale ceiling/floor offset during a track change or collapse/resize frame).
+        let pill_centre = self.machine.dimensions().height * 0.5;
+        spectrum.y = pill_centre - spectrum.height * 0.5;
         if self.machine.app_config().compact_pill_layout == CompactPillLayout::Minimal {
             return Some(CompactMediaGeometry::synth_only(spectrum));
         }
@@ -336,8 +341,7 @@ impl NotchShellState {
                 .max(0.0);
         let duration_text = frame.duration_known.then_some(frame.duration_text.as_str());
         // The row's font is derived from the available width, so probe once for it and then
-        // place the authoritative line on the spectrum's centre. Rune's `time.y`/`time.height`
-        // are transient track-change layout and are deliberately not used for the baseline.
+        // place the authoritative line on the pill's centre.
         let probe = compact_time_row_layout(
             time.x + time.width,
             0.0,
@@ -348,10 +352,9 @@ impl NotchShellState {
             available_width,
         );
         let line_height = compact_time_line_height(probe.font_size);
-        let centre = spectrum.y + spectrum.height * 0.5;
         let layout = compact_time_row_layout(
             time.x + time.width,
-            centre - line_height * 0.5,
+            pill_centre - line_height * 0.5,
             line_height,
             &frame.elapsed_text,
             duration_text,

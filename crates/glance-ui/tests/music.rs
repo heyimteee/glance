@@ -1771,14 +1771,19 @@ fn compact_time_geometry_ignores_rune_transient_y_and_centres_on_the_spectrum() 
     let mut geometry = None;
     rt.update(|state, tx| {
         let _ = state.dispatch(PlatformEvent::MediaPlaybackUpdated(track.clone()), tx);
-        state.set_compact_spectrum_layout([128.0, 12.5, 11.5, 13.0], tx);
-        // A transient time-cluster box from Rune's track-change layout: its y/height must not
-        // decide the native row's vertical position.
+        // Transient layout from Rune can report a bogus y on EITHER spectrum or time_cluster;
+        // both must stay anchored to the compact pill's authoritative vertical centre.
+        state.set_compact_spectrum_layout([128.0, 26.0, 11.5, 13.0], tx);
         state.set_compact_time_layout([227.0, 400.0, 40.0, 2.0], tx);
         let frame = MediaTimeFrame::at(&track, state.machine().media().clock(), 0.0);
         geometry = state.compact_media_geometry(&frame);
     });
     let geometry = geometry.expect("a laid-out spectrum and time cluster produce geometry");
+    let expected_centre = rt.state.machine().dimensions().height * 0.5;
+    assert!(
+        (geometry.spectrum.y + geometry.spectrum.height * 0.5 - expected_centre).abs() <= 0.01,
+        "spectrum must centre on the compact pill height ({expected_centre}): {geometry:?}"
+    );
     assert_compact_row_centred_on_spectrum(&geometry);
 }
 

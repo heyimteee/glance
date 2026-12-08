@@ -441,6 +441,32 @@ fn main() {
     let compact_style = CompactMediaTimeStyle::default();
     let compact_geometry = compact_time_geometry("0:36", "4:03", 243.0);
     let playing_synth = CompactSynth::for_track("am-42", true, false);
+    // Start at the dormant 44 pt overlay height, show the compact pill, then resize the parent
+    // through 44 -> 52 -> 220 -> 52 pt (the exact warm -> compact -> expanded -> compact panel
+    // resize sequence). Without empty autoresizing, ViewHeightSizable stretches the view from
+    // 13 pt to 21 pt on 44 -> 52 (dropping the bottom-aligned bars & timer to the floor of the
+    // pill) and squashes it to 0 pt on 220 -> 52 (pinning them to the ceiling).
+    flipped.setFrameSize(NSSize::new(PARENT_W, 44.0));
+    assert!(apply_media_time_update(MediaTimeUpdate::ShowCompact {
+        style: compact_style.clone(),
+        geometry: compact_geometry,
+        frame: frame(36.0, 36.0 / 243.0),
+        synth: playing_synth,
+        time_visible: true,
+    }));
+    let expected_row = compact_geometry.native_frame();
+    for height in [52.0_f64, 220.0, 52.0] {
+        flipped.setFrameSize(NSSize::new(PARENT_W, height));
+        let after_resize = media_time_overlay_frame().expect("compact frame after parent resize");
+        assert!(
+            (after_resize.origin.y - f64::from(expected_row.y)).abs() < 0.01
+                && (after_resize.size.height - f64::from(expected_row.height)).abs() < 0.01,
+            "parent resize to height {height} must not drift compact row frame: got {after_resize:?}, expected y={} h={}",
+            expected_row.y,
+            expected_row.height
+        );
+    }
+    flipped.setFrameSize(NSSize::new(PARENT_W, PARENT_H));
     assert!(apply_media_time_update(MediaTimeUpdate::ShowCompact {
         style: compact_style.clone(),
         geometry: compact_geometry,
