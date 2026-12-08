@@ -36,7 +36,7 @@ func sendCommand(_ session: VSSession, _ line: String, timeout: Double = 8.0) th
     }
     close(fd)
     var found: [String: Any]?
-    let ok = waitUntil(timeout: timeout) {
+    let ok = waitUntil(timeout: timeout, poll: answerPollSeconds) {
         let (lines, _) = logLines(session.logPath, from: offset)
         for object in lines where (object["event"] as? String) == "cmd_done" &&
             (object["id"] as? NSNumber)?.uint64Value == id {

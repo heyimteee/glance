@@ -110,6 +110,7 @@ func writeBatchAnswer(_ object: [String: Any]) {
 }
 
 func runBatch(explicit: String?) throws -> Int32 {
+    answerPollSeconds = 0.002
     let started = Date()
     // The session is loaded once. `--session` on an individual line would silently switch what
     // the following answers mean, so it is refused instead of honoured.
