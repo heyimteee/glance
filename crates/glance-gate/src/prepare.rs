@@ -177,24 +177,27 @@ pub fn prepare(
             expected_fixed.display()
         ));
     }
-    for (label, app_name, bundle_id, path) in [
+    for (label, app_name, bundle_id, path, production) in [
         (
             "test app",
             "Glance Dev",
             "com.heyimteee.glance.dev",
             host.root.join("dist/Glance Dev.app"),
+            false,
         ),
         (
             "release app",
             "Glance",
             "com.heyimteee.glance",
             host.root.join("dist/Glance.app"),
+            true,
         ),
         (
             "production app",
             "GlanceProduction",
             "com.heyimteee.glance",
             host.root.join("dist/GlanceProduction.app"),
+            true,
         ),
     ] {
         let bundle = host.root.join("scripts/bundle-macos.sh");
@@ -202,9 +205,12 @@ pub fn prepare(
             findings.push(format!("missing {}", bundle.display()));
             continue;
         }
-        let command = CommandSpec::new(bundle.to_string_lossy().into_owned())
+        let mut command = CommandSpec::new(bundle.to_string_lossy().into_owned())
             .env("GLANCE_APP_NAME", app_name)
             .env("GLANCE_BUNDLE_ID", bundle_id);
+        if production {
+            command = command.arg("--production");
+        }
         match run_one(executor, clock, &command, 1_800_000) {
             Ok(()) if path.exists() => notes.push(format!("built {label}: {}", path.display())),
             Ok(()) => findings.push(format!("the {label} build left no {}", path.display())),

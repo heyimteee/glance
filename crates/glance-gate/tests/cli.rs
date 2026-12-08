@@ -400,3 +400,17 @@ fn the_away_run_refuses_stored_verdict_options_instead_of_ignoring_them() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("--store"), "{stderr}");
 }
+
+#[test]
+fn prepare_needs_no_approval_words() {
+    let output = Command::new(env!("CARGO_BIN_EXE_glance-gate"))
+        .args(["prepare", "--for", "away", "--root"])
+        .arg(root())
+        .output()
+        .expect("run glance-gate prepare");
+    assert_eq!(output.status.code(), Some(75));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("must run on the Mac"), "stderr: {stderr}");
+    assert!(!stderr.contains("--away-words"), "stderr: {stderr}");
+    assert!(!stderr.contains("away approval"), "stderr: {stderr}");
+}

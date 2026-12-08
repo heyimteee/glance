@@ -477,17 +477,21 @@ fn new_calls(host: &Host, away: &glance_gate::away::AwayPlan) -> Vec<Call> {
         ],
         env: BTreeMap::new(),
     });
-    for (name, bundle) in [
-        ("Glance Dev", "com.heyimteee.glance.dev"),
-        ("Glance", "com.heyimteee.glance"),
-        ("GlanceProduction", "com.heyimteee.glance"),
+    for (name, bundle, production) in [
+        ("Glance Dev", "com.heyimteee.glance.dev", false),
+        ("Glance", "com.heyimteee.glance", true),
+        ("GlanceProduction", "com.heyimteee.glance", true),
     ] {
         let mut env = BTreeMap::new();
         env.insert("GLANCE_APP_NAME".to_owned(), name.to_owned());
         env.insert("GLANCE_BUNDLE_ID".to_owned(), bundle.to_owned());
         calls.push(Call {
             program: "scripts/bundle-macos.sh".to_owned(),
-            args: Vec::new(),
+            args: if production {
+                vec!["--production".to_owned()]
+            } else {
+                Vec::new()
+            },
             env,
         });
     }
