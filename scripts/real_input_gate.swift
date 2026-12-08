@@ -7,6 +7,9 @@
 // It NEVER launches or activates a user app (including TextEdit, Discord, Helium or the user's
 // Glance). It launches only the exact .dev test build and the repo-owned peer; the user's
 // TextEdit PIDs/windows are recorded read-only and verified untouched.
+//
+// Usage: real_input_gate --user-approved-away TOKEN [--runs N] [--report-out F] [legacy N].
+// INT/TERM/HUP release a posted button or key, restore the real cursor and quit the test apps.
 
 import AppKit
 import ApplicationServices
@@ -24,6 +27,24 @@ let screenHeight = NSScreen.screens.first?.frame.height ?? 1169
 let screenWidth = NSScreen.screens.first?.frame.width ?? 1800
 // Marks every HID event this gate posts so the listen-only user-input detector ignores it.
 let harnessEventTag: Int64 = 0x474C4E48
+
+// A signal handler only records the number; every wait polls it, and `usleep` returns early
+// because the signal interrupts it. The main thread then releases a held button, restores the
+// real cursor and quits the test apps before exiting.
+var pendingSignal: Int32 = 0
+var restoring = false
+
+/// A posted mouse press, tracked so no exit path can leave the button down.
+struct PressState {
+    private(set) var isDown = false
+    init() {}
+    mutating func began() { isDown = true }
+    mutating func ended() { isDown = false }
+}
+
+var press = PressState()
+var pressDownPoint: CGPoint?
+var pressedKey: CGKeyCode?
 
 typealias SkyMainCID = @convention(c) () -> Int32
 typealias SkyFindWindow = @convention(c) (Int32, Int32, Int32, Int32,
@@ -179,6 +200,54 @@ func quartz(_ point: CGPoint) -> CGPoint {
 
 func sleepMs(_ ms: Int) {
     usleep(useconds_t(ms * 1000))
+    checkAbort("sleep")
+}
+
+/// Release a button or key this gate posted, at the point it went down. Called from every
+/// abort path and at the top of `restore`: a TERM between down and up must not leave either held.
+func releaseHeldInput() {
+    if let code = pressedKey {
+        pressedKey = nil
+        let source = CGEventSource(stateID: .hidSystemState)
+        if let up = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false) {
+            up.setIntegerValueField(.eventSourceUserData, value: harnessEventTag)
+            up.post(tap: .cghidEventTap)
+        }
+    }
+    guard press.isDown else { return }
+    press.ended()
+    guard let point = pressDownPoint else { return }
+    pressDownPoint = nil
+    if let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp,
+                        mouseCursorPosition: point, mouseButton: .left) {
+        up.setIntegerValueField(.eventSourceUserData, value: harnessEventTag)
+        up.post(tap: .cghidEventTap)
+    }
+}
+
+func noteSignal(_ signalNumber: Int32) {
+    // Keep the first signal: the number is also the exit code.
+    if pendingSignal == 0 { pendingSignal = signalNumber }
+}
+
+/// Exit paths bypass Swift's top-level `defer`, so a caught INT/TERM/HUP runs the real restore
+/// from the main thread at the next wait. Never run this from the signal handler itself.
+func checkAbort(_ where_: String) {
+    guard pendingSignal != 0, !restoring else { return }
+    let signalNumber = pendingSignal
+    print("REAL ABORT signal=\(signalNumber) where=\(where_)")
+    restore()
+    exit(128 + signalNumber)
+}
+
+func handleSignal(_ received: Int32) {
+    noteSignal(received)
+}
+
+func installSignalHandlers() {
+    for signalNumber in [SIGINT, SIGTERM, SIGHUP] {
+        _ = signal(signalNumber, handleSignal)
+    }
 }
 
 func abortIfUserWindow(_ topLeft: CGPoint, _ where_: String, click: Bool) {
@@ -200,6 +269,13 @@ func postMouse(_ type: CGEventType, at point: CGPoint) {
         event.setIntegerValueField(.mouseEventClickState, value: 1)
     }
     event.post(tap: .cghidEventTap)
+    if type == .leftMouseDown {
+        press.began()
+        pressDownPoint = quartz(point)
+    } else if type == .leftMouseUp {
+        press.ended()
+        pressDownPoint = nil
+    }
     expectedCursor = quartz(point)
 }
 
@@ -230,12 +306,16 @@ func quartzClick(_ point: CGPoint) {
                           mouseCursorPosition: point, mouseButton: .left) {
         down.setIntegerValueField(.eventSourceUserData, value: harnessEventTag)
         down.post(tap: .cghidEventTap)
+        press.began()
+        pressDownPoint = point
     }
     sleepMs(70)
     if let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp,
                         mouseCursorPosition: point, mouseButton: .left) {
         up.setIntegerValueField(.eventSourceUserData, value: harnessEventTag)
         up.post(tap: .cghidEventTap)
+        press.ended()
+        pressDownPoint = nil
     }
     sleepMs(160)
 }
@@ -246,12 +326,14 @@ func key(_ code: CGKeyCode, flags: CGEventFlags = []) {
         down.flags = flags
         down.setIntegerValueField(.eventSourceUserData, value: harnessEventTag)
         down.post(tap: .cghidEventTap)
+        pressedKey = code
     }
     sleepMs(35)
     if let up = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false) {
         up.flags = flags
         up.setIntegerValueField(.eventSourceUserData, value: harnessEventTag)
         up.post(tap: .cghidEventTap)
+        pressedKey = nil
     }
     sleepMs(70)
 }
@@ -397,6 +479,104 @@ func isBottomLeft(_ rect: CGRect) -> Bool {
     return abs(rect.minX - visible.minX) <= 2 && abs(rect.minY - visible.minY) <= 2
 }
 
+/// Two reads of the same non-nil frame. A moving spring never matches, so this is the
+/// animation-stopped signal; a missing frame never counts as settled.
+func sameFrame(_ first: CGRect?, _ second: CGRect?) -> Bool {
+    guard let first, let second else { return false }
+    return first == second
+}
+
+/// Poll until two consecutive reads return the same frame, or the cap elapses. The cap is
+/// always the old fixed wait, so a slow animation keeps exactly its old window.
+func waitForStableFrame(_ seconds: Double, _ probe: () -> CGRect?) -> CGRect? {
+    let deadline = Date().addingTimeInterval(seconds)
+    var previous = probe()
+    while Date() < deadline {
+        sleepMs(60)
+        let current = probe()
+        if sameFrame(previous, current) { return current }
+        previous = current
+    }
+    return nil
+}
+
+/// One sidebar switch is committed when the product log names this row. The trailing space is
+/// part of the match: `row=1 ` must not accept `row=12`.
+func rowCommitted(_ text: String, row: Int) -> Bool {
+    text.split(separator: "\n").contains {
+        $0.contains("code=settings.sidebar_select") && $0.contains("row=\(row) ")
+    }
+}
+
+struct GateArguments {
+    var approval = ""
+    var runs = 10
+    var reportPath: String?
+}
+
+/// Pure parse of `--user-approved-away T [--runs N] [--report-out F]` plus the legacy bare `N`
+/// positional. Never guesses: an unknown option or a bad value is an error, so a typo cannot
+/// silently run a different count or write the wrong report path.
+func parseGateArguments(_ arguments: [String]) -> (GateArguments?, String?) {
+    var parsed = GateArguments()
+    var index = 1
+    var sawRuns = false
+    while index < arguments.count {
+        let argument = arguments[index]
+        switch argument {
+        case "--user-approved-away":
+            guard index + 1 < arguments.count else { return (nil, "approval=missing-token") }
+            parsed.approval = arguments[index + 1]
+            index += 2
+        case "--runs":
+            guard index + 1 < arguments.count, let value = Int(arguments[index + 1]),
+                  value >= 0 else { return (nil, "runs=invalid") }
+            parsed.runs = value
+            sawRuns = true
+            index += 2
+        case "--report-out":
+            guard index + 1 < arguments.count else { return (nil, "report_out=missing") }
+            let path = arguments[index + 1]
+            guard path.hasPrefix("/") else {
+                return (nil, "report_out=relative value=\(path)")
+            }
+            parsed.reportPath = path
+            index += 2
+        default:
+            guard !sawRuns, let value = Int(argument), value >= 0 else {
+                return (nil, "argument=unexpected value=\(argument)")
+            }
+            parsed.runs = value
+            sawRuns = true
+            index += 1
+        }
+    }
+    guard !parsed.approval.isEmpty, !parsed.approval.hasPrefix("--") else {
+        return (nil, "approval=missing")
+    }
+    return (parsed, nil)
+}
+
+/// Wall time of one round and its parts. Date only, no events.
+struct Stopwatch {
+    let start = Date()
+    private var last = Date()
+    private(set) var parts: [String] = []
+    init() {}
+    mutating func lap(_ name: String) {
+        let now = Date()
+        let ms = Int((now.timeIntervalSince(last) * 1000).rounded())
+        parts.append("\(name):\(ms)")
+        last = now
+    }
+    var totalMs: Int { Int((Date().timeIntervalSince(start) * 1000).rounded()) }
+    var text: String { parts.joined(separator: ",") }
+}
+
+func timingLine(run: Int, cold: Bool, result: String, watch: Stopwatch) -> String {
+    "REAL round_timing run=\(run) mode=\(cold ? "cold" : "warm") result=\(result) total_ms=\(watch.totalMs) parts=\(watch.text)"
+}
+
 // REG-T156-1 pure fixtures: the recorded before/after lists from run
 // 20261207T124727.406340Z-away, plus every change the cursor exception must never swallow.
 // This function reads no window and posts no event; `--reg-t156-fixtures` exits after it.
@@ -475,6 +655,57 @@ func runFixtures() -> Int32 {
           diff([record(88, ownerPID: 411, windowServer: true, layer: 24,
                        bounds: "0.0,0.0,1800.0,1169.0")], []).closed == [88])
 
+    // FAST-135: argument parsing is pure so a typo cannot run a different count or write the
+    // wrong report path. The legacy bare positional stays supported; the default is 10 rounds.
+    let legacyArgs = parseGateArguments(["gate", "--user-approved-away", "tok", "10"])
+    check("args_legacy_positional",
+          legacyArgs.0?.approval == "tok" && legacyArgs.0?.runs == 10
+              && legacyArgs.0?.reportPath == nil && legacyArgs.1 == nil)
+    let flagArgs = parseGateArguments(["gate", "--user-approved-away", "tok", "--runs", "3",
+                                       "--report-out", "/tmp/opencode/r.txt"])
+    check("args_runs_and_report",
+          flagArgs.0?.runs == 3 && flagArgs.0?.reportPath == "/tmp/opencode/r.txt"
+              && flagArgs.1 == nil)
+    let defaultArgs = parseGateArguments(["gate", "--user-approved-away", "tok"])
+    check("args_default_runs_is_ten", defaultArgs.0?.runs == 10 && defaultArgs.1 == nil)
+    check("args_missing_approval", parseGateArguments(["gate"]).0 == nil)
+    check("args_relative_report_rejected",
+          parseGateArguments(["gate", "--user-approved-away", "tok",
+                              "--report-out", "rel.txt"]).0 == nil)
+    check("args_bad_runs_rejected",
+          parseGateArguments(["gate", "--user-approved-away", "tok", "--runs", "x"]).0 == nil)
+    check("args_unknown_option_rejected",
+          parseGateArguments(["gate", "--user-approved-away", "tok", "--bogus"]).0 == nil)
+
+    // The recorded line names row 1; a row=12 line must not satisfy row 1.
+    check("row_committed_matches_own_row",
+          rowCommitted("t=1796647914385 lvl=debug code=settings.sidebar_select row=1 suppress=false key=true",
+                       row: 1))
+    check("row_committed_rejects_other_row",
+          !rowCommitted("t=1796647914385 lvl=debug code=settings.sidebar_select row=12 suppress=false key=true",
+                        row: 1))
+    check("row_committed_needs_the_select_code",
+          !rowCommitted("t=1 lvl=debug code=settings.sidebar_other row=1 ", row: 1))
+
+    // Two equal frames are the animation-stopped signal; a moving or missing panel is not.
+    check("same_frame_accepts_equal",
+          sameFrame(CGRect(x: 560, y: 0, width: 680, height: 220),
+                    CGRect(x: 560, y: 0, width: 680, height: 220)))
+    check("same_frame_rejects_moving",
+          !sameFrame(CGRect(x: 560, y: 0, width: 680, height: 220),
+                     CGRect(x: 560, y: 0, width: 680, height: 200)))
+    check("same_frame_rejects_missing",
+          !sameFrame(nil, CGRect(x: 560, y: 0, width: 680, height: 220)))
+
+    // A TERM between down and up must find the press tracked, and an ended press released.
+    var pressState = PressState()
+    let idlePress = pressState.isDown
+    pressState.began()
+    let beganPress = pressState.isDown
+    pressState.ended()
+    check("press_state_tracks_down_and_up",
+          !idlePress && beganPress && !pressState.isDown)
+
     print("REAL_FIXTURE summary failures=\(failed) cursor_level=\(cursorLevel)")
     return failed == 0 ? 0 : 1
 }
@@ -516,29 +747,25 @@ let peerBundle = "com.heyimteee.glance.dev.peer"
 let peerOut = "/tmp/opencode/glance-real-input-peer.json"
 let peerKeyOut = "/tmp/opencode/glance-real-input-peer-keys.json"
 let expectedBuildId = env["GLANCE_REAL_INPUT_BUILD_ID"] ?? ""
-let reportPath = "/tmp/opencode/glance-real-input-report.txt"
-var approval = ""
-var runsArg = "20"
-var argumentIndex = 1
-while argumentIndex < CommandLine.arguments.count {
-    let argument = CommandLine.arguments[argumentIndex]
-    if argument == "--user-approved-away" {
-        guard argumentIndex + 1 < CommandLine.arguments.count else {
-            print("PREFLIGHT_FAILED approval=missing-token")
-            exit(64)
-        }
-        approval = CommandLine.arguments[argumentIndex + 1]
-        argumentIndex += 2
-        continue
-    }
-    runsArg = argument
-    argumentIndex += 1
-}
-guard !approval.isEmpty, !approval.hasPrefix("--") else {
-    print("PREFLIGHT_FAILED approval=missing; real input requires --user-approved-away <token>")
+let defaultReportPath = "/tmp/opencode/glance-real-input-report.txt"
+let (gateArguments, argumentError) = parseGateArguments(CommandLine.arguments)
+guard let parsedGateArguments = gateArguments else {
+    print("PREFLIGHT_FAILED \(argumentError ?? "arguments=invalid"); real input requires --user-approved-away <token> [--runs N] [--report-out F]")
     exit(64)
 }
-let runs = Int(runsArg) ?? 20
+let runs = parsedGateArguments.runs
+let reportPath = parsedGateArguments.reportPath ?? defaultReportPath
+// A previous report must not be mistaken for this run's evidence.
+if FileManager.default.fileExists(atPath: reportPath),
+   (try? FileManager.default.removeItem(atPath: reportPath)) == nil {
+    print("PREFLIGHT_FAILED report_out=stale_remove_failed path=\(reportPath)")
+    exit(64)
+}
+let reportDirectory = URL(fileURLWithPath: reportPath).deletingLastPathComponent().path
+if !FileManager.default.isWritableFile(atPath: reportDirectory) {
+    print("PREFLIGHT_FAILED report_out=unwritable dir=\(reportDirectory)")
+    exit(64)
+}
 
 if expectedBuildId.isEmpty {
     print("PREFLIGHT_FAILED build_id=missing; run scripts/gate-settings.sh --real-input so the driver certifies the binary just built")
@@ -687,6 +914,11 @@ func allUserWindowMap() -> [Int: UserWindow] {
 func restore() {
     if didRestore { return }
     didRestore = true
+    restoring = true
+    defer { restoring = false }
+    // A signal can arrive between a posted down and its up; release first, while the test app
+    // is still alive to receive the up, then quit the apps.
+    releaseHeldInput()
     // Exit paths bypass Swift's top-level `defer`, so every post-launch abort calls restore
     // explicitly. Terminate by bundle id as well: a peer whose pid was never recorded must not
     // survive a failed launch handshake.
@@ -804,7 +1036,9 @@ func menuSettings() -> Bool {
     guard let raw = statusRect else { return false }
     let point = CGPoint(x: raw.midX, y: raw.midY)
     click(point)
-    sleepMs(350)
+    // The Up keys need the status menu open, not 350 ms of wall time. The panel it opens is
+    // still verified by the `window ` line; a menu that closes early fails that check.
+    _ = waitFor(0.35) { devMenuWindowPresent() }
     // Select from the fixed bottom of the menu: Up -> Quit, Up -> Memory Monitor, Up ->
     // Settings…, Return. A top-down Down count drifted once the first-run items changed.
     for _ in 0..<3 {
@@ -836,6 +1070,23 @@ func lastHash(in text: String) -> String {
     let line = text.split(separator: "\n").last { $0.contains("hash=") }.map(String.init) ?? ""
     guard let range = line.range(of: "hash=") else { return "" }
     return String(line[range.upperBound...].prefix(while: { $0.isNumber }))
+}
+
+/// The app rewrites the real-input targets file after a pane attach and after a scroll edge.
+/// A modification newer than the action that should cause it is that action's completion
+/// signal; the cap at the call site stays the old fixed wait.
+func targetsModified(after date: Date) -> Bool {
+    guard let attrs = try? FileManager.default.attributesOfItem(atPath: targetsPath),
+          let modified = attrs[.modificationDate] as? Date else { return false }
+    return modified > date
+}
+
+/// A fresh targets file that names this pane's controls: the pane attach has finished, which
+/// is what the old 300 + 200 ms after a row click was waiting for.
+func freshTargets(forRow row: Int, after date: Date) -> Bool {
+    guard targetsModified(after: date) else { return false }
+    let fresh = parseTargets(read(targetsPath))
+    return fresh.controls.keys.contains { $0.hasPrefix("p\(row)-") }
 }
 
 func lastLevel(in text: String) -> Int? {
@@ -961,6 +1212,9 @@ func levelTransition(targets: Targets) -> Bool {
         return false
     }
     click(peerPoint)
+    // Kept as a fixed 350 ms: the later wait only accepts the level once, so a level that drops
+    // to 0 and rises again during this window must still be able to show itself before the
+    // read. The two together are the old 1.35 s window (FAST-135).
     sleepMs(350)
     let normal = waitFor(1.0) { readLevel() == 0 }
     print("REAL level_normal=\(normal) window=\(window)")
@@ -982,6 +1236,8 @@ func levelTransition(targets: Targets) -> Bool {
         return false
     }
     click(settingsPoint)
+    // Kept as a fixed 350 ms for the same reason: the restored wait accepts one moment of
+    // level 3 + key, so a transient re-raise must not be the only thing it sees.
     sleepMs(350)
     let restored = waitFor(1.5) { readLevel() == 3 && read(logPath).contains("key_window=1") }
     print("REAL level_restored=\(restored) intended=\(String(describing: readLevel()))")
@@ -995,12 +1251,16 @@ func levelTransition(targets: Targets) -> Bool {
         if owner.pid == devPID {
             let before = lastHash(in: read(logPath))
             click(point)
-            sleepMs(300)
+            _ = waitFor(0.3) { lastHash(in: readState(from: handlerLog)) != before }
             handler = lastHash(in: readState(from: handlerLog)) != before
             // Leave the next run on General; the row is fixed (no scroll dependence).
             if handler, let row0 = targets.rows[0] {
                 let p0 = CGPoint(x: row0.midX, y: row0.midY)
-                if wsAnswer(quartz(p0)).pid == devPID { click(p0); sleepMs(200) }
+                if wsAnswer(quartz(p0)).pid == devPID {
+                    let row0Log = logOffset(logPath)
+                    click(p0)
+                    _ = waitFor(0.2) { rowCommitted(readState(from: row0Log), row: 0) }
+                }
             }
         } else {
             print("REAL level_handler_guard owner=\(owner.pid) expected=\(devPID) point=\(point)")
@@ -1067,17 +1327,18 @@ func fixedGearClick() -> Bool {
         // Stay on the test build's top-edge/notch surface; never sweep over a user window.
         // A continuous sweep along the top edge is a stronger wake than three discrete moves;
         // macOS global mouse monitors occasionally miss synthetic jumps.
-        quartzMove(CGPoint(x: x - 200, y: 8))
         var sweep = x - 200
         while sweep <= x + 200 {
             quartzMove(CGPoint(x: sweep, y: 8))
             sweep += 20
         }
         quartzMove(CGPoint(x: x, y: 8))
-        sleepMs(2500)
-        guard let panel = notchPanel() else {
+        // The grow spring (0.36 s at Balanced, 0.72 s at Calm) has already run while the sweep
+        // moved through the band; two equal panel frames prove it stopped. The 2.5 s cap is the
+        // old fixed wait, so a slow wake keeps its whole window.
+        guard let panel = waitForStableFrame(2.5, { notchPanel() }) else {
             print("REAL gear_panel=missing attempt=\(attempt)")
-            sleepMs(500)
+            _ = waitFor(0.5) { notchPanel() != nil }
             continue
         }
         print("REAL gear_panel=\(panel) attempt=\(attempt)")
@@ -1103,13 +1364,16 @@ func scrollSettingsPage(targets: Targets) {
     guard let window = targets.window else { return }
     let point = CGPoint(x: window.midX + 120, y: window.midY)
     abortIfUserWindow(quartz(point), "scroll", click: false)
+    let scrollStart = Date()
     let source = CGEventSource(stateID: .hidSystemState)
     if let event = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 1, wheel1: -800, wheel2: 0, wheel3: 0) {
         event.location = quartz(point)
         event.setIntegerValueField(.eventSourceUserData, value: harnessEventTag)
         event.post(tap: .cghidEventTap)
     }
-    sleepMs(300)
+    // The app rewrites the targets file from its deferred scroll-edge pass; wait for that write
+    // so the caller's re-read cannot see the pre-scroll rects. Cap stays the old 300 ms.
+    _ = waitFor(0.3) { targetsModified(after: scrollStart) }
 }
 
 func readState(from offset: UInt64) -> String {
@@ -1119,6 +1383,13 @@ func readState(from offset: UInt64) -> String {
 var lastMenuReturnMs: UInt64 = 0
 var statusRect: CGRect?
 var report: [String] = []
+
+func noteRoundTiming(run: Int, cold: Bool, result: String, watch: Stopwatch) {
+    let line = timingLine(run: run, cold: cold, result: result, watch: watch)
+    report.append(line)
+    print(line)
+}
+
 var passKeeps = 0, passTakes = 0, passClick = 0, passRow2 = 0, passRow0 = 0, passSwitch = 0, passPopup = 0, passSpeed = 0, passPreview = 0, passRekey = 0, passTab = 0, passEsc = 0, passGear = 0, passMenu = 0, passFront = 0, passLevel = 0, passReach = 0, passBottomLeft = 0
 var openLatencies: [UInt64] = [], clickLatencies: [UInt64] = []
 var reachSeen: [String: Bool] = [:]
@@ -1143,6 +1414,9 @@ guard let settingsTop = freeOrigin(size: CGSize(width: 720, height: 620)),
 settingsOrigin = CGPoint(x: settingsTop.x, y: screenHeight - (settingsTop.y + 620))
 peerOrigin = CGPoint(x: peerTop.x, y: screenHeight - (peerTop.y + 560))
 print("REAL placement settings=\(settingsOrigin!) peer=\(peerOrigin!)")
+// Everything that can move the cursor or own a test process starts below this line; a signal
+// before it has nothing to restore, so the default immediate exit is safe.
+installSignalHandlers()
 for stale in NSRunningApplication.runningApplications(withBundleIdentifier: peerBundle) {
     terminate(stale, label: "stale peer")
 }
@@ -1187,19 +1461,24 @@ print("REAL peer pid=\(pid) window=\(String(describing: windowRect(of: pid)))")
 
 for run in 0..<runs {
     let cold = run % 2 == 0
+    var watch = Stopwatch()
     if cold {
         if !launchDev() {
             report.append("REAL run=\(run) mode=cold launch=FAIL")
+            noteRoundTiming(run: run, cold: cold, result: "launch_failed", watch: watch)
             continue
         }
         if !waitFor(3.0, { read(targetsPath).contains("status ") }) {
             report.append("REAL run=\(run) mode=cold status=FAIL")
+            noteRoundTiming(run: run, cold: cold, result: "status_failed", watch: watch)
             continue
         }
     } else if running(devBundle) == nil {
         report.append("REAL run=\(run) mode=warm app=FAIL")
+        noteRoundTiming(run: run, cold: cold, result: "app_failed", watch: watch)
         continue
     }
+    watch.lap("launch")
     let initialTargets = parseTargets(read(targetsPath))
     if let status = initialTargets.status { statusRect = status }
 
@@ -1209,6 +1488,7 @@ for run in 0..<runs {
         if (dx * dx + dy * dy).squareRoot() > 3 {
             report.append("REAL ABORT unexpected_cursor expected=\(expected.x),\(expected.y) now=\(now.x),\(now.y)")
             print(report.last!)
+            noteRoundTiming(run: run, cold: cold, result: "unexpected_cursor", watch: watch)
             break
         }
     }
@@ -1216,39 +1496,49 @@ for run in 0..<runs {
           let peerWindow = windowRect(of: peerPID) else {
         report.append("REAL ABORT peer_gone")
         print(report.last!)
+        noteRoundTiming(run: run, cold: cold, result: "peer_gone", watch: watch)
         break
     }
     peerRunning.activate(options: [.activateAllWindows])
-    sleepMs(350)
+    // Activation is setup, not a check: wait for the peer to be front instead of a fixed
+    // 350 ms. The guard below still aborts when it never becomes front.
+    _ = waitFor(0.35) { NSWorkspace.shared.frontmostApplication?.processIdentifier == peerPID }
     if NSWorkspace.shared.frontmostApplication?.processIdentifier != peerPID {
         report.append("REAL ABORT peer_not_frontmost front_pid=\(NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0) expected=\(peerPID)")
         print(report.last!)
+        noteRoundTiming(run: run, cold: cold, result: "peer_not_frontmost", watch: watch)
         break
     }
     _ = peerWindow
+    watch.lap("peer")
     // Warm runs: a background app's menu-opened non-activating panel is ordered out when the
     // system status menu closes. Bring the test build forward only for the open, then restore
     // the peer as front so the otherFront/key-window assertions still hold.
     if !cold, let dev = running(devBundle) {
         dev.activate(options: [.activateAllWindows])
-        sleepMs(300)
+        _ = waitFor(0.3) { NSWorkspace.shared.frontmostApplication?.processIdentifier == dev.processIdentifier }
     }
+    watch.lap("dev_front")
 
     let before = logOffset(logPath)
     var opened = menuSettings()
     if !opened {
         key(53)
-        sleepMs(400)
+        // The retry needs the old menu gone before it clicks the status item again.
+        _ = waitFor(0.4) { !devMenuWindowPresent() }
         opened = menuSettings()
     }
     guard opened else {
         report.append("REAL ABORT settings_not_open run=\(run) menu=false")
         print(report.last!)
+        noteRoundTiming(run: run, cold: cold, result: "settings_not_open", watch: watch)
         break
     }
+    watch.lap("menu")
     // The panel keys itself one run-loop turn after ordering front. Wait for that line so the
     // key result is the settled state, not the pre-key snapshot.
     _ = waitFor(1.5) { readState(from: before).contains("key_window=1") }
+    watch.lap("key_window")
     // A cold menu open briefly shows the pre-build shell and then re-shows the real panel.
     // Wait for the WindowServer to report the current target on-screen before parsing/clicking.
     let settingsReady = waitFor(3.5) {
@@ -1257,10 +1547,12 @@ for run in 0..<runs {
         return windowOnscreen(wid)
     }
     print("REAL settings_ready=\(settingsReady)")
+    watch.lap("ready")
     if !cold, peerPID > 0, let peerRunning = NSRunningApplication(processIdentifier: peerPID) {
         peerRunning.activate(options: [.activateAllWindows])
-        sleepMs(250)
+        _ = waitFor(0.25) { NSWorkspace.shared.frontmostApplication?.processIdentifier == peerPID }
     }
+    watch.lap("peer_front")
     let log = readState(from: before)
     let showLine = log.split(separator: "\n").first { $0.contains("show active=") }
     let showTime = showLine.flatMap { logTime(String($0)) }
@@ -1276,23 +1568,27 @@ for run in 0..<runs {
     // peer is the only app this harness may reactivate.
     if let peerRunning = NSRunningApplication(processIdentifier: peerPID) {
         peerRunning.activate(options: [.activateAllWindows])
-        sleepMs(150)
+        _ = waitFor(0.15) { NSWorkspace.shared.frontmostApplication?.processIdentifier == peerPID }
     }
     let frontForKey = NSWorkspace.shared.frontmostApplication?.processIdentifier
     guard frontForKey == peerPID, let peerKeys = peerKeyState(),
           peerKeys.active, peerKeys.key else {
         report.append("REAL ABORT peer_not_key front_pid=\(String(describing: frontForKey)) expected_peer=\(String(describing: peerPID)) state=\(String(describing: peerKeyState()))")
         print(report.last!)
+        noteRoundTiming(run: run, cold: cold, result: "peer_not_key", watch: watch)
         break
     }
     key(0) // harmless 'a'
-    sleepMs(250)
+    // The check is that the key reached the peer; wait for the peer's own count, not 250 ms.
+    // A key the panel swallowed never increments, so the check still fails.
+    _ = waitFor(0.25) { (peerKeyState()?.keys ?? -1) == peerKeys.keys + 1 }
     let keysAfter = peerKeyState()?.keys ?? -1
     let keeps = keysAfter == peerKeys.keys + 1 && !log.contains("key_window=1")
     if keeps { passKeeps += 1 }
     if openMs == 0 || !keeps {
         print("REAL timing request=\(requestLine ?? "nil") show=\(showLine ?? "nil") keys_before=\(peerKeys.keys) keys_after=\(keysAfter) key_window=\(log.contains("key_window=1"))")
     }
+    watch.lap("keeps")
 
     var targets = parseTargets(read(targetsPath))
     let bottomLeft = targets.window.map(isBottomLeft) ?? false
@@ -1304,14 +1600,17 @@ for run in 0..<runs {
     if frontAtStart != peerPID {
         report.append("REAL ABORT user_returned front_pid=\(frontAtStart ?? 0) expected_peer=\(peerPID)")
         print(report.last!)
+        noteRoundTiming(run: run, cold: cold, result: "user_returned", watch: watch)
         break
     }
     var frontOK = true
+    watch.lap("bottom_left")
 
     // Sidebar rows first: this is the user's first interaction. Check every row.
     guard let devPID = running(devBundle)?.processIdentifier else {
         report.append("REAL ABORT dev_gone run=\(run)")
         print(report.last!)
+        noteRoundTiming(run: run, cold: cold, result: "dev_gone", watch: watch)
         break
     }
     var rowResults: [Int: Bool] = [:]
@@ -1319,6 +1618,7 @@ for run in 0..<runs {
     var rowGuardOK = true
     for row in [1, 2, 0] {
         let rowLog = logOffset(logPath)
+        let attachStart = Date()
         var rowPoint: CGPoint?
         if let rect = targets.rows[row] {
             rowPoint = CGPoint(x: rect.midX, y: rect.midY)
@@ -1343,11 +1643,12 @@ for run in 0..<runs {
             print("REAL row_owner row=\(row) pid=\(owner.pid) expected=\(devPID)")
             click(point)
         }
-        sleepMs(300)
+        // The select line is written before the pane attaches; the attach rewrites the targets
+        // file. Wait for that fresh write (the old 300 + 200 ms), so the reach read below cannot
+        // race the attach. A late or failed attach still spends the full old window.
+        _ = waitFor(0.5) { freshTargets(forRow: row, after: attachStart) }
         let lines = readState(from: rowLog)
-        let committed = lines.split(separator: "\n").contains {
-            $0.contains("code=settings.sidebar_select") && $0.contains("row=\(row) ")
-        }
+        let committed = rowCommitted(lines, row: row)
         if committed, let t = logTime(lines), t > clickStart { clickLatencies.append(t - clickStart) }
         rowResults[row] = committed
         if committed && row == 1 {
@@ -1364,8 +1665,8 @@ for run in 0..<runs {
             }
         }
         print("REAL row row=\(row) committed=\(committed) lines=\(lines.split(separator: "\n").filter { $0.contains("code=settings.sidebar_select") }.joined(separator: "|"))")
-        sleepMs(200)
     }
+    watch.lap("rows")
     if !rowGuardOK {
         // A row point is not owned by the test build (old REG-154 build or a closed panel).
         // Never post the click; emit a safe partial run so the expected-red build still has a
@@ -1374,6 +1675,7 @@ for run in 0..<runs {
         let partial = "REAL run=\(run) mode=\(cold ? "cold" : "warm") open=\(opened) keeps=false takes=false click=false row2=false row0=false switch=false popup=false speed=false preview=false rekey=false tab=false esc=false gear=false menu=false level=false reach=false reach_n=0/0/0 front=false bottom_left=\(bottomLeft) open_ms=\(openMs) click_ms=0 rows=\(targets.rows.count) frame=\(frameLine)"
         report.append(partial)
         print(partial)
+        noteRoundTiming(run: run, cold: cold, result: "row_guard", watch: watch)
         continue
     }
     let clicked = rowResults[1] == true
@@ -1405,24 +1707,34 @@ for run in 0..<runs {
     var hashBefore = hashLine
     let switchLog = logOffset(logPath)
     _ = clickControl("auto-switch", targets: targets)
+    // Kept as a fixed 300 ms: the fingerprint is the only record of the toggle, so a toggle
+    // that reverts after the first line must have time to show before this read (FAST-135).
     sleepMs(300)
     let switchLines = readState(from: switchLog)
     let hashAfterSwitch = lastHash(in: switchLines)
     let switchOK = !hashAfterSwitch.isEmpty && hashAfterSwitch != hashBefore
     if switchOK { passSwitch += 1 }
     hashBefore = hashAfterSwitch
+    watch.lap("switch")
 
     let popupLog = logOffset(logPath)
     _ = clickControl("display", targets: targets)
-    sleepMs(300)
+    // The Down/Return need the popup menu open. The popup check still requires a new hash, so a
+    // menu that closes early fails it exactly as before.
+    _ = waitFor(0.3) { devMenuWindowPresent() }
     key(125)
     key(36)
-    sleepMs(300)
+    // Wait for the selection's fingerprint; a selection that never lands still fails.
+    _ = waitFor(0.3) {
+        let h = lastHash(in: readState(from: popupLog))
+        return !h.isEmpty && h != hashBefore
+    }
     let popupLines = readState(from: popupLog)
     let hashAfterPopup = lastHash(in: popupLines)
     let popupOK = !hashAfterPopup.isEmpty && hashAfterPopup != hashBefore
     if popupOK { passPopup += 1 }
     hashBefore = hashAfterPopup
+    watch.lap("popup")
 
     // The motion controls sat at the bottom of the General page and were clipped at the old
     // 500 pt default; a smaller window can still clip them. Scroll them into view and re-read
@@ -1454,6 +1766,7 @@ for run in 0..<runs {
     }
     if speedOK { passSpeed += 1 }
     print("REAL speed_probe before=\(hashBefore) tries=\(speedTried.joined(separator: ","))")
+    watch.lap("speed")
 
     // Preview: scroll the page with real wheel events, re-read targets, click the button.
     let previewLog = logOffset(logPath)
@@ -1463,11 +1776,18 @@ for run in 0..<runs {
         reachSeen[id] = (reachSeen[id] ?? true) && ok
     }
     let previewHit = clickControl("motion-preview", targets: targets)
-    sleepMs(450)
+    // The check needs the product's action line, not 450 ms. A preview that never starts still
+    // fails; a late collapse is caught by the rekey wait below.
+    _ = waitFor(0.45) {
+        let text = readState(from: previewLog)
+        return text.contains("code=settings.preview action=clicked")
+            || text.contains("code=settings.preview action=start")
+    }
     let previewLines = readState(from: previewLog)
     let previewOK = previewHit && (previewLines.contains("code=settings.preview action=clicked")
         || previewLines.contains("code=settings.preview action=start"))
     if previewOK { passPreview += 1 }
+    watch.lap("preview")
 
     // Preview's notch window takes key while it expands; wait for the panel's scheduled rekey
     // (after the notch collapses) before measuring the level transition. The rekey timer is
@@ -1482,9 +1802,12 @@ for run in 0..<runs {
     let rekeySegment = readState(from: previewLog)
     print("REAL rekey_probe ok=\(rekeyOK) rekey_line=\(rekeySegment.contains("code=settings.preview action=rekey")) intended=\(String(describing: lastIntendedLevel(window: settingsWID)))")
     if rekeyOK { passRekey += 1 }
+    watch.lap("rekey")
     // Tab with one retry if the first key lands during the notch/rekey hand-off.
     let tabLog = logOffset(logPath)
     key(48) // Tab
+    // Kept as a fixed 300 ms: the focus line is read as the last one for this key, so a later
+    // handover line must have time to replace an early good one (FAST-135).
     sleepMs(300)
     var tabText = readState(from: tabLog)
     if !tabText.contains("code=settings.input kind=focus_after keycode=48") {
@@ -1502,10 +1825,12 @@ for run in 0..<runs {
         && tabFirst != "first=nil"
     if tabOK { passTab += 1 }
     if !tabOK { print("REAL tab lines=\(tabText.split(separator: "\n").filter { $0.contains("code=48") }.joined(separator: "|"))") }
+    watch.lap("tab")
 
     let levelOK = levelTransition(targets: targets)
     if levelOK { passLevel += 1 }
     frontOK = frontOK && NSWorkspace.shared.frontmostApplication?.processIdentifier == peerPID
+    watch.lap("level")
 
     let escLog = logOffset(logPath)
     let escStart = nowMs()
@@ -1514,20 +1839,32 @@ for run in 0..<runs {
     let escMs = nowMs() - escStart
     if escOK { passEsc += 1 }
     print("REAL esc_probe ok=\(escOK) ms=\(escMs)")
+    watch.lap("esc")
 
     // Reopen every run with the real notch hover + gear, after Settings has closed.
     var gearOK = false
     let menuOK = opened
     if menuOK { passMenu += 1 }
     try? "".write(toFile: targetsPath, atomically: true, encoding: .utf8)
-    sleepMs(1200)
+    // The old 1200 ms waited for Settings to leave the screen and the expanded notch to
+    // collapse. Both are readable; the cap stays 1200 so a late collapse keeps its window.
+    let closingWID = targets.windowNumber
+    _ = waitFor(1.2) {
+        let settingsGone = closingWID.map { !windowOnscreen($0) } ?? true
+        return settingsGone && notchPanel() == nil
+    }
     gearOK = notchGearClick()
     if gearOK { passGear += 1 }
     if gearOK {
         // Leave no window for the next run; every run opens through the status menu again.
         key(53)
-        sleepMs(500)
+        _ = waitFor(0.5) {
+            let fresh = parseTargets(read(targetsPath))
+            guard let wid = fresh.windowNumber else { return true }
+            return !windowOnscreen(wid)
+        }
     }
+    watch.lap("gear")
 
     if frontOK { passFront += 1 }
     let frameLine = targets.window.map { "\($0.origin.x),\($0.origin.y),\($0.size.width),\($0.size.height)" } ?? "?"
@@ -1546,9 +1883,11 @@ for run in 0..<runs {
     }
     let takes = clicked && firstClickKeyed && tabOK && escOK
     if takes { passTakes += 1 }
+    watch.lap("final")
     let line = "REAL run=\(run) mode=\(cold ? "cold" : "warm") open=\(opened) keeps=\(keeps) takes=\(takes) click=\(clicked) row2=\(row2) row0=\(row0) switch=\(switchOK) popup=\(popupOK) speed=\(speedOK) preview=\(previewOK) rekey=\(rekeyOK) tab=\(tabOK) esc=\(escOK) gear=\(gearOK) menu=\(menuOK) level=\(levelOK) reach=\(reachOK) reach_n=\(reachN) front=\(frontOK) bottom_left=\(bottomLeft) open_ms=\(openMs) click_ms=\(clickLatencies.last ?? 0) rows=\(targets.rows.count) frame=\(frameLine)"
     report.append(line)
     print(line)
+    noteRoundTiming(run: run, cold: cold, result: "done", watch: watch)
 
 }
 
@@ -1579,9 +1918,18 @@ for (field, count) in [
 print("REAL_SELFCHECK \(selfCheckOK ? "PASS" : "FAIL")")
 report.append("REAL_SELFCHECK \(selfCheckOK ? "PASS" : "FAIL")")
 report.append("REAL_SUMMARY runs=\(runs) keeps=\(passKeeps) takes=\(passTakes) click=\(passClick) row2=\(passRow2) row0=\(passRow0) switch=\(passSwitch) popup=\(passPopup) speed=\(passSpeed) preview=\(passPreview) rekey=\(passRekey) tab=\(passTab) esc=\(passEsc) gear=\(passGear) menu=\(passMenu) level=\(passLevel) reach=\(passReach) front=\(passFront) bottom_left=\(passBottomLeft) open_p50=\(percentile(openLatencies, 0.5)) open_p95=\(percentile(openLatencies, 0.95)) click_p50=\(percentile(clickLatencies, 0.5)) click_p95=\(percentile(clickLatencies, 0.95)) frames=\(framesSeen.count)")
-try? report.joined(separator: "\n").write(toFile: reportPath, atomically: true, encoding: .utf8)
+// Exactly F, atomically: a reader never sees a half-written report, and a failed write is a
+// failed run (the away bundle's evidence would otherwise be missing or stale).
+var reportWritten = false
+do {
+    try report.joined(separator: "\n").write(toFile: reportPath, atomically: true,
+                                            encoding: .utf8)
+    reportWritten = true
+} catch {
+    print("REAL report_write=FAIL path=\(reportPath) error=\(error.localizedDescription)")
+}
 print(report.last!)
-if !selfCheckOK {
+if !selfCheckOK || !reportWritten {
     restore()
     exit(1)
 }
