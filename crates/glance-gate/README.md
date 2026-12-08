@@ -153,9 +153,9 @@ The hidden Gate stage table is in `src/catalog.rs` and is checked by
 `tests/script_coverage.rs`: that test runs the real `vsession-mac-gate.sh` and `vsession-soak.sh`
 from a temporary root with recording stubs, then compares the recorded argv/env with the
 catalog. The hidden memory and hidden Settings stages are hidden stages of the run before the user
-leaves. `verify-release-gate.sh` has no memory-only entry point yet, so the memory stage uses
-its existing `--functional --hidden` entry and repeats the hidden tier; that cost is hidden and
-the away run does not pay it.
+leaves. The memory stage uses `verify-release-gate.sh --functional --hidden --memory-only`,
+which runs exactly the hidden memory stages and skips the mac-gate and the ten-run soak; it
+prints that the hidden tier was not run.
 
 While a run is active the guard is sampled twice a second. Hidden stages get a watcher-only
 sample and a full Discord/device sample at start and end; visible stages get `ps` and one

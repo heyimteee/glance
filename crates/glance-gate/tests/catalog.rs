@@ -70,7 +70,11 @@ fn the_hidden_memory_stage_is_typed_and_runs_before_the_user_leaves() {
     };
     assert_eq!(
         command.args,
-        vec!["--functional".to_owned(), "--hidden".to_owned()]
+        vec![
+            "--functional".to_owned(),
+            "--hidden".to_owned(),
+            "--memory-only".to_owned()
+        ]
     );
     let settings = plan
         .stage("settings.hidden")

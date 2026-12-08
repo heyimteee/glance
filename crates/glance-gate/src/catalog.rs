@@ -548,7 +548,7 @@ pub fn stages(host: &Host) -> Vec<Stage> {
             Input::Tool(Tool::VsSessionLoad),
             Input::Tool(Tool::Footprint),
             Input::App(AppRole::Release),
-            Input::Constant("verify-release-gate:--functional --hidden".to_owned()),
+            Input::Constant("verify-release-gate:--functional --hidden --memory-only".to_owned()),
             Input::Constant(format!(
                 "GLANCE_HIDDEN_DEV_APP={}",
                 host.app(AppRole::Fixed)
@@ -566,7 +566,7 @@ pub fn stages(host: &Host) -> Vec<Stage> {
             command: script_command(
                 host,
                 "scripts/verify-release-gate.sh",
-                &["--functional", "--hidden"],
+                &["--functional", "--hidden", "--memory-only"],
                 &[
                     ("GLANCE_HIDDEN_DEV_APP", host.app(AppRole::Fixed)),
                     ("VSESSION_FIXED", host.app(AppRole::Fixed)),
