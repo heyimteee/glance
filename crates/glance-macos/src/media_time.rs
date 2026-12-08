@@ -55,6 +55,23 @@ pub fn local_layer_y(top: f64, height: f64, view_height: f64) -> f64 {
     view_height - top - height
 }
 
+/// Downward optical nudge (in top-down points) so a digit row's cap-height centre aligns with
+/// its `line_height` box (and the synth bars) instead of sitting high by half its unused
+/// descender space. Applied identically to elapsed, slash and duration so all three share one
+/// baseline.
+pub fn compact_text_optical_nudge(ascender: f64, cap_height: f64, line_height: f64) -> f64 {
+    if !(ascender.is_finite() && cap_height.is_finite() && line_height.is_finite())
+        || ascender <= 0.0
+        || cap_height <= 0.0
+        || line_height <= 0.0
+    {
+        return 0.0;
+    }
+    let cap_centre = ascender - cap_height * 0.5;
+    let target_centre = line_height * 0.5;
+    (target_centre - cap_centre).clamp(0.0, 1.5)
+}
+
 /// Local x of the seek thumb inside the native view.
 ///
 /// The thumb is centered on the fill's leading edge, clamped to the track, then moved by the
@@ -227,14 +244,15 @@ mod imp {
     };
     use objc2_app_kit::{
         NSAutoresizingMaskOptions, NSBitmapImageFileType, NSBitmapImageRep,
-        NSBitmapImageRepPropertyKey, NSDeviceRGBColorSpace, NSFont, NSFontWeightBold,
-        NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold, NSGraphicsContext, NSView,
-        NSWindow,
+        NSBitmapImageRepPropertyKey, NSColor, NSDeviceRGBColorSpace, NSFont, NSFontAttributeName,
+        NSFontWeightBold, NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold,
+        NSForegroundColorAttributeName, NSGraphicsContext, NSView, NSWindow,
     };
     use objc2_core_foundation::CGFloat;
-    use objc2_core_graphics::{CGColor, CGImage};
+    use objc2_core_graphics::{CGColor, CGContext, CGImage};
     use objc2_foundation::{
-        NSArray, NSDictionary, NSNumber, NSObject, NSPoint, NSRect, NSSize, NSString, NSTimer,
+        NSArray, NSAttributedString, NSDictionary, NSMutableAttributedString, NSNumber, NSObject,
+        NSPoint, NSRect, NSSize, NSString, NSTimer,
     };
     use objc2_quartz_core::{
         CAKeyframeAnimation, CALayer, CAMediaTiming, CATextLayer, CATransaction, CATransform3D,
@@ -247,8 +265,9 @@ mod imp {
     use super::{
         COMPACT, COMPACT_TIMER_ARMED, EXPECTED_VIEW_Y_BITS, HIDES, INSTALLED, INSTALLS,
         LAST_DURATION_MS, LAST_ELAPSED_MS, LAST_PROGRESS_BP, PARENT_FLIPPED, PARENT_HEIGHT_BITS,
-        ROW_TOP_BITS, SHOWS, SYNTH_ANIMATING, UPDATES, VIEW_FRAME_Y_BITS, VISIBLE, local_layer_y,
-        overlay_frame_origin_y, store_f32, thumb_origin_x,
+        ROW_TOP_BITS, SHOWS, SYNTH_ANIMATING, UPDATES, VIEW_FRAME_Y_BITS, VISIBLE,
+        compact_text_optical_nudge, local_layer_y, overlay_frame_origin_y, store_f32,
+        thumb_origin_x,
     };
 
     /// Row height of the Rune scrubber row, used for vertically centering native labels.
@@ -277,6 +296,9 @@ mod imp {
         compact_glyph_box: Cell<[f64; 4]>,
         /// Last compact text laid out as glyph images, for change-only updates.
         compact_glyph_text: RefCell<String>,
+        /// Shared top-down optical nudge so elapsed, slash and duration cap-heights centre on
+        /// the synth bars rather than sitting high by unused descender space.
+        compact_text_nudge: Cell<f64>,
         /// Whether the compact clock is shown. False in the minimal pill: the synth bars keep
         /// animating but no time layer is visible and no label timer is armed.
         compact_time_visible: Cell<bool>,
@@ -391,6 +413,7 @@ mod imp {
                 compact_glyph_dash_width: Cell::new(0.0),
                 compact_glyph_box: Cell::new([0.0; 4]),
                 compact_glyph_text: RefCell::new(String::new()),
+                compact_text_nudge: Cell::new(0.0),
                 compact_time_visible: Cell::new(true),
                 duration,
                 fill,
@@ -652,6 +675,11 @@ mod imp {
             // 2x backing pixels map 1:1 onto the layer and no glyph sits higher than the
             // slash (#154-2).
             let glyph_height = f64::from(compact_time_line_height(style.font_size));
+            ivars.compact_text_nudge.set(compact_text_optical_nudge(
+                font.ascender(),
+                font.capHeight(),
+                glyph_height,
+            ));
             let mut images = Vec::with_capacity(COMPACT_GLYPH_IMAGES);
             for index in 0..COMPACT_GLYPH_IMAGES {
                 let text = match index {
@@ -668,7 +696,14 @@ mod imp {
                 } else {
                     colon_width
                 };
-                images.push(render_glyph_image(&text, style, width, glyph_height, 2.0));
+                images.push(render_glyph_image(
+                    &text,
+                    style,
+                    width,
+                    glyph_height,
+                    digit_width,
+                    2.0,
+                ));
             }
             *ivars.compact_glyph_images.borrow_mut() = images;
             // Appearance/font changed: force the next layout to write every slot from the new
@@ -720,7 +755,7 @@ mod imp {
             }
             let ivars = self.ivars();
             ivars.compact_time_visible.set(time_visible);
-            if geometry_changed {
+            if geometry_changed || style_changed {
                 ivars.fill.setHidden(true);
                 ivars.thumb.setHidden(true);
                 ivars
@@ -775,7 +810,8 @@ mod imp {
                     layer.setContentsScale(scale);
                 }
 
-                let elapsed_top = f64::from(geometry.elapsed.y - row.y);
+                let nudge = ivars.compact_text_nudge.get();
+                let elapsed_top = f64::from(geometry.elapsed.y - row.y) + nudge;
                 let elapsed_h = f64::from(geometry.elapsed.height.max(1.0));
                 let elapsed_x = f64::from(geometry.elapsed.x - row.x);
                 let elapsed_w = f64::from(geometry.elapsed.width);
@@ -788,7 +824,7 @@ mod imp {
                     .compact_glyph_box
                     .set([elapsed_x, elapsed_y, elapsed_w, elapsed_h]);
                 if let Some(slash) = geometry.slash {
-                    let top = f64::from(slash.y - row.y);
+                    let top = f64::from(slash.y - row.y) + nudge;
                     let height = f64::from(slash.height.max(1.0));
                     ivars.slash.setFrame(NSRect::new(
                         NSPoint::new(
@@ -799,7 +835,7 @@ mod imp {
                     ));
                 }
                 if let Some(duration) = geometry.duration {
-                    let top = f64::from(duration.y - row.y);
+                    let top = f64::from(duration.y - row.y) + nudge;
                     let height = f64::from(duration.height.max(1.0));
                     ivars.duration.setFrame(NSRect::new(
                         NSPoint::new(
@@ -1255,11 +1291,21 @@ mod imp {
     }
 
     /// Renders one compact clock glyph into a straight-alpha bitmap at `scale`.
+    ///
+    /// Scales the bitmap context by `scale` and lays out a `CATextLayer` at the exact logical
+    /// `style.font_size` (never `font_size * scale`), so SF Pro optical sizing, hinting and
+    /// baseline match the live `slash` and `duration` `CATextLayer`s pixel-for-pixel.
+    ///
+    /// For `":"`, CoreText only applies digit-contextual colon elevation when the colon sits
+    /// between digits (as in `"4:09"`). We therefore shape `"0:0"` with transparent `'0'`
+    /// neighbours in a wider layer shifted left by `digit_width`, capturing only the raised
+    /// middle colon cleanly without digit bleed.
     fn render_glyph_image(
         text: &str,
         style: &CompactMediaTimeStyle,
         cell_width: f64,
         cell_height: f64,
+        digit_width: f64,
         scale: f64,
     ) -> Option<Retained<CGImage>> {
         let width = (cell_width * scale).round().max(1.0) as isize;
@@ -1284,19 +1330,75 @@ mod imp {
         let context = NSGraphicsContext::graphicsContextWithBitmapImageRep(&rep)?;
         NSGraphicsContext::saveGraphicsState_class();
         NSGraphicsContext::setCurrentContext(Some(&context));
+        let cg = context.CGContext();
+        CGContext::scale_ctm(Some(&cg), scale, scale);
         let layer = CATextLayer::new();
-        layer.setFrame(NSRect::new(
-            NSPoint::ZERO,
-            NSSize::new(width as f64, height as f64),
-        ));
-        let font_size = (f64::from(style.font_size) * scale) as f32;
-        let font = resolved_font_parts(&style.font_family, font_size, style.font_weight);
-        set_text_font(&layer, &font, font_size);
+        layer.setContentsScale(scale);
+        let font = resolved_font_parts(&style.font_family, style.font_size, style.font_weight);
+        set_text_font(&layer, &font, style.font_size);
         // SAFETY: the alignment constant is an immutable QuartzCore string.
         layer.setAlignmentMode(unsafe { kCAAlignmentCenter });
         set_text_color(&layer, style.elapsed_color);
-        set_text(&layer, text);
-        layer.renderInContext(&context.CGContext());
+        if text == ":" {
+            layer.setFrame(NSRect::new(
+                NSPoint::ZERO,
+                NSSize::new(cell_width + 2.0 * digit_width, cell_height),
+            ));
+            let clear = NSColor::clearColor();
+            let color = style.elapsed_color.clamped();
+            let visible = NSColor::colorWithSRGBRed_green_blue_alpha(
+                f64::from(color.r),
+                f64::from(color.g),
+                f64::from(color.b),
+                f64::from(color.a),
+            );
+            // SAFETY: the AppKit attribute name constants are immutable string pointers and the
+            // keys/values have the documented `NSFont` and `NSColor` types.
+            let (zero_attrs, colon_attrs) = unsafe {
+                let keys = [NSFontAttributeName, NSForegroundColorAttributeName];
+                let zero_vals: [&AnyObject; 2] = [&*font, &*clear];
+                let colon_vals: [&AnyObject; 2] = [&*font, &*visible];
+                (
+                    NSDictionary::from_slices(&keys, &zero_vals),
+                    NSDictionary::from_slices(&keys, &colon_vals),
+                )
+            };
+            let zero_str = NSString::from_str("0");
+            let colon_str = NSString::from_str(":");
+            // SAFETY: valid `NSString` and attribute dictionaries for `NSAttributedString`.
+            let (zero_attr, colon_attr) = unsafe {
+                (
+                    NSAttributedString::initWithString_attributes(
+                        NSAttributedString::alloc(),
+                        &zero_str,
+                        Some(&zero_attrs),
+                    ),
+                    NSAttributedString::initWithString_attributes(
+                        NSAttributedString::alloc(),
+                        &colon_str,
+                        Some(&colon_attrs),
+                    ),
+                )
+            };
+            let combined = NSMutableAttributedString::new();
+            combined.appendAttributedString(&zero_attr);
+            combined.appendAttributedString(&colon_attr);
+            combined.appendAttributedString(&zero_attr);
+            // SAFETY: `CATextLayer.setString:` accepts an `NSAttributedString` and copies it.
+            unsafe {
+                layer.setString(Some(
+                    &*(&*combined as *const NSMutableAttributedString as *const AnyObject),
+                ));
+            }
+            CGContext::translate_ctm(Some(&cg), -digit_width, 0.0);
+        } else {
+            layer.setFrame(NSRect::new(
+                NSPoint::ZERO,
+                NSSize::new(cell_width, cell_height),
+            ));
+            set_text(&layer, text);
+        }
+        layer.renderInContext(&cg);
         NSGraphicsContext::restoreGraphicsState_class();
         rep.CGImage()
     }
@@ -1809,7 +1911,23 @@ pub fn media_time_overlay_snapshot() -> Option<MediaTimeOverlaySnapshot> {
 
 #[cfg(test)]
 mod tests {
-    use super::{local_layer_y, overlay_frame_origin_y, thumb_origin_x};
+    use super::{
+        compact_text_optical_nudge, local_layer_y, overlay_frame_origin_y, thumb_origin_x,
+    };
+
+    #[test]
+    fn compact_text_optical_nudge_centres_cap_height_and_is_bounded() {
+        // SF Pro 9 pt: ascender ~8.57, capHeight ~6.34, line_height 13.0 -> cap centre 5.40 vs
+        // box centre 6.50, so digits move ~1.10 pt down to meet the synth bars.
+        let nudge = compact_text_optical_nudge(8.57, 6.34, 13.0);
+        assert!(
+            (nudge - 1.10).abs() < 0.02,
+            "expected ~1.10 pt, got {nudge}"
+        );
+        assert_eq!(compact_text_optical_nudge(0.0, 6.34, 13.0), 0.0);
+        assert_eq!(compact_text_optical_nudge(f64::NAN, 6.34, 13.0), 0.0);
+        assert_eq!(compact_text_optical_nudge(4.0, 2.0, 13.0), 1.5);
+    }
 
     // REG-118: see docs/regressions.md
     #[test]

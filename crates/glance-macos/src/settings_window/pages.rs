@@ -671,7 +671,7 @@ pub fn build_media(
     media_stack.addArrangedSubview(&views::setting_row(
         mtm,
         "Compact Pill",
-        "Show the clock and track title, just the bars and artwork, or nothing",
+        "Layout shown while audio plays",
         &compact_layout,
     ));
     views::add_full(&page.left, &media_card);

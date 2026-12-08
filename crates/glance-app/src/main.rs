@@ -4354,6 +4354,13 @@ fn compact_shot_check(shot: &CompactTimeProbeShot) -> (bool, String) {
     if !overlap(slash_ink, elapsed_ink) || !overlap(slash_ink, duration_ink) {
         failures.push(String::from("ink_second_line"));
     }
+    let top_delta = elapsed_ink[1].abs_diff(duration_ink[1]);
+    let bottom_delta = elapsed_ink[3].abs_diff(duration_ink[3]);
+    if top_delta > 1 || bottom_delta > 1 {
+        failures.push(format!(
+            "ink_vertical_misaligned(top={top_delta},bottom={bottom_delta})"
+        ));
+    }
     (failures.is_empty(), failures.join(","))
 }
 
