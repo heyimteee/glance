@@ -18,6 +18,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+VERIFY = Path(os.environ.get("GLANCE_VERIFY_SCRIPT", ROOT / "scripts/verify-release-gate.sh"))
 RECORDER = r"""record="${GLANCE_GATE_RECORD:?}"
 {
     printf 'CMD\t%s' "$0"
@@ -122,10 +123,13 @@ def fixture(temp: Path):
         "scripts/evidence-archive.sh",
         "scripts/evidence_archive.py",
         "scripts/vsession-app-identity.py",
+        "scripts/vsession-proof-check.py",
+        "scripts/glance-proof-stages.txt",
     ):
         destination = root / source
         destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(ROOT / source, destination)
+        source_path = VERIFY if source == "scripts/verify-release-gate.sh" else ROOT / source
+        shutil.copy2(source_path, destination)
 
     plist = root / "stubs/PlistBuddy"
     write(
@@ -198,12 +202,22 @@ exit 0
     fake_gate = root / "stubs/glance-gate"
     write(
         fake_gate,
-        "#!/bin/sh\n"
-        + RECORDER
-        + 'if [ "${GLANCE_GATE_PROOF_RC:-0}" -ne 0 ]; then echo "missing stage soak.chained-10" >&2; exit "${GLANCE_GATE_PROOF_RC}"; fi\n'
-        + "printf 'stage hidden.gate run run-proof-1 at 1766000000000\\n'\n"
-        + "printf 'stage soak.chained-10 run run-proof-1 at 1766000000000\\n'\n"
-        + "exit 0\n",
+        """#!/usr/bin/env python3
+import os, sys
+record = os.environ["GLANCE_GATE_RECORD"]
+with open(record, "a") as handle:
+    handle.write("CMD\\t" + sys.argv[0] + "".join("\\t" + arg for arg in sys.argv[1:]) + "\\n")
+rc = int(os.environ.get("GLANCE_GATE_PROOF_RC", "0"))
+if rc:
+    print("missing stage soak.chained-10", file=sys.stderr)
+    sys.exit(rc)
+text = os.environ.get("GLANCE_PROOF_TEXT")
+if text is not None:
+    sys.stdout.write(text)
+    sys.exit(0)
+with open(os.environ["GLANCE_PROOF_FIXTURE"]) as handle:
+    print("GLANCE_PROOF " + handle.read().strip())
+""",
         True,
     )
     write(
@@ -218,7 +232,44 @@ exit 0
     return root, release, fixed, prod, fake_gate
 
 
-def run(temp: Path, extra_env=None, args=None):
+def stage_ids(root: Path):
+    return [
+        line.strip()
+        for line in (root / "scripts/glance-proof-stages.txt").read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+
+
+def proof_payload(root: Path, fixed: Path, fake_gate: Path, *, stages=None,
+                  run_id="run-proof-1", journal=b"journal\n", app_sha=None,
+                  runner_sha=None, lanes=1, slots=1, count=None):
+    if stages is None:
+        stages = stage_ids(root)
+    payload = {
+        "schema": 1,
+        "run_id": run_id,
+        "journal_sha256": hashlib.sha256(journal).hexdigest(),
+        "app_sha256": app_sha or hashlib.sha256(
+            (fixed / "Contents/MacOS/Glance Dev").read_bytes()
+        ).hexdigest(),
+        "runner_sha256": runner_sha or hashlib.sha256(fake_gate.read_bytes()).hexdigest(),
+        "lanes": lanes,
+        "slots": slots,
+        "stages": [
+            {"id": stage, "key": "key-" + stage, "unix_ms": 1} for stage in stages
+        ],
+        "count": len(stages) if count is None else count,
+    }
+    return payload
+
+
+def proof_line(payload):
+    return "GLANCE_PROOF " + json.dumps(payload, separators=(",", ":")) + "\n"
+
+
+def run(temp: Path, extra_env=None, args=None, *, stages=None, proof_text=None,
+        journal=b"journal\n", write_journal=True, app_sha=None, runner_sha=None,
+        two_runs=False):
     root, release, fixed, prod, fake_gate = fixture(temp)
     record = temp / "record.txt"
     evidence = temp / "evidence"
@@ -238,6 +289,26 @@ def run(temp: Path, extra_env=None, args=None):
             "GLANCE_CHECK_RELEASE_RC": "0",
         }
     )
+    journal_dir = root / "target/glance-gate"
+    journal_dir.mkdir(parents=True)
+    if write_journal:
+        (journal_dir / "run-proof-1.jsonl").write_bytes(journal)
+        (journal_dir / "run-2.jsonl").write_bytes(b"second run\n")
+    payload = proof_payload(
+        root, fixed, fake_gate, stages=stages, journal=journal,
+        app_sha=app_sha, runner_sha=runner_sha,
+    )
+    proof = temp / "proof.json"
+    proof.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+    env["GLANCE_PROOF_FIXTURE"] = str(proof)
+    if two_runs:
+        second = proof_payload(
+            root, fixed, fake_gate, stages=stages, run_id="run-2",
+            journal=b"second run\n", app_sha=app_sha, runner_sha=runner_sha,
+        )
+        env["GLANCE_PROOF_TEXT"] = proof_line(payload) + proof_line(second)
+    elif proof_text is not None:
+        env["GLANCE_PROOF_TEXT"] = proof_text
     env.update(extra_env or {})
     if args is None:
         args = ["--final", "--visible-only", "--user-approved-away", "token"]
@@ -267,7 +338,7 @@ class VisibleOnlyTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("RELEASE GATE PASSED", result.stdout)
             self.assertIn("HIDDEN TIER PROVED", result.stdout)
-            self.assertIn("run-proof-1", result.stdout)
+            self.assertIn("PROOF_OK run=run-proof-1", result.stdout)
             self.assertFalse(
                 any("vsession-mac-gate.sh" in command[0] for command in record),
                 record,
@@ -291,12 +362,85 @@ class VisibleOnlyTest(unittest.TestCase):
             )
             self.assertTrue(identity["passed"])
             self.assertEqual(identity["pair"], "dev-dev")
-            self.assertTrue(
-                any("proved" in command and str(fixed) in command for command in record)
+            proved = next(
+                command for command in record if "proved" in command and str(fixed) in command
             )
+            self.assertIn("--root", proved)
+            self.assertIn("--expect-runner", proved)
             runs = app_runs(record)
             self.assertEqual(len(runs), 1, runs)
             self.assertIn("--glance-harness=release-gate", runs[0])
+
+    def test_echo_is_not_a_proof(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result, record, _fixed = run(Path(tmp), {"GLANCE_GATE_BIN": "/bin/echo"})
+            self.assertEqual(result.returncode, 67, result.stderr)
+            self.assertIn("nothing visible was started", result.stderr)
+            self.assertEqual(app_runs(record), [])
+
+    def test_old_human_proof_is_not_a_proof(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result, record, _fixed = run(
+                Path(tmp), proof_text="proved: 2 hidden stages from one complete fresh run x\n"
+            )
+            self.assertEqual(result.returncode, 67, result.stderr)
+            self.assertEqual(app_runs(record), [])
+
+    def test_missing_soak_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stages = [stage for stage in stage_ids(ROOT) if stage != "soak.chained-10"]
+            result, record, _fixed = run(Path(tmp), stages=stages)
+            self.assertEqual(result.returncode, 67, result.stderr)
+            self.assertIn("missing hidden stages", result.stderr)
+            self.assertIn("soak.chained-10", result.stderr)
+            self.assertEqual(app_runs(record), [])
+
+    def test_two_proof_lines_are_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result, record, _fixed = run(Path(tmp), two_runs=True)
+            self.assertEqual(result.returncode, 67, result.stderr)
+            self.assertIn("exactly one GLANCE_PROOF", result.stderr)
+            self.assertEqual(app_runs(record), [])
+
+    def test_a_proof_for_another_app_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result, record, _fixed = run(Path(tmp), app_sha="d" * 64)
+            self.assertEqual(result.returncode, 67, result.stderr)
+            self.assertIn("app_sha256", result.stderr)
+            self.assertEqual(app_runs(record), [])
+
+    def test_stop_after_proof_exits_70_and_starts_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result, record, _fixed = run(
+                Path(tmp),
+                args=["--final", "--visible-only", "--stop-after-proof",
+                      "--user-approved-away", "token"],
+            )
+            self.assertEqual(result.returncode, 70, result.stderr)
+            self.assertIn("STOPPED AFTER PROOF", result.stdout)
+            self.assertIn("PROOF_OK", result.stdout)
+            self.assertEqual(app_runs(record), [])
+
+    def test_stop_after_proof_is_only_valid_with_visible_only_final(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result, record, _fixed = run(
+                Path(tmp),
+                args=["--final", "--stop-after-proof", "--user-approved-away", "token"],
+            )
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn("--stop-after-proof", result.stderr)
+            self.assertEqual(record, [])
+
+    def test_stop_after_proof_still_fails_a_bad_proof(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result, record, _fixed = run(
+                Path(tmp),
+                {"GLANCE_GATE_PROOF_RC": "1"},
+                args=["--final", "--visible-only", "--stop-after-proof",
+                      "--user-approved-away", "token"],
+            )
+            self.assertEqual(result.returncode, 67, result.stderr)
+            self.assertEqual(app_runs(record), [])
 
     def test_a_failing_proof_starts_nothing_visible(self):
         with tempfile.TemporaryDirectory() as tmp:

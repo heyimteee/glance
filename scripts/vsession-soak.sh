@@ -11,7 +11,7 @@ ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 . "$ROOT/scripts/evidence-archive.sh"
 V=${VSESSION_CTL:-"$ROOT/tools/vsession/build/vsessionctl"}
 S=${VSESSION_SCENARIO:-"$ROOT/tools/vsession/build/vsession-scenario"}
-APP=${VSESSION_FIXED:-"$HOME/dev/glance-v13/t84/dist/Glance.app"}
+APP=${VSESSION_FIXED:?VSESSION_FIXED is required (the fixed .dev test app path)}
 RUNS=${1:-100}
 MODE=${VSESSION_SOAK_MODE:-alternate}
 BID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist")
