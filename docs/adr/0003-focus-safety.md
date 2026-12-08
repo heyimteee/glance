@@ -98,7 +98,18 @@ keyboard input (Space, Cmd+C/V), but only when the user has deliberately selecte
   trace the block ran 30–52 µs after `ho_commit` and `ho_key_begin` followed 58–86 µs after it,
   but 2 of the 3 tick-first runs still split the switch into two 14–17 ms gaps; the remaining
   gaps are the notch focus dispatch after `windowDidBecomeKey:`, not the commit ordering. One
-  tick-first run coalesced to a single 30 ms gap. The handover re-checks
+  tick-first run coalesced to a single 30 ms gap. Once `makeKeyWindow()` has keyed the panel,
+  the handover finishes the key-window redraw and its Core Animation commit in that same normal
+  run-loop turn with `displayIfNeeded()` and `CATransaction::flush()`, so a display tick cannot
+  land between the key call and the commit and split the transition across two late frames.
+  This is still not a delay, timer or retry: it only performs the flush the run loop would do at
+  `BeforeWaiting` before another tick can interleave. The wave-4 hidden runs (5, binary sha256
+  `9f052f7c…`) measured one late gap on every first switch — 33.4, 31.3, 41.7, 31.8 and 33.3 ms —
+  against wave 3's 41.7, 28.5, 33.3, 30.2 and 31.7 ms. The 1-drop ceiling was met 5/5 instead of
+  3/5, but total stall did not fall (mean 34.3 vs 33.1 ms): the two 14–17 ms gaps were merged into
+  one 30–42 ms gap, not removed. The key transition itself stayed 13.6–15.0 ms;
+  `displayIfNeeded()` took 11.1–13.1 ms and the flush 3.0–7.1 ms in the same turn, so the work was
+  serialized rather than shortened. The handover re-checks
   `settings_may_take_keys`, the open generation, the phase and visibility; closing, resigning,
   an app switch or a new open cancels it. There are no delays, timers or retries in the path.
 - A click into Settings therefore costs one keyboard transition after its frame. In the hidden
