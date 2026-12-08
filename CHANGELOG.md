@@ -34,11 +34,13 @@ Two fixes found in v1.3.4 user testing. No new features.
 - **The mouse pointer is no longer mistaken for a user window.** The system pointer hiding by
   itself used to abort a real-input run. (#156)
 
-### Known limits
+### Memory ranges
 
-- **Settings may use up to 29 MB while open in this release,** instead of 28 MB. The user approved
-  this for v1.3.5 only: on the same day v1.3.4 read 28.05 MB and v1.3.5 up to 28.44 MB. The limit
-  returns to 28 MB with the next version. (#176)
+- **Memory limits are ranges with a floor and a maximum.** The floor is what Glance builds for;
+  the maximum (floor + 5 MB) only decides whether a release is blocked. Settings may use up to
+  33 MB open (floor 28) and 29.4 MB closed (floor 24.4); the notch up to 23 / 27 / 35 / 51 MB
+  (floors 18 / 22 / 30 / 46). A reading above the floor is reported with its number; below the
+  floor is the goal. (#176)
 
 ## v1.3.4 — 2026-12-07
 

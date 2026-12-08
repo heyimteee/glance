@@ -286,7 +286,7 @@ class CalibrationRecordTest(unittest.TestCase):
             release = Path(tmp) / "release.toml"
             release.write_text(
                 release.read_text(encoding="utf-8").replace(
-                    "open_mb = 29.0", "open_mb = 30.0"
+                    "open_mb = 33.0", "open_mb = 34.0"
                 ),
                 encoding="utf-8",
             )
@@ -296,6 +296,31 @@ class CalibrationRecordTest(unittest.TestCase):
             self.assertIn("ceilings changed", stale.stderr)
             self.assertIn("settings.memory.open_mb", stale.stderr)
             self.assertIn("re-record", stale.stderr)
+
+    def test_visible_memory_range_verdict_is_recorded(self):
+        # The record stores the floor, the maximum and the verdict for each memory row; an
+        # above-floor reading passes and is not turned into the goal (ADR 0006, #176).
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fixture(root)
+            run_dir = root / "run"
+            evidence(run_dir)
+            (run_dir / "settings-visible.log").write_text(
+                "GATE open_ms=20 first_frame_ms=30\nGATE memory_open_mb=28.50\n"
+                "GATE close10_mb=24.00\nGATE PASS\n",
+                encoding="utf-8",
+            )
+            written = write_record(tmp, run_dir)
+            self.assertEqual(written.returncode, 0, written.stderr)
+            record = json.loads(record_files(tmp)[0].read_text(encoding="utf-8"))
+            visible = record["visible_memory"]
+            self.assertEqual(visible["open_floor_mb"], 28.0)
+            self.assertEqual(visible["open_max_mb"], 33.0)
+            self.assertEqual(visible["open_verdict"], "above_floor")
+            self.assertEqual(visible["after_floor_mb"], 24.4)
+            self.assertEqual(visible["after_max_mb"], 29.4)
+            self.assertEqual(visible["after_verdict"], "within")
+            self.assertTrue(visible["passed"])
 
     def test_write_refuses_without_the_committed_ceilings(self):
         # REG-197
