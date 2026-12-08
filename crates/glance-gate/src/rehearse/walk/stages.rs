@@ -470,7 +470,10 @@ impl Walk<'_> {
                     self.produced.insert(path, producer.clone());
                 }
             }
-            for value in command.env.values() {
+            for (name, value) in &command.env {
+                if !is_output_env(name) {
+                    continue;
+                }
                 if let Some(path) = self.under_out(Path::new(value)) {
                     self.produced.insert(path, producer.clone());
                 }
@@ -604,4 +607,20 @@ impl Walk<'_> {
             );
         }
     }
+}
+
+/// Environment variables whose values name an output file or directory written by the stage.
+/// Restricting env-derived producers to this list keeps a read-only input env var from falsely
+/// crediting a stage as a producer in the rehearsal walk (F5).
+fn is_output_env(name: &str) -> bool {
+    matches!(
+        name,
+        "GLANCE_GATE_OUT"
+            | "GLANCE_GATE_APP_PID"
+            | "GLANCE_GATE_ARTIFACTS"
+            | "GLANCE_DATA_DIR"
+            | "GLANCE_REPORT_OUT"
+            | "VSESSION_SOAK_OUT"
+            | "VSESSION_MATRIX_OUT"
+    )
 }

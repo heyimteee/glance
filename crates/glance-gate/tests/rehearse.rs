@@ -1401,6 +1401,71 @@ fn the_token_key_ignores_the_approval_words() {
 }
 
 #[test]
+fn the_token_key_matches_default_prepare_words_with_prepared_away_paths() {
+    // Regression guard (F2): `prepare --for away` with no `--away-words` uses the literal word
+    // "prepare", which is a substring of `prepared-away` paths in the away plan. A global string
+    // replace rewrote those paths and made the real `run --mode away` reject the token.
+    let fixture = Fixture::mac();
+    let host = fixture::host(fixture.root.clone(), fixture.home.clone(), fixture.facts.os);
+    let facts = AwayFacts {
+        app_commit: fixture::APP_COMMIT.to_owned(),
+        app_code_sha256: "fixed-sha".to_owned(),
+        app_bundle_id: "com.heyimteee.glance.dev".to_owned(),
+        settings_open_mb: "33.0".to_owned(),
+        settings_closed_mb: "29.4".to_owned(),
+    };
+    let prepared_dir = fixture.root.join("target/glance-gate/prepared-away");
+    let key_for = |words: &str, out_name: &str, prep: std::path::PathBuf| {
+        let settings = glance_gate::away::AwaySettings {
+            out_dir: fixture.temp.join(out_name),
+            prepared_dir: prep,
+            ..fixture.settings().clone()
+        };
+        let approval =
+            glance_gate::plan::AwayApproval::new_at(words, fixture.now_ms).expect("approval");
+        let plan = glance_gate::away::plan_away(
+            &host,
+            &glance_gate::away::AwayRequest {
+                run_id: format!("run-{out_name}"),
+                approval,
+                settings: settings.clone(),
+                facts: facts.clone(),
+                require_facts: true,
+                now_ms: fixture.now_ms,
+            },
+        )
+        .expect("away plan");
+        glance_gate::rehearse::key(
+            Scope::Away,
+            &plan.plan,
+            &settings,
+            ScheduleOptions::default(),
+            &fixture.root,
+        )
+    };
+    let prepare_key = key_for("prepare", "prep", prepared_dir.clone());
+    let away_word_key = key_for("away", "away-word", prepared_dir.clone());
+    let real_key = key_for("i am away now", "real", prepared_dir.clone());
+    let other_prep_key = key_for(
+        "i am away now",
+        "other-prep",
+        fixture.root.join("target/glance-gate/prepared-other"),
+    );
+    assert_eq!(
+        prepare_key, real_key,
+        "default `prepare` words must not rewrite `prepared-away` paths"
+    );
+    assert_eq!(
+        away_word_key, real_key,
+        "`away` words must not rewrite `prepared-away` paths"
+    );
+    assert_ne!(
+        real_key, other_prep_key,
+        "a different prepared directory must still change the key"
+    );
+}
+
+#[test]
 fn a_rehearsal_plan_and_a_run_plan_with_the_same_facts_key_the_same() {
     let fixture = Fixture::mac();
     let host = fixture::host(fixture.root.clone(), fixture.home.clone(), fixture.facts.os);

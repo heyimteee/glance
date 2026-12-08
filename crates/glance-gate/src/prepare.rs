@@ -509,6 +509,13 @@ pub fn prepare(
             }
         }
     };
+    // Sync the executor's spawn-time watch override so `ProcessExecutor::apply_spawn_environment`
+    // passes this live watch (or none if no detector is alive) instead of a stale hidden-gate
+    // watch file left over from step 4.
+    match &user_input_watch {
+        Some(watch) => executor.set_user_input_watch(watch),
+        None => executor.clear_user_input_watch(),
+    }
     let shared_env = [
         ("VSESSION_FIXED", host.app(crate::stage::AppRole::Fixed)),
         ("VSESSION_CTL", host.tool(crate::stage::Tool::Ctl)),

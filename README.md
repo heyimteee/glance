@@ -218,7 +218,9 @@ cargo build --release -p glance-app
 # The hidden tier runs the Mac gate against three canaries whose exact bundle id and binary
 # hash are pinned in tools/vsession/canaries/identity.json. The gate resolves them from one
 # root (default $HOME/dev/glance-v13); export GLANCE_CANARY_ROOT to point at another
-# checkout, or name VSESSION_CANARY027/VSESSION_PRE076/VSESSION_CANARY_ACT explicitly.
+# checkout. Explicit VSESSION_CANARY027/VSESSION_PRE076/VSESSION_CANARY_ACT overrides must
+# still live under GLANCE_CANARY_ROOT (or set GLANCE_CANARY_ROOT to cover them), because
+# scripts/vsession-canary-identity.sh confines canary paths to that root.
 GLANCE_CANARY_ROOT=$HOME/dev/glance-v13 ./scripts/verify-release-gate.sh --final --hidden
 
 # Re-record the one-time real-cursor calibration (explicit user-approved away window only;

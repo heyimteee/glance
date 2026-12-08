@@ -226,6 +226,9 @@ pub struct FakeExecutor {
     pub clock: Option<SharedClock>,
     pub started_at: BTreeMap<u64, u64>,
     pub finished_at: BTreeMap<u64, u64>,
+    /// Models `ProcessExecutor::apply_spawn_environment`, which overwrites
+    /// `GLANCE_USER_INPUT_WATCH` on every spawned stage when set.
+    pub user_input_watch: Option<PathBuf>,
 }
 
 impl Default for FakeExecutor {
@@ -265,6 +268,7 @@ impl Default for FakeExecutor {
             clock: None,
             started_at: BTreeMap::new(),
             finished_at: BTreeMap::new(),
+            user_input_watch: None,
         }
     }
 }
@@ -362,7 +366,14 @@ impl Executor for FakeExecutor {
         self.next_token += 1;
         self.next_pid += 1;
         self.started.insert(handle.token, handle);
-        self.commands.push(command.clone());
+        let mut recorded = command.clone();
+        if let Some(watch) = &self.user_input_watch {
+            recorded.env.insert(
+                "GLANCE_USER_INPUT_WATCH".to_owned(),
+                watch.to_string_lossy().into_owned(),
+            );
+        }
+        self.commands.push(recorded);
         if let Some((_, queue)) = self
             .arg_executions
             .iter_mut()
@@ -507,6 +518,14 @@ impl Executor for FakeExecutor {
         self.cleanup_calls += 1;
         self.started.clear();
         Ok(())
+    }
+
+    fn set_user_input_watch(&mut self, watch: &std::path::Path) {
+        self.user_input_watch = Some(watch.to_path_buf());
+    }
+
+    fn clear_user_input_watch(&mut self) {
+        self.user_input_watch = None;
     }
 
     fn session_stop(&mut self, command: &CommandSpec) -> Result<(), ExecutorError> {
