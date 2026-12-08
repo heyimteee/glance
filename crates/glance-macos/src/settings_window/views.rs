@@ -26,7 +26,8 @@ use objc2_app_kit::{
     NSView, NSViewBoundsDidChangeNotification, NSWindowStyleMask,
 };
 use objc2_core_foundation::{
-    CFRunLoop, CFRunLoopActivity, CFRunLoopObserver, CGPoint, CGRect, CGSize, kCFRunLoopCommonModes,
+    CFRunLoop, CFRunLoopActivity, CFRunLoopObserver, CFType, CGPoint, CGRect, CGSize,
+    kCFRunLoopCommonModes,
 };
 use objc2_foundation::{
     NSArray, NSAttributedString, NSDictionary, NSNotificationCenter, NSNumber, NSPoint, NSRect,
@@ -2038,10 +2039,14 @@ impl SettingsWindow {
             .emit();
         let action = self.ivars().key_handover.borrow_mut().on_commit();
         if action == SettingsKeyAction::RequestKey {
-            // The tick settled first and was remembered; the commit is the second boundary, so
-            // the key can go now without waiting for another display tick.
+            // The tick settled first and was remembered; the commit is the second boundary.
+            // This runs inside `BeforeWaiting` at order 2_000_001, AFTER Core Animation's own
+            // commit observer (2_000_000) has flushed this turn, so making the panel key here
+            // would spill the key transition across the next display frames. Post the request
+            // to the next normal main-run-loop turn instead; its block runs before that turn's
+            // Core Animation commit, which flushes the key transition in one turn.
             self.invalidate_frame_link();
-            self.request_key_after_click();
+            self.post_key_after_commit();
         } else if self.ivars().key_handover.borrow().phase() == SettingsKeyPhase::Committed {
             // The commit settled first; the one-shot display link is already armed from the
             // click end (arm is a no-op when a link exists), and its next tick hands over.
@@ -2073,6 +2078,59 @@ impl SettingsWindow {
             link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes);
             *self.ivars().frame_link.borrow_mut() = Some(link);
         }
+    }
+
+    /// Posts the key request settled by the commit observer to the next normal main-run-loop
+    /// turn (#155).
+    ///
+    /// The commit observer runs in `BeforeWaiting` at order 2_000_001, after Core Animation's
+    /// commit observer (2_000_000) has flushed the turn. Making the panel key there adds the
+    /// key transition's level and focus-ring work after the flush, so it spills across the next
+    /// 2-3 display frames. A performed block runs at the run loop's next wakeup, before that
+    /// turn's `BeforeWaiting` observers, so the next commit flushes the key transition in one
+    /// turn. There is no timer and no delay: the block re-checks the open generation, the
+    /// handover phase and visibility, and does nothing when the panel closed, was keyed, or the
+    /// user switched apps in between.
+    fn post_key_after_commit(&self) {
+        let expected_generation = self.ivars().key_generation.get();
+        // SAFETY: `self` is a live Objective-C window on the main thread. The retained +1 keeps
+        // it alive while the performed block holds it.
+        let Some(keep_alive) = (unsafe { Retained::retain(self as *const Self as *mut Self) })
+        else {
+            return;
+        };
+        let block = block2::RcBlock::new(move || {
+            crate::objc_guard::guarded_void("settings_handover_post_commit", || {
+                super::gate::trace_mark("ho_post_commit_run");
+                let presented =
+                    keep_alive.ivars().key_handover.borrow().phase() == SettingsKeyPhase::Presented;
+                if keep_alive.ivars().key_generation.get() != expected_generation
+                    || !presented
+                    || !keep_alive.isVisible()
+                    || keep_alive.isKeyWindow()
+                {
+                    return;
+                }
+                keep_alive.request_key_after_click();
+            });
+        });
+        let Some(run_loop) = CFRunLoop::main() else {
+            return;
+        };
+        // SAFETY: the common-mode constant is a Core Foundation static that the run loop has
+        // already been using since `arm_commit_observer`.
+        let Some(mode) = (unsafe { kCFRunLoopCommonModes }) else {
+            return;
+        };
+        // SAFETY: `CFRunLoopMode` is a `CFString`, and every CF string is a `CFType`.
+        let mode: &CFType = unsafe { &*std::ptr::from_ref(mode).cast::<CFType>() };
+        super::gate::trace_mark("ho_post_commit_arm");
+        // SAFETY: the main run loop is live, the mode is a Core Foundation static, and Core
+        // Foundation copies the block. The block only touches main-thread state.
+        unsafe {
+            run_loop.perform_block(Some(mode), Some(&block));
+        }
+        run_loop.wake_up();
     }
 
     fn request_key_after_click(&self) {

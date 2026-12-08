@@ -148,6 +148,25 @@ fn an_app_switch_after_the_commit_and_before_the_tick_never_keys_the_panel() {
     assert_eq!(gate.phase(), SettingsKeyPhase::Waiting);
 }
 
+// REG-T155-5: see docs/regressions.md
+#[test]
+fn an_app_switch_after_commit_dispatch_and_before_key_never_keys_the_panel() {
+    let mut gate = SettingsKeyHandover::new();
+    gate.on_click_began(true);
+    gate.on_click_ended();
+    assert_eq!(gate.on_tick(), SettingsKeyAction::None);
+    assert_eq!(gate.on_commit(), SettingsKeyAction::RequestKey);
+    assert_eq!(gate.phase(), SettingsKeyPhase::Presented);
+
+    // The macOS adapter posts the key request to the next normal run-loop turn, so `Presented`
+    // is a live handover window. An app switch inside it must cancel the queued request; the
+    // block that runs later may not make the panel key after the user has left.
+    assert!(gate.phase().is_pending());
+    gate.cancel();
+    assert_eq!(gate.phase(), SettingsKeyPhase::Waiting);
+    assert!(!gate.phase().is_pending());
+}
+
 // REG-T155-3: see docs/regressions.md
 #[test]
 fn closing_resigning_or_a_new_open_cancels_a_pending_handover() {

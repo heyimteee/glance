@@ -5,7 +5,8 @@
   amended 2026-12-07 (#155, Settings keys on open only while Glance is already active);
   amended 2026-12-08 (#155, page first then keyboard: the click handover waits for the click to
   end, the page transaction to commit and a post-click display tick; the later of the commit and
-  the tick hands over)
+  the tick hands over, and a key request settled by the commit observer is posted to the next
+  normal run-loop turn so Core Animation flushes it in one turn)
 - Date: 2026-11-27 (Settings contract amended 2026-12-06, 2026-12-07 and 2026-12-08)
 - Tickets: #45, #48 (completion #47); #60 hover-scoped paste; #97 Settings focus restore;
   #155 inactive Settings must not take the keyboard; v1.3 review clipboard note
@@ -88,9 +89,16 @@ keyboard input (Space, Cmd+C/V), but only when the user has deliberately selecte
   transaction committed, frame ticked — and the later of the commit and the tick hands over, so
   a tick that lands 44–52 µs before the commit is remembered instead of waiting a full frame for
   the next one. A tick alone never requests the key before the commit, so it cannot advance the
-  state. The handover re-checks `settings_may_take_keys`, the open generation and visibility;
-  closing, resigning, an app switch or a new open cancels it. There are no delays, timers or
-  retries in the path.
+  state. When the commit observer is the second boundary, order `2_000_001` is already after
+  Core Animation's own `2_000_000` commit observer for that turn, so the key request is posted to
+  the next normal main-run-loop turn (`CFRunLoopPerformBlock`, no timer and no delay). That block
+  runs before the next turn's Core Animation commit and flushes the level change and focus ring
+  in one turn; making the panel key inside `BeforeWaiting` after the flush spilled the transition
+  across 2-3 display frames. `Presented` — the window between the commit observer asking for the
+  key and the next-turn block acting on it — is part of the pending handover, so an app switch
+  there cancels the queued request. The handover re-checks `settings_may_take_keys`, the open
+  generation, the phase and visibility; closing, resigning, an app switch or a new open cancels
+  it. There are no delays, timers or retries in the path.
 - A click into Settings therefore costs one keyboard transition after its frame. In the hidden
   trace that is one long inter-frame gap after the click's frame, not a late page change; the
   handover is reported and never moved outside the gate's measured window.

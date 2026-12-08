@@ -116,12 +116,15 @@ pub enum SettingsKeyPhase {
 }
 
 impl SettingsKeyPhase {
-    /// True while a click handover can still be completed or cancelled. A workspace activation
-    /// only drops these phases; `Waiting`, `Presented` and `Key` have no pending handover.
+    /// True while a click handover can still be completed or cancelled. Every phase from the
+    /// click's start through the emitted key request is live; `Presented` is the window between
+    /// the commit observer asking for the key and the next normal main-run-loop turn acting on
+    /// it. A workspace activation drops all of them; `Waiting` and `Key` have no pending
+    /// handover.
     pub const fn is_pending(self) -> bool {
         matches!(
             self,
-            Self::ClickInFlight | Self::HandoverDue | Self::Committed
+            Self::ClickInFlight | Self::HandoverDue | Self::Committed | Self::Presented
         )
     }
 }
