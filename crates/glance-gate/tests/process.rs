@@ -1,19 +1,22 @@
 mod support;
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::thread::sleep;
 use std::time::Duration;
 
 use glance_gate::clock::SystemClock;
 use glance_gate::executor::{Executor, Poll, Priority, ProcessHandle, StopMode};
+use glance_gate::guard::{Guard, GuardError, GuardSample, GuardSnapshot};
 use glance_gate::journal::VecJournal;
 use glance_gate::plan::{HostOs, Mode, Plan, PlannedStage, SCHEMA_VERSION};
 use glance_gate::process::ProcessExecutor;
-use glance_gate::run::run;
-use glance_gate::stage::{Action, CommandSpec, Phase, Tier};
+use glance_gate::run::{RunOptions, run, run_with_lanes};
+use glance_gate::schedule::ScheduleOptions;
+use glance_gate::stage::{Action, CommandSpec, Phase, StageGroup, Tier};
 
 use support::mac_safe::MacSafe;
-use support::{ScriptedGuard, host, stage};
+use support::{ScriptedGuard, host, host_with, stage};
 
 /// A process adapter whose parent environment and adapter paths come from the fixture, never
 /// from the developer's Mac.
@@ -532,12 +535,32 @@ fn a_dev_glance_the_gate_did_not_start_is_found_by_its_exact_app_path() {
 
 #[test]
 fn the_one_user_input_watch_is_in_every_stage_environment() {
-    let mut executor = fixture_executor(host(HostOs::Linux))
-        .with_user_input_watch("/tmp/opencode/glance-user-input-watch.jsonl");
+    // Hidden work runs at background priority and away work at normal priority. Both are stage
+    // processes, so both must receive the one detector's file; the `nice` branch must not be a
+    // quiet second environment that forgets it.
+    for priority in [Priority::Normal, Priority::Background] {
+        assert_eq!(
+            watch_seen_by_a_stage(priority),
+            "/tmp/opencode/glance-user-input-watch.jsonl",
+            "{priority:?} stage did not receive the live user-input watch"
+        );
+    }
+}
+
+fn watch_seen_by_a_stage(priority: Priority) -> String {
+    let mut executor = fixture_executor(host(HostOs::Linux));
+    executor.set_user_input_watch(Path::new("/tmp/opencode/glance-user-input-watch.jsonl"));
+    let resolved = executor.resolve(&[], &BTreeMap::new()).expect("resolve");
+    assert!(
+        resolved
+            .iter()
+            .all(|input| !input.key.contains("GLANCE_USER_INPUT_WATCH")),
+        "the per-run watch must stay out of the stage key: {resolved:?}"
+    );
     let handle = executor
         .start(
-            &shell("printf '%s' \"$GLANCE_USER_INPUT_WATCH\""),
-            Priority::Normal,
+            &shell("printf '%s' \"${GLANCE_USER_INPUT_WATCH:-}\""),
+            priority,
         )
         .expect("start");
     loop {
@@ -549,9 +572,163 @@ fn the_one_user_input_watch_is_in_every_stage_environment() {
             }
         }
     }
-    assert_eq!(
-        executor.output(&handle).expect("output"),
-        "/tmp/opencode/glance-user-input-watch.jsonl"
-    );
+    let output = executor.output(&handle).expect("output");
     executor.cleanup_all().expect("cleanup");
+    output
+}
+
+/// A guard whose listen-only detector is alive and whose watch file exists, like the real
+/// adapter. The runner only hands a stage the file when it can see it.
+struct CreatingGuard {
+    inner: ScriptedGuard,
+    watch: Option<PathBuf>,
+}
+
+impl CreatingGuard {
+    fn new() -> Self {
+        Self {
+            inner: ScriptedGuard::healthy(),
+            watch: None,
+        }
+    }
+}
+
+impl Guard for CreatingGuard {
+    fn sample(&mut self, sample: GuardSample) -> Result<GuardSnapshot, GuardError> {
+        self.inner.sample(sample)
+    }
+
+    fn start_user_input(&mut self, watch: &Path) -> Result<(), GuardError> {
+        std::fs::write(watch, b"").map_err(|error| {
+            GuardError::new(format!(
+                "create the detector file {}: {error}",
+                watch.display()
+            ))
+        })?;
+        self.watch = Some(watch.to_path_buf());
+        Ok(())
+    }
+
+    fn user_input_watch(&self) -> Option<&Path> {
+        self.watch.as_deref()
+    }
+
+    fn user_input_alive(&mut self) -> bool {
+        true
+    }
+}
+
+fn hidden_stage_that_records_the_watch(
+    id: &str,
+    group: StageGroup,
+    out: &Path,
+) -> glance_gate::stage::Stage {
+    let mut item = stage(id, Tier::Hidden, Phase::Normal, 5, 100);
+    item.group = group;
+    item.starts_session = false;
+    item.action = Action::Command {
+        command: CommandSpec {
+            program: "/bin/sh".to_owned(),
+            args: vec![
+                "-c".to_owned(),
+                format!(
+                    "printf '%s' \"${{GLANCE_USER_INPUT_WATCH:-}}\" > '{}'",
+                    out.display()
+                ),
+            ],
+            env: BTreeMap::new(),
+            cwd: None,
+        },
+    };
+    item
+}
+
+#[test]
+fn a_hidden_run_hands_the_live_watch_to_hidden_stages_and_the_soak() {
+    // The runner starts exactly one detector for a hidden run. Before this fix, hidden stages
+    // took the `nice` branch, which never received the file, so no real hidden stage or soak
+    // could ever read it. Run the real ProcessExecutor through run_with_lanes.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let root = std::env::temp_dir().join(format!(
+        "glance-gate-hidden-watch-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&root).expect("temp root");
+    let hidden_out = root.join("hidden-stage-watch.txt");
+    let soak_out = root.join("soak-watch.txt");
+    let host = host_with(root.clone(), PathBuf::from("/Users/test"), HostOs::Linux);
+    let plan = Plan {
+        schema: SCHEMA_VERSION,
+        run_id: "hidden-watch".to_owned(),
+        mode: Mode::Hidden,
+        host: host.clone(),
+        away_approved: false,
+        approval: None,
+        out_dir: None,
+        artifact_dirs: Vec::new(),
+        preflight: Vec::new(),
+        stages: vec![
+            PlannedStage {
+                sequence: 1,
+                stage: hidden_stage_that_records_the_watch(
+                    "settings.hidden",
+                    StageGroup::HiddenGate,
+                    &hidden_out,
+                ),
+            },
+            PlannedStage {
+                sequence: 2,
+                stage: hidden_stage_that_records_the_watch(
+                    "soak.chained-10",
+                    StageGroup::Soak,
+                    &soak_out,
+                ),
+            },
+        ],
+        deferred: Vec::new(),
+        lanes: 1,
+        session_slots: 1,
+    };
+    let expected = root
+        .join("target/glance-gate")
+        .join("user-input-hidden-watch.jsonl");
+    let mut executor = fixture_executor(host);
+    let mut clock = SystemClock::new();
+    let mut guard = CreatingGuard::new();
+    let mut journal = VecJournal::default();
+
+    let report = run_with_lanes(
+        &plan,
+        &mut executor,
+        &mut clock,
+        &mut guard,
+        &mut journal,
+        RunOptions::default(),
+        ScheduleOptions::default(),
+    );
+
+    assert_eq!(report.exit_code, 0, "{:#?}", report.verdict);
+    assert_eq!(
+        guard.watch.as_deref(),
+        Some(expected.as_path()),
+        "the run did not start the one user-input detector"
+    );
+    assert!(
+        expected.is_file(),
+        "the detector file the run passed does not exist"
+    );
+    for (name, path) in [("hidden stage", &hidden_out), ("soak", &soak_out)] {
+        let seen = std::fs::read_to_string(path)
+            .unwrap_or_else(|error| panic!("{name} did not run: {error}"));
+        assert_eq!(
+            seen,
+            expected.to_string_lossy(),
+            "{name} saw a different user-input watch"
+        );
+    }
+    executor.cleanup_all().expect("cleanup");
+    drop(std::fs::remove_dir_all(&root));
 }

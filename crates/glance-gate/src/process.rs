@@ -170,6 +170,8 @@ impl ProcessExecutor {
         }
     }
 
+    /// A command for preflight and cleanup helpers. Unlike a stage, these keep today's inherited
+    /// parent environment: they build tools or stop a session rather than produce a stage verdict.
     fn command(&self, spec: &crate::stage::CommandSpec) -> Result<Command, ExecutorError> {
         let program = self.resolve_program(&spec.program)?;
         let mut command = Command::new(program);
@@ -197,18 +199,53 @@ impl ProcessExecutor {
         environment.values
     }
 
-    /// A stage command never inherits the parent environment. Preflight commands keep today's
-    /// inherited environment; they build tools rather than produce a stage verdict.
-    fn stage_command(
+    /// The one environment a spawned stage gets: the allowlisted parent environment, the stage's
+    /// declared values, and the run's single user-input watch file. `Priority::Normal` and
+    /// `Priority::Background` both build their command here, so the `nice` branch cannot silently
+    /// drop a name the normal branch adds. The watch is added after the declared values: the
+    /// runner's live detector is the authority, and a declared copy cannot point a stage at
+    /// another file. `resolve` deliberately does not use this helper, so the watch stays out of
+    /// every stage key.
+    fn apply_spawn_environment(
         &mut self,
-        spec: &crate::stage::CommandSpec,
-    ) -> Result<Command, ExecutorError> {
-        let mut command = self.command(spec)?;
-        let values = self.stage_environment(&spec.env);
+        command: &mut Command,
+        declared: &BTreeMap<String, String>,
+    ) {
+        let values = self.stage_environment(declared);
         command.env_clear();
         command.envs(values);
         if let Some(watch) = &self.user_input_watch {
+            // A path, not a lossy string: an unusual checkout can hold non-UTF-8 bytes.
             command.env("GLANCE_USER_INPUT_WATCH", watch);
+        }
+    }
+
+    /// One stage process at either priority. Normal stages run directly; background stages run
+    /// under `nice -n 19`. Both take the environment from the helper above, and a stage never
+    /// inherits the parent environment.
+    fn spawn_stage_command(
+        &mut self,
+        spec: &crate::stage::CommandSpec,
+        priority: Priority,
+    ) -> Result<Command, ExecutorError> {
+        let mut command = if priority == Priority::Background {
+            let resolved = self.resolve_program(&spec.program)?;
+            let mut nice = Command::new("/usr/bin/nice");
+            nice.args(["-n", &BACKGROUND_NICE.to_string()])
+                .arg(resolved);
+            nice.args(&spec.args);
+            nice
+        } else {
+            self.command(spec)?
+        };
+        self.apply_spawn_environment(&mut command, &spec.env);
+        let cwd = spec
+            .cwd
+            .as_ref()
+            .map(|cwd| self.root.join(cwd))
+            .unwrap_or_else(|| self.root.clone());
+        if cwd.exists() {
+            command.current_dir(cwd);
         }
         Ok(command)
     }
@@ -637,27 +674,7 @@ impl Executor for ProcessExecutor {
     ) -> Result<ProcessHandle, ExecutorError> {
         let token = self.next_token;
         self.next_token += 1;
-        let mut process = if priority == Priority::Background {
-            let resolved = self.resolve_program(&command.program)?;
-            let mut nice = Command::new("/usr/bin/nice");
-            nice.args(["-n", &BACKGROUND_NICE.to_string()])
-                .arg(resolved);
-            nice.args(&command.args);
-            let values = self.stage_environment(&command.env);
-            nice.env_clear();
-            nice.envs(values);
-            let cwd = command
-                .cwd
-                .as_ref()
-                .map(|cwd| self.root.join(cwd))
-                .unwrap_or_else(|| self.root.clone());
-            if cwd.exists() {
-                nice.current_dir(cwd);
-            }
-            nice
-        } else {
-            self.stage_command(command)?
-        };
+        let mut process = self.spawn_stage_command(command, priority)?;
         let output = std::env::temp_dir().join(format!(
             "glance-gate-{}-{}-{token}.log",
             std::process::id(),
