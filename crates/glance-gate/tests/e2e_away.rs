@@ -62,6 +62,7 @@ struct World {
     known_fail: PathBuf,
     settings_pid: PathBuf,
     settings_sleep: PathBuf,
+    detector_log: PathBuf,
     safe: MacSafe,
 }
 
@@ -177,6 +178,12 @@ printf 'front=com.test.front\n'
 [ -n "$rep" ] && printf 'report\n' > "$rep"
 exit 0
 GATE
+elif [ "$(basename "$out")" = "settings-level-order" ]; then
+    cat > "$out" <<'ORDER'
+#!/bin/sh
+printf '%s\n' "${GLANCE_USER_INPUT_WATCH:-}"
+exit 0
+ORDER
 else
     cat > "$out" <<'TOOL'
 #!/bin/sh
@@ -257,7 +264,10 @@ print(json.dumps({"ok": not expect, "scenario": "stub",
         write(
             &root,
             "tools/vsession/user-input/build/user-input-detect",
-            "#!/bin/sh\ncase \"$1\" in --seconds) sleep 0.05; exit 0 ;; --watch-out) exec sleep 30 ;; esac\nexit 0\n",
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\ncase \"$1\" in --seconds) sleep 0.05; exit 0 ;; --watch-out) exec sleep 30 ;; esac\nexit 0\n",
+                temp.join("detector.log").display()
+            ),
         );
         write(
             &root,
@@ -313,6 +323,7 @@ print(json.dumps({"ok": not expect, "scenario": "stub",
             known_fail: temp.join("known-fail"),
             settings_pid,
             settings_sleep: temp.join("settings-sleep"),
+            detector_log: temp.join("detector.log"),
             safe,
         }
     }
@@ -524,6 +535,59 @@ fn prepare_rehearse_and_a_passing_away_run_leave_the_fake_glance_back() {
         "the watcher's STOP file is removed on exit"
     );
     world.stop_watcher();
+    drop(std::fs::remove_dir_all(&world.fixture.temp));
+}
+
+#[test]
+fn the_away_order_stage_receives_the_live_persistent_detector_watch() {
+    let _serial = serial();
+    let world = World::new();
+    world.start_watcher();
+    world.prepare();
+    let (report, journal, _user) = world.run(false);
+    assert_eq!(report.report.exit_code, 0, "{:#?}", report.report.verdict);
+    assert!(
+        started_ids(&journal).contains(&"away.window-order".to_owned()),
+        "the order stage did not run"
+    );
+
+    let path = world.fixture.settings().out_dir.join("window-order.txt");
+    let reported = std::fs::read_to_string(&path)
+        .expect("the order stage must write the watch path it saw")
+        .trim()
+        .to_owned();
+    assert!(
+        !reported.is_empty(),
+        "away.window-order ran without GLANCE_USER_INPUT_WATCH"
+    );
+    assert!(
+        Path::new(&reported).is_file(),
+        "the stage got {reported}, which is not the running detector's file"
+    );
+
+    // The pre-start sample starts exactly one persistent detector; the stage must receive the
+    // file that same detector writes. No second detector is started for away stages.
+    let log = std::fs::read_to_string(&world.detector_log).expect("detector log");
+    let watchers: Vec<&str> = log
+        .lines()
+        .filter(|line| line.starts_with("--watch-out "))
+        .collect();
+    assert_eq!(
+        watchers.len(),
+        1,
+        "an away run must start exactly one persistent detector: {log}"
+    );
+    let spawned = watchers[0]
+        .split_whitespace()
+        .nth(1)
+        .expect("the detector's watch path");
+    assert_eq!(
+        reported, spawned,
+        "away.window-order saw a different watch file than the detector writes"
+    );
+
+    world.stop_watcher();
+    drop(std::fs::remove_file(&reported));
     drop(std::fs::remove_dir_all(&world.fixture.temp));
 }
 
