@@ -3,8 +3,8 @@
 use glance_core::display::Rect;
 use glance_core::platform::SettingsTab;
 use glance_core::settings_geometry::{
-    GeometryViolationKind, SettingsControlGeometry, SettingsGeometry, SettingsPageGeometry,
-    SettingsRowGeometry, check,
+    GeometryViolationKind, SettingsControlGeometry, SettingsGeometry, SettingsLayoutMode,
+    SettingsPageGeometry, SettingsRowGeometry, check, page_layout_metrics,
 };
 
 /// The General page at the default 720x500 window, shaped like the healthy certified build: a
@@ -393,4 +393,204 @@ fn pane_rect_subtracts_the_detail_origin() {
         Rect::new(0.0, 0.0, 720.0, 468.0),
     );
     assert_eq!(pane, Rect::new(24.0, 6.0, 450.0, 444.0));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Responsive page layout: one column below 920 pt of detail width, two columns at and above it.
+
+/// Every normal window keeps the existing one-column 760 pt page. 498 pt is the default
+/// 720x620 window's detail width and 678 pt is the 900x700 test window's (both minus the 222 pt
+/// sidebar); neither may ever take the two-column branch.
+#[test]
+fn the_default_and_900_point_windows_keep_the_single_column_page() {
+    for detail_width in [498.0, 678.0] {
+        assert_eq!(
+            page_layout_metrics(detail_width),
+            SettingsLayoutMode::SingleColumn { max_width: 760.0 },
+            "detail width {detail_width} must not change the default page"
+        );
+    }
+    for detail_width in [0.0, 1.0, 200.0, 498.5, 678.25, 919.0, 919.99] {
+        let mode = page_layout_metrics(detail_width);
+        assert!(!mode.is_two_column(), "width {detail_width} is two-column");
+        assert_eq!(mode.max_width(), 760.0);
+        assert_eq!(mode.column_gap(), 0.0);
+    }
+}
+
+#[test]
+fn at_920_points_of_detail_width_the_page_switches_to_two_columns() {
+    for detail_width in [920.0, 920.5, 1170.0, 1440.0, 3000.0] {
+        assert_eq!(
+            page_layout_metrics(detail_width),
+            SettingsLayoutMode::TwoColumn {
+                max_width: 1180.0,
+                column_gap: 24.0
+            },
+            "detail width {detail_width} must use the wide page"
+        );
+    }
+    let mode = page_layout_metrics(1170.0);
+    assert!(mode.is_two_column());
+    assert_eq!(mode.max_width(), 1180.0);
+    assert_eq!(mode.column_gap(), 24.0);
+}
+
+/// The wide metrics are one geometry: two equal columns and the 24 pt gap fill the 1180 pt
+/// container exactly, and every card in both columns stays inside the document.
+#[test]
+fn a_two_column_general_page_passes_the_completeness_check() {
+    let verdict = check(&two_column_geometry());
+    assert!(
+        verdict.is_ok(),
+        "expected no violations, got {}",
+        verdict.summary()
+    );
+}
+
+#[test]
+fn a_two_column_card_past_the_document_is_named() {
+    let mut geometry = two_column_geometry();
+    let card = geometry.pages[0]
+        .rows
+        .iter_mut()
+        .find(|row| row.id == "card-privacy")
+        .expect("card-privacy is in the fixture");
+    // The right column starts at 597 pt. Pushing it to 700 leaves its right edge past 1170.
+    card.frame.x = 700.0;
+    let verdict = check(&geometry);
+    assert_eq!(verdict.summary(), "card-privacy:outside-document");
+}
+
+/// Two columns make the document height the tallest column, not the left one. A document sized
+/// for the short left column leaves the right column clipped and fails the height rule.
+#[test]
+fn a_two_column_document_must_span_the_tallest_column() {
+    let mut geometry = two_column_geometry();
+    let left_height = geometry.pages[0].rows[2].frame.y + geometry.pages[0].rows[2].frame.height;
+    geometry.pages[0].document.height = left_height;
+    geometry.pages[0].document.width = 1170.0;
+    let verdict = check(&geometry);
+    assert!(
+        verdict
+            .violations
+            .iter()
+            .any(|violation| violation.kind == GeometryViolationKind::DocumentHeight),
+        "a short two-column document must fail document-height: {}",
+        verdict.summary()
+    );
+}
+
+/// The default 720x620 and 900x700 test windows keep the exact existing pane rectangle and the
+/// one-column 760 pt page; only the 920 pt+ detail widths take the responsive branch.
+#[test]
+fn the_720_and_900_test_windows_keep_their_exact_pane_geometry() {
+    use glance_core::settings_geometry::pane_rect;
+
+    let default = pane_rect(
+        Rect::new(222.0, 0.0, 498.0, 620.0),
+        Rect::new(0.0, 0.0, 720.0, 588.0),
+    );
+    assert_eq!(default, Rect::new(24.0, 16.0, 450.0, 564.0));
+    let nine_hundred = pane_rect(
+        Rect::new(222.0, 0.0, 678.0, 700.0),
+        Rect::new(0.0, 0.0, 900.0, 668.0),
+    );
+    assert_eq!(nine_hundred, Rect::new(24.0, 16.0, 630.0, 644.0));
+    for pane in [default, nine_hundred] {
+        assert_eq!(
+            page_layout_metrics(pane.width),
+            SettingsLayoutMode::SingleColumn { max_width: 760.0 },
+            "pane {} must keep the single-column page",
+            pane.width
+        );
+    }
+}
+
+/// The wide page adds no rows and no controls: the same roster moves into two columns.
+#[test]
+fn the_two_column_tree_keeps_the_single_column_rosters() {
+    let single = general_page();
+    let wide = two_column_geometry();
+    assert_eq!(wide.pages[0].expected_rows, single.expected_rows);
+    assert_eq!(wide.pages[0].expected_controls, single.expected_controls);
+    assert_eq!(
+        wide.pages[0]
+            .rows
+            .iter()
+            .map(|row| row.id.as_str())
+            .collect::<Vec<_>>(),
+        single
+            .rows
+            .iter()
+            .map(|row| row.id.as_str())
+            .collect::<Vec<_>>()
+    );
+}
+
+/// A wide General page as the two-column tree builds it: the header spans the container; the
+/// left column is Display (section + card); the right column is Timing and Privacy. Column
+/// width is (1180 - 24) / 2 = 578, here on a 1170 pt document clipped to 573 each.
+fn two_column_geometry() -> SettingsGeometry {
+    let rows = [
+        ("page-header", 0.0, 0.0, 1170.0, 96.0),
+        ("section-display", 0.0, 104.0, 200.0, 18.0),
+        ("card-display", 0.0, 128.0, 573.0, 148.0),
+        ("section-timing", 597.0, 104.0, 200.0, 18.0),
+        ("card-timing", 597.0, 128.0, 573.0, 126.0),
+        ("section-privacy", 597.0, 259.0, 200.0, 18.0),
+        ("card-privacy", 597.0, 283.0, 573.0, 99.0),
+    ];
+    let controls = [
+        ("display", 16.0, 140.0),
+        ("auto-switch", 16.0, 180.0),
+        ("fullscreen", 16.0, 210.0),
+        ("hover-dec", 613.0, 150.0),
+        ("hover-slider", 613.0, 170.0),
+        ("hover-inc", 613.0, 190.0),
+        ("dormant-timeout", 613.0, 210.0),
+        ("motion-speed", 613.0, 150.0),
+        ("motion-preview", 613.0, 180.0),
+        ("exclude-capture", 613.0, 300.0),
+        ("menu-bar-icon", 613.0, 330.0),
+    ];
+    let page = SettingsPageGeometry {
+        tab: SettingsTab::General,
+        laid_out: true,
+        scroll: Rect::new(24.0, 16.0, 1170.0, 836.0),
+        document: Rect::new(0.0, 0.0, 1170.0, 382.0),
+        content_height: 382.0,
+        clip_height: 836.0,
+        rows: rows
+            .iter()
+            .map(|(id, x, y, width, height)| SettingsRowGeometry {
+                id: (*id).to_owned(),
+                frame: Rect::new(*x, *y, *width, *height),
+                hidden: false,
+                alpha: 1.0,
+            })
+            .collect(),
+        expected_rows: rows.iter().map(|(id, ..)| (*id).to_owned()).collect(),
+        controls: controls
+            .iter()
+            .map(|(id, x, y)| SettingsControlGeometry {
+                id: (*id).to_owned(),
+                frame: Rect::new(*x, *y, 160.0, 20.0),
+                hidden: false,
+                alpha: 1.0,
+                enabled: true,
+            })
+            .collect(),
+        expected_controls: controls.iter().map(|(id, ..)| (*id).to_owned()).collect(),
+    };
+    SettingsGeometry {
+        active: SettingsTab::General,
+        dark: false,
+        window: Rect::new(0.0, 0.0, 1440.0, 900.0),
+        content: Rect::new(0.0, 0.0, 1440.0, 900.0),
+        detail: Rect::new(222.0, 0.0, 1218.0, 900.0),
+        scroll: Rect::new(24.0, 16.0, 1170.0, 836.0),
+        expected_scroll: Rect::new(24.0, 16.0, 1170.0, 836.0),
+        pages: vec![page],
+    }
 }

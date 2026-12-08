@@ -1367,6 +1367,7 @@ define_class!(
         #[unsafe(method(windowDidResize:))]
         fn window_did_resize(&self, _notification: &NSNotification) {
             crate::objc_guard::guarded_void("window_did_resize", || {
+            self.sync_page_layout_modes();
             if let Some(ui) = self.ivars().ui.borrow().as_ref() {
                 sync_page_frames(ui);
             }
@@ -2636,6 +2637,44 @@ impl SettingsWindowController {
         geometry::emit(&geometry, reason, started.elapsed().as_micros() as u64);
     }
 
+    /// The responsive page policy for the live detail width. Called when a page is built and on
+    /// every resize; `PageLayout::set_mode` itself is a no-op unless the breakpoint was crossed.
+    fn page_layout_mode(&self) -> glance_core::settings_geometry::SettingsLayoutMode {
+        let detail_width = self
+            .ivars()
+            .ui
+            .borrow()
+            .as_ref()
+            .map_or((WINDOW_MIN_W - SIDEBAR_WIDTH) as f32, |ui| {
+                ui.detail.frame().size.width as f32
+            });
+        glance_core::settings_geometry::page_layout_metrics(detail_width)
+    }
+
+    /// Keeps every built page's arrangement in step with the window width. The comparison in
+    /// `PageLayout::set_mode` is cheap, so this runs on every resize and only mutates constraints
+    /// when the page crosses the breakpoint.
+    fn sync_page_layout_modes(&self) {
+        let mode = self.page_layout_mode();
+        let guard = self.ivars().ui.borrow();
+        let Some(ui) = guard.as_ref() else {
+            return;
+        };
+        let mut changed = false;
+        if let Some(general) = ui.general.as_ref() {
+            changed |= general.layout.set_mode(mode);
+        }
+        if let Some(media) = ui.media.as_ref() {
+            changed |= media.layout.set_mode(mode);
+        }
+        if let Some(memory) = ui.memory.as_ref() {
+            changed |= memory.layout.set_mode(mode);
+        }
+        if changed && let Some(scroll) = ui.page_scroll.as_ref() {
+            scroll.layoutSubtreeIfNeeded();
+        }
+    }
+
     /// Coalesces a resize gesture into one trailing geometry record.
     fn schedule_geometry_resize(&self) {
         if let Some(timer) = self.ivars().geometry_resize_timer.borrow_mut().take() {
@@ -3115,6 +3154,24 @@ impl SettingsWindowController {
         if let Some(memory) = memory {
             ui.focus_chains[2] = memory.focus_chain.clone();
             ui.memory = Some(memory);
+        }
+        // A resize may have crossed the breakpoint while this page was in its build turns; the
+        // committed page adopts the live mode before its first visible pass.
+        let mode = glance_core::settings_geometry::page_layout_metrics(
+            ui.detail.frame().size.width as f32,
+        );
+        let mut remode = false;
+        if let Some(general) = ui.general.as_ref() {
+            remode |= general.layout.set_mode(mode);
+        }
+        if let Some(media) = ui.media.as_ref() {
+            remode |= media.layout.set_mode(mode);
+        }
+        if let Some(memory) = ui.memory.as_ref() {
+            remode |= memory.layout.set_mode(mode);
+        }
+        if remode && let Some(page) = ui.pages[index].clone() {
+            page.layoutSubtreeIfNeeded();
         }
         gate::trace_mark("pane_hidden");
         drop(guard);

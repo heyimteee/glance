@@ -31,6 +31,67 @@ pub const PAGE_INSET_TOP: f32 = 8.0;
 /// The page's inset above the content layout guide's bottom.
 pub const PAGE_INSET_BOTTOM: f32 = 16.0;
 
+/// The page column's width cap on a normal window: the existing one-column design.
+pub const SINGLE_COLUMN_MAX_WIDTH: f32 = 760.0;
+/// The page container's width cap on a large viewport: two equal columns plus [`TWO_COLUMN_GAP`].
+pub const TWO_COLUMN_MAX_WIDTH: f32 = 1180.0;
+/// The gutter between the two columns on a large viewport.
+pub const TWO_COLUMN_GAP: f32 = 24.0;
+/// The detail-panel width at which the page becomes two columns. The detail panel is the
+/// window's content width minus the sidebar, so this is a window of about 1142 pt.
+pub const WIDE_LAYOUT_BREAKPOINT: f32 = 920.0;
+
+/// How a page lays its top-level rows out for the current detail width.
+///
+/// This is the one policy: the window derives it from the live detail width, checks it on every
+/// resize, and only rebuilds the arrangement when the mode actually changes. Below the
+/// [`WIDE_LAYOUT_BREAKPOINT`] the page is the exact existing one-column 760 pt page; at and above
+/// it the page is two equal columns in an 1180 pt container.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SettingsLayoutMode {
+    /// The existing vertical page stack, capped at [`SINGLE_COLUMN_MAX_WIDTH`].
+    SingleColumn { max_width: f32 },
+    /// Two equal-width columns separated by `column_gap`, capped at [`TWO_COLUMN_MAX_WIDTH`].
+    TwoColumn { max_width: f32, column_gap: f32 },
+}
+
+impl SettingsLayoutMode {
+    pub const fn is_two_column(self) -> bool {
+        matches!(self, Self::TwoColumn { .. })
+    }
+
+    /// The widest the page's content column may be.
+    pub const fn max_width(self) -> f32 {
+        match self {
+            Self::SingleColumn { max_width } | Self::TwoColumn { max_width, .. } => max_width,
+        }
+    }
+
+    /// The gutter between the columns; zero for the one-column page.
+    pub const fn column_gap(self) -> f32 {
+        match self {
+            Self::SingleColumn { .. } => 0.0,
+            Self::TwoColumn { column_gap, .. } => column_gap,
+        }
+    }
+}
+
+/// The responsive page policy for a detail-panel width in points. Pure, so the macOS window and
+/// the core tests agree on the one breakpoint. The default 720 pt window (498 pt detail) and the
+/// 900 pt test window (678 pt detail) are both firmly below it.
+pub fn page_layout_metrics(detail_width: f32) -> SettingsLayoutMode {
+    if detail_width >= WIDE_LAYOUT_BREAKPOINT {
+        SettingsLayoutMode::TwoColumn {
+            max_width: TWO_COLUMN_MAX_WIDTH,
+            column_gap: TWO_COLUMN_GAP,
+        }
+    } else {
+        SettingsLayoutMode::SingleColumn {
+            max_width: SINGLE_COLUMN_MAX_WIDTH,
+        }
+    }
+}
+
 /// The one pane rectangle rule, in the detail panel's coordinates: [`PAGE_INSET_SIDE`] from
 /// each side, and the content layout guide inset [`PAGE_INSET_TOP`] at the top and
 /// [`PAGE_INSET_BOTTOM`] at the bottom. `detail` and `content_layout` must share a coordinate
