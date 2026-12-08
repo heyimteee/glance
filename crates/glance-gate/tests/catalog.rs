@@ -246,3 +246,27 @@ fn a_hidden_plan_is_pure_and_serialises_with_the_schema() {
     assert_eq!(json["mode"], "hidden");
     assert_eq!(json["deferred"], serde_json::json!([]));
 }
+
+#[test]
+fn the_committed_proof_stage_list_equals_the_hidden_catalog() {
+    let host = host(HostOs::MacOs);
+    let plan =
+        plan(&hidden_gate(&host), &Request::hidden("proof-list"), &host).expect("hidden plan");
+    let expected: std::collections::BTreeSet<&str> = plan
+        .stages
+        .iter()
+        .map(|planned| planned.stage.id.as_str())
+        .collect();
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let text = std::fs::read_to_string(root.join("scripts/glance-proof-stages.txt"))
+        .expect("proof stage list");
+    let listed: std::collections::BTreeSet<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .collect();
+    assert_eq!(
+        listed, expected,
+        "the proof stage list drifted from the catalog"
+    );
+}

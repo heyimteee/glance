@@ -27,6 +27,8 @@ pub struct ProvedStage {
     pub run_id: String,
     /// Wall-clock milliseconds for a stored pass, or a run-relative `+Nms` for a journal stage.
     pub time: String,
+    /// A positive Unix millisecond timestamp for the proof checker.
+    pub unix_ms: u64,
     pub stored: bool,
 }
 
@@ -34,15 +36,15 @@ pub struct ProvedStage {
 pub struct Proof {
     pub schema: u32,
     pub run_id: String,
-    /// The proving journal's content digest.
-    pub journal_digest: String,
-    /// The measured app's whole-bundle digest.
-    pub app_digest: Option<String>,
-    /// The runner binary's sha256, for the script's `--expect-runner`.
-    pub runner_digest: Option<String>,
+    /// The proving journal's SHA-256, recomputed by the release script.
+    pub journal_sha256: String,
+    /// The measured app executable's SHA-256, the same value as the record's app_code_sha256.
+    pub app_sha256: Option<String>,
+    /// The runner binary's SHA-256, for the script's `--expect-runner`.
+    pub runner_sha256: Option<String>,
     pub lanes: u8,
     pub slots: u8,
-    pub stage_count: usize,
+    pub count: usize,
     pub stages: Vec<ProvedStage>,
 }
 
@@ -68,7 +70,30 @@ impl Proof {
 
     /// The one-line machine-readable proof the release script parses.
     pub fn machine_line(&self) -> Result<String, String> {
-        let json = serde_json::to_string(self).map_err(|error| error.to_string())?;
+        let stages: Vec<serde_json::Value> = self
+            .stages
+            .iter()
+            .map(|stage| {
+                serde_json::json!({
+                    "id": stage.stage_id,
+                    "key": stage.key,
+                    "run_id": stage.run_id,
+                    "unix_ms": stage.unix_ms,
+                })
+            })
+            .collect();
+        let payload = serde_json::json!({
+            "schema": self.schema,
+            "run_id": self.run_id,
+            "journal_sha256": self.journal_sha256,
+            "app_sha256": self.app_sha256,
+            "runner_sha256": self.runner_sha256,
+            "lanes": self.lanes,
+            "slots": self.slots,
+            "count": self.count,
+            "stages": stages,
+        });
+        let json = serde_json::to_string(&payload).map_err(|error| error.to_string())?;
         Ok(format!("GLANCE_PROOF {json}"))
     }
 }
@@ -186,6 +211,18 @@ pub fn prove_plan(
         return Err(problems);
     }
 
+    let journal_unix_ms = std::fs::metadata(&journal_path)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64)
+        .filter(|value| *value > 0)
+        .unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64)
+                .unwrap_or(1)
+        });
     let mut stages = Vec::new();
     for planned in &hidden.stages {
         let stage = &planned.stage;
@@ -199,6 +236,7 @@ pub fn prove_plan(
                 key,
                 run_id: pass_run.clone(),
                 time: recorded.to_string(),
+                unix_ms: *recorded,
                 stored: true,
             });
         } else {
@@ -211,6 +249,7 @@ pub fn prove_plan(
                 key,
                 run_id: run_id.clone(),
                 time,
+                unix_ms: journal_unix_ms,
                 stored: false,
             });
         }
@@ -218,12 +257,12 @@ pub fn prove_plan(
     Ok(Proof {
         schema: PROOF_SCHEMA,
         run_id,
-        journal_digest: crate::digest::file(&journal_path).unwrap_or_default(),
-        app_digest: crate::digest::bundle_whole(&host.app.fixed),
-        runner_digest: runner_sha256(),
+        journal_sha256: sha256_file(&journal_path).unwrap_or_default(),
+        app_sha256: app_executable_sha256(&host.app.fixed),
+        runner_sha256: runner_sha256(),
         lanes: journal.lanes,
         slots: journal.session_slots,
-        stage_count: stages.len(),
+        count: stages.len(),
         stages,
     })
 }
@@ -487,13 +526,11 @@ fn cancel_on_later_failure(
     }
 }
 
-/// sha256 of the running binary, so the script can bind the proof to the runner that made the
-/// store. `shasum` is the same tool the Gate already uses for the app executable.
-pub fn runner_sha256() -> Option<String> {
-    let exe = std::env::current_exe().ok()?;
+/// SHA-256 of one file, as the release scripts compute it.
+pub fn sha256_file(path: &Path) -> Option<String> {
     let output = std::process::Command::new("/usr/bin/shasum")
         .args(["-a", "256"])
-        .arg(&exe)
+        .arg(path)
         .output()
         .ok()?;
     if !output.status.success() {
@@ -503,6 +540,37 @@ pub fn runner_sha256() -> Option<String> {
         .split_whitespace()
         .next()
         .map(str::to_owned)
+}
+
+/// SHA-256 of the app's executable, the value the calibration record calls app_code_sha256.
+pub fn app_executable_sha256(app: &Path) -> Option<String> {
+    let plist = app.join("Contents/Info.plist");
+    let executable = std::process::Command::new("/usr/bin/plutil")
+        .args(["-convert", "json", "-o", "-"])
+        .arg(&plist)
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| serde_json::from_slice::<serde_json::Value>(&output.stdout).ok())
+        .and_then(|value| {
+            value
+                .get("CFBundleExecutable")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
+        .or_else(|| {
+            ["Glance", "Glance Dev"]
+                .into_iter()
+                .find(|name| app.join("Contents/MacOS").join(name).is_file())
+                .map(str::to_owned)
+        })?;
+    sha256_file(&app.join("Contents/MacOS").join(executable))
+}
+
+/// sha256 of the running binary, so the script can bind the proof to the runner that made the
+/// store. `shasum` is the same tool the Gate already uses for the app executable.
+pub fn runner_sha256() -> Option<String> {
+    sha256_file(&std::env::current_exe().ok()?)
 }
 
 /// The journal directory the CLI uses, kept in one place.

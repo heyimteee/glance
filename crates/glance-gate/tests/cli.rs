@@ -433,25 +433,53 @@ fn prepare_needs_no_approval_words() {
 }
 
 #[test]
-fn check_final_runs_the_final_proof_step_without_starting_anything_visible() {
+fn check_final_runs_the_same_script_with_stop_after_proof_and_the_final_environment() {
     let root = std::env::temp_dir().join(format!("glance-gate-check-final-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("scripts")).expect("scripts");
     std::fs::create_dir_all(root.join("dist/Glance.app/Contents/MacOS")).expect("app");
     std::fs::write(root.join("dist/Glance.app/Contents/MacOS/Glance"), "app").expect("binary");
     std::fs::write(root.join("release.toml"), "open = 28.0\n").expect("ceilings");
+    let record = root.join("check-final.env");
+    let script = root.join("scripts/verify-release-gate.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" > '{}'\nenv | grep -E '^(VSESSION_|GLANCE_)' >> '{}'\nexit 70\n",
+            record.display(),
+            record.display()
+        ),
+    )
+    .expect("script");
+    let mut permissions = std::fs::metadata(&script).expect("metadata").permissions();
+    use std::os::unix::fs::PermissionsExt;
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&script, permissions).expect("chmod");
     let app = root.join("dist/Glance.app");
     let output = command()
         .args(["check-final", "--root"])
         .arg(&root)
         .args(["--app", &app.to_string_lossy()])
+        .args(["--user-approved-away", "the user said away"])
         .output()
         .expect("check-final");
-    // It reaches the proof step and refuses a missing store; it does not fail planning (64)
-    // and it starts no visible stage.
-    assert_eq!(output.status.code(), Some(1));
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(70));
+    let text = std::fs::read_to_string(&record).expect("record");
     assert!(
-        stdout.contains("NOT PROVED") || stdout.contains("no stored pass"),
-        "{stdout}"
+        text.contains(
+            "--final --visible-only --stop-after-proof --user-approved-away the user said away"
+        ),
+        "{text}"
     );
+    for key in [
+        "VSESSION_FIXED=",
+        "GLANCE_HIDDEN_DEV_APP=",
+        "GLANCE_GATE_BIN=",
+        "VSESSION_CANARY027=",
+    ] {
+        assert!(
+            text.contains(key),
+            "the final environment misses {key}: {text}"
+        );
+    }
     drop(std::fs::remove_dir_all(root));
 }

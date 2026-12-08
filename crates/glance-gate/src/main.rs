@@ -80,9 +80,9 @@ fn usage() -> String {
   glance-gate prepare --for away [same plan options] [--json]   (no approval words needed)
   glance-gate proved --app APP [--store DIR] [--root DIR] [--expect-runner SHA256] [--json]
   glance-gate bundle-digest --app APP [--shipping] [--json]
-  glance-gate check-final [--root DIR] [--app APP] [--user-approved-away TOKEN] [--store DIR]
-      runs the away.final proof step in that stage's exact environment, hidden; it starts nothing
-      visible and writes nothing
+  glance-gate check-final [--root DIR] [--app APP] [--user-approved-away TOKEN]
+      runs the away.final script with --stop-after-proof in that stage's exact environment,
+      hidden; it starts nothing visible and exits 70 when the proof is accepted
   glance-gate rehearse --for away|release [same plan options] [--token PATH] [--json]
   glance-gate quick [--base REF] [--dry-run] [--first] [--root DIR] [--app APP]
                     [--run-id ID] [--journal PATH] [--store DIR] [--fresh] [--json]
@@ -109,10 +109,12 @@ tools, checks or builds the bundles, runs the hidden gate with its ten-run soak 
 on, fresh), proves it, runs the hidden chain and the hidden fidelity half and the rehearsal, and
 ends with `ready` or a list of what is missing. The away run refuses to start without a fresh
 manifest from it.
-proved starts nothing. It prints each hidden stage with the run and time that proved it. It
-exits 0 only when every hidden stage, including the soak, has a pass from one complete fresh run
-with exactly the current inputs, and no later run failed any of those stages with the same
-inputs.
+proved starts nothing. It prints exactly one `GLANCE_PROOF {json}` line: schema, run id, the
+SHA-256 of the proving journal, the app executable and the runner, one lane, one slot, and every
+hidden stage with its key and Unix time. `--expect-runner SHA256` binds the proof to the runner
+binary. It exits 0 only when every hidden stage, including the soak, has a pass from one complete
+fresh run with exactly the current inputs, and no later run failed any of those stages with the
+same inputs.
 --detach starts the away run under nohup, detached from this terminal, and returns at once:
   nohup <this binary> run --mode away ... >> target/glance-gate/away.stdout 2>&1 &
 A dead SSH session then cannot kill or orphan the run; follow target/glance-gate/<run>.jsonl,
@@ -717,13 +719,13 @@ fn prepare_command(args: &[String]) -> Result<i32, String> {
     Ok(if outcome.ready { 0 } else { EXIT_ENVIRONMENT })
 }
 
-/// Run the `away.final` proof step in that stage's exact environment, hidden. It starts no
-/// visible app and writes nothing: `proved` only reads the store, the journal and the inputs.
+/// Run the `away.final` stage up to its proof step in that stage's exact environment, hidden.
+/// It starts no visible app: the script exits 70 after `vsession-proof-check.py` accepts the
+/// one-line `GLANCE_PROOF`.
 fn check_final_command(args: &[String]) -> Result<i32, String> {
     let root = std::env::current_dir().map_err(|error| error.to_string())?;
     let mut root = root;
     let mut app: Option<PathBuf> = None;
-    let mut store: Option<PathBuf> = None;
     let mut words = "check-final".to_owned();
     let mut index = 0;
     while index < args.len() {
@@ -741,10 +743,6 @@ fn check_final_command(args: &[String]) -> Result<i32, String> {
                 app = Some(PathBuf::from(value(index)?));
                 index += 2;
             }
-            "--store" => {
-                store = Some(PathBuf::from(value(index)?));
-                index += 2;
-            }
             "--user-approved-away" => {
                 words = value(index)?;
                 index += 2;
@@ -757,18 +755,18 @@ fn check_final_command(args: &[String]) -> Result<i32, String> {
         }
     }
     let host = glance_gate::cli::host_for(root.clone(), app);
-    let runner = proved::runner_sha256()
-        .ok_or_else(|| "check-final: could not hash the runner binary".to_owned())?;
-    let exe = std::env::current_exe().map_err(|error| error.to_string())?;
-    let mut command = std::process::Command::new(exe);
-    command
-        .arg("proved")
-        .args(["--app", &host.app.fixed.to_string_lossy()])
-        .args(["--root", &root.to_string_lossy()])
-        .args(["--expect-runner", &runner]);
-    if let Some(store) = store {
-        command.args(["--store", &store.to_string_lossy()]);
+    let script = host.root.join("scripts/verify-release-gate.sh");
+    if !script.is_file() {
+        return Err(format!("check-final: missing {}", script.display()));
     }
+    let mut command = std::process::Command::new(&script);
+    command.args([
+        "--final",
+        "--visible-only",
+        "--stop-after-proof",
+        "--user-approved-away",
+        &words,
+    ]);
     command.env_clear();
     for (key, value) in glance_gate::away::final_stage_env(&host, &words) {
         command.env(key, value);
@@ -902,34 +900,35 @@ fn proved_command(args: &[String]) -> Result<i32, String> {
     match result {
         Ok(proof) => {
             if let Some(expected) = &expect_runner
-                && proof.runner_digest.as_deref() != Some(expected.as_str())
+                && proof.runner_sha256.as_deref() != Some(expected.as_str())
             {
                 eprintln!(
                     "proved: the proof was made by runner {}, not the expected {expected}",
-                    proof.runner_digest.as_deref().unwrap_or("unreadable")
+                    proof.runner_sha256.as_deref().unwrap_or("unreadable")
                 );
                 return Ok(EXIT_HARNESS);
             }
-            println!(
-                "{}",
-                proof
-                    .machine_line()
-                    .map_err(|error| format!("serialise proof: {error}"))?
-            );
+            // The release script reads this file as exactly one line. Nothing else may go to
+            // stdout or stderr on success, or the proof checker sees a second line.
+            let line = proof
+                .machine_line()
+                .map_err(|error| format!("serialise proof: {error}"))?;
             if json {
+                let payload = line.trim_start_matches("GLANCE_PROOF ");
+                let value: serde_json::Value =
+                    serde_json::from_str(payload).map_err(|error| error.to_string())?;
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&proof)
-                        .map_err(|error| format!("serialise proof: {error}"))?
+                    serde_json::to_string_pretty(&value).map_err(|error| error.to_string())?
                 );
             } else {
-                println!("{}", proof.render());
+                println!("{line}");
             }
             Ok(0)
         }
         Err(problems) => {
             if json {
-                println!(
+                eprintln!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "proved": false,
@@ -938,9 +937,9 @@ fn proved_command(args: &[String]) -> Result<i32, String> {
                     .map_err(|error| format!("serialise proof: {error}"))?
                 );
             } else {
-                println!("proved: NOT PROVED");
+                eprintln!("proved: NOT PROVED");
                 for problem in problems {
-                    println!("  {problem}");
+                    eprintln!("  {problem}");
                 }
             }
             Ok(1)

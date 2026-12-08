@@ -610,20 +610,6 @@ fn matches(old: &Call, new: &Call, root: &Path, home: &Path) -> bool {
     }
     if required_env(&old.program) {
         for (key, value) in &old.env {
-            // The Settings gate runs with the shipped window levels. The old override kept the
-            // panel at level 4 in every state, so its target4 always failed and was ignored.
-            if old.program.ends_with("gate-settings.sh")
-                && matches!(
-                    key.as_str(),
-                    "GLANCE_SETTINGS_ABOVE_DISCORD" | "GLANCE_PEER_LEVEL"
-                )
-            {
-                assert!(
-                    !new.env.contains_key(key) || new.program != old.program,
-                    "{key}"
-                );
-                continue;
-            }
             if matches!(
                 key.as_str(),
                 "GLANCE_SETTINGS_ABOVE_DISCORD"
