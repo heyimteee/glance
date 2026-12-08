@@ -12,12 +12,15 @@ observed in an away window, never while the user is present.
 Run: scripts/vsession-fidelity.sh   (or python3 scripts/vsession-fidelity.py)
 """
 
+import hashlib
 import json
 import os
+import plistlib
 import re
 import subprocess
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -279,42 +282,239 @@ def fmt(value):
     return "—" if value is None else f"{value:.1f}"
 
 
-def main():
-    global APPROVAL
-    APPROVAL = require_approval()
-    if not APPROVAL:
-        return 64
-    start_idle = check_away("preflight")
-    start_events = real_input_events()
-    if not V.exists():
-        fail(f"missing {V}")
-    if not (APP / "Contents/Info.plist").exists():
+@dataclass(frozen=True)
+class Mode:
+    kind: str
+    approval: str = ""
+    out: str = ""
+    hidden_result: str = ""
+
+
+def option_value(args, name):
+    if name not in args:
+        return None
+    index = args.index(name)
+    if index + 1 >= len(args) or args[index + 1].startswith("--"):
+        return None
+    return args[index + 1]
+
+
+def parse_mode():
+    args = sys.argv[1:]
+    hidden_only = "--hidden-only" in args
+    visible_only = "--visible-only" in args
+    if hidden_only and visible_only:
+        print("usage: --hidden-only and --visible-only are exclusive", file=sys.stderr)
+        return None
+    out = option_value(args, "--out") or ""
+    hidden_result = option_value(args, "--hidden-result") or ""
+    if hidden_only:
+        if not out:
+            print("usage: --hidden-only needs --out FILE", file=sys.stderr)
+            return None
+        return Mode("hidden", out=out)
+    approval = require_approval()
+    if not approval:
+        return None
+    if visible_only:
+        if not hidden_result:
+            print("usage: --visible-only needs --hidden-result FILE", file=sys.stderr)
+            return None
+        return Mode("visible", approval=approval, hidden_result=hidden_result)
+    return Mode("full", approval=approval)
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def app_executable():
+    plist = APP / "Contents/Info.plist"
+    if not plist.exists():
         fail(f"missing app {APP}")
-    if "com.heyimteee.glance" == subprocess.run(
-            ["/usr/libexec/PlistBuddy", "-c", "Print :CFBundleIdentifier",
-             str(APP / "Contents/Info.plist")], capture_output=True, text=True).stdout.strip():
+    with plist.open("rb") as handle:
+        info = plistlib.load(handle)
+    if info.get("CFBundleIdentifier") == "com.heyimteee.glance":
         fail("refusing production bundle id")
+    name = info.get("CFBundleExecutable")
+    if not name:
+        fail(f"missing CFBundleExecutable in {plist}")
+    executable = APP / "Contents/MacOS" / name
+    if not executable.is_file():
+        fail(f"missing app executable {executable}")
+    return executable
 
-    before = ctl("focus")
-    note(f"focus before={before.get('front')} idle={hid_idle():.0f}s")
 
-    note("reference: VISIBLE minimal-hook run (real occlusion/levels)")
-    ref_dir = start(False, "fidelity-visible-minimal", MIN_ENV)
-    reference = measure(ref_dir)
-    stop()
+def _cg_display_mode():
+    """Main display pixel/point size and refresh rate; None when CoreGraphics is unavailable."""
+    try:
+        import ctypes
 
-    check_away("candidate")
-    note("candidate: HIDDEN full-hook run (occlusion override)")
-    cnd_dir = start(True, "fidelity-hidden-full")
-    candidate = measure(cnd_dir)
-    stop()
+        cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+        cg.CGMainDisplayID.restype = ctypes.c_uint32
+        cg.CGDisplayCopyDisplayMode.argtypes = [ctypes.c_uint32]
+        cg.CGDisplayCopyDisplayMode.restype = ctypes.c_void_p
+        for name in ("CGDisplayModeGetPixelWidth", "CGDisplayModeGetPixelHeight",
+                     "CGDisplayModeGetWidth", "CGDisplayModeGetHeight"):
+            getattr(cg, name).argtypes = [ctypes.c_void_p]
+            getattr(cg, name).restype = ctypes.c_size_t
+        cg.CGDisplayModeGetRefreshRate.argtypes = [ctypes.c_void_p]
+        cg.CGDisplayModeGetRefreshRate.restype = ctypes.c_double
+        cg.CGDisplayModeRelease.argtypes = [ctypes.c_void_p]
+        display_id = int(cg.CGMainDisplayID())
+        mode = cg.CGDisplayCopyDisplayMode(display_id)
+        if not mode:
+            return None
+        try:
+            return {
+                "id": display_id,
+                "pixel": [int(cg.CGDisplayModeGetPixelWidth(mode)),
+                          int(cg.CGDisplayModeGetPixelHeight(mode))],
+                "point": [int(cg.CGDisplayModeGetWidth(mode)),
+                          int(cg.CGDisplayModeGetHeight(mode))],
+                "refresh": round(float(cg.CGDisplayModeGetRefreshRate(mode)), 2),
+            }
+        finally:
+            cg.CGDisplayModeRelease(mode)
+    except Exception:
+        return None
 
-    ref_pacing = run_pacing(False)
-    cnd_pacing = run_pacing(True)
 
-    after = ctl("focus")
-    note(f"focus after={after.get('front')} idle={hid_idle():.0f}s")
+def display_state():
+    state = {"screen": None, "mode": _cg_display_mode(), "os": None}
+    try:
+        stack = ctl("stack", timeout=10)
+        state["screen"] = stack.get("screen")
+    except Exception:
+        pass
+    try:
+        state["os"] = subprocess.run(
+            ["/usr/bin/sw_vers", "-buildVersion"],
+            capture_output=True, text=True, check=False).stdout.strip() or None
+    except Exception:
+        pass
+    return state
 
+
+def dylib_path():
+    return Path(os.environ.get("VSESSION_DYLIB", str(V.parent / "vpointer.dylib")))
+
+
+def identity():
+    executable = app_executable()
+    tools = {
+        "vsessionctl": sha256_file(V),
+        "vpointer.dylib": sha256_file(dylib_path()),
+        "vsession-fidelity.py": sha256_file(Path(__file__)),
+        "vsession_settled.py": sha256_file(Path(vsession_settled.__file__)),
+    }
+    return {
+        "app": {"path": str(APP), "executable": str(executable),
+                "sha256": sha256_file(executable)},
+        "tools": tools,
+        "display": display_state(),
+    }
+
+
+def normalized_display(display):
+    if not isinstance(display, dict):
+        return display
+    screen = display.get("screen")
+    if isinstance(screen, list):
+        screen = [round(float(value), 2) if isinstance(value, (int, float)) else value
+                  for value in screen]
+    mode = display.get("mode")
+    if isinstance(mode, dict):
+        mode = {key: round(value, 2) if isinstance(value, float) else value
+                for key, value in mode.items()}
+    return {"screen": screen, "mode": mode, "os": display.get("os")}
+
+
+def identity_mismatches(saved, current):
+    mismatches = []
+    saved_app_document = saved.get("app") if isinstance(saved.get("app"), dict) else {}
+    current_app_document = current.get("app") if isinstance(current.get("app"), dict) else {}
+    saved_app = saved_app_document.get("sha256")
+    current_app = current_app_document.get("sha256")
+    if saved_app != current_app:
+        mismatches.append(f"app hash {saved_app} != {current_app}")
+    saved_tools = saved.get("tools") if isinstance(saved.get("tools"), dict) else {}
+    current_tools = current.get("tools") if isinstance(current.get("tools"), dict) else {}
+    for name in sorted(set(saved_tools) | set(current_tools)):
+        if saved_tools.get(name) != current_tools.get(name):
+            mismatches.append(f"tool {name} hash {saved_tools.get(name)} != "
+                              f"{current_tools.get(name)}")
+    saved_display = normalized_display(saved.get("display"))
+    current_display = normalized_display(current.get("display"))
+    if saved_display != current_display:
+        mismatches.append(f"display state {saved_display} != {current_display}")
+    return mismatches
+
+
+def load_hidden_result(path):
+    try:
+        document = json.loads(Path(path).read_text())
+    except Exception as error:
+        fail(f"cannot read hidden result {path}: {error}")
+    if not isinstance(document, dict):
+        fail(f"hidden result {path} is not a JSON object")
+    if document.get("schema") != 1 or document.get("kind") != "fidelity-hidden":
+        fail(f"hidden result {path} is not schema 1 fidelity-hidden")
+    for key in ("app", "tools", "display", "hidden"):
+        if key not in document:
+            fail(f"hidden result {path} lacks {key}")
+    if not isinstance(document["hidden"], dict):
+        fail(f"hidden result {path} has a non-object hidden block")
+    settled = document["hidden"].get("settled")
+    if not isinstance(settled, dict):
+        fail(f"hidden result {path} lacks the settled observation")
+    return document
+
+
+def observation_from_result(document):
+    return vsession_settled.Observation.from_json(document["hidden"]["settled"])
+
+
+def write_hidden_result(path, saved_identity, candidate, pacing, start_idle, start_events):
+    document = {
+        "schema": 1,
+        "kind": "fidelity-hidden",
+        "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "app": saved_identity["app"],
+        "tools": saved_identity["tools"],
+        "display": saved_identity["display"],
+        "hidden": {
+            "run_dir": str(candidate["run_dir"]),
+            "regions": candidate["regions"],
+            "settled": candidate["settled"].to_json(),
+            "wake": candidate["wake"],
+            "hover": candidate["hover"],
+            "geometry": candidate["geometry"],
+            "region_ms": candidate["region_ms"],
+            "rss_mb": candidate["rss_mb"],
+            "pacing": pacing,
+        },
+        "start_idle": start_idle,
+        "start_events": start_events,
+    }
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(document, indent=1, sort_keys=True) + "\n")
+
+
+def run_measure(hidden, ident, extra_env=()):
+    run_dir = start(hidden, ident, extra_env)
+    try:
+        return measure(run_dir)
+    finally:
+        stop()
+
+
+def report(reference, candidate, ref_pacing, cnd_pacing, ref_dir, cnd_dir, start_events):
     failures = []
 
     if reference["hover"] != candidate["hover"]:
@@ -397,6 +597,119 @@ def main():
         fail("real user input during the visible reference")
     note(f"raw visible={ref_dir} hidden={cnd_dir}")
     return 0
+
+
+def validate_environment():
+    if not V.exists():
+        fail(f"missing {V}")
+    app_executable()
+    if not dylib_path().exists():
+        fail(f"missing {dylib_path()}")
+
+
+def run_full(mode):
+    global APPROVAL
+    APPROVAL = mode.approval
+    start_events = real_input_events()
+    validate_environment()
+    before = ctl("focus")
+    note(f"focus before={before.get('front')} idle={hid_idle():.0f}s")
+
+    note("reference: VISIBLE minimal-hook run (real occlusion/levels)")
+    reference = run_measure(False, "fidelity-visible-minimal", MIN_ENV)
+
+    check_away("candidate")
+    note("candidate: HIDDEN full-hook run (occlusion override)")
+    candidate = run_measure(True, "fidelity-hidden-full")
+
+    ref_pacing = run_pacing(False)
+    cnd_pacing = run_pacing(True)
+
+    after = ctl("focus")
+    note(f"focus after={after.get('front')} idle={hid_idle():.0f}s")
+    return report(reference, candidate, ref_pacing, cnd_pacing,
+                  reference["run_dir"], candidate["run_dir"], start_events)
+
+
+def run_hidden_only(mode):
+    """The before-the-user-leaves half. It records enough state for the visible half."""
+    global APPROVAL
+    APPROVAL = ""
+    start_idle = check_away("preflight")
+    start_events = real_input_events()
+    validate_environment()
+    saved = identity()
+    before = ctl("focus")
+    note(f"focus before={before.get('front')} idle={hid_idle():.0f}s")
+
+    note("candidate: HIDDEN full-hook run (occlusion override)")
+    candidate = run_measure(True, "fidelity-hidden-full")
+    pacing = run_pacing(True)
+
+    after = ctl("focus")
+    note(f"focus after={after.get('front')} idle={hid_idle():.0f}s")
+    changed = identity_mismatches(saved, identity())
+    if changed:
+        fail("app/tools/display changed during the hidden half: " + "; ".join(changed))
+    write_hidden_result(mode.out, saved, candidate, pacing, start_idle, start_events)
+    note(f"FIDELITY hidden result={mode.out} app={saved['app']['sha256']} "
+         f"tools={len(saved['tools'])} display={saved['display']}")
+    return 0
+
+
+def run_visible_only(mode):
+    """The away half. It refuses a hidden result from another app, tool set or display."""
+    global APPROVAL
+    document = load_hidden_result(mode.hidden_result)
+    validate_environment()
+    saved = identity()
+    mismatches = identity_mismatches(document, saved)
+    if mismatches:
+        note("FIDELITY REFUSE: " + "; ".join(mismatches))
+        note("the hidden half is not reusable; running both halves in this session")
+        return run_full(mode)
+
+    APPROVAL = mode.approval
+    start_events = real_input_events()
+    before = ctl("focus")
+    note(f"focus before={before.get('front')} idle={hid_idle():.0f}s")
+
+    note("reference: VISIBLE minimal-hook run (real occlusion/levels)")
+    reference = run_measure(False, "fidelity-visible-minimal", MIN_ENV)
+
+    note("candidate: HIDDEN full-hook run (occlusion override) [hidden result]")
+    hidden = document["hidden"]
+    candidate = {
+        "run_dir": hidden.get("run_dir", ""),
+        "regions": hidden.get("regions"),
+        "settled": observation_from_result(document),
+        "wake": hidden.get("wake", {}),
+        "hover": hidden.get("hover", ""),
+        "geometry": hidden.get("geometry", ""),
+        "region_ms": hidden.get("region_ms"),
+        "rss_mb": hidden.get("rss_mb", 0.0),
+    }
+    ref_pacing = run_pacing(False)
+    cnd_pacing = hidden.get("pacing", {})
+
+    after = ctl("focus")
+    note(f"focus after={after.get('front')} idle={hid_idle():.0f}s")
+    changed = identity_mismatches(saved, identity())
+    if changed:
+        fail("app/tools/display changed during the visible half: " + "; ".join(changed))
+    return report(reference, candidate, ref_pacing, cnd_pacing,
+                  reference["run_dir"], candidate["run_dir"], start_events)
+
+
+def main():
+    mode = parse_mode()
+    if mode is None:
+        return 64
+    if mode.kind == "hidden":
+        return run_hidden_only(mode)
+    if mode.kind == "visible":
+        return run_visible_only(mode)
+    return run_full(mode)
 
 
 if __name__ == "__main__":

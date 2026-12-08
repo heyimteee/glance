@@ -37,6 +37,9 @@ run final_verifies_record sh "$ROOT/tools/vsession/tests/test_final_verifies_rec
 run app_identity python3 "$ROOT/tools/vsession/tests/test_app_identity.py"
 run load_classify python3 "$ROOT/tools/vsession/tests/test_load_classify.py"
 run harness_client python3 "$ROOT/tools/vsession/tests/test_harness_client.py"
+run visible_oracle python3 "$ROOT/tools/vsession/tests/test_visible_oracle.py"
+run fidelity_split python3 "$ROOT/tools/vsession/tests/test_fidelity_split.py"
+run peer_tie python3 "$ROOT/tools/vsession/tests/test_peer_tie.py"
 run memory_tier sh "$ROOT/tools/vsession/tests/test_memory_tier.sh"
 run evidence_archive python3 "$ROOT/tools/vsession/tests/test_evidence_archive.py"
 run pixel_route sh -c 'cc -std=c11 -Wall -Wextra -Werror -O2 -I"$ROOT/tools/vsession/dylib/include" -o "$TMP/test_pixel_route" "$ROOT/tools/vsession/dylib/src/vp_route.c" "$ROOT/tools/vsession/tests/test_pixel_route.c" && "$TMP/test_pixel_route"'
