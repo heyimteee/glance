@@ -526,6 +526,20 @@ fn week_nav_arrows_flank_the_week_strip_at_full_height_and_page_the_week() {
     assert_contained_in(prev_rect, bar_rect, "previous week arrow");
     assert_contained_in(next_rect, bar_rect, "next week arrow");
     assert_contained_in(bar_rect, card_rect, "calendar-week-bar");
+    let (header_rect, _) = rt.presented(KEY_CALENDAR_HEADER).expect("calendar header");
+    let (list_rect, _) = rt.presented(KEY_CALENDAR_LIST).expect("calendar list");
+    for (label, rect) in [
+        ("calendar-header", header_rect),
+        ("calendar-week-bar", bar_rect),
+        ("calendar-list", list_rect),
+    ] {
+        assert!(
+            rect[0] >= card_rect[0] + 11.5,
+            "{label} left edge {} must sit at least 12 pt inside calendar card {}",
+            rect[0],
+            card_rect[0]
+        );
+    }
     assert_size_approx(
         [prev_rect[2], prev_rect[3]],
         [24.0, bar_rect[3]],

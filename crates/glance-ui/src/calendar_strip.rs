@@ -39,6 +39,10 @@ pub const KEY_CALENDAR_SETTINGS_BTN: &str = "calendar-open-settings";
 const PRIVACY_CALENDARS_URL: &str =
     "x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars";
 
+/// Left inset inside the authorized calendar view so its header, week bar and agenda rows sit
+/// with fair breathing room off the Home pane's vertical hairline divider.
+const WEEK_LEFT_INSET: f32 = 12.0;
+
 const HEADER_HEIGHT: f32 = 20.0;
 /// Compact week rule; leaves exactly three full 22 pt agenda rows in the 125 pt pane.
 const WEEK_STRIP_HEIGHT: f32 = 29.0;
@@ -309,6 +313,7 @@ fn week_view(
         .w_full()
         .h_full()
         .min_h(0.0)
+        .pl(WEEK_LEFT_INSET)
         .gap(3.0)
         .child(header)
         .child(week_bar(
