@@ -10,6 +10,7 @@
 
 use crate::display::{NotchDimensions, Rect};
 use crate::motion::MotionSpec;
+use crate::platform::PlatformCommand;
 
 /// One display frame; the priming commit schedules its retarget one frame later.
 pub const PRIME_RETARGET_SECS: f64 = 1.0 / 120.0;
@@ -31,9 +32,12 @@ pub enum ShellPresentationMode {
 /// Work completed by one presentation tick.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PresentationTick {
-    /// The priming frame was committed; the next frame must be scheduled to retarget.
-    pub priming_committed: bool,
-    /// The priming frame was committed and the next frame retargets to the expanded shape.
+    /// The priming frame is still owed a render; the caller must schedule one more frame.
+    ///
+    /// This is reported until a view has actually rendered `from`, so it cannot be consumed by
+    /// a poll that runs before the commit (a resting wake, a hidden surface, a slow cold wake).
+    pub prime_pending: bool,
+    /// The priming frame had been rendered and this tick retargets to the expanded shape.
     pub shape_advanced: bool,
     /// The expanded body became eligible to mount on this tick.
     pub content_mounted: bool,
@@ -51,8 +55,10 @@ pub struct ShellPresentation {
     to: NotchDimensions,
     started_at: f64,
     content_ready: bool,
-    /// The first visible commit has not happened yet, so `advance` must not retarget.
-    first_frame_pending: bool,
+    /// When the grow actually started, after the priming frame was rendered. Content and the
+    /// settle evidence measure from here, not from `begin_expand` (a cold wake may spend longer
+    /// than one frame creating the surface).
+    grow_started_at: f64,
     /// The grow spring has run for its nominal duration; first-mount content may animate again.
     growth_settled: bool,
     /// Shared springs and presentation gates for the active speed / Reduce Motion setting.
@@ -67,7 +73,7 @@ impl Default for ShellPresentation {
             to: NotchDimensions::expanded(),
             started_at: 0.0,
             content_ready: false,
-            first_frame_pending: false,
+            grow_started_at: 0.0,
             growth_settled: true,
             motion: MotionSpec::STANDARD,
         }
@@ -128,6 +134,7 @@ impl ShellPresentation {
         self.from = from;
         self.to = to;
         self.started_at = now;
+        self.grow_started_at = now;
         // The v1.2 spec has no content gate: the body is eligible on the same visible commit
         // that starts the grow, and the shell's own clip reveals it. A non-zero gate is still
         // honoured for a custom spec, but never mounts content on a still-closed shell.
@@ -135,10 +142,9 @@ impl ShellPresentation {
         self.growth_settled = false;
         if already_visible {
             self.mode = ShellPresentationMode::Growing;
-            self.first_frame_pending = false;
         } else {
+            // `advance` will not retarget until a view has rendered `from`; see `advance`.
             self.mode = ShellPresentationMode::Priming;
-            self.first_frame_pending = true;
         }
     }
 
@@ -151,9 +157,9 @@ impl ShellPresentation {
         self.from = from;
         self.to = to;
         self.started_at = now;
+        self.grow_started_at = now;
         // Keep the body mounted while the shell shrinks. It is laid out at the expanded size
         // and clipped to the shrinking core, so it stays put instead of sliding right.
-        self.first_frame_pending = false;
         self.growth_settled = true;
         self.mode = ShellPresentationMode::Collapsing;
         true
@@ -163,23 +169,29 @@ impl ShellPresentation {
     pub fn reset(&mut self) {
         self.mode = ShellPresentationMode::Idle;
         self.content_ready = false;
-        self.first_frame_pending = false;
         self.growth_settled = true;
     }
 
     /// Advances one frame and reports the work that became due.
-    pub fn advance(&mut self, now: f64) -> PresentationTick {
+    ///
+    /// `priming_frame_rendered` is the caller's evidence that a view has rendered the priming
+    /// frame since `begin_expand`. `advance` must not retarget `Priming -> Growing` until then:
+    /// the poll can run many times before a commit (a resting wake on a hidden or slow cold
+    /// surface, an update before the next frame), and retargeting early would paint the first
+    /// visible frame already at `to`, skipping the spring.
+    pub fn advance(&mut self, now: f64, priming_frame_rendered: bool) -> PresentationTick {
         let mut tick = PresentationTick::default();
         match self.mode {
             ShellPresentationMode::Priming => {
-                if self.first_frame_pending {
-                    // The current commit is the first visible frame at `from`. The caller
-                    // must schedule one more frame so the next poll can retarget.
-                    self.first_frame_pending = false;
-                    tick.priming_committed = true;
-                } else {
+                if priming_frame_rendered {
                     self.mode = ShellPresentationMode::Growing;
+                    // The grow starts on the frame that renders `to`, not when the phase changed:
+                    // a cold wake can spend longer than PRIME_RETARGET_SECS creating the surface.
+                    self.grow_started_at = now;
                     tick.shape_advanced = true;
+                } else {
+                    // The priming commit is still owed a render; ask for the frame that shows it.
+                    tick.prime_pending = true;
                 }
             }
             ShellPresentationMode::Growing => {
@@ -205,7 +217,7 @@ impl ShellPresentation {
         // priming frame must not mount the body under a still-closed shell.
         if self.mode == ShellPresentationMode::Growing
             && !self.content_ready
-            && now >= self.started_at + self.motion.content_mount_delay_secs
+            && now >= self.grow_started_at + self.motion.content_mount_delay_secs
         {
             self.content_ready = true;
             tick.content_mounted = true;
@@ -216,11 +228,13 @@ impl ShellPresentation {
     /// The single one-shot wake still needed by this presentation, if any.
     pub fn next_deadline(&self) -> Option<f64> {
         match self.mode {
+            // Until a frame renders `from`, the caller keeps waking on the prime cadence; the
+            // retarget happens on the first wake after that render (see `advance`).
             ShellPresentationMode::Priming => Some(self.started_at + PRIME_RETARGET_SECS),
             ShellPresentationMode::Growing
                 if !self.content_ready && self.motion.content_mount_delay_secs > 0.0 =>
             {
-                Some(self.started_at + self.motion.content_mount_delay_secs)
+                Some(self.grow_started_at + self.motion.content_mount_delay_secs)
             }
             ShellPresentationMode::Collapsing => {
                 Some(self.started_at + self.motion.collapse_settle_secs)
@@ -233,13 +247,15 @@ impl ShellPresentation {
     ///
     /// This is only read while a frame is already running; it never schedules its own wake.
     pub fn growth_settle_deadline(&self) -> Option<f64> {
-        matches!(
-            self.mode,
-            ShellPresentationMode::Priming | ShellPresentationMode::Growing
-        )
-        .then(|| {
-            self.started_at + PRIME_RETARGET_SECS + f64::from(self.motion.notch_enter.duration)
-        })
+        match self.mode {
+            ShellPresentationMode::Priming => Some(
+                self.started_at + PRIME_RETARGET_SECS + f64::from(self.motion.notch_enter.duration),
+            ),
+            ShellPresentationMode::Growing => {
+                Some(self.grow_started_at + f64::from(self.motion.notch_enter.duration))
+            }
+            _ => None,
+        }
     }
 
     /// Geometry the shell should render this commit.
@@ -291,4 +307,21 @@ impl ShellPresentation {
         self.dimensions_for_motion(reduced_motion)
             .map(|dims| dims.hit_rect_in_canvas(canvas_width))
     }
+}
+
+/// Whether a platform command must wait until the shell has shrunk into its target shape.
+///
+/// The passive edge monitor is deliberately **not** deferred: a collapsing shell publishes no
+/// hit region, so the native monitor is the only pointer source during the shrink. Holding its
+/// arm until the spring lands adds the whole collapse plus the synthetic debounce and the hover
+/// delay to every re-entry, and drops an entry made while the shrink was still running (07-F12).
+/// Resizing/showing the overlay and the warm handoff still wait, because they change the surface
+/// the shrinking shell is drawn into.
+pub fn defer_until_collapse_lands(cmd: &PlatformCommand) -> bool {
+    matches!(
+        cmd,
+        PlatformCommand::ResizeOverlay { .. }
+            | PlatformCommand::ShowOverlay
+            | PlatformCommand::EnterWarmDormant
+    )
 }

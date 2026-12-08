@@ -57,6 +57,49 @@ fn external_dell(display_id: u32, x: f32) -> DisplayGeometry {
     }
 }
 
+// REG-T139-1: see docs/regressions.md
+#[test]
+fn an_unrelated_screen_parameter_change_keeps_the_compact_pill_wing_focus() {
+    let mut session = NotchSession::start_with_config(
+        AppConfig::default(),
+        FakePlatform::new(vec![macbook_notched(1, true)]),
+    );
+    session.dispatch(PlatformEvent::MediaActivityChanged { active: true });
+    assert_eq!(session.machine().phase(), NotchPhase::CompactPill);
+    let expected = session
+        .machine()
+        .active_display()
+        .expect("primary display")
+        .compact_pill_rect(session.machine().geometry());
+    assert_eq!(session.platform().passive_edge_focus(), Some(expected));
+    session.platform_mut().clear_commands();
+
+    // Connecting an unrelated monitor is a screen-parameter notification on the same target:
+    // the machine must re-publish the pill's exact input shape so its wings still hover.
+    session.dispatch(PlatformEvent::DisplaysChanged(vec![
+        macbook_notched(1, true),
+        external_studio(2, 1512.0, false),
+    ]));
+    assert_eq!(session.machine().phase(), NotchPhase::CompactPill);
+    assert_eq!(session.platform().passive_edge_focus(), Some(expected));
+    assert!(
+        session
+            .platform()
+            .commands()
+            .contains(&PlatformCommand::SetPassiveEdgeFocus(Some(expected))),
+        "an unchanged target display must still re-publish the compact pill focus rect"
+    );
+
+    // The same notification with an identical list must not confuse the selection either.
+    session.platform_mut().clear_commands();
+    session.dispatch(PlatformEvent::DisplaysChanged(vec![
+        macbook_notched(1, true),
+        external_studio(2, 1512.0, false),
+    ]));
+    assert_eq!(session.platform().passive_edge_focus(), Some(expected));
+    assert_eq!(session.machine().phase(), NotchPhase::CompactPill);
+}
+
 // REG-140: see docs/regressions.md
 #[test]
 fn preferred_display_uuid_pins_glance_falls_back_on_disconnect_and_restores_on_reconnect() {
