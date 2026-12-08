@@ -215,6 +215,12 @@ cargo build --release -p glance-app
 # record from release.toml; it never re-runs the away tier.
 ./scripts/verify-release-gate.sh --final --hidden
 
+# The hidden tier runs the Mac gate against three canaries whose exact bundle id and binary
+# hash are pinned in tools/vsession/canaries/identity.json. The gate resolves them from one
+# root (default $HOME/dev/glance-v13); export GLANCE_CANARY_ROOT to point at another
+# checkout, or name VSESSION_CANARY027/VSESSION_PRE076/VSESSION_CANARY_ACT explicitly.
+GLANCE_CANARY_ROOT=$HOME/dev/glance-v13 ./scripts/verify-release-gate.sh --final --hidden
+
 # Re-record the one-time real-cursor calibration (explicit user-approved away window only;
 # writes the record --final verifies).
 ./scripts/verify-release-gate.sh --recalibrate --user-approved-away <token>

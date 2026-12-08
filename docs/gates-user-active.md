@@ -130,7 +130,12 @@ soak stage; it does not need a new proof field.
   until that stage gets a typed safety result.
 - **Preparation's hidden chain** gets the same detector file and retries the chain up to 3
   times when its only failed checks are user safety checks from the detector; after 3 it reports
-  the leave-the-mouse-alone message. The retry requires the guard's detector to still be alive: a
+  the leave-the-mouse-alone message. The hidden gate starts one detector for its own stages;
+  before the chain, preparation reuses that detector while it is alive and otherwise starts
+  exactly one replacement at `target/glance-gate/watch/user-input-prepare-<run_id>.jsonl`, so
+  the retry is reachable from the real `prepare --for away` command even when the hidden gate's
+  tap exited. A live detector is never restarted (`SystemGuard::start_user_input` keeps the file
+  the process was spawned with). The retry requires the guard's detector to still be alive: a
   document that claims detector proof after the detector exited fails the chain at once instead.
   The attempt's typed document is captured whatever its exit status (a failed attempt's document
   used to be discarded, so the retry could never fire), and the previous attempt's document is

@@ -303,6 +303,72 @@ fn the_one_user_input_detector_starts_and_writes_its_watch_file() {
 }
 
 #[test]
+fn a_running_detector_keeps_its_watch_file_until_it_exits() {
+    // SHOULD-1 depends on this behaviour: `start_user_input` never moves a live detector's file,
+    // because the process was told its `--watch-out` at spawn. A caller must ask
+    // `user_input_alive` first; after the detector exits, the next start adopts the new path.
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!(
+        "glance-gate-detector-lifetime-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0)
+    ));
+    let safe = MacSafe::new(&dir);
+    safe.assert_complete();
+    let detector = dir.join("tools/vsession/user-input/build/user-input-detect");
+    std::fs::create_dir_all(detector.parent().expect("parent")).expect("detector dir");
+    std::fs::write(
+        &detector,
+        "#!/bin/sh\nwatch=\"\"\nwhile [ $# -gt 0 ]; do [ \"$1\" = --watch-out ] && watch=$2; shift; done\n\
+         while [ ! -f \"$watch.stop\" ]; do sleep 0.02; done\nexit 0\n",
+    )
+    .expect("detector");
+    let mut permissions = std::fs::metadata(&detector)
+        .expect("metadata")
+        .permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&detector, permissions).expect("chmod");
+
+    let watch_dir = dir.join("watch");
+    std::fs::create_dir_all(&watch_dir).expect("watch dir");
+    let first = watch_dir.join("first.jsonl");
+    let second = watch_dir.join("second.jsonl");
+    let mut guard = glance_gate::mac::SystemGuard::with_watcher_dir(dir.clone(), dir.clone())
+        .with_commands(&safe.ps, &safe.pmset, &safe.ioreg);
+    guard.start_user_input(&first).expect("first detector");
+    assert_eq!(guard.user_input_watch(), Some(first.as_path()));
+    guard
+        .start_user_input(&second)
+        .expect("a second start is a no-op");
+    assert_eq!(
+        guard.user_input_watch(),
+        Some(first.as_path()),
+        "a running detector keeps the file it was spawned with"
+    );
+    assert!(!second.exists(), "the no-op must not create a second file");
+
+    std::fs::write(first.with_extension("jsonl.stop"), b"stop\n").expect("stop file");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while guard.user_input_alive() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(!guard.user_input_alive(), "the detector exited");
+    guard
+        .start_user_input(&second)
+        .expect("a replacement detector");
+    assert_eq!(
+        guard.user_input_watch(),
+        Some(second.as_path()),
+        "a dead detector is replaced at the new path"
+    );
+    drop(guard);
+    drop(std::fs::remove_dir_all(dir));
+}
+
+#[test]
 fn without_a_detector_the_hidden_run_stays_strict() {
     let dir = std::env::temp_dir().join(format!(
         "glance-gate-no-detector-start-{}",

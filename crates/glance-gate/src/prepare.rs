@@ -443,7 +443,36 @@ pub fn prepare(
 
     // 5. The hidden chain and the hidden fidelity half.
     let hidden_chain = prepared.join("hidden-chain.json");
-    let user_input_watch = guard.user_input_watch().map(Path::to_path_buf);
+    // The hidden gate above starts one detector for its own stages, but that detector can be
+    // gone by now (a tap that exited) and `prepare_command` itself never started one. The chain's
+    // documented retry needs a live detector, so reuse the running one or start exactly one
+    // replacement in the dedicated watch directory. `start_user_input` keeps an existing live
+    // detector and its file, which is why liveness is asked first and the watch is read back.
+    let user_input_watch = match guard.user_input_watch().map(Path::to_path_buf) {
+        Some(watch) if guard.user_input_alive() => Some(watch),
+        _ => {
+            let watch_dir = host.root.join("target/glance-gate/watch");
+            let watch = watch_dir.join(format!("user-input-prepare-{}.jsonl", request.run_id));
+            let started = std::fs::create_dir_all(&watch_dir)
+                .map_err(|error| format!("create {}: {error}", watch_dir.display()))
+                .and_then(|()| {
+                    guard
+                        .start_user_input(&watch)
+                        .map_err(|error| format!("start the user-input detector: {error}"))
+                });
+            match started {
+                Ok(()) => guard.user_input_watch().map(Path::to_path_buf),
+                Err(error) => {
+                    // Fail closed: without a live detector no chain failure can be excused as
+                    // the user's, so the failure counts at once.
+                    notes.push(format!(
+                        "{error}; the hidden chain has no detector and a user move fails it"
+                    ));
+                    None
+                }
+            }
+        }
+    };
     let shared_env = [
         ("VSESSION_FIXED", host.app(crate::stage::AppRole::Fixed)),
         ("VSESSION_CTL", host.tool(crate::stage::Tool::Ctl)),
