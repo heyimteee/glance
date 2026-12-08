@@ -106,6 +106,11 @@ pub struct NotchShellState {
     native_compact_active: bool,
     /// Two-frame shell presentation: previous geometry first, then the unified grow spring.
     presentation: ShellPresentation,
+    /// Every `view` pass that Rune builds (commits only: updates are latched, not rendered).
+    /// The priming gate reads this to prove `from` was actually rendered before retargeting.
+    frames_built: Cell<u64>,
+    /// `frames_built` at `begin_expand`; a later count is the rendered priming frame.
+    prime_frame_mark: u64,
     /// Last Reduce Motion value observed by `view`; read by dispatch/collapse/spectrum paths.
     reduced_motion: Cell<bool>,
     /// Collapse commands held until the shell has shrunk into its target shape.
@@ -151,6 +156,8 @@ impl NotchShellState {
             native_compact_time: None,
             native_compact_active: false,
             presentation: ShellPresentation::default(),
+            frames_built: Cell::new(0),
+            prime_frame_mark: 0,
             reduced_motion: Cell::new(false),
             deferred_collapse: Vec::new(),
             park_settle_frames: 0,
@@ -192,6 +199,8 @@ impl NotchShellState {
             native_compact_time: None,
             native_compact_active: false,
             presentation: ShellPresentation::default(),
+            frames_built: Cell::new(0),
+            prime_frame_mark: 0,
             reduced_motion: Cell::new(false),
             deferred_collapse: Vec::new(),
             park_settle_frames: 0,
@@ -824,6 +833,7 @@ impl NotchShellState {
         let from = NotchDimensions::compact_pill(self.machine.geometry());
         self.presentation
             .begin_expand(from, NotchDimensions::expanded(), 0.0);
+        self.prime_frame_mark = self.frames_built.get();
     }
 
     /// Deterministic mid-collapse frame: expanded body kept fixed while the shell has already
@@ -1067,6 +1077,11 @@ impl NotchShellState {
             self.wake_trace.begin_if_idle(prev_phase, now);
             self.presentation
                 .begin_expand(prev_dims, self.machine.dimensions(), now);
+            if self.presentation.is_priming() {
+                // A poll may run before Rune renders this commit; the mark proves the frame
+                // that renders `from` happened before `advance` may retarget to the grow.
+                self.prime_frame_mark = self.frames_built.get();
+            }
             if let Some(due) = self.presentation.next_deadline() {
                 tx.wake_at(due);
             }
@@ -1128,13 +1143,7 @@ impl NotchShellState {
 
     /// Commands that must not run until the shell has shrunk into its target shape.
     fn defer_during_collapse(cmd: &PlatformCommand) -> bool {
-        matches!(
-            cmd,
-            PlatformCommand::ResizeOverlay { .. }
-                | PlatformCommand::ShowOverlay
-                | PlatformCommand::EnterWarmDormant
-                | PlatformCommand::SetPassiveEdgeMonitor { enabled: true }
-        )
+        glance_core::presentation::defer_until_collapse_lands(cmd)
     }
 
     fn flush_deferred_collapse(&mut self, tx: &mut Tx) {
@@ -1304,10 +1313,11 @@ impl NotchShellState {
             changed = true;
         }
 
-        let tick = self.presentation.advance(now);
-        if tick.priming_committed {
-            // The first visible frame is committed at the old geometry. Ask for exactly one
-            // more frame so the retarget starts the spring instead of waiting for content.
+        let priming_rendered = self.frames_built.get() > self.prime_frame_mark;
+        let tick = self.presentation.advance(now, priming_rendered);
+        if tick.prime_pending {
+            // The priming commit is still owed a rendered frame. Ask for exactly one more so
+            // the poll that retargets can see it; never retarget before the frame exists.
             tx.wake_at(now + glance_core::presentation::PRIME_RETARGET_SECS);
             changed = true;
         }
@@ -1364,8 +1374,12 @@ impl NotchShellState {
 
         // Wake evidence for this frame, after any timer above started the expand. These marks
         // only read state the animation already advances; they never schedule an extra wake or
-        // allocate on the idle path.
-        if self.wake_trace.is_pending() && self.presentation.is_visible() {
+        // allocate on the idle path. `FirstFrame` waits for the priming commit to be rendered so
+        // a poll that ran before the first paint cannot claim a frame that never existed.
+        if self.wake_trace.is_pending()
+            && self.presentation.is_visible()
+            && (!self.presentation.is_priming() || priming_rendered)
+        {
             self.wake_trace.mark(WakeStage::FirstFrame, now);
             if self.presentation.shows_content(false) {
                 self.wake_trace.mark(WakeStage::Content, now);
@@ -1561,6 +1575,11 @@ pub fn on_key(state: &mut NotchShellState, event: &KeyEvent, tx: &mut Tx) -> boo
 /// When visible (`CompactPill` or `ExpandedNotch`), only `"notch-silhouette"` carries `.hit()`,
 /// leaving all surrounding transparent space 100% click-through under `OverlayInput::Regions`.
 pub fn view(state: &NotchShellState, cx: &mut Cx<NotchShellState>) -> El {
+    // Every `view` pass belongs to a commit that goes on to the screen; the priming gate reads
+    // this count to prove the frame at `from` exists before the next poll retargets to `to`.
+    state
+        .frames_built
+        .set(state.frames_built.get().saturating_add(1));
     let reduced_motion = cx.is_reduced_motion();
     // Dispatch, collapse deadlines and the music spectrum all run outside `view`, so record
     // the frame's preference for them here. This is one `Cell` store: no timer, thread or wake.

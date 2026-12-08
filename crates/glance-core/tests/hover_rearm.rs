@@ -101,8 +101,9 @@ fn synthetic_entry_is_cancelled_when_the_pointer_leaves_before_the_debounce() {
     assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
 }
 
+// REG-T125-2: see docs/regressions.md
 #[test]
-fn deliberate_escape_dismissal_requires_a_leave_before_reopening() {
+fn deliberate_escape_dismissal_fences_the_parked_cursor_rearm_but_not_a_real_entry() {
     let mut session = session();
     // The cursor is parked on the notch when the user opens and dismisses it.
     session.dispatch(PlatformEvent::PointerWakeArmed {
@@ -124,27 +125,30 @@ fn deliberate_escape_dismissal_requires_a_leave_before_reopening() {
             .platform()
             .pending_timer(TimerKind::SyntheticHoverEnter)
             .is_none(),
-        "a deliberate dismissal fences synthetic entry"
-    );
-    session.dispatch(PlatformEvent::PointerEnteredNotch);
-    assert_eq!(
-        session.machine().phase(),
-        NotchPhase::WarmDormant,
-        "no enter may reopen while the dismissal fence stands"
+        "a deliberate dismissal fences the synthetic parked-cursor entry"
     );
 
-    // A real leave releases the fence; the next inside re-arm may synthesize again.
-    session.dispatch(PlatformEvent::PointerLeftNotch);
-    session.dispatch(PlatformEvent::PointerWakeArmed {
-        pointer_inside: true,
-    });
+    // A real entry is an outside -> inside edge (the tracker only emits it on a crossing), so it
+    // proves the cursor left where a disabled monitor could not observe it. It releases the
+    // fence and opens instead of leaving hover dead until an unrelated later event (03-F1).
+    session.dispatch(PlatformEvent::PointerEnteredNotch);
+    assert!(session.machine().is_hovered());
     assert!(
         session
             .platform()
-            .pending_timer(TimerKind::SyntheticHoverEnter)
+            .pending_timer(TimerKind::HoverEnter)
             .is_some(),
-        "after the leave, a parked cursor may be synthesized again"
+        "a genuine entry after the cursor left must open the notch"
     );
+
+    // A leave the tracker does observe releases the fence, and the next entry opens.
+    session.dispatch(PlatformEvent::PointerLeftNotch);
+    assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
+    session.dispatch(PlatformEvent::PointerWakeArmed {
+        pointer_inside: false,
+    });
+    session.dispatch(PlatformEvent::PointerEnteredNotch);
+    assert!(session.machine().is_hovered());
 }
 
 // REG-025: see docs/regressions.md
@@ -472,6 +476,7 @@ fn compact_outside_rearm_cancels_a_pending_hover_reveal() {
     assert_eq!(session.machine().phase(), NotchPhase::CompactPill);
 }
 
+// REG-T125-2: see docs/regressions.md
 #[test]
 fn compact_rearm_inside_respects_the_dismissal_fence_until_a_real_leave() {
     let mut session = session();

@@ -72,7 +72,7 @@ impl PassiveEdgeTracker {
     }
 
     pub fn set_displays(&mut self, displays: &[DisplayGeometry], target_display_id: Option<u32>) {
-        self.primary_height = displays
+        let next_primary_height = displays
             .iter()
             .find(|d| d.is_primary)
             .or_else(|| displays.first())
@@ -86,12 +86,16 @@ impl PassiveEdgeTracker {
                 .or_else(|| displays.first()),
         };
 
-        // A retargeted display invalidates a pill rect computed for the old one; the machine
-        // re-arms the focus on the new geometry.
-        self.focus_rect = None;
         let next_rect = active.map(DisplayGeometry::top_edge_wake_rect);
         let next_leave = active.map(DisplayGeometry::top_edge_hysteresis_rect);
-        if next_rect != self.wake_rect || next_leave != self.leave_rect {
+        // A screen-parameter notification that does not move the target display must not drop
+        // the compact pill's focus rect: the machine only re-pushes it when the target changed,
+        // so clearing it here would leave the pill's wings dead until the pill changed phase
+        // (07-F2). Only a genuinely retargeted geometry invalidates the pill shape.
+        let target_changed = next_rect != self.wake_rect || next_leave != self.leave_rect;
+        self.primary_height = next_primary_height;
+        if target_changed {
+            self.focus_rect = None;
             self.wake_rect = next_rect;
             self.leave_rect = next_leave;
             self.pointer_inside = false;

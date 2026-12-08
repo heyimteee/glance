@@ -131,6 +131,42 @@ fn appkit_top_edge_cursor_clamping_triggers_entry_and_initial_inside_sync_preven
     );
 }
 
+// REG-T139-1: see docs/regressions.md
+#[test]
+fn a_screen_parameter_change_on_the_same_target_keeps_the_compact_pill_focus_rect() {
+    use glance_core::display::NotchGeometry;
+
+    let displays = vec![macbook_display()];
+    let mut tracker = PassiveEdgeTracker::new(&displays, Some(1));
+    let notch = NotchGeometry::from_display(&displays[0]);
+    let pill = displays[0].compact_pill_rect(notch);
+    tracker.set_focus_rect(Some(pill));
+
+    // An unrelated monitor connects: the target display and its wake band are unchanged. The
+    // tracker must keep the pill shape, because the machine only re-pushes the focus when the
+    // target changed; dropping it here left the wings dead until the pill changed phase.
+    tracker.set_displays(&[macbook_display(), external_display()], Some(1));
+    assert_eq!(
+        tracker.focus_rect(),
+        Some(pill),
+        "an unrelated screen-parameter change must not clear the pill focus"
+    );
+    assert_eq!(
+        tracker.on_mouse_moved_top_down(540.0, 26.0),
+        Some(EdgeWakeEvent::PointerEntered),
+        "a wing hover must still wake after the screen notification"
+    );
+    tracker.sync_initial_pointer_top_down(756.0, 200.0);
+
+    // A real retarget still invalidates the pill shape for the old display.
+    tracker.set_displays(&[macbook_display(), external_display()], Some(2));
+    assert_eq!(
+        tracker.focus_rect(),
+        None,
+        "a retargeted display must drop the old pill shape"
+    );
+}
+
 #[test]
 fn drag_filter_ignores_plain_window_or_text_drags_and_wakes_only_on_valid_content_drag() {
     let displays = vec![macbook_display()];

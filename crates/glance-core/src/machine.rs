@@ -589,6 +589,14 @@ impl NotchMachine {
     /// bypassed by an individual transition.
     pub fn handle(&mut self, event: PlatformEvent) -> Effects<PlatformCommand> {
         let effects = self.dispatch_event(event);
+        // The fence only ever exists to stop the cursor that is still parked on the notch from
+        // reopening it. It is meaningful only while the machine believes the pointer is inside;
+        // if it can be set without that belief, a leave the disabled monitor cannot observe
+        // fences hover until an unrelated event (03-F1 / REG-025).
+        debug_assert!(
+            !self.dismissed || self.pointer_inside,
+            "the dismissal fence must never outlive real pointer presence"
+        );
         self.enforce_hover_wake(effects)
     }
 
@@ -882,7 +890,11 @@ impl NotchMachine {
 
     fn on_displays_changed(&mut self, displays: Vec<DisplayGeometry>) -> Effects<PlatformCommand> {
         self.connected_displays = displays;
-        self.reconcile_display_selection()
+        // A screen-parameter notification reaches the native tracker even when the target
+        // display did not move. Re-publish the visible pill's exact shape so its wings can never
+        // be left on the notch band (07-F2). The tracker preserves the rect it already has; this
+        // is the belt to that fix's braces and covers a tracker that was reset for another reason.
+        self.reconcile_display_selection(true)
     }
 
     fn on_active_display_changed(
@@ -896,7 +908,7 @@ impl NotchMachine {
         if self.connected_displays.is_empty() {
             return Effects::none();
         }
-        self.reconcile_display_selection()
+        self.reconcile_display_selection(false)
     }
 
     fn on_fullscreen_state_changed(
@@ -911,7 +923,7 @@ impl NotchMachine {
         self.reconcile_live_activity(prev_alert)
     }
 
-    fn reconcile_display_selection(&mut self) -> Effects<PlatformCommand> {
+    fn reconcile_display_selection(&mut self, republish_focus: bool) -> Effects<PlatformCommand> {
         let was_suspended = self.display_suspended;
         let prev_display = self.active_display.clone();
         let prev_display_id = prev_display.as_ref().map(|d| d.display_id);
@@ -957,11 +969,14 @@ impl NotchMachine {
                     effects.push(PlatformCommand::SetOverlayDisplay {
                         display_id: Some(next_id),
                     });
-                    if self.phase == NotchPhase::CompactPill {
-                        effects.push(PlatformCommand::SetPassiveEdgeFocus(
-                            self.compact_pill_focus_rect(),
-                        ));
-                    }
+                }
+                if self.phase == NotchPhase::CompactPill && (target_changed || republish_focus) {
+                    // The pill's exact input shape belongs to the tracker, not to the machine's
+                    // selection: a display notification that did not move the target still has
+                    // to leave wing hover working (07-F2).
+                    effects.push(PlatformCommand::SetPassiveEdgeFocus(
+                        self.compact_pill_focus_rect(),
+                    ));
                 }
                 if was_suspended {
                     if self.should_show_compact_pill() {
@@ -1120,18 +1135,22 @@ impl NotchMachine {
             return effects;
         }
         self.pointer_inside = true;
+        // A real entry is an outside -> inside edge: the native tracker only emits it on a
+        // crossing. It therefore proves the cursor left, wherever the fence was set, so a
+        // dismissal that no leave was ever observed to clear cannot outlive it (REG-025). The
+        // parked-cursor re-arm is a separate `PointerWakeArmed { pointer_inside: true }` event
+        // and stays fenced until a real leave or an outside re-arm.
+        self.dismissed = false;
         effects.extend(self.cancel_synthetic_hover());
         if self.phase == NotchPhase::CompactPill {
             effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::Regions));
         }
-        if self.display_suspended || self.dismissed || self.hovered {
+        if self.display_suspended || self.hovered {
             effects.push(hover_trace(
                 "pointer",
                 "suppress",
                 if self.display_suspended {
                     "display-suspended"
-                } else if self.dismissed {
-                    "dismissal-fence"
                 } else {
                     "already-hovered"
                 },
@@ -2078,7 +2097,7 @@ impl NotchMachine {
             effects.extend(self.reschedule_deep_dormant_if_needed(prev_deep_timeout));
         }
         if display_pref_changed && !self.connected_displays.is_empty() {
-            effects.extend(self.reconcile_display_selection());
+            effects.extend(self.reconcile_display_selection(false));
         }
         if fullscreen_policy_changed {
             effects.extend(self.reconcile_live_activity(prev_alert));
