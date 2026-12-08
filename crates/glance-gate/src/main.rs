@@ -1028,6 +1028,32 @@ fn run_away_command(options: &Options, host: &Host) -> Result<i32, String> {
     } else {
         away.plan.clone()
     };
+    if !diagnostic {
+        // The preparation can age while the user works or a later hidden run can fail one of its
+        // stages. Prove it again before the user's Glance is touched, so a stale proof costs no
+        // away time.
+        let mut proof_executor = glance_gate::process::ProcessExecutor::new(host.clone());
+        let mut proof_store = VerdictStore::new(proved::journal_dir(host).join("verdicts"));
+        match proved::prove(
+            host,
+            &mut proof_store,
+            &mut proof_executor,
+            &proved::journal_dir(host),
+        ) {
+            Ok(proof) => println!(
+                "proved: {} hidden stages from {}",
+                proof.stages.len(),
+                proof.run_id
+            ),
+            Err(problems) => {
+                eprintln!("environment: the away run's hidden proof is stale");
+                for problem in problems {
+                    eprintln!("  {problem}");
+                }
+                return Ok(EXIT_ENVIRONMENT);
+            }
+        }
+    }
     let journal_path = options.journal.clone().unwrap_or_else(|| {
         host.root
             .join("target/glance-gate")
