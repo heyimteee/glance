@@ -19,6 +19,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 VERIFY = Path(os.environ.get("GLANCE_VERIFY_SCRIPT", ROOT / "scripts/verify-release-gate.sh"))
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import journal_fixture as jf  # noqa: E402
 RECORDER = r"""record="${GLANCE_GATE_RECORD:?}"
 {
     printf 'CMD\t%s' "$0"
@@ -240,11 +243,23 @@ def stage_ids(root: Path):
     ]
 
 
+def journal_bytes(stages, run_id="run-proof-1"):
+    events = [jf.run_started(run_id, stages)]
+    for sequence, stage in enumerate(stages, 1):
+        events.append(
+            jf.stage_finished(run_id, stage, key="key-" + stage, sequence=sequence)
+        )
+    events.append(jf.run_finished(run_id))
+    return jf.render(events).encode()
+
+
 def proof_payload(root: Path, fixed: Path, fake_gate: Path, *, stages=None,
-                  run_id="run-proof-1", journal=b"journal\n", app_sha=None,
+                  run_id="run-proof-1", journal=None, app_sha=None,
                   runner_sha=None, lanes=1, slots=1, count=None):
     if stages is None:
         stages = stage_ids(root)
+    if journal is None:
+        journal = journal_bytes(stages, run_id)
     payload = {
         "schema": 1,
         "run_id": run_id,
@@ -256,7 +271,8 @@ def proof_payload(root: Path, fixed: Path, fake_gate: Path, *, stages=None,
         "lanes": lanes,
         "slots": slots,
         "stages": [
-            {"id": stage, "key": "key-" + stage, "unix_ms": 1} for stage in stages
+            {"id": stage, "key": "key-" + stage, "run_id": run_id, "unix_ms": 1}
+            for stage in stages
         ],
         "count": len(stages) if count is None else count,
     }
@@ -268,12 +284,13 @@ def proof_line(payload):
 
 
 def run(temp: Path, extra_env=None, args=None, *, stages=None, proof_text=None,
-        journal=b"journal\n", write_journal=True, app_sha=None, runner_sha=None,
+        journal=None, write_journal=True, app_sha=None, runner_sha=None,
         two_runs=False):
     root, release, fixed, prod, fake_gate = fixture(temp)
     record = temp / "record.txt"
     evidence = temp / "evidence"
     env = dict(os.environ)
+    env.pop("GLANCE_GATE_STORE", None)
     env.update(
         {
             "HOME": str(temp / "home"),
@@ -289,13 +306,18 @@ def run(temp: Path, extra_env=None, args=None, *, stages=None, proof_text=None,
             "GLANCE_CHECK_RELEASE_RC": "0",
         }
     )
+    proving_stages = stages if stages is not None else stage_ids(root)
+    if journal is None:
+        journal = journal_bytes(proving_stages, "run-proof-1")
     journal_dir = root / "target/glance-gate"
     journal_dir.mkdir(parents=True)
     if write_journal:
         (journal_dir / "run-proof-1.jsonl").write_bytes(journal)
-        (journal_dir / "run-2.jsonl").write_bytes(b"second run\n")
+        (journal_dir / "run-2.jsonl").write_bytes(
+            jf.render([jf.run_note("run-2")]).encode()
+        )
     payload = proof_payload(
-        root, fixed, fake_gate, stages=stages, journal=journal,
+        root, fixed, fake_gate, stages=proving_stages, journal=journal,
         app_sha=app_sha, runner_sha=runner_sha,
     )
     proof = temp / "proof.json"
@@ -303,8 +325,9 @@ def run(temp: Path, extra_env=None, args=None, *, stages=None, proof_text=None,
     env["GLANCE_PROOF_FIXTURE"] = str(proof)
     if two_runs:
         second = proof_payload(
-            root, fixed, fake_gate, stages=stages, run_id="run-2",
-            journal=b"second run\n", app_sha=app_sha, runner_sha=runner_sha,
+            root, fixed, fake_gate, stages=proving_stages, run_id="run-2",
+            journal=journal_bytes(proving_stages, "run-2"),
+            app_sha=app_sha, runner_sha=runner_sha,
         )
         env["GLANCE_PROOF_TEXT"] = proof_line(payload) + proof_line(second)
     elif proof_text is not None:
