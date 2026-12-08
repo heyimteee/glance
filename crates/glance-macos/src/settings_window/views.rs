@@ -2155,6 +2155,17 @@ impl SettingsWindow {
         super::gate::trace_mark("ho_key_end");
         if self.isKeyWindow() {
             self.note_keyed();
+            // Complete the key-window redraw and its Core Animation commit in this same
+            // run-loop turn (#155, REG-T155-5). Returning to `CFRunLoop` with the key
+            // transition still dirty lets a display-link tick land between `makeKeyWindow`
+            // and the implicit commit, splitting one ~30 ms transition into two ~15 ms
+            // dropped frames. No timer, delay or retry: this only moves the flush that the
+            // run loop would do at `BeforeWaiting` to before the next tick can interleave.
+            super::gate::trace_mark("ho_key_display_begin");
+            self.displayIfNeeded();
+            super::gate::trace_mark("ho_key_flush_begin");
+            CATransaction::flush();
+            super::gate::trace_mark("ho_key_flush_end");
             glance_core::diag::event(glance_core::diag::Level::Info, "settings.key")
                 .field("stage", "handover")
                 .field("generation", generation)
