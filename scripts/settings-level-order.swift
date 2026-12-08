@@ -9,12 +9,13 @@
 //   -> click the peer's own window        (peer must come above Settings, no app switch)
 //
 // It uses only the repo-owned peer and a dev build. It refuses to start while any Discord process
-// exists, requires --user-approved-away, refuses /Applications and the production bundle id, and
-// restores the cursor. Run it from the repo root with the user's explicit away token:
+// exists, requires --user-approved-away and an explicit --app, refuses /Applications and the
+// production bundle id, and restores the cursor only while it still owns the pointer. Run it from
+// the repo root with the user's explicit away token:
 //
 //   xcrun swiftc -O scripts/settings-level-order.swift -o /tmp/opencode/glance-level-order
 //   /tmp/opencode/glance-level-order --user-approved-away <token> \
-//       [--app "$HOME/dev/glance-v13/155-ab/Glance AB155new.app"]
+//       --app /path/to/Glance\ Dev.app
 //
 // Exit 0 = PASS, 1 = FAIL, 2 = refused/aborted.
 import AppKit
@@ -29,9 +30,59 @@ var didRestore = false
 var pressDown = false
 var pressDownPoint: CGPoint?
 var savedCursor: CGPoint?
+/// Where the script itself put the pointer. A pointer more than 3 px away means the user took it.
+var placedCursor: CGPoint?
+/// The user moved the pointer, or the listen-only detector saw real input, after the script placed it.
+var userReturned = false
 var peerPID: pid_t?
 var devPID: pid_t?
 var tempDir: URL?
+
+/// True when the listener saw a HID event that was not ours: the watch file only gets a line then.
+func watchFileShowsUserInput() -> Bool {
+    guard let path = ProcessInfo.processInfo.environment["GLANCE_USER_INPUT_WATCH"],
+          !path.isEmpty,
+          let text = try? String(contentsOfFile: path, encoding: .utf8) else {
+        return false
+    }
+    return text.split(whereSeparator: { $0.isNewline }).contains {
+        !String($0).trimmingCharacters(in: .whitespaces).isEmpty
+    }
+}
+
+/// True when the pointer is no longer at the point the script placed it at.
+func cursorMovedAway() -> Bool {
+    guard let placed = placedCursor, let current = CGEvent(source: nil)?.location else {
+        return false
+    }
+    let dx = current.x - placed.x
+    let dy = current.y - placed.y
+    return (dx * dx + dy * dy).squareRoot() > 3
+}
+
+/// Latch the user's return: a moved pointer or real input observed by the listen-only detector.
+func noteUserReturn() {
+    if cursorMovedAway() || watchFileShowsUserInput() {
+        userReturned = true
+    }
+}
+
+/// Put the pointer back only while the script still owns it. A signal abort, a pointer the user
+/// moved, or real input means the pointer is theirs; releasing the mouse button and ending the
+/// peer/dev apps is still ours to do, and `restore()` does that either way. A run that never moved
+/// the pointer has nothing to restore. Clearing `savedCursor` keeps the warp to at most one,
+/// wherever it is called from.
+func restoreCursorIfAllowed() {
+    guard placedCursor != nil, let cursor = savedCursor else {
+        savedCursor = nil
+        return
+    }
+    noteUserReturn()
+    savedCursor = nil
+    placedCursor = nil
+    guard !userReturned, pendingSignal == 0 else { return }
+    CGWarpMouseCursorPosition(cursor)
+}
 
 func restore() {
     if didRestore { return }
@@ -50,7 +101,7 @@ func restore() {
     for pid in [peerPID, devPID].compactMap({ $0 }) {
         NSRunningApplication(processIdentifier: pid)?.terminate()
     }
-    if let cursor = savedCursor { CGWarpMouseCursorPosition(cursor) }
+    restoreCursorIfAllowed()
     if let temp = tempDir { try? FileManager.default.removeItem(at: temp) }
     restoring = false
 }
@@ -124,9 +175,10 @@ if !CGPreflightPostEventAccess() {
 installSignalHandlers()
 savedCursor = CGEvent(source: nil)?.location
 let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-let appPath = arg("--app")
-    ?? ProcessInfo.processInfo.environment["GLANCE_LEVEL_APP"]
-    ?? "\(root.path)/../155-ab/Glance AB155new.app"
+let appPath = arg("--app") ?? ProcessInfo.processInfo.environment["GLANCE_LEVEL_APP"]
+guard let appPath, !appPath.trimmingCharacters(in: .whitespaces).isEmpty else {
+    die("missing --app (or GLANCE_LEVEL_APP); refusing to guess an app path")
+}
 let appURL = URL(fileURLWithPath: appPath).standardizedFileURL
 guard !appURL.path.hasPrefix("/Applications/") else { die("refusing an /Applications app") }
 guard let bundle = Bundle(url: appURL),
@@ -297,6 +349,7 @@ guard let owner = onScreenWindows().first(where: { $0.bounds.contains(clickPoint
     die("the topmost window at the click point is not our peer; nothing was posted")
 }
 CGWarpMouseCursorPosition(clickPoint)
+placedCursor = clickPoint
 sleepMs(80)
 let source = CGEventSource(stateID: .hidSystemState)
 for type in [CGEventType.leftMouseDown, .leftMouseUp] {
@@ -318,7 +371,7 @@ for type in [CGEventType.leftMouseDown, .leftMouseUp] {
     sleepMs(60)
 }
 sleepMs(500)
-if let savedCursor { CGWarpMouseCursorPosition(savedCursor) }
+restoreCursorIfAllowed()
 
 let windowsAfter = onScreenWindows()
 guard let settingsAfter = windowsAfter.firstIndex(where: { $0.pid == devPid && $0.number == settings.number }),
