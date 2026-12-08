@@ -1,0 +1,603 @@
+//! `glance-gate prepare --for away`: everything that can be done while the user is still
+//! working. It compiles the Swift tools, checks or builds the app bundles, runs the hidden gate
+//! (with the ten-run soak and the stored-verdict policy that produces the proof), the hidden
+//! chain, the hidden fidelity half and the rehearsal. It ends with `ready` or a named list of
+//! what is missing. The away run refuses to start without a fresh manifest from this step.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::away::{AwayFacts, AwaySettings, PREPARED_MANIFEST, plan_away};
+use crate::clock::Clock;
+use crate::executor::{Executor, ExitStatus, Poll, Priority, StopMode};
+use crate::guard::Guard;
+use crate::journal::{FileJournal, Journal, ensure_parent};
+use crate::plan::{AwayApproval, Host, Plan, Request, plan};
+use crate::rehearse::{self, HostFacts, PathRequest, Scope, SystemFacts, build_path};
+use crate::run::{RunOptions, StoredPolicy, run_with};
+use crate::schedule::ScheduleOptions;
+use crate::stage::CommandSpec;
+use crate::stored::{EvidenceDigest, VerdictStore};
+
+pub const PREPARE_SCHEMA: u32 = 1;
+
+/// The manifest the away run verifies. Every compiled tool and every hidden half is recorded
+/// with its content digest, and the key is the rehearsal key over the plan, settings and root.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreparedManifest {
+    pub schema: u32,
+    pub key: String,
+    pub created_ms: u64,
+    pub run_id: String,
+    pub hidden_run_id: String,
+    pub prepared_dir: String,
+    pub out_dir: String,
+    pub quit_helper: String,
+    pub hidden_chain: String,
+    pub hidden_fidelity: String,
+    pub tools: BTreeMap<String, EvidenceDigest>,
+    pub evidence: BTreeMap<String, EvidenceDigest>,
+    pub rehearsal_token: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PrepareOutcome {
+    pub ready: bool,
+    pub findings: Vec<String>,
+    pub notes: Vec<String>,
+    pub manifest: Option<PreparedManifest>,
+}
+
+impl PrepareOutcome {
+    fn not_ready(findings: Vec<String>, notes: Vec<String>) -> Self {
+        Self {
+            ready: false,
+            findings,
+            notes,
+            manifest: None,
+        }
+    }
+}
+
+/// What prepare needs besides the plan. `now_ms` is used for the rehearsal token.
+pub struct PrepareRequest<'a> {
+    pub host: &'a Host,
+    pub settings: &'a AwaySettings,
+    pub approval: &'a AwayApproval,
+    pub facts: &'a AwayFacts,
+    pub run_id: String,
+    pub now_ms: u64,
+    pub token_path: PathBuf,
+    pub schedule: ScheduleOptions,
+    /// The existing hidden-watch helper source. The host may name another path.
+    pub quit_helper_source: PathBuf,
+}
+
+/// The quit helper's source. The lead's hidden-watch directory owns it; an explicit path wins.
+pub fn quit_helper_source() -> PathBuf {
+    std::env::var_os("GLANCE_QUIT_HELPER_SOURCE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join("dev/glance-v13/hidden-watch/quit-glance.swift")
+        })
+}
+
+/// Run the preparation. It is hidden or needs no display; the away run only pays for what this
+/// step cannot know yet.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare(
+    request: &PrepareRequest<'_>,
+    executor: &mut dyn Executor,
+    clock: &mut dyn Clock,
+    guard: &mut dyn Guard,
+    _journal: &mut dyn Journal,
+    host_facts: &dyn HostFacts,
+) -> PrepareOutcome {
+    let host = request.host;
+    let prepared = &request.settings.prepared_dir;
+    let out = &request.settings.out_dir;
+    let mut findings = Vec::new();
+    let mut notes = Vec::new();
+
+    if let Err(error) = std::fs::create_dir_all(prepared) {
+        return PrepareOutcome::not_ready(
+            vec![format!("create {}: {error}", prepared.display())],
+            notes,
+        );
+    }
+    if let Err(error) = ensure_parent(&out.join("progress.log")) {
+        return PrepareOutcome::not_ready(
+            vec![format!("create {}: {error}", out.display())],
+            notes,
+        );
+    }
+
+    // 1. Compile every Swift tool once, hidden.
+    for (label, source, binary) in [
+        (
+            "real-input gate",
+            host.root.join("scripts/real_input_gate.swift"),
+            prepared.join("real-input-gate"),
+        ),
+        (
+            "window order",
+            host.root.join("scripts/settings-level-order.swift"),
+            prepared.join("settings-level-order"),
+        ),
+        (
+            "quit helper",
+            request.quit_helper_source.clone(),
+            prepared.join("quit-glance"),
+        ),
+    ] {
+        if !source.is_file() {
+            findings.push(format!("missing {label} source: {}", source.display()));
+            continue;
+        }
+        let xcrun = if host.root.join("bin/xcrun").is_file() {
+            host.root.join("bin/xcrun").to_string_lossy().into_owned()
+        } else {
+            "xcrun".to_owned()
+        };
+        let command = CommandSpec::new(&xcrun).args([
+            "swiftc".to_owned(),
+            "-O".to_owned(),
+            source.to_string_lossy().into_owned(),
+            "-o".to_owned(),
+            binary.to_string_lossy().into_owned(),
+        ]);
+        match run_one(executor, clock, &command, 300_000) {
+            Ok(()) => notes.push(format!("compiled {label}: {}", binary.display())),
+            Err(error) => findings.push(format!("compile {label}: {error}")),
+        }
+    }
+
+    // The calibration key hashes the real-input gate in the shared build directory.
+    let built_gate = prepared.join("real-input-gate");
+    if built_gate.is_file() {
+        let install = host.root.join("tools/vsession/build/real-input-gate");
+        if let Err(error) = std::fs::copy(&built_gate, &install) {
+            findings.push(format!("install {}: {error}", install.display()));
+        }
+    }
+
+    // 2. The app bundles and the peer.
+    if !host.app.fixed.exists() {
+        findings.push(format!(
+            "missing fixed test app: {}",
+            host.app.fixed.display()
+        ));
+    }
+    if !host.app.release.exists() {
+        notes.push(format!(
+            "release app missing at {}; building it",
+            host.app.release.display()
+        ));
+        let command = CommandSpec::new(
+            host.root
+                .join("scripts/bundle-macos.sh")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        if let Err(error) = run_one(executor, clock, &command, 900_000) {
+            findings.push(format!("build the release app: {error}"));
+        }
+    }
+    let peer_build = host.root.join("tools/vsession/peer/build.sh");
+    if peer_build.is_file()
+        && let Err(error) = run_one(
+            executor,
+            clock,
+            &CommandSpec::new(peer_build.to_string_lossy().into_owned()),
+            300_000,
+        )
+    {
+        findings.push(format!("build the peer app: {error}"));
+    }
+    let peer = host.root.join("tools/vsession/peer/dist/GlancePeer.app");
+    if !peer.exists() {
+        findings.push(format!("missing peer app: {}", peer.display()));
+    }
+
+    if !findings.is_empty() {
+        return PrepareOutcome::not_ready(findings, notes);
+    }
+
+    // 3. The hidden gate with the soak, fresh, with stored verdicts on. One complete run is the
+    // only thing `proved` accepts.
+    let journal_dir = host.root.join("target/glance-gate");
+    let hidden_run_id = format!("{}-hidden", request.run_id);
+    let hidden_journal_path = journal_dir.join(format!("{hidden_run_id}.jsonl"));
+    let hidden_journal = match FileJournal::create(&hidden_journal_path) {
+        Ok(journal) => journal,
+        Err(error) => {
+            return PrepareOutcome::not_ready(
+                vec![format!("create {}: {error}", hidden_journal_path.display())],
+                notes,
+            );
+        }
+    };
+    let hidden_plan = match build_hidden_plan(host, &hidden_run_id) {
+        Ok(plan) => plan,
+        Err(error) => return PrepareOutcome::not_ready(vec![error], notes),
+    };
+    let mut store = VerdictStore::new(journal_dir.join("verdicts"));
+    let hidden_report = run_with(
+        &hidden_plan,
+        executor,
+        clock,
+        guard,
+        &mut { hidden_journal },
+        RunOptions {
+            stored: Some(&mut store),
+            policy: StoredPolicy::Fresh,
+        },
+    );
+    if !hidden_report.verdict.is_pass() {
+        findings.push(format!(
+            "hidden gate: {} (exit {})",
+            hidden_report.verdict.class_name(),
+            hidden_report.exit_code
+        ));
+        for stage in hidden_report
+            .stages
+            .iter()
+            .filter(|stage| !matches!(stage.status, crate::verdict::StageOutcome::Pass))
+        {
+            findings.push(format!(
+                "hidden stage {}: {:?}",
+                stage.stage_id, stage.status
+            ));
+        }
+        return PrepareOutcome::not_ready(findings, notes);
+    }
+    notes.push(format!(
+        "hidden gate: {} stages passed in one fresh run ({})",
+        hidden_report.stages.len(),
+        hidden_run_id
+    ));
+
+    // 4. Prove the one complete run. `proved` is the same check the release script calls.
+    match crate::proved::prove(host, &mut store, executor, &journal_dir) {
+        Ok(proof) => notes.push(format!(
+            "proved: {} hidden stages in run {}",
+            proof.stages.len(),
+            proof.run_id
+        )),
+        Err(problems) => {
+            findings.push("the hidden run is not a proof".to_owned());
+            findings.extend(problems);
+            return PrepareOutcome::not_ready(findings, notes);
+        }
+    }
+
+    // 5. The hidden chain and the hidden fidelity half.
+    let hidden_chain = prepared.join("hidden-chain.json");
+    let chain = crate::stage::CommandSpec::new(host.tool(crate::stage::Tool::Scenario)).args([
+        "chain".to_owned(),
+        "--app".to_owned(),
+        host.app(crate::stage::AppRole::Fixed),
+        "--activation-debug".to_owned(),
+        "immediate".to_owned(),
+        "--id".to_owned(),
+        "prepare-hidden-chain".to_owned(),
+    ]);
+    match run_one_capture(executor, clock, &chain, 300_000, &hidden_chain) {
+        Ok(()) => {}
+        Err(error) => {
+            findings.push(format!("hidden chain: {error}"));
+            return PrepareOutcome::not_ready(findings, notes);
+        }
+    }
+    let hidden_fidelity = prepared.join("fidelity-hidden.json");
+    let fidelity = CommandSpec::new("python3").args([
+        host.root
+            .join("scripts/vsession-fidelity.py")
+            .to_string_lossy()
+            .into_owned(),
+        "--hidden-only".to_owned(),
+        "--out".to_owned(),
+        hidden_fidelity.to_string_lossy().into_owned(),
+    ]);
+    if let Err(error) = run_one(executor, clock, &fidelity, 600_000) {
+        findings.push(format!("hidden fidelity half: {error}"));
+        return PrepareOutcome::not_ready(findings, notes);
+    }
+
+    // 6. The rehearsal, with the same plan the away run will use.
+    let away_request = crate::away::AwayRequest {
+        approval: request.approval.clone(),
+        settings: request.settings.clone(),
+        facts: request.facts.clone(),
+        run_id: request.run_id.clone(),
+        require_facts: true,
+        now_ms: request.now_ms,
+    };
+    let away = match plan_away(host, &away_request) {
+        Ok(away) => away,
+        Err(error) => return PrepareOutcome::not_ready(vec![error.to_string()], notes),
+    };
+    let built = match build_path(&PathRequest {
+        scope: Scope::Away,
+        host,
+        approval: request.approval,
+        settings: request.settings,
+        facts: request.facts,
+        run_id: request.run_id.clone(),
+        require_facts: true,
+        now_ms: request.now_ms,
+    }) {
+        Ok(built) => built,
+        Err(error) => return PrepareOutcome::not_ready(vec![error], notes),
+    };
+    let rehearsal = rehearse::rehearse(&rehearse::Request {
+        scope: Scope::Away,
+        plan: &built.plan,
+        settings: request.settings,
+        approval: request.approval,
+        root: &host.root,
+        token_path: Some(&request.token_path),
+        now_ms: request.now_ms,
+        facts: host_facts,
+        schedule: request.schedule,
+    });
+    if !rehearsal.passed() {
+        findings.extend(rehearsal.findings.iter().map(|finding| finding.line()));
+        return PrepareOutcome::not_ready(findings, notes);
+    }
+    let token = match rehearsal.token {
+        Some(token) if token.host_verified => token,
+        Some(_) => {
+            findings.push(
+                "the rehearsal token is not host-verified; run prepare on the Mac".to_owned(),
+            );
+            return PrepareOutcome::not_ready(findings, notes);
+        }
+        None => {
+            findings.push("the rehearsal wrote no token".to_owned());
+            return PrepareOutcome::not_ready(findings, notes);
+        }
+    };
+    notes.push(format!(
+        "rehearsal: {} stages, {} checks, token {} (host-verified)",
+        rehearsal.stages,
+        rehearsal.checks,
+        request.token_path.display()
+    ));
+
+    // 7. The manifest the away run verifies.
+    let key = rehearse::key(
+        Scope::Away,
+        &away.plan,
+        request.settings,
+        request.schedule,
+        &host.root,
+    );
+    let mut tools = BTreeMap::new();
+    for (name, path) in [
+        ("real-input-gate", prepared.join("real-input-gate")),
+        (
+            "settings-level-order",
+            prepared.join("settings-level-order"),
+        ),
+        ("quit-glance", prepared.join("quit-glance")),
+    ] {
+        match digest(&path) {
+            Some(digest) => {
+                tools.insert(
+                    name.to_owned(),
+                    EvidenceDigest {
+                        path: path.to_string_lossy().into_owned(),
+                        digest,
+                    },
+                );
+            }
+            None => findings.push(format!("missing compiled tool: {}", path.display())),
+        }
+    }
+    let mut evidence = BTreeMap::new();
+    for (name, path) in [
+        ("hidden-chain", hidden_chain.clone()),
+        ("fidelity-hidden", hidden_fidelity.clone()),
+    ] {
+        match digest(&path) {
+            Some(digest) => {
+                evidence.insert(
+                    name.to_owned(),
+                    EvidenceDigest {
+                        path: path.to_string_lossy().into_owned(),
+                        digest,
+                    },
+                );
+            }
+            None => findings.push(format!("missing hidden evidence: {}", path.display())),
+        }
+    }
+    if !findings.is_empty() {
+        return PrepareOutcome::not_ready(findings, notes);
+    }
+    let manifest = PreparedManifest {
+        schema: PREPARE_SCHEMA,
+        key,
+        created_ms: clock.unix_ms(),
+        run_id: request.run_id.clone(),
+        hidden_run_id,
+        prepared_dir: prepared.to_string_lossy().into_owned(),
+        out_dir: out.to_string_lossy().into_owned(),
+        quit_helper: prepared.join("quit-glance").to_string_lossy().into_owned(),
+        hidden_chain: hidden_chain.to_string_lossy().into_owned(),
+        hidden_fidelity: hidden_fidelity.to_string_lossy().into_owned(),
+        tools,
+        evidence,
+        rehearsal_token: request.token_path.to_string_lossy().into_owned(),
+    };
+    let manifest_path = prepared.join(PREPARED_MANIFEST);
+    match write_manifest(&manifest_path, &manifest) {
+        Ok(()) => notes.push(format!("manifest: {}", manifest_path.display())),
+        Err(error) => return PrepareOutcome::not_ready(vec![error], notes),
+    }
+    let _ = token;
+    PrepareOutcome {
+        ready: true,
+        findings,
+        notes,
+        manifest: Some(manifest),
+    }
+}
+
+fn build_hidden_plan(host: &Host, run_id: &str) -> Result<Plan, String> {
+    let table = crate::catalog::hidden_gate(host);
+    plan(&table, &Request::hidden(run_id.to_owned()), host).map_err(|error| error.to_string())
+}
+
+fn digest(path: &Path) -> Option<String> {
+    crate::digest::file(path)
+}
+
+pub fn write_manifest(path: &Path, manifest: &PreparedManifest) -> Result<(), String> {
+    ensure_parent(path).map_err(|error| format!("create {}: {error}", path.display()))?;
+    let text = serde_json::to_string_pretty(manifest)
+        .map_err(|error| format!("serialise {}: {error}", path.display()))?;
+    std::fs::write(path, format!("{text}\n"))
+        .map_err(|error| format!("write {}: {error}", path.display()))
+}
+
+/// Read the preparation manifest and check every digest and the plan key. The away command
+/// calls this before it touches the user's app; a missing or stale manifest is a refusal.
+pub fn require_prepared(
+    host: &Host,
+    plan: &Plan,
+    settings: &AwaySettings,
+    schedule: ScheduleOptions,
+) -> Result<PreparedManifest, Vec<String>> {
+    let path = settings.prepared_dir.join(PREPARED_MANIFEST);
+    let mut problems = Vec::new();
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) => {
+            return Err(vec![format!(
+                "no preparation at {}: {error}; run `glance-gate prepare --for away` while the user works",
+                path.display()
+            )]);
+        }
+    };
+    let manifest: PreparedManifest = match serde_json::from_str(&text) {
+        Ok(manifest) => manifest,
+        Err(error) => {
+            return Err(vec![format!(
+                "the preparation at {} is unreadable: {error}",
+                path.display()
+            )]);
+        }
+    };
+    if manifest.schema != PREPARE_SCHEMA {
+        problems.push(format!(
+            "the preparation has schema {}, not {PREPARE_SCHEMA}",
+            manifest.schema
+        ));
+    }
+    let key = rehearse::key(Scope::Away, plan, settings, schedule, &host.root);
+    if manifest.key != key {
+        problems.push(
+            "the preparation does not cover these inputs (source, scripts, tools, app, settings or plan changed)"
+                .to_owned(),
+        );
+    }
+    for (name, entry) in manifest.tools.iter().chain(manifest.evidence.iter()) {
+        match digest(Path::new(&entry.path)) {
+            Some(now) if now == entry.digest => {}
+            Some(_) => problems.push(format!("{name} changed since the preparation")),
+            None => problems.push(format!("{name} is missing: {}", entry.path)),
+        }
+    }
+    if !Path::new(&manifest.rehearsal_token).exists() {
+        problems.push(format!(
+            "the rehearsal token is missing: {}",
+            manifest.rehearsal_token
+        ));
+    }
+    if problems.is_empty() {
+        Ok(manifest)
+    } else {
+        Err(problems)
+    }
+}
+
+/// One command with a deadline. The executor owns the child; a timeout stops only that handle.
+fn run_one(
+    executor: &mut dyn Executor,
+    clock: &mut dyn Clock,
+    command: &CommandSpec,
+    timeout_ms: u64,
+) -> Result<(), String> {
+    let handle = executor
+        .start(command, Priority::Background)
+        .map_err(|error| error.to_string())?;
+    let started = clock.now_ms();
+    loop {
+        match executor.poll(&handle).map_err(|error| error.to_string())? {
+            Poll::Finished(ExitStatus {
+                code: Some(0),
+                signal: None,
+            }) => return Ok(()),
+            Poll::Finished(status) => {
+                return Err(format!("{status}"));
+            }
+            Poll::Running => {
+                if clock.now_ms().saturating_sub(started) > timeout_ms {
+                    drop(executor.stop(&handle, StopMode::ProcessGroup));
+                    return Err(format!("timed out after {timeout_ms} ms"));
+                }
+                clock.sleep_ms(50);
+            }
+        }
+    }
+}
+
+/// A command whose stdout is the document prepare keeps (the hidden chain).
+fn run_one_capture(
+    executor: &mut dyn Executor,
+    clock: &mut dyn Clock,
+    command: &CommandSpec,
+    timeout_ms: u64,
+    path: &Path,
+) -> Result<(), String> {
+    let handle = executor
+        .start(command, Priority::Background)
+        .map_err(|error| error.to_string())?;
+    let started = clock.now_ms();
+    loop {
+        match executor.poll(&handle).map_err(|error| error.to_string())? {
+            Poll::Finished(ExitStatus {
+                code: Some(0),
+                signal: None,
+            }) => {
+                let text = executor
+                    .output(&handle)
+                    .map_err(|error| error.to_string())?;
+                executor
+                    .write_text(&path.to_string_lossy(), &text)
+                    .map_err(|error| error.to_string())?;
+                return Ok(());
+            }
+            Poll::Finished(status) => return Err(format!("{status}")),
+            Poll::Running => {
+                if clock.now_ms().saturating_sub(started) > timeout_ms {
+                    drop(executor.stop(&handle, StopMode::ProcessGroup));
+                    return Err(format!("timed out after {timeout_ms} ms"));
+                }
+                clock.sleep_ms(50);
+            }
+        }
+    }
+}
+
+/// The SystemFacts adapter is what the CLI uses; tests inject their own.
+pub fn system_host_facts() -> SystemFacts {
+    SystemFacts::new()
+}

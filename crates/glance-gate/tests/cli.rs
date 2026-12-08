@@ -21,8 +21,8 @@ fn the_dry_run_command_prints_the_hidden_plan_on_linux() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("Glance gate plan"));
     assert!(stdout.contains("mode=hidden"));
-    assert!(stdout.contains("stages=37"));
-    assert!(stdout.contains("invocations=46"));
+    assert!(stdout.contains("stages=40"));
+    assert!(stdout.contains("invocations=49"));
     assert!(stdout.contains("deferred"));
     assert!(stdout.contains("release-gate.hidden-memory"));
     assert!(stdout.contains("scenario.reg027.canary"));
@@ -45,13 +45,9 @@ fn the_plan_command_exposes_the_typed_plan_as_json() {
     let plan: serde_json::Value = serde_json::from_slice(&output.stdout).expect("typed plan JSON");
     assert_eq!(plan["schema"], 2);
     assert_eq!(plan["mode"], "hidden");
-    assert_eq!(plan["stages"].as_array().map(Vec::len), Some(37));
-    assert_eq!(plan["preflight"].as_array().map(Vec::len), Some(15));
-    assert_eq!(plan["deferred"].as_array().map(Vec::len), Some(2));
-    assert_eq!(
-        plan["deferred"][0]["stage"]["id"],
-        "release-gate.hidden-memory"
-    );
+    assert_eq!(plan["stages"].as_array().map(Vec::len), Some(40));
+    assert_eq!(plan["preflight"].as_array().map(Vec::len), Some(16));
+    assert_eq!(plan["deferred"].as_array().map(Vec::len), Some(0));
 }
 
 #[test]
@@ -167,7 +163,7 @@ fn a_real_nightly_run_refuses_on_linux_with_the_environment_exit_code() {
 }
 
 #[test]
-fn the_away_dry_run_works_on_linux_and_shows_order_estimate_switches_and_deferred() {
+fn the_away_dry_run_works_on_linux_and_shows_order_estimate_and_deferred() {
     let output = Command::new(env!("CARGO_BIN_EXE_glance-gate"))
         .args([
             "dry-run",
@@ -191,22 +187,21 @@ fn the_away_dry_run_works_on_linux_and_shows_order_estimate_switches_and_deferre
     assert!(stdout.contains("mode=away"));
     assert!(stdout.contains("approval: \"coffee break\" at 1766000000000"));
     assert!(stdout.contains("estimate:"));
-    assert!(stdout.contains("switches:"));
-    assert!(stdout.contains("switched off: none"));
+    assert!(stdout.contains("settings: quiet=30s real-cursor-rounds=10"));
     assert!(stdout.contains("deferred (typed, not run by this version):"));
-    assert!(stdout.contains("away.visible-memory"));
-    assert!(stdout.contains("away.gate-settings-quiet"));
+    assert!(stdout.contains("away.fact.app-code-sha256"));
     let quiet = stdout.find("001 away.quiet").expect("first stage is quiet");
     let settings = stdout
-        .find("002 away.settings.visible")
+        .find("away.settings.visible")
         .expect("Settings is the first visible stage after quiet");
     assert!(quiet < settings);
-    assert!(stdout.contains("--user-approved-away\", \"coffee break\""));
-    assert!(stdout.contains("--idle-floor\", \"180\""));
+    assert!(stdout.contains("--quiet-done"));
+    assert!(!stdout.contains("--idle-floor"));
+    assert!(!stdout.contains("away.reg154"));
 }
 
 #[test]
-fn the_away_dry_run_names_every_switched_off_check() {
+fn the_deleted_away_switches_are_refused() {
     let output = Command::new(env!("CARGO_BIN_EXE_glance-gate"))
         .args([
             "dry-run",
@@ -217,22 +212,17 @@ fn the_away_dry_run_names_every_switched_off_check() {
             "--away-at-ms",
             "1766000000000",
             "--remove-old-build-reg154",
-            "--remove-hidden-settings-gate",
-            "--real-cursor-rounds",
-            "3",
             "--root",
         ])
         .arg(root())
         .output()
-        .expect("run glance-gate away dry-run with switches");
-    assert!(output.status.success());
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("SWITCHED OFF: old-build REG-154 rounds"));
-    assert!(stdout.contains("SWITCHED OFF: hidden Settings gate"));
-    assert!(stdout.contains("REDUCED: real-cursor rounds 3"));
-    assert!(stdout.contains("real-cursor current build (3 runs)"));
-    assert!(!stdout.contains(" away.reg154.rounds ["));
-    assert!(!stdout.contains(" away.settings.hidden ["));
+        .expect("run glance-gate away dry-run with a deleted switch");
+    assert_eq!(output.status.code(), Some(64));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("unknown argument"),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]

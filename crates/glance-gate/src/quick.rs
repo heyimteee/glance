@@ -102,7 +102,9 @@ pub fn release_only(stage: &Stage) -> bool {
     if stage.tier != Tier::Hidden {
         return true;
     }
-    if stage.group == StageGroup::HiddenMemory {
+    // Evidence-only hidden stages (hidden Settings, hidden memory) belong to the release
+    // preparation, not to the affected quick set.
+    if stage.evidence_only || stage.group == StageGroup::HiddenMemory {
         return true;
     }
     stage.inputs.iter().any(|input| {
@@ -931,10 +933,6 @@ pub fn command(args: &[String]) -> Result<i32, String> {
 
     let journal_path =
         crate::cli::journal_path(&host.root, &request.run_id, request.journal.clone());
-    if let Some(parent) = journal_path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| format!("create {}: {error}", parent.display()))?;
-    }
     let mut journal = crate::journal::FileJournal::create(&journal_path)
         .map_err(|error| format!("journal {}: {error}", journal_path.display()))?;
     let store_path = request

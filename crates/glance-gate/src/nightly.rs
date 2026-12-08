@@ -467,6 +467,12 @@ pub struct FileNightlyJournal {
 
 impl FileNightlyJournal {
     pub fn create(path: &std::path::Path) -> Result<Self, JournalError> {
+        crate::journal::ensure_parent(path).map_err(|error| {
+            JournalError::new(format!(
+                "create journal directory for {}: {error}",
+                path.display()
+            ))
+        })?;
         let file = std::fs::File::create(path).map_err(|error| {
             JournalError::new(format!("create journal {}: {error}", path.display()))
         })?;
@@ -709,7 +715,6 @@ pub enum StopReason {
     },
     HiddenWatcherViolation,
     HiddenWatcherMissing,
-    IdleClockReset,
     BuildChanged {
         key: String,
         before: String,
@@ -752,9 +757,6 @@ impl StopReason {
                 "stopped: the hidden watcher reported a violation".to_owned()
             }
             Self::HiddenWatcherMissing => "stopped: the hidden watcher is not running".to_owned(),
-            Self::IdleClockReset => {
-                "our own events may reset the idle clock; check on the Mac".to_owned()
-            }
             Self::BuildChanged { key, before, after } => {
                 format!("the build changed during the night: {key} was {before}, now {after}")
             }
@@ -834,7 +836,6 @@ impl NightlyReport {
                 | StopReason::LowBattery { .. }
                 | StopReason::HiddenWatcherViolation
                 | StopReason::HiddenWatcherMissing
-                | StopReason::IdleClockReset
                 | StopReason::BuildChanged { .. }
                 | StopReason::Guard { .. }
                 | StopReason::Record { .. }
@@ -1008,7 +1009,6 @@ impl<'a> Nightly<'a> {
         night_seed: u64,
     ) -> Option<StopReason> {
         let mut identical_failures: BTreeMap<String, u32> = BTreeMap::new();
-        let mut idle_suspects = 0_u32;
         for round in 0..rounds_total {
             if self.deadline_reached(started) {
                 return Some(StopReason::EndTime);
@@ -1075,25 +1075,6 @@ impl<'a> Nightly<'a> {
                     return Some(stop);
                 }
                 let attempt = self.attempt_stage(stage, round, seed);
-                let start_idle_above_limit = attempt.start_idle_ns.is_some_and(|idle_ns| {
-                    idle_ns >= self.options.user_idle_ms.saturating_mul(1_000_000)
-                });
-                let stopped_for_environment = attempt.run.as_ref().is_some_and(|run| {
-                    matches!(
-                        run.outcome,
-                        StageOutcome::Fail {
-                            verdict: Verdict::Environment { .. }
-                        }
-                    )
-                });
-                if start_idle_above_limit
-                    && stopped_for_environment
-                    && matches!(&attempt.blocked, Some(NightlyBlock::RecentUse { .. }))
-                {
-                    idle_suspects += 1;
-                } else {
-                    idle_suspects = 0;
-                }
                 let mut repeated = None;
                 if let Some(run) = &attempt.run {
                     let count = count_outcome(&run.outcome);
@@ -1124,8 +1105,7 @@ impl<'a> Nightly<'a> {
                     }
                     report.results.push(run.clone());
                 }
-                let idle_reset = (idle_suspects >= 5).then_some(StopReason::IdleClockReset);
-                if let Some(stop) = attempt.stop.or(repeated).or(idle_reset) {
+                if let Some(stop) = attempt.stop.or(repeated) {
                     push_round(&mut report.rounds, round_report);
                     return Some(stop);
                 }
@@ -1169,7 +1149,6 @@ impl<'a> Nightly<'a> {
             let mut guard = NightlyGuard {
                 inner: &mut *self.guard,
                 flags: &mut guard_flags,
-                user_idle_ms: self.options.user_idle_ms,
                 watch_tick: 0,
             };
             let mut journal = JournalAdapter(&mut *self.journal);
@@ -1200,8 +1179,6 @@ impl<'a> Nightly<'a> {
                 stop: Some(stop.unwrap_or_else(|| StopReason::Record {
                     detail: format!("stage {stage_id} produced no stage record"),
                 })),
-                blocked: guard_flags.blocked,
-                start_idle_ns: guard_flags.start_idle_ns,
             };
         };
         // One night, one build. The pre-run inputs are the baseline for the first observation;
@@ -1228,8 +1205,6 @@ impl<'a> Nightly<'a> {
                     before: change.before,
                     after: change.after,
                 })),
-                blocked: guard_flags.blocked,
-                start_idle_ns: guard_flags.start_idle_ns,
             };
         }
         let after_inputs: Vec<crate::stage::InputValue> =
@@ -1258,8 +1233,6 @@ impl<'a> Nightly<'a> {
                     before: change.before,
                     after: change.after,
                 })),
-                blocked: guard_flags.blocked,
-                start_idle_ns: guard_flags.start_idle_ns,
             };
         }
         let mut outcome = result.status.clone();
@@ -1362,8 +1335,6 @@ impl<'a> Nightly<'a> {
         Attempt {
             run: Some(run),
             stop,
-            blocked: guard_flags.blocked,
-            start_idle_ns: guard_flags.start_idle_ns,
         }
     }
 
@@ -1434,7 +1405,7 @@ impl<'a> Nightly<'a> {
                 }
                 WatcherHealth::Healthy | WatcherHealth::NotRequired => {}
             }
-            if nightly_block(&snapshot, self.options.user_idle_ms).is_some() {
+            if nightly_block(&snapshot).is_some() {
                 self.clock.sleep_ms(self.options.pause_poll_ms);
                 continue;
             }
@@ -1540,14 +1511,12 @@ impl<'a> Nightly<'a> {
     }
 }
 
-/// Why a hidden stage must stop. The runner needs the kind, not only the sentence: five
-/// consecutive `RecentUse` stops with an already-idle start point at the harness resetting the
-/// clock, not at the user.
+/// Why a hidden stage must stop. Discord, the devices and the listen-only detector are the
+/// authoritative sources; HIDIdleTime is not, because our own synthetic events reset it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum NightlyBlock {
     Call(String),
     RealInput,
-    RecentUse { idle_ms: u64 },
 }
 
 impl NightlyBlock {
@@ -1555,7 +1524,6 @@ impl NightlyBlock {
         match self {
             Self::Call(detail) => detail.clone(),
             Self::RealInput => "real input arrived during the night".to_owned(),
-            Self::RecentUse { idle_ms } => format!("the Mac was used {idle_ms} ms ago"),
         }
     }
 }
@@ -1571,14 +1539,11 @@ struct GuardFlags {
     violation: bool,
     missing: bool,
     blocked: Option<NightlyBlock>,
-    start_idle_ns: Option<u64>,
 }
 
 struct Attempt {
     run: Option<StageRun>,
     stop: Option<StopReason>,
-    blocked: Option<NightlyBlock>,
-    start_idle_ns: Option<u64>,
 }
 
 struct JournalAdapter<'a>(&'a mut dyn NightlyJournal);
@@ -1708,7 +1673,6 @@ impl Executor for NightlyExecutor<'_> {
 struct NightlyGuard<'a> {
     inner: &'a mut dyn Guard,
     flags: &'a mut GuardFlags,
-    user_idle_ms: u64,
     watch_tick: u32,
 }
 
@@ -1727,9 +1691,6 @@ impl Guard for NightlyGuard<'_> {
             sample
         };
         let snapshot = self.inner.sample(requested)?;
-        if sample == GuardSample::HiddenStart {
-            self.flags.start_idle_ns = snapshot.hid_idle;
-        }
         if snapshot.hidden_watcher == WatcherHealth::Violation {
             self.flags.violation = true;
             if sample != GuardSample::HiddenEnd {
@@ -1739,7 +1700,7 @@ impl Guard for NightlyGuard<'_> {
         if snapshot.hidden_watcher == WatcherHealth::Missing {
             self.flags.missing = true;
         }
-        if let Some(block) = nightly_block(&snapshot, self.user_idle_ms) {
+        if let Some(block) = nightly_block(&snapshot) {
             let message = block.message();
             self.flags.blocked = Some(block);
             if sample != GuardSample::HiddenEnd {
@@ -1752,7 +1713,7 @@ impl Guard for NightlyGuard<'_> {
 
 /// A call or a used Mac. A hidden stage may run with the screen locked; it may not run while the
 /// user is at the keyboard, in Discord, or on the microphone or camera. `Unknown` blocks.
-fn nightly_block(snapshot: &GuardSnapshot, user_idle_ms: u64) -> Option<NightlyBlock> {
+fn nightly_block(snapshot: &GuardSnapshot) -> Option<NightlyBlock> {
     if let Some(pid) = snapshot.discord_process {
         return Some(NightlyBlock::Call(format!(
             "Discord is running (pid {pid})"
@@ -1770,12 +1731,6 @@ fn nightly_block(snapshot: &GuardSnapshot, user_idle_ms: u64) -> Option<NightlyB
     }
     if snapshot.real_input_since_last {
         return Some(NightlyBlock::RealInput);
-    }
-    if let Some(idle_ns) = snapshot.hid_idle {
-        let idle_ms = idle_ns / 1_000_000;
-        if idle_ms < user_idle_ms {
-            return Some(NightlyBlock::RecentUse { idle_ms });
-        }
     }
     None
 }

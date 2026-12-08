@@ -27,13 +27,11 @@ use super::{Finding, Note, Request, Scope};
 /// see an earlier producer for each, exactly as the writer will.
 const CALIBRATION_EVIDENCE: &[&str] = &[
     "real-current.txt",
-    "real-reg154.txt",
     "settings-visible.log",
-    "settings-hidden/gate.log",
-    "settings-hidden/load.log",
-    "settings-hidden/summary.json",
-    "settings-compare.json",
+    "oracle.txt",
+    "fidelity.txt",
     "hidden-chain.json",
+    "calibration-evidence.json",
 ];
 
 const MIN_FREE_DISK_BYTES: u64 = 2 * 1024 * 1024 * 1024;

@@ -336,11 +336,6 @@ fn the_catalog_night_has_no_soak_and_lists_the_deferred_leak_stage() {
             .iter()
             .any(|stage| stage.stage().id == "soak.chained-10")
     );
-    assert!(
-        plan.deferred()
-            .iter()
-            .any(|entry| entry.stage.id == "release-gate.hidden-memory")
-    );
     let leak = plan.deferred_leak();
     assert_eq!(leak.stage_id, "nightly.leak-slope");
     assert!(leak.existing_tool.contains("verify-release-gate.sh"));
@@ -442,16 +437,16 @@ fn violation() -> GuardSnapshot {
     snapshot
 }
 
+/// The only source that can distinguish the user from our own synthetic events: the
+/// listen-only detector saw an untagged event. HIDIdleTime is deliberately not used here.
 fn used_mac() -> GuardSnapshot {
     let mut snapshot = healthy();
-    snapshot.hid_idle = Some(5_000_000_000);
+    snapshot.real_input_since_last = true;
     snapshot
 }
 
 fn idle_mac() -> GuardSnapshot {
-    let mut snapshot = healthy();
-    snapshot.hid_idle = Some(120_000_000_000);
-    snapshot
+    healthy()
 }
 
 #[test]
@@ -921,7 +916,7 @@ fn a_hidden_watcher_violation_ends_the_whole_night_at_once() {
 }
 
 #[test]
-fn a_used_mac_pauses_the_night_and_continues_when_it_is_idle() {
+fn real_user_input_pauses_the_night_and_continues_when_it_is_gone() {
     let plan = hidden_plan(vec![stage("a", Tier::Hidden, Phase::Normal, 5, 100)]);
     let mut harness = Harness::new(vec![FakeExecution::pass("")]);
     harness.guard = ScriptedGuard::with_samples(vec![
@@ -996,49 +991,23 @@ fn the_round_limit_completes_normally_and_the_end_time_stops_between_rounds() {
 }
 
 #[test]
-fn five_recent_use_stops_with_idle_starts_are_diagnosed_as_our_own_idle_clock() {
-    let stages: Vec<Stage> = (0..5)
-        .map(|index| {
-            stage(
-                &format!("idle-{index}"),
-                Tier::Hidden,
-                Phase::Normal,
-                5,
-                100,
-            )
-        })
-        .collect();
-    let plan = hidden_plan(stages);
-    let mut executions = Vec::new();
-    for _ in 0..5 {
-        executions.push(FakeExecution {
-            output: String::new(),
-            exit: ExitStatus::success(0),
-            running_polls: 40,
-        });
-    }
-    let mut harness = Harness::new(executions);
-    let mut samples = Vec::new();
-    for _ in 0..5 {
-        samples.push(idle_mac());
-        samples.push(idle_mac());
-        samples.push(used_mac());
-    }
-    harness.guard = ScriptedGuard::with_samples(samples);
+fn a_reset_idle_time_from_our_own_events_never_stops_the_night() {
+    // The hidden run's synthetic events reset HIDIdleTime. A low (or zero) idle reading with no
+    // untagged detector event is not the user and must not block a nightly stage.
+    let plan = hidden_plan(vec![stage("a", Tier::Hidden, Phase::Normal, 5, 100)]);
+    let mut low = healthy();
+    low.hid_idle = Some(0);
+    let mut harness = Harness::new(vec![FakeExecution::pass("")]);
+    harness.guard = ScriptedGuard::with_samples(vec![low.clone(), low.clone(), low]);
     let mut options = options(71, 1);
     options.user_idle_ms = 60_000;
 
     let report = harness.run(&plan, options);
 
-    assert_eq!(report.runs, 0);
-    assert_eq!(report.environment, 5);
-    assert!(
-        matches!(report.stopped, Some(StopReason::IdleClockReset)),
-        "stopped: {:?}",
-        report.stopped
-    );
-    assert_eq!(report.exit_code(), EXIT_ENVIRONMENT);
-    assert_eq!(harness.executor.start_priority.len(), 5);
+    assert_eq!(report.runs, 1);
+    assert_eq!(report.passes, 1);
+    assert_eq!(report.environment, 0);
+    assert!(report.stopped.is_none());
 }
 
 #[test]

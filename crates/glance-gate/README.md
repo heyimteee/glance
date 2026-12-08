@@ -152,14 +152,16 @@ ticket is not allowed to use. `check-logic.sh` is 2.3 to 2.5 s warm on this chec
 The hidden Gate stage table is in `src/catalog.rs` and is checked by
 `tests/script_coverage.rs`: that test runs the real `vsession-mac-gate.sh` and `vsession-soak.sh`
 from a temporary root with recording stubs, then compares the recorded argv/env with the
-catalog. The hidden memory stage is typed and deferred, not run: `verify-release-gate.sh` has no
-memory-only entry point yet. The dry run and the journal both list the deferred stage and its
-reason.
+catalog. The hidden memory and hidden Settings stages are hidden stages of the run before the user
+leaves. `verify-release-gate.sh` has no memory-only entry point yet, so the memory stage uses
+its existing `--functional --hidden` entry and repeats the hidden tier; that cost is hidden and
+the away run does not pay it.
 
-While a run is active the guard is sampled once per second. Hidden stages get a watcher-only
-sample plus HID idle readings at start and end; visible stages get the full Discord, microphone,
-camera, screen-lock and user-input check. A visible stage refuses a running hidden watcher; a
-hidden stage refuses a missing one.
+While a run is active the guard is sampled twice a second. Hidden stages get a watcher-only
+sample and a full Discord/device sample at start and end; visible stages get `ps` and one
+`pmset` reading plus the listen-only user-input file. The pre-start sample also refuses a locked
+screen and a playing video. A visible stage refuses a running hidden watcher; a hidden stage
+refuses a missing one. HIDIdleTime is not read during a run.
 
 ## Away mode
 
@@ -172,65 +174,83 @@ cargo run -p glance-gate -- dry-run --mode away \
 ```
 
 The away table is in `src/away.rs`; every stage calls an existing script or tool unchanged. The
-order is prescribed, not likelihood-first:
+order is prescribed by FAST-135, not likelihood-first:
 
-1. one quiet window (default 600 s; the approved floor is 180 s)
-2. the visible Settings gate, so the likeliest failure is reported first
-3. the front-app baseline, the visible routing oracle, the peer tie, fidelity, the hidden chain
-4. the real-cursor gate and the old-build REG-154 rounds
-5. the hidden Settings gate and the visible-vs-hidden comparison
-6. the front-app and real-cursor document checks, then the one-time calibration record
+1. one 30 s quiet window (the floor is 30 s; FAST-135 change 4)
+2. the visible Settings gate (`--quiet-done`, `$GLANCE_GATE_APP_PID`) and its typed verdict:
+   `GATE done` must be present and every `GATE fail=` other than `fail=target5 pane=` and
+   `fail=target7 cycle=` (the two known from v1.3.4) stops the run after that stage
+3. the compiled window-order stage (`settings-level-order.swift`), the real-cursor gate with ten
+   rounds (`--runs 10 --report-out`), the visible oracle, the peer tie and the visible half of
+   the fidelity comparison
+4. the prepared hidden chain copied into the evidence directory, the comparison/evidence script
+   (`vsession-calibration-evidence.py`), the front-app checks and the schema-6 calibration record
+5. `verify-release-gate.sh --final --visible-only`, which proves the hidden tier with
+   `glance-gate proved` and runs the visible memory stages
 
-The bundle's inline checks (cursor restored, user windows unchanged, front app restored, hidden
-Settings structural failures, hidden memory deferred to visible) are typed artifact checks in
-`src/checks.rs`. They read only the documents the real tools wrote; the gates and
-`vsession-calibration.py write` are called unchanged and are never reimplemented.
+The old-build REG-154 rounds and the duplicate hidden Settings gate are gone from the away plan;
+both live in the hidden run before the user leaves. The old removal switches and their deferred
+entries are deleted.
 
-`tests/away_coverage.rs` runs the real `scripts/vsession-away-bundle.sh` from a temporary root
-with recording stubs and compares every recorded invocation and its environment with the away
-plan. The bundle's own `vsessionctl stop` and second detector are asserted separately; the
-runner's SystemGuard detector stays alive between stages and keeps its file offset, and a final
-visible sample after the last stage covers input from a gap.
+### Preparation, not waiting
 
-### Switches
+`glance-gate prepare --for away` does every hidden step while the user still works: it compiles
+the Swift tools (`real_input_gate.swift`, `settings-level-order.swift` and the hidden-watch quit
+helper), checks or builds the app bundles and the peer, runs the hidden gate with its ten-run
+soak (stored verdicts on, fresh) and proves it, runs the hidden chain and the hidden fidelity
+half, and runs the rehearsal. It writes `prepared-away.json` with the plan key and a digest of
+every compiled tool and hidden half. The away run refuses a missing, changed or stale manifest
+before it inspects the user's Glance.
 
-Every switch defaults to today's behaviour and the dry run and report always name a switched-off
-check:
+`glance-gate proved --app APP` starts nothing. It prints each hidden stage with the run and time
+that proved it and exits 0 only if every hidden stage, including the ten-run soak, has a pass
+from one complete fresh run with exactly the current inputs, and no later run failed any of
+those stages with the same inputs. `probe.focus.end` is not storable: it must have passed in the
+proving run's journal. A later failure with the same key cancels the proof.
 
-- `--remove-old-build-reg154` (default off)
-- `--remove-hidden-settings-gate` (default off)
-- `--real-cursor-rounds N` (default 10; the spec's proposal is 3)
-- `--quiet-seconds N` (default 600; the approved floor is 180)
+### Guards and the user's Glance
 
-Removing either stage needs a matching change in `scripts/vsession-calibration.py` because the
-record writer requires that evidence; the deferred list names both changes.
+Before the run: any Discord process (the bundle path or a command name ending in
+`Discord`/`discord`), the microphone, the camera, a playing video (another process's display
+sleep assertion, not caffeinate) or a locked screen refuses with the app intact. During the run
+the guard samples twice a second with the same two commands the morning script uses (`ps` and
+one `pmset`); Discord, the microphone or the camera stops the process group and the run within
+about a second. HIDIdleTime is not used: our own synthetic events reset it. Real input is the
+listen-only detector's untagged-event log, and a safety failure is blamed on the user only when
+the scenario tool's own `attribution` is `user`; otherwise it is a harness failure.
 
-### The user's Glance
+The display is kept awake by `caffeinate -di -w <our pid>`. The hidden watcher is stopped with
+its `STOP` file and started again on every exit path, including a guard stop and a signal.
 
-Before any stage the runner inspects the user's Glance. A production app running from
-`/Applications` is refused unless the approval used `--allow-quit-user-glance`; then it is asked
-to quit politely (an Apple event, never a kill), the exact pid is waited for, and the same app
-bundle is reopened in the background on every exit path, including a guard stop and a signal. A
-Glance that was not running is never opened, and a dev build is left untouched.
+A production Glance running from `/Applications` is refused unless the approval used
+`--allow-quit-user-glance`; then it is quit through the compiled `NSRunningApplication` helper
+with the exact pid (no Apple event, no signal, no pattern, no fallback), the exact pid is waited
+for, and the same app bundle is reopened in the background on every exit path. The helper path
+comes from the preparation manifest. A Glance that was not running is never opened, and a dev
+build is left untouched.
 
-### Deferred items
+### Resume and warnings
 
-The away plan lists every step that still needs a shared-file change, with the exact change:
-`gate-settings.sh`'s own 180 s quiet wait, the missing visible-memory entry point in
-`verify-release-gate.sh`, the REG-154 identity block, and the calibration-writer changes needed
-by the two removal switches. A dry run prints them after the switches. The guard's detector stays
-alive between stages and keeps its file offset, so the final visible sample sees input from a
-gap (including between the record stage and the report); the bundle's separate watch file is not
-a deferred item.
+A release away run is one uninterrupted run. `--resume` is diagnosis only: it uses the earlier
+journal for the stages it can keep, removes the certification tail (the evidence, record and
+`--final --visible-only` stages) and labels the result `diagnostic resume; not a certification`.
 
-### Before the first real away run on the Mac
+A Warn never ends in a certified pass. A peer-tie or comparison warning is listed in the final
+block and the record and final verdict are skipped. The final block names the verdict, the
+Settings memory numbers against `release.toml`, the real-cursor run count, every warning, what
+was not run and how long the user was away.
 
-Run the quit Apple event once by hand from the same terminal or agent context that will run the
-gate, and approve the macOS Automation prompt. Otherwise the consent dialog can appear on the
-user's screen during the away window.
+### Detached start
 
-SIGKILL and power loss cannot be handled: if the runner dies at the moment the user's Glance is
-quit, the app stays quit. There is deliberately no helper for that case.
+A dead SSH session must not kill or orphan the run. Start it detached:
+
+```sh
+nohup <this binary> run --mode away --away-words WORDS --away-at-ms EPOCH_MS \
+    --allow-quit-user-glance >> target/glance-gate/away.stdout 2>&1 &
+```
+
+`--detach` does the same from the runner and returns at once. Follow the run in the away
+directory's `progress.log`, `target/glance-gate/<run>.jsonl` or the final block.
 
 ## Parallel lanes
 
@@ -253,7 +273,7 @@ A stage declares what it needs alone in `Stage::resources`:
 | cargo build | `settings-seam`, `settings-clipping`, `settings-matrix` | one shared `CARGO_TARGET_DIR` |
 | dist output | `settings-seam`, `settings-clipping` | one shared `dist/` |
 | focus | `probe.focus.end` | it observes the real front app and cursor |
-| peer app | the deferred hidden memory stage | one repo peer |
+| peer app | the hidden memory stage | one repo peer |
 | whole host | visible, real-cursor and real-display tiers, away stages, the memory groups | by type |
 
 The session slot is a pool, not a special case. The default pool is one slot (today's tools take
@@ -269,9 +289,9 @@ runs last. The same plan, options and costs give the same start times and lane a
 
 The first hard failure stops new starts; the stages still running are stopped and recorded as
 `not_finished`, which is neither a pass nor a failure and is never stored. One guard sampler
-covers every lane (one `HiddenWatch` per second; a full `HiddenStart` every fifth tick when
-lanes > 1, so a call starting mid-run reduces new starts to one background lane, and a HID
-idle reset — real input — reduces new starts to one lane for the rest of the run). If a guard
+covers every lane (one `HiddenWatch` per half second; a full `HiddenStart` every fifth tick when
+lanes > 1, so a call starting mid-run gives new stages the background priority; the lane count
+is not reduced). If a guard
 stop or an interrupt hits more than one running stage, the run is classed as environment and
 every running stage is named. A cursor/front safety failure while stages overlapped is classed
 as harness, names every stage that ran concurrently and says to repeat the gate serially; there
@@ -480,9 +500,10 @@ night's baseline; if a key later changes, that stage's result is discarded (its 
 is not written) and the night stops with the changed key. The journal records the full values and
 the report prints the build fingerprint the counted results belong to.
 
-A night pauses before a stage while Discord, the microphone, the camera or the user is active:
-`HIDIdleTime` below `--user-idle-seconds` (default 120) counts as the Mac being in use. While
-paused it re-checks every 5 s. During a stage it takes the full call/HID sample on the first and
+A night pauses before a stage while Discord, the microphone, the camera or the user is active.
+`HIDIdleTime` is not used: our own synthetic events reset it, so the listen-only detector's
+untagged events are the only user source. While paused it re-checks every 5 s. `--user-idle-seconds`
+is still accepted for compatibility but has no effect. During a stage it takes the full call/HID sample on the first and
 every fifth watch tick and the cheap hidden-watcher sample in between, so a long stage does not
 spawn `pgrep`/`pmset`/`ioreg` every second. If one of those starts during a stage, the stage is
 stopped within about five seconds and recorded as `environment`, not as a failure and not as a
@@ -533,11 +554,9 @@ A hidden memory measurement never certifies a ceiling (ADR 0006); a slope is tre
 - A real night starts the virtual session, so it needs macOS. The Linux work covers the plan,
   pause and stop decisions with a fake guard, executor and virtual clock; it does not prove the
   real Discord, microphone, camera or HID readings.
-- `gate-settings.sh` records that the harness's own synthetic events can reset `HIDIdleTime` on
-  visible runs; hidden behaviour is not known. If five stages in a row are stopped for recent use
-  even though each stage started with an idle time above the limit, the night stops with
-  `our own events may reset the idle clock; check on the Mac` instead of looping. This must be
-  checked on the Mac.
+- The runner no longer uses `HIDIdleTime` for stage classification, lane reduction or the
+  nightly recent-use stop: the hidden run's own synthetic events reset it. The scenario tool's
+  `attribution`/`real_events` fields are the source for a user-caused safety change.
 - The evidence archive path, `df` on the evidence volume, `pmset -g batt`, the clipping seed
   through the real tool, and the hidden watcher files are fixture-tested only here.
 

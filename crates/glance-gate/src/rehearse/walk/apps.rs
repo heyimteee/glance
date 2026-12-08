@@ -27,15 +27,6 @@ impl Walk<'_> {
                 );
             }
         }
-        if let Some(old) = old_app(self.request.plan) {
-            self.check_app(
-                "old-build REG-154 app",
-                &old,
-                true,
-                cargo_version.as_deref(),
-                fixed_commit.as_deref(),
-            );
-        }
     }
 
     fn check_app(
@@ -230,17 +221,5 @@ fn plan_app_commit(plan: &Plan) -> Option<&str> {
             }
         }
         None
-    })
-}
-
-fn old_app(plan: &Plan) -> Option<PathBuf> {
-    plan.stages.iter().find_map(|planned| {
-        if planned.stage.id != "away.reg154.rounds" {
-            return None;
-        }
-        let Action::Command { command } = &planned.stage.action else {
-            return None;
-        };
-        command.env.get("GLANCE_REAL_INPUT_APP").map(PathBuf::from)
     })
 }

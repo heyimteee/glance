@@ -29,6 +29,12 @@ pub enum PreflightSpec {
     PathExists { path: String },
     /// The app's `CFBundleIdentifier` must not be the production id.
     BundleIdNot { app: String, forbidden: String },
+    /// The app must not be a quick-marked bundle. A memory, latency, calibration, packaging or
+    /// release stage must never measure a quick build.
+    AppNotQuick { app: String },
+    /// The preparation manifest must exist and be readable. The away command additionally
+    /// checks its key and every recorded digest before it starts.
+    PreparedAway { manifest: String },
     /// The canary app must match the named entry in the identity file (bundle id and sha256).
     CanaryIdentity {
         app: String,

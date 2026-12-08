@@ -65,7 +65,8 @@ pub(super) fn artifact_paths(check: &ArtifactCheck) -> Vec<PathBuf> {
         | ArtifactCheck::Reg154Report { path }
         | ArtifactCheck::HiddenMemoryDeferred { compare: path }
         | ArtifactCheck::Contains { path, .. } => vec![PathBuf::from(path)],
-        ArtifactCheck::VisibleSettingsOutcome { log, .. } => vec![PathBuf::from(log)],
+        ArtifactCheck::VisibleSettingsOutcome { log, .. }
+        | ArtifactCheck::SettingsVerdict { log } => vec![PathBuf::from(log)],
         ArtifactCheck::HiddenSettingsSummary { summary, gate_log } => {
             vec![PathBuf::from(summary), PathBuf::from(gate_log)]
         }
@@ -321,6 +322,7 @@ impl Guard for HealthyGuard {
             microphone: DeviceUse::Idle,
             camera: DeviceUse::Idle,
             screen_locked: false,
+            video_playing: false,
             real_input_since_last: false,
             hidden_watcher: WatcherHealth::NotRequired,
             hid_idle: Some(1_000),

@@ -56,6 +56,8 @@ pub struct ProcessExecutor {
     source_tree: Option<Option<String>>,
     /// Toolchain reports keyed by the effective `PATH`, computed once per distinct path.
     toolchains: BTreeMap<Option<String>, String>,
+    /// The plist reader. A test can point it at a stub; the Mac uses `/usr/libexec/PlistBuddy`.
+    plist_buddy: PathBuf,
 }
 
 impl ProcessExecutor {
@@ -85,7 +87,14 @@ impl ProcessExecutor {
             dropped: BTreeSet::new(),
             source_tree: None,
             toolchains: BTreeMap::new(),
+            plist_buddy: PathBuf::from("/usr/libexec/PlistBuddy"),
         }
+    }
+
+    /// Replace the plist reader. The integration test uses a fixture stub on Linux.
+    pub fn with_plist_buddy(mut self, path: impl Into<PathBuf>) -> Self {
+        self.plist_buddy = path.into();
+        self
     }
 
     /// The captured output file of a handle this executor still owns. `retire` releases it.
@@ -419,10 +428,40 @@ impl Executor for ProcessExecutor {
                     Ok(PreflightResult::failed(format!("{path} is missing")))
                 }
             }
+            PreflightSpec::PreparedAway { manifest } => {
+                match std::fs::read_to_string(manifest)
+                    .map_err(|error| error.to_string())
+                    .and_then(|text| {
+                        serde_json::from_str::<serde_json::Value>(&text)
+                            .map_err(|error| error.to_string())
+                    }) {
+                    Ok(value) if value.get("key").and_then(|key| key.as_str()).is_some() => Ok(
+                        PreflightResult::ok(format!("{manifest} is a preparation manifest")),
+                    ),
+                    Ok(_) => Ok(PreflightResult::failed(format!(
+                        "{manifest} is not a preparation manifest"
+                    ))),
+                    Err(error) => Ok(PreflightResult::failed(format!(
+                        "no usable preparation at {manifest}: {error}"
+                    ))),
+                }
+            }
+            PreflightSpec::AppNotQuick { app } => {
+                let kind = crate::quick::build_kind(Path::new(app));
+                match kind {
+                    crate::quick::BuildKind::Release => {
+                        Ok(PreflightResult::ok(format!("{app} is not a quick build")))
+                    }
+                    crate::quick::BuildKind::Quick => Ok(PreflightResult::failed(format!(
+                        "{app} is marked {}; memory, latency, calibration and release stages refuse it",
+                        crate::quick::BUILD_MARKER_VALUE
+                    ))),
+                }
+            }
             PreflightSpec::BundleIdNot { app, forbidden } => {
                 let plist = Path::new(app).join("Contents/Info.plist");
                 let spec = crate::stage::CommandSpec {
-                    program: "/usr/libexec/PlistBuddy".to_owned(),
+                    program: self.plist_buddy.to_string_lossy().into_owned(),
                     args: vec![
                         "-c".to_owned(),
                         "Print :CFBundleIdentifier".to_owned(),

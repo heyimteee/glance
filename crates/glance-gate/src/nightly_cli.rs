@@ -171,7 +171,9 @@ impl NightlyCli {
 fn usage() -> String {
     "usage: glance-gate nightly [--seed N] [--replay SEED] [--rounds N] [--minutes N]
        [--min-free-gib N] [--max-identical-failures N] [--user-idle-seconds N]
-       [--evidence DIR] [--journal PATH] [--root DIR] [--app APP] [--run-id ID] [--dry-run]"
+       [--evidence DIR] [--journal PATH] [--root DIR] [--app APP] [--run-id ID] [--dry-run]
+--user-idle-seconds is accepted for compatibility and has no effect: our own synthetic events
+reset HIDIdleTime, so the listen-only detector's untagged events are the only user source."
         .to_owned()
 }
 
@@ -265,12 +267,6 @@ pub fn command(args: &[String]) -> Result<i32, String> {
         .journal
         .clone()
         .unwrap_or_else(|| evidence_dir.join("nightly.jsonl"));
-    if let Some(parent) = journal_path.parent()
-        && let Err(error) = std::fs::create_dir_all(parent)
-    {
-        eprintln!("environment: create {}: {error}", parent.display());
-        return Ok(EXIT_ENVIRONMENT);
-    }
     let mut journal = match FileNightlyJournal::create(&journal_path) {
         Ok(journal) => journal,
         Err(error) => {

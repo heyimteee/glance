@@ -85,7 +85,8 @@ pub fn paths(check: &ArtifactCheck) -> Vec<&str> {
         | ArtifactCheck::Contains { path, .. } => vec![path],
         ArtifactCheck::FrontRestored { start, end } => vec![start, end],
         ArtifactCheck::HiddenSettingsSummary { summary, gate_log } => vec![summary, gate_log],
-        ArtifactCheck::VisibleSettingsOutcome { log, .. } => vec![log],
+        ArtifactCheck::VisibleSettingsOutcome { log, .. }
+        | ArtifactCheck::SettingsVerdict { log } => vec![log],
     }
 }
 
@@ -109,6 +110,7 @@ pub fn evaluate(check: &ArtifactCheck, documents: &BTreeMap<String, String>) -> 
             open_ceiling_mb,
             closed_ceiling_mb,
         } => visible_settings(read(documents, log), open_ceiling_mb, closed_ceiling_mb),
+        ArtifactCheck::SettingsVerdict { log } => settings_verdict(read(documents, log)),
         ArtifactCheck::Contains { path, needles } => contains(read(documents, path), needles),
     }
 }
@@ -290,6 +292,50 @@ fn visible_settings(text: &str, open_ceiling: &str, closed_ceiling: &str) -> Vec
     }
 }
 
+/// The two v1.3.4 Settings failures the lead's morning script tolerates. They are printed as
+/// known, not as warnings: they do not block a certification.
+pub const KNOWN_SETTINGS_FAILURES: &[&str] = &["target5 pane=", "target7 cycle="];
+
+pub fn is_known_settings_failure(text: &str) -> bool {
+    KNOWN_SETTINGS_FAILURES
+        .iter()
+        .any(|known| text.starts_with(known))
+}
+
+fn settings_verdict(text: &str) -> Vec<CheckFinding> {
+    let done = text
+        .lines()
+        .any(|line| line.trim_start().starts_with("GATE done"));
+    let mut findings = vec![finding(
+        "settings_done",
+        done,
+        if done {
+            "GATE done"
+        } else {
+            "missing GATE done"
+        },
+    )];
+    for line in text.lines() {
+        let Some(fail) = line.trim_start().strip_prefix("GATE fail=") else {
+            continue;
+        };
+        if is_known_settings_failure(fail) {
+            findings.push(finding(
+                &format!("settings_known_{}", fail.replace([' ', '='], "_")),
+                true,
+                format!("known from v1.3.4, not blocking: fail={fail}"),
+            ));
+        } else {
+            findings.push(finding(
+                &format!("settings_unknown_{}", fail.replace([' ', '='], "_")),
+                false,
+                format!("unexpected Settings failure: fail={fail}"),
+            ));
+        }
+    }
+    findings
+}
+
 fn anchored_value(text: &str, marker: &str) -> Option<String> {
     text.lines()
         .find_map(|line| line.strip_prefix(marker))
@@ -317,6 +363,51 @@ fn contains(text: &str, needles: &[String]) -> Vec<CheckFinding> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn known_settings_failures_are_printed_as_known_and_do_not_block() {
+        let check = ArtifactCheck::SettingsVerdict {
+            log: "settings.log".to_owned(),
+        };
+        let mut documents = BTreeMap::new();
+        documents.insert(
+            "settings.log".to_owned(),
+            "GATE done\nGATE fail=target5 pane=idle\nGATE fail=target7 cycle=growth\n".to_owned(),
+        );
+        let findings = evaluate(&check, &documents);
+        assert!(findings.iter().all(|finding| finding.ok), "{findings:?}");
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.detail.contains("known from v1.3.4")),
+            "{findings:?}"
+        );
+        assert!(findings.iter().all(|finding| !finding.warn), "{findings:?}");
+    }
+
+    #[test]
+    fn an_unknown_settings_failure_or_a_missing_done_stops_the_run() {
+        let check = ArtifactCheck::SettingsVerdict {
+            log: "settings.log".to_owned(),
+        };
+        let mut documents = BTreeMap::new();
+        documents.insert(
+            "settings.log".to_owned(),
+            "GATE fail=latency tab=slow\n".to_owned(),
+        );
+        let findings = evaluate(&check, &documents);
+        assert!(findings.iter().any(|finding| !finding.ok), "{findings:?}");
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.id == "settings_done" && !finding.ok)
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.detail.contains("unexpected Settings failure"))
+        );
+    }
 
     #[test]
     fn a_summary_line_is_parsed_by_required_key() {

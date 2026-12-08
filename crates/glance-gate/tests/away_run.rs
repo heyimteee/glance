@@ -5,7 +5,7 @@ mod support;
 
 use std::path::PathBuf;
 
-use glance_gate::away::{AwayReport, AwayRun, run_away, switched_off_checks};
+use glance_gate::away::{AwayFacts, AwayReport, AwayRun, run_away};
 use glance_gate::executor::StopMode;
 use glance_gate::guard::WatcherHealth;
 use glance_gate::plan::{AwayApproval, HostOs, Mode, Plan, Request, StageTable, plan};
@@ -66,9 +66,11 @@ fn run_with_approval(
         AwayRun {
             plan,
             approval,
-            switches: Vec::new(),
+            facts: AwayFacts::default(),
+            out_dir: std::path::PathBuf::from("/tmp/glance-away-test"),
             estimate_ms: 0,
             now_ms: 1_766_000_000_000,
+            diagnostic: false,
         },
         executor,
         clock,
@@ -128,14 +130,13 @@ fn the_polite_quit_and_background_reopen_never_use_a_kill() {
     let reopen = reopen_command(&running);
     assert!(!quit.program.contains("kill"));
     assert!(!quit.args.iter().any(|arg| arg.contains("kill")));
-    assert!(quit.args.iter().any(|arg| arg.contains("quit")));
-    assert!(
-        quit.args
-            .iter()
-            .any(|arg| arg.contains("/Applications/Glance.app")),
-        "the Apple event names the exact app path: {:?}",
-        quit.args
+    assert!(!quit.program.contains("osascript"));
+    assert_eq!(
+        quit.args,
+        vec!["4242"],
+        "the NSRunningApplication helper gets the exact pid"
     );
+    assert!(quit.program.ends_with("quit-glance"));
     assert_eq!(reopen.program, "/usr/bin/open");
     assert!(
         reopen.args.iter().any(|arg| arg == "-g"),
@@ -396,11 +397,6 @@ fn the_away_runner_never_retries_a_failed_stage() {
 }
 
 #[test]
-fn a_run_with_all_todays_switches_reports_no_switched_off_check() {
-    assert_eq!(switched_off_checks(&[]), Vec::<String>::new());
-}
-
-#[test]
 fn the_production_guard_requires_the_hidden_watcher_only_for_hidden_mode() {
     // Away mode is visible-guarded even for a hidden-tier stage, so a healthy watcher is
     // refused exactly as it is for any visible stage.
@@ -523,9 +519,11 @@ fn the_clock_is_virtual_and_the_away_report_keeps_the_estimate() {
         AwayRun {
             plan: &plan,
             approval: &approval(),
-            switches: Vec::new(),
+            facts: AwayFacts::default(),
+            out_dir: std::path::PathBuf::from("/tmp/glance-away-test"),
             estimate_ms: 123_000,
             now_ms: 1_766_000_000_000,
+            diagnostic: false,
         },
         &mut executor,
         &mut clock,
@@ -561,6 +559,10 @@ fn every_guard_condition_refuses_before_the_users_glance_is_quit() {
         },
         glance_gate::guard::GuardSnapshot {
             screen_locked: true,
+            ..healthy()
+        },
+        glance_gate::guard::GuardSnapshot {
+            video_playing: true,
             ..healthy()
         },
         glance_gate::guard::GuardSnapshot {
@@ -632,7 +634,11 @@ fn a_warn_only_stage_is_reported_and_does_not_stop_the_run() {
         &mut ScriptedGuard::healthy(),
         &mut user,
     );
-    assert_eq!(report.report.verdict, Verdict::pass());
+    assert_eq!(report.report.exit_code, EXIT_PRODUCT);
+    assert!(
+        !report.certified,
+        "a Warn never ends in a pass for certification"
+    );
     assert_eq!(report.report.stages.len(), 2);
     assert!(matches!(
         report.report.stages[0].status,
@@ -642,10 +648,18 @@ fn a_warn_only_stage_is_reported_and_does_not_stop_the_run() {
         report.report.stages[1].status,
         glance_gate::verdict::StageOutcome::Pass
     );
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("peer")),
+        "the warning is listed: {:?}",
+        report.warnings
+    );
 }
 
 #[test]
-fn an_allowed_inconclusive_exit_is_a_pass_with_a_note() {
+fn an_allowed_inconclusive_exit_is_a_warning_not_a_certification() {
     let mut compare = stage("compare", Tier::Visible, Phase::Normal, 3, 100);
     compare.allowed_exit_codes = vec![75];
     let plan = away_plan(vec![compare]);
@@ -658,7 +672,8 @@ fn an_allowed_inconclusive_exit_is_a_pass_with_a_note() {
         &mut ScriptedGuard::healthy(),
         &mut user,
     );
-    assert_eq!(report.report.verdict, Verdict::pass());
+    assert_eq!(report.report.exit_code, EXIT_PRODUCT);
+    assert!(!report.certified);
     assert!(matches!(
         report.report.stages[0].status,
         glance_gate::verdict::StageOutcome::Warn { .. }
@@ -669,6 +684,12 @@ fn an_allowed_inconclusive_exit_is_a_pass_with_a_note() {
             .as_deref()
             .unwrap_or_default()
             .contains("allowed exit 75")
+    );
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("compare"))
     );
 }
 
@@ -804,9 +825,11 @@ fn run_away_refuses_a_stale_approval_before_touching_the_user_app() {
         AwayRun {
             plan: &plan,
             approval: &approval(),
-            switches: Vec::new(),
+            facts: AwayFacts::default(),
+            out_dir: std::path::PathBuf::from("/tmp/glance-away-test"),
             estimate_ms: 0,
             now_ms: stale_now,
+            diagnostic: false,
         },
         &mut executor,
         &mut VirtualClock::default(),
@@ -847,7 +870,8 @@ fn a_timing_inconclusive_check_is_a_warn_and_is_named_in_the_report() {
         &mut ScriptedGuard::healthy(),
         &mut user,
     );
-    assert_eq!(report.report.verdict, Verdict::pass());
+    assert_eq!(report.report.exit_code, EXIT_PRODUCT);
+    assert!(!report.certified);
     assert!(matches!(
         report.report.stages[0].status,
         glance_gate::verdict::StageOutcome::Warn { .. }
@@ -875,9 +899,11 @@ fn input_arriving_between_two_away_stages_stops_before_the_next_stage() {
         AwayRun {
             plan: &plan,
             approval: &approval(),
-            switches: Vec::new(),
+            facts: AwayFacts::default(),
+            out_dir: std::path::PathBuf::from("/tmp/glance-away-test"),
             estimate_ms: 0,
             now_ms: 1_766_000_000_000,
+            diagnostic: false,
         },
         &mut executor,
         &mut VirtualClock::default(),
@@ -909,9 +935,11 @@ fn input_after_the_final_away_stage_stops_before_the_report_can_pass() {
         AwayRun {
             plan: &plan,
             approval: &approval(),
-            switches: Vec::new(),
+            facts: AwayFacts::default(),
+            out_dir: std::path::PathBuf::from("/tmp/glance-away-test"),
             estimate_ms: 0,
             now_ms: 1_766_000_000_000,
+            diagnostic: false,
         },
         &mut executor,
         &mut VirtualClock::default(),

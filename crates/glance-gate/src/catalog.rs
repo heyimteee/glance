@@ -3,7 +3,7 @@
 //! `scripts/vsession-soak.sh` and the hidden memory stage of `scripts/verify-release-gate.sh`.
 //! The scripts themselves stay untouched.
 
-use crate::plan::{DeferredStage, Host, StageTable};
+use crate::plan::{Host, StageTable};
 use crate::preflight::{
     PreflightCheck, PreflightFailure, PreflightSpec, command, command_check, optional_command_check,
 };
@@ -30,7 +30,7 @@ pub fn hidden_gate(host: &Host) -> StageTable {
     StageTable {
         preflight: preflight(host),
         stages: stages(host),
-        deferred: deferred_stages(host),
+        deferred: Vec::new(),
     }
 }
 
@@ -95,6 +95,12 @@ pub fn preflight(host: &Host) -> Vec<PreflightCheck> {
             spec: PreflightSpec::PathExists {
                 path: fixed.clone(),
             },
+        },
+        PreflightCheck {
+            id: "preflight.app.not-quick".to_owned(),
+            description: "refuse a quick-marked bundle for a hidden or away run".to_owned(),
+            failure: PreflightFailure::Environment,
+            spec: PreflightSpec::AppNotQuick { app: fixed.clone() },
         },
         canary_check(
             "preflight.canary.reg027",
@@ -403,6 +409,161 @@ pub fn stages(host: &Host) -> Vec<Stage> {
             }),
     );
 
+    // Hidden Settings stays in the hidden gate, before the user leaves, until an audit shows
+    // check by check that the visible Settings stage catches everything it does. Its timing half
+    // is evidence only (ADR 0006); the structural half is a hard check.
+    let hidden_settings = host.root.join("target/glance-gate/hidden-settings");
+    stages.push(
+        Draft::hidden("settings.hidden", "hidden Settings gate")
+            .group(StageGroup::HiddenSettings)
+            .resources(Resources::NONE.single_session())
+            .inputs(vec![
+                Input::Constant("glance-gate.stage/v1".to_owned()),
+                Input::HostOs,
+                Input::MacosBuild,
+                Input::Display,
+                Input::Hardware,
+                Input::HarnessProtocol,
+                Input::Ceilings,
+                Input::App(AppRole::Fixed),
+                Input::Script("scripts/gate-settings.sh".to_owned()),
+                Input::Toolchain,
+            ])
+            .cost(196_000)
+            .likelihood(4)
+            .timeout(900_000)
+            .warn_only()
+            .evidence_only(true)
+            .not_storable(
+                "the hidden timing is evidence only and the visible Settings gate certifies the \
+                 latency; a stored timing pass would claim more than the gate does",
+            )
+            .proves("hidden Settings has no structural failure and no clipped row")
+            .covers(["REG-187"])
+            .evidence(
+                hidden_settings
+                    .join("gate.log")
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+            .evidence(
+                hidden_settings
+                    .join("summary.json")
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+            .evidence(
+                hidden_settings
+                    .join("load.log")
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+            .build(Action::Command {
+                command: script_command(
+                    host,
+                    "scripts/gate-settings.sh",
+                    &["--hidden"],
+                    &[
+                        ("GLANCE_GATE_APP", host.app(AppRole::Fixed)),
+                        ("GLANCE_HIDDEN_APP", host.app(AppRole::Fixed)),
+                        (
+                            "GLANCE_GATE_ARTIFACTS",
+                            hidden_settings.to_string_lossy().into_owned(),
+                        ),
+                        (
+                            "GLANCE_GATE_OUT",
+                            hidden_settings
+                                .join("gate.log")
+                                .to_string_lossy()
+                                .into_owned(),
+                        ),
+                    ],
+                ),
+            }),
+    );
+    stages.push(
+        Draft::hidden("settings.hidden.check", "hidden Settings structural result")
+            .group(StageGroup::HiddenSettings)
+            .evidence_only(true)
+            .phase(Phase::Epilogue)
+            .cost(100)
+            .likelihood(4)
+            .timeout(60_000)
+            .not_storable("typed document check; rerun is cheap")
+            .proves("a hidden Settings structural failure is never swallowed by a timing warning")
+            .build(Action::Check {
+                check: crate::stage::ArtifactCheck::HiddenSettingsSummary {
+                    summary: hidden_settings
+                        .join("summary.json")
+                        .to_string_lossy()
+                        .into_owned(),
+                    gate_log: hidden_settings
+                        .join("gate.log")
+                        .to_string_lossy()
+                        .into_owned(),
+                },
+            }),
+    );
+
+    // The hidden memory stage stays in the run before the user leaves. `verify-release-gate.sh`
+    // has no memory-only hidden entry point today; `--functional --hidden` is its existing entry,
+    // and it repeats the hidden tier. The lead's scripts branch may add a cheaper one; until it
+    // does, the cost is hidden and the away run does not pay it.
+    stages.push(
+        Draft::hidden(
+            "release-gate.hidden-memory",
+            "hidden release-gate memory evidence",
+        )
+        .group(StageGroup::HiddenMemory)
+        .phase(Phase::Evidence)
+        .evidence_only(true)
+        .resources(Resources::NONE.single_session().peer())
+        .not_storable(
+            "verify-release-gate.sh builds and drives the whole Gate; this stage does not \
+             enumerate that script's input closure",
+        )
+        .failure_class(FailureClass::Harness)
+        .inputs(vec![
+            Input::Constant("glance-gate.stage/v1".to_owned()),
+            Input::HostOs,
+            Input::MacosBuild,
+            Input::Display,
+            Input::Hardware,
+            Input::HarnessProtocol,
+            Input::Ceilings,
+            Input::Tool(Tool::VerifyReleaseGate),
+            Input::Script("scripts/verify-release-gate.sh".to_owned()),
+            Input::Tool(Tool::Ctl),
+            Input::Tool(Tool::VsSessionLoad),
+            Input::Tool(Tool::Footprint),
+            Input::App(AppRole::Release),
+            Input::Constant("verify-release-gate:--functional --hidden".to_owned()),
+            Input::Constant(format!(
+                "GLANCE_HIDDEN_DEV_APP={}",
+                host.app(AppRole::Fixed)
+            )),
+        ])
+        .cost(760_000)
+        .likelihood(1)
+        .timeout(1_800_000)
+        .proves(
+            "hidden memory is evidence only; it certifies nothing and is deferred to the visible \
+             tier (ADR 0006, REG-187, REG-T152-1)",
+        )
+        .covers(["REG-183", "REG-187", "REG-T152-1"])
+        .build(Action::Command {
+            command: script_command(
+                host,
+                "scripts/verify-release-gate.sh",
+                &["--functional", "--hidden"],
+                &[
+                    ("GLANCE_HIDDEN_DEV_APP", host.app(AppRole::Fixed)),
+                    ("VSESSION_FIXED", host.app(AppRole::Fixed)),
+                ],
+            ),
+        }),
+    );
+
     // A stored soak verdict means exactly "these ten chained runs passed for these inputs". It is
     // never extra confidence: reusing it adds no runs and no statistical power.
     stages.push(
@@ -476,103 +637,6 @@ pub fn stages(host: &Host) -> Vec<Stage> {
     );
 
     stages
-}
-
-/// The hidden memory stage is typed but deferred: `verify-release-gate.sh` has no memory-only
-/// entry point, so running it would repeat the hidden gate and soak. It returns when that script
-/// may be edited after v1.3.5.
-pub fn deferred_stages(host: &Host) -> Vec<DeferredStage> {
-    let memory = Draft::hidden("release-gate.hidden-memory", "hidden release-gate memory evidence")
-        .group(StageGroup::HiddenMemory)
-        .phase(Phase::Evidence)
-        .evidence_only(true)
-        .resources(Resources::NONE.single_session().peer())
-        .not_storable(
-            "verify-release-gate.sh builds and drives the whole Gate; this stage does not enumerate \
-             that script's input closure",
-        )
-        .failure_class(FailureClass::Harness)
-        .inputs(vec![
-            Input::Constant("glance-gate.stage/v1".to_owned()),
-            Input::HostOs,
-            Input::MacosBuild,
-            Input::Display,
-            Input::Hardware,
-            Input::HarnessProtocol,
-            Input::Ceilings,
-            Input::Tool(Tool::VerifyReleaseGate),
-            Input::Script("scripts/verify-release-gate.sh".to_owned()),
-            Input::Tool(Tool::Ctl),
-            Input::Tool(Tool::VsSessionLoad),
-            Input::Tool(Tool::Footprint),
-            Input::App(AppRole::Release),
-            Input::Constant("verify-release-gate:--functional --hidden".to_owned()),
-            Input::Constant(format!(
-                "GLANCE_HIDDEN_DEV_APP={}",
-                host.app(AppRole::Fixed)
-            )),
-        ])
-        .cost(176_000)
-        .likelihood(1)
-        .timeout(900_000)
-        .proves("hidden memory is evidence only; it certifies nothing and is deferred to the visible tier (ADR 0006, REG-187, REG-T152-1)")
-        .covers(["REG-183", "REG-187", "REG-T152-1"])
-        .build(Action::Command {
-            command: script_command(
-                host,
-                "scripts/verify-release-gate.sh",
-                &["--functional", "--hidden"],
-                &[
-                    ("GLANCE_HIDDEN_DEV_APP", host.app(AppRole::Fixed)),
-                    ("VSESSION_FIXED", host.app(AppRole::Fixed)),
-                ],
-            ),
-        });
-    let quick_refusal = Draft::hidden(
-        "script.quick-build-refusal",
-        "shared scripts refuse a quick-marked bundle",
-    )
-    .group(StageGroup::Preflight)
-    .phase(Phase::Prepare)
-    .no_session()
-    .not_storable(
-        "the check does not exist in the shared scripts yet; the runner refuses a quick build by \
-         stage type until the scripts may be edited",
-    )
-    .inputs(vec![
-        Input::Constant("Contents/Resources/GlanceBuildKind=quick".to_owned()),
-        Input::Script("scripts/vsession-mac-gate.sh".to_owned()),
-        Input::Script("scripts/gate-settings.sh".to_owned()),
-    ])
-    .cost(0)
-    .likelihood(1)
-    .timeout(1_000)
-    .proves(
-        "a memory, latency, calibration, packaging or release stage in the shared scripts \
-         refuses a bundle marked GlanceBuildKind=quick",
-    )
-    .build(Action::Command {
-        command: script_command(host, "scripts/vsession-mac-gate.sh", &[], &[]),
-    });
-    vec![
-        DeferredStage {
-            stage: memory,
-            reason: "verify-release-gate.sh has no memory-only entry point; its only command repeats the hidden gate and soak. Deferred until v1.3.5 allows that script to be edited.".to_owned(),
-            change: "after v1.3.5, add a `--hidden-memory-only` entry point to scripts/verify-release-gate.sh so the hidden memory stage can run without repeating the hidden gate and soak".to_owned(),
-            after: None,
-        },
-        DeferredStage {
-            stage: quick_refusal,
-            reason: "the shared gate scripts do not read the quick marker yet; the runner refuses a \
-                     quick build by stage type"
-                .to_owned(),
-            change: "in scripts/vsession-mac-gate.sh and scripts/gate-settings.sh, before any \
-                     memory, latency, calibration, packaging or release stage, fail unless \
-                     Contents/Resources/GlanceBuildKind is absent or not `quick`"
-                .to_owned(),
-            after: None,
-        },
-    ]
 }
 
 /// The environment name the Host reads for an app role.
@@ -708,6 +772,7 @@ fn scenario_stage(
         evidence_only: false,
         storable: Storable::Storable,
         warn_only: false,
+        certification: false,
         allowed_exit_codes: Vec::new(),
         stdout_path: None,
         evidence: Vec::new(),
@@ -742,6 +807,8 @@ struct Draft {
     optional: bool,
     evidence_only: bool,
     storable: Storable,
+    warn_only: bool,
+    evidence: Vec<String>,
 }
 
 impl Draft {
@@ -767,6 +834,8 @@ impl Draft {
             optional: false,
             evidence_only: false,
             storable: Storable::Storable,
+            warn_only: false,
+            evidence: Vec::new(),
         }
     }
 
@@ -849,6 +918,16 @@ impl Draft {
         self
     }
 
+    fn warn_only(mut self) -> Self {
+        self.warn_only = true;
+        self
+    }
+
+    fn evidence(mut self, path: impl Into<String>) -> Self {
+        self.evidence.push(path.into());
+        self
+    }
+
     fn not_storable(mut self, reason: &str) -> Self {
         self.storable = Storable::Unstorable {
             reason: reason.to_owned(),
@@ -879,10 +958,11 @@ impl Draft {
             optional: self.optional,
             evidence_only: self.evidence_only,
             storable: self.storable,
-            warn_only: false,
+            warn_only: self.warn_only,
+            certification: false,
             allowed_exit_codes: Vec::new(),
             stdout_path: None,
-            evidence: Vec::new(),
+            evidence: self.evidence,
             action,
         }
     }

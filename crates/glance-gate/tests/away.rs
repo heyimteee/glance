@@ -1,12 +1,12 @@
-//! Away-mode tests at the gate runner's interface: the plan is pure, so the order, switches,
-//! estimates, approval rules and deferred items are all checked on Linux without a Mac.
+//! Away-mode tests at the gate runner's interface: the plan is pure, so the order, estimates,
+//! approval rules and the preparation contract are checked on Linux without a Mac.
 
 mod support;
 
 use std::path::PathBuf;
 
 use glance_gate::away::{
-    AwayFacts, AwayRequest, AwaySettings, plan_away, render_switches, switched_off_checks,
+    AwayFacts, AwayRequest, AwaySettings, REAL_CURSOR_ROUNDS, diagnostic_plan, plan_away,
 };
 use glance_gate::plan::{AwayApproval, HostOs, Mode, PlanError, Request, StageTable, plan};
 use glance_gate::stage::{Exclusivity, Phase, Tier};
@@ -22,9 +22,6 @@ fn facts() -> AwayFacts {
         app_commit: "abc123".to_owned(),
         app_code_sha256: "fixed-sha".to_owned(),
         app_bundle_id: "com.heyimteee.glance.dev".to_owned(),
-        old_app: Some(PathBuf::from("/tmp/GlanceE2EPre.app")),
-        old_app_bundle_id: "com.heyimteee.glance.dev.e2epre".to_owned(),
-        old_app_code_sha256: Some("old-sha".to_owned()),
         settings_open_mb: "28.0".to_owned(),
         settings_closed_mb: "24.4".to_owned(),
     }
@@ -33,6 +30,7 @@ fn facts() -> AwayFacts {
 fn settings() -> AwaySettings {
     AwaySettings {
         out_dir: PathBuf::from("/tmp/glance-away"),
+        prepared_dir: PathBuf::from("/tmp/glance-prepared"),
         ..AwaySettings::default()
     }
 }
@@ -61,17 +59,34 @@ fn ids(plan: &glance_gate::away::AwayPlan) -> Vec<&str> {
 }
 
 #[test]
-fn settings_latency_is_the_first_visible_stage_after_one_quiet_window() {
+fn the_away_order_is_the_documented_order() {
     let away = away_plan();
-    let ids = ids(&away);
-    assert_eq!(ids[0], "away.quiet");
-    assert_eq!(ids[1], "away.settings.visible");
-    assert_eq!(away.plan.mode, Mode::Away);
     assert_eq!(
-        away.plan.stages[1].stage.tier,
-        Tier::Visible,
-        "the Settings latency stage is visible"
+        ids(&away),
+        vec![
+            "away.quiet",
+            "away.focus.start",
+            "away.focusprobe.start",
+            "away.settings.visible",
+            "away.settings.check",
+            "away.window-order",
+            "away.real.current",
+            "away.real.check",
+            "away.oracle",
+            "away.peer.tie",
+            "away.fidelity.visible",
+            "away.hidden.copy",
+            "away.focusprobe.mid",
+            "away.evidence",
+            "away.focus.end",
+            "away.focusprobe.end",
+            "away.front.check",
+            "away.current.check",
+            "away.record.calibration",
+            "away.final",
+        ]
     );
+    assert_eq!(away.plan.mode, Mode::Away);
     assert_eq!(
         away.plan
             .stages
@@ -81,155 +96,195 @@ fn settings_latency_is_the_first_visible_stage_after_one_quiet_window() {
         Some("away.settings.visible"),
         "Settings latency is the first visible stage"
     );
-    assert_eq!(
-        ids.iter().filter(|id| **id == "away.quiet").count(),
-        1,
-        "exactly one quiet window per run"
-    );
 }
 
 #[test]
-fn the_away_order_is_the_documented_order() {
-    let away = away_plan();
-    assert_eq!(
-        ids(&away),
-        vec![
-            "away.quiet",
-            "away.settings.visible",
-            "away.settings.visible.check",
-            "away.focus.start",
-            "away.focusprobe.start",
-            "away.oracle",
-            "away.peer.build",
-            "away.peer.tie",
-            "away.fidelity",
-            "away.hidden.chain",
-            "away.real.build",
-            "away.real.install",
-            "away.real.current",
-            "away.real.check",
-            "away.reg154.rounds",
-            "away.reg154.check",
-            "away.settings.hidden",
-            "away.settings.hidden.check",
-            "away.settings.compare",
-            "away.settings.memory",
-            "away.focusprobe.mid",
-            "away.focus.end",
-            "away.focusprobe.end",
-            "away.front.check",
-            "away.current.check",
-            "away.record.calibration",
-        ]
-    );
-}
-
-#[test]
-fn the_estimate_includes_the_quiet_window_and_scales_the_real_cursor_rounds() {
-    let away = away_plan();
-    let default_estimate = away.estimate_ms;
-    assert!(
-        default_estimate >= 600_000 + 238_000,
-        "the default quiet window and real-cursor rounds are in the estimate"
-    );
-
-    let mut three = request();
-    three.settings.real_cursor_rounds = 3;
-    let away_three = plan_away(&host(HostOs::MacOs), &three).expect("three-round plan");
-    assert_eq!(
-        default_estimate - away_three.estimate_ms,
-        7 * 23_800,
-        "each removed real-cursor round saves its measured 23.8 s"
-    );
-
-    let mut short = request();
-    short.settings.quiet_seconds = 180;
-    let short_plan = plan_away(&host(HostOs::MacOs), &short).expect("short quiet plan");
-    assert_eq!(default_estimate - short_plan.estimate_ms, 420_000);
-}
-
-#[test]
-fn the_removal_switches_default_to_todays_behaviour() {
+fn the_old_build_rounds_and_the_hidden_settings_gate_are_gone_from_the_away_plan() {
     let away = away_plan();
     let ids = ids(&away);
-    assert!(ids.contains(&"away.reg154.rounds"));
-    assert!(ids.contains(&"away.settings.hidden"));
-
-    let reg154 = away
-        .switches
-        .iter()
-        .find(|switch| switch.id == "old-build-reg154")
-        .expect("reg154 switch");
-    assert!(!reg154.switched_off);
-    assert!(reg154.now.contains("run 6"));
-    let hidden = away
-        .switches
-        .iter()
-        .find(|switch| switch.id == "hidden-settings-gate")
-        .expect("hidden switch");
-    assert!(!hidden.switched_off);
-    let rounds = away
-        .switches
-        .iter()
-        .find(|switch| switch.id == "real-cursor-rounds")
-        .expect("rounds switch");
-    assert_eq!(rounds.now, "10");
-    assert!(!rounds.reduced);
-    assert_eq!(switched_off_checks(&away.switches), Vec::<String>::new());
-}
-
-#[test]
-fn the_removal_switches_drop_the_stages_and_the_report_names_them() {
-    let mut request = request();
-    request.settings.remove_old_build_reg154 = true;
-    request.settings.remove_hidden_settings_gate = true;
-    let away = plan_away(&host(HostOs::MacOs), &request).expect("removal plan");
-    let ids = ids(&away);
-    assert!(!ids.contains(&"away.reg154.rounds"));
-    assert!(!ids.contains(&"away.reg154.check"));
-    assert!(!ids.contains(&"away.settings.hidden"));
-    assert!(!ids.contains(&"away.settings.hidden.check"));
-    assert_eq!(
-        switched_off_checks(&away.switches),
-        vec![
-            "old-build REG-154 rounds".to_owned(),
-            "hidden Settings gate".to_owned()
-        ]
-    );
-    let rendered = render_switches(&away.switches);
-    assert!(rendered.contains("SWITCHED OFF: old-build REG-154 rounds"));
-    assert!(rendered.contains("SWITCHED OFF: hidden Settings gate"));
+    for gone in [
+        "away.reg154.rounds",
+        "away.reg154.check",
+        "away.settings.hidden",
+        "away.settings.hidden.check",
+        "away.settings.compare",
+        "away.settings.memory",
+        "away.hidden.chain",
+        "away.real.build",
+        "away.real.install",
+        "away.peer.build",
+    ] {
+        assert!(
+            !ids.contains(&gone),
+            "{gone} must not run while the user is away"
+        );
+    }
     assert!(
-        away.plan
-            .deferred
-            .iter()
-            .any(|entry| entry.change.contains("vsession-calibration.py")),
-        "a switched-off check names the shared-file change that still expects its evidence"
+        away.plan.deferred.is_empty(),
+        "the preparation solves every deferred entry: {:?}",
+        away.plan.deferred
     );
 }
 
 #[test]
-fn three_real_cursor_rounds_are_a_switch_not_a_silent_shortening() {
-    let mut req = request();
-    req.settings.real_cursor_rounds = 3;
-    let away = plan_away(&host(HostOs::MacOs), &req).expect("three-round plan");
+fn the_real_cursor_keeps_ten_rounds_and_the_dry_run_says_so() {
+    assert_eq!(
+        AwaySettings::default().real_cursor_rounds,
+        REAL_CURSOR_ROUNDS
+    );
+    assert_eq!(REAL_CURSOR_ROUNDS, 10);
+
+    let away = away_plan();
     let stage = away
         .plan
         .stage("away.real.current")
         .expect("real-cursor stage");
-    assert_eq!(stage.stage.name, "real-cursor current build (3 runs)");
-    assert_eq!(
-        stage.stage.action.command_args().last(),
-        Some(&"3".to_owned())
+    let args = stage.stage.action.command_args();
+    assert!(
+        args.windows(2).any(|pair| pair == ["--runs", "10"]),
+        "{args:?}"
     );
-    let rounds = away
-        .switches
+    assert!(
+        args.windows(2)
+            .any(|pair| pair[0] == "--report-out" && pair[1].ends_with("real-current-report.txt")),
+        "the report path is explicit, not a /tmp copy: {args:?}"
+    );
+
+    let mut fewer = request();
+    fewer.settings.real_cursor_rounds = 3;
+    assert!(matches!(
+        plan_away(&host(HostOs::MacOs), &fewer).expect_err("fewer rounds"),
+        PlanError::RealCursorRoundsTooFew {
+            rounds: 3,
+            minimum: 10
+        }
+    ));
+}
+
+#[test]
+fn the_estimate_includes_the_quiet_window_and_the_ten_rounds() {
+    let away = away_plan();
+    assert_eq!(away.settings.quiet_seconds, 30);
+    assert!(
+        away.estimate_ms >= 30_000 + 10 * 23_800,
+        "quiet and ten real-cursor rounds are in the estimate: {}",
+        away.estimate_ms
+    );
+}
+
+#[test]
+fn gate_settings_is_told_the_wait_is_done_and_gets_the_exact_app_pid_path() {
+    let away = away_plan();
+    let visible = away
+        .plan
+        .stage("away.settings.visible")
+        .expect("settings stage");
+    let args = visible.stage.action.command_args();
+    assert!(args.iter().any(|arg| arg == "--quiet-done"), "{args:?}");
+    assert!(
+        !args.iter().any(|arg| arg == "--idle-floor"),
+        "the caller waited; gate-settings must not wait again: {args:?}"
+    );
+    let command = visible.stage.action.command().expect("command");
+    assert_eq!(
+        command.env.get("GLANCE_GATE_APP_PID").map(String::as_str),
+        Some("/tmp/glance-away/settings-app-pid")
+    );
+    assert_eq!(
+        command.env.get("GLANCE_GATE_APP").map(String::as_str),
+        Some("/Users/test/dev/glance-v13/t84/dist/Glance.app")
+    );
+}
+
+#[test]
+fn the_visible_memory_stage_is_the_new_visible_only_final_entry_point() {
+    let away = away_plan();
+    let final_stage = away.plan.stage("away.final").expect("final stage");
+    let args = final_stage.stage.action.command_args();
+    assert!(args.windows(1).any(|pair| pair == ["--final"]), "{args:?}");
+    assert!(
+        args.windows(1).any(|pair| pair == ["--visible-only"]),
+        "{args:?}"
+    );
+    assert!(
+        args.windows(2)
+            .any(|pair| pair[0] == "--user-approved-away" && pair[1] == "the user said away"),
+        "{args:?}"
+    );
+    let command = final_stage.stage.action.command().expect("command");
+    assert!(
+        command.env.contains_key("GLANCE_GATE_BIN"),
+        "the final script requires the proved binary path"
+    );
+    assert!(final_stage.stage.certification);
+}
+
+#[test]
+fn the_window_order_stage_runs_the_tool_compiled_beforehand() {
+    let away = away_plan();
+    let stage = away.plan.stage("away.window-order").expect("window order");
+    let command = stage.stage.action.command().expect("command");
+    assert_eq!(command.program, "/tmp/glance-prepared/settings-level-order");
+    assert!(
+        command
+            .args
+            .windows(2)
+            .any(|pair| pair[0] == "--app" && pair[1].ends_with("Glance.app")),
+        "{:?}",
+        command.args
+    );
+    assert!(
+        stage
+            .stage
+            .inputs
+            .iter()
+            .any(|input| matches!(input, glance_gate::stage::Input::Script(path) if path == "scripts/settings-level-order.swift"))
+    );
+}
+
+#[test]
+fn the_comparison_and_record_are_real_stages_after_the_visible_half() {
+    let away = away_plan();
+    let evidence = away.plan.stage("away.evidence").expect("evidence");
+    let command = evidence.stage.action.command().expect("command");
+    assert!(command.program == "python3");
+    assert!(
+        command
+            .args
+            .iter()
+            .any(|arg| arg.ends_with("vsession-calibration-evidence.py")),
+        "{:?}",
+        command.args
+    );
+    assert!(evidence.stage.certification);
+    let record = away.plan.stage("away.record.calibration").expect("record");
+    assert!(record.stage.certification);
+    assert_eq!(
+        record.stage.storable,
+        glance_gate::stage::Storable::Unstorable {
+            reason: "writes the release record; always re-run".to_owned()
+        }
+    );
+}
+
+#[test]
+fn a_diagnostic_plan_never_writes_the_record_or_the_final_verdict() {
+    let away = away_plan();
+    let diagnostic = diagnostic_plan(&away.plan);
+    let ids: Vec<&str> = diagnostic
+        .stages
         .iter()
-        .find(|switch| switch.id == "real-cursor-rounds")
-        .expect("rounds switch");
-    assert_eq!(rounds.now, "3");
-    assert!(rounds.reduced);
-    assert!(render_switches(&away.switches).contains("REDUCED: real-cursor rounds 3"));
+        .map(|planned| planned.stage.id.as_str())
+        .collect();
+    assert!(!ids.contains(&"away.record.calibration"));
+    assert!(!ids.contains(&"away.final"));
+    assert!(!ids.contains(&"away.evidence"));
+    assert!(
+        diagnostic
+            .deferred
+            .iter()
+            .any(|entry| entry.stage.id == "away.diagnostic.certification")
+    );
 }
 
 #[test]
@@ -297,72 +352,33 @@ fn a_legacy_visible_plan_still_accepts_the_old_approval() {
 }
 
 #[test]
-fn the_quiet_setting_defaults_to_600_seconds_and_keeps_the_approved_floor() {
-    assert_eq!(AwaySettings::default().quiet_seconds, 600);
-    assert_eq!(AwaySettings::default().real_cursor_rounds, 10);
+fn the_quiet_setting_defaults_to_30_seconds_and_keeps_the_approved_floor() {
+    assert_eq!(AwaySettings::default().quiet_seconds, 30);
 
     let mut req = request();
-    req.settings.quiet_seconds = 30;
+    req.settings.quiet_seconds = 29;
     assert!(matches!(
         plan_away(&host(HostOs::MacOs), &req).expect_err("too short"),
         PlanError::QuietWindowTooShort { .. }
     ));
 
-    req.settings.quiet_seconds = 180;
+    req.settings.quiet_seconds = 30;
     assert!(plan_away(&host(HostOs::MacOs), &req).is_ok());
-}
-
-#[test]
-fn the_gate_settings_own_quiet_wait_is_a_named_deferred_shared_file_change() {
-    let away = away_plan();
-    let deferred = away
-        .plan
-        .deferred
-        .iter()
-        .find(|entry| entry.stage.id == "away.gate-settings-quiet")
-        .expect("gate-settings quiet deferred entry");
-    assert!(deferred.change.contains("scripts/gate-settings.sh"));
-    assert!(deferred.change.contains("180"));
-    let visible = away
-        .plan
-        .stage("away.settings.visible")
-        .expect("settings stage");
-    assert!(
-        visible
-            .stage
-            .action
-            .command_args()
-            .windows(2)
-            .any(|pair| pair == ["--idle-floor", "180"])
-    );
-}
-
-#[test]
-fn the_visible_memory_stages_are_typed_deferred_after_the_record() {
-    let away = away_plan();
-    let memory = away
-        .plan
-        .deferred
-        .iter()
-        .find(|entry| entry.stage.id == "away.visible-memory")
-        .expect("visible memory deferred");
-    assert_eq!(memory.after.as_deref(), Some("away.record.calibration"));
-    assert!(memory.change.contains("scripts/verify-release-gate.sh"));
 }
 
 #[test]
 fn a_fact_needed_by_todays_tools_is_refused_instead_of_silently_defaulted() {
     let mut req = request();
-    req.facts.old_app = None;
-    assert_eq!(
-        plan_away(&host(HostOs::MacOs), &req).expect_err("old app"),
-        PlanError::Reg154AppRequired
-    );
-    let mut req = request();
     req.facts.app_code_sha256.clear();
     assert_eq!(
         plan_away(&host(HostOs::MacOs), &req).expect_err("app sha"),
         PlanError::MissingFact("app code sha256")
+    );
+    let mut req = request();
+    req.facts.settings_open_mb.clear();
+    assert_eq!(
+        plan_away(&host(HostOs::MacOs), &req).expect_err("ceiling"),
+        PlanError::MissingFact("Settings open ceiling")
     );
 }
 
@@ -370,7 +386,6 @@ fn a_fact_needed_by_todays_tools_is_refused_instead_of_silently_defaulted() {
 fn a_dry_run_does_not_require_mac_facts_but_names_them() {
     let mut req = request();
     req.require_facts = false;
-    req.facts.old_app = None;
     req.facts.app_code_sha256.clear();
     let away = plan_away(&host(HostOs::Linux), &req).expect("dry plan");
     assert!(
@@ -385,15 +400,14 @@ fn a_dry_run_does_not_require_mac_facts_but_names_them() {
 #[test]
 fn away_stages_are_visible_guarded_but_keep_their_real_tier() {
     let away = away_plan();
-    let hidden_chain = away.plan.stage("away.hidden.chain").expect("hidden chain");
-    assert_eq!(hidden_chain.stage.tier, Tier::Hidden);
-    assert_eq!(
-        hidden_chain.stage.exclusivity,
-        Exclusivity::HIDDEN,
-        "the tier stays honest; away mode supplies the full guard"
-    );
+    let window = away.plan.stage("away.window-order").expect("window order");
+    assert_eq!(window.stage.tier, Tier::Visible);
+    assert_eq!(window.stage.exclusivity, Exclusivity::VISIBLE);
     let real = away.plan.stage("away.real.current").expect("real cursor");
     assert_eq!(real.stage.tier, Tier::RealCursor);
+    let quiet = away.plan.stage("away.quiet").expect("quiet");
+    assert_eq!(quiet.stage.tier, Tier::Hidden);
+    assert_eq!(quiet.stage.exclusivity, Exclusivity::HIDDEN);
 }
 
 #[test]
@@ -452,20 +466,8 @@ fn live_state_stages_always_run_and_evidence_paths_are_typed() {
         "away.record.calibration",
     ] {
         let stage = away.plan.stage(id).expect(id);
-        assert_eq!(
-            stage.stage.storable,
-            glance_gate::stage::Storable::Unstorable {
-                reason: match id {
-                    "away.quiet" => "one quiet window per attempt".to_owned(),
-                    "away.record.calibration" => {
-                        "writes the release record; always re-run".to_owned()
-                    }
-                    "away.front.check" | "away.current.check" => {
-                        "typed document check; rerun is cheap".to_owned()
-                    }
-                    _ => "live focus state; sampled in this attempt".to_owned(),
-                }
-            },
+        assert!(
+            !stage.stage.storable.is_storable(),
             "{id} must not be reused"
         );
     }
@@ -485,19 +487,10 @@ fn live_state_stages_always_run_and_evidence_paths_are_typed() {
             .iter()
             .any(|path| path.ends_with("settings-visible.log"))
     );
-    assert!(
-        away.plan
-            .stage("away.settings.hidden")
-            .expect("hidden")
-            .stage
-            .evidence
-            .iter()
-            .any(|path| path.ends_with("summary.json"))
-    );
 }
 
 #[test]
-fn the_plan_creates_every_directory_the_real_bundle_creates() {
+fn the_plan_creates_the_directories_the_away_stages_write() {
     let temp = std::env::temp_dir().join(format!(
         "glance-gate-away-dirs-{}-{}",
         std::process::id(),
@@ -513,8 +506,6 @@ fn the_plan_creates_every_directory_the_real_bundle_creates() {
     let declared: Vec<&str> = away.plan.artifact_dirs.iter().map(String::as_str).collect();
     for needed in [
         temp.join("out/current-data"),
-        temp.join("out/reg154-data"),
-        temp.join("out/settings-hidden"),
         temp.join("root/tools/vsession/build"),
     ] {
         assert!(
@@ -522,14 +513,15 @@ fn the_plan_creates_every_directory_the_real_bundle_creates() {
             "the plan must create {needed:?}: {declared:?}"
         );
     }
+    assert!(
+        !declared
+            .iter()
+            .any(|path| path.ends_with("settings-hidden") || path.ends_with("reg154-data")),
+        "the removed stages do not create directories: {declared:?}"
+    );
     glance_gate::away::create_artifact_dirs(&away.plan).expect("create the declared directories");
-    for needed in [
-        temp.join("out/current-data"),
-        temp.join("out/settings-hidden"),
-        temp.join("root/tools/vsession/build"),
-    ] {
-        assert!(needed.is_dir(), "{} was not created", needed.display());
-    }
+    assert!(temp.join("out/current-data").is_dir());
+    assert!(temp.join("root/tools/vsession/build").is_dir());
     drop(std::fs::remove_dir_all(&temp));
 }
 
@@ -561,4 +553,25 @@ fn the_quiet_detectors_exit_codes_are_typed_environment_and_harness() {
         assert_eq!(verdict, class, "exit {code}");
         assert_eq!(report.exit_code, exit, "exit {code}");
     }
+}
+
+#[test]
+fn the_detached_start_uses_nohup_and_drops_the_parent_only_flag() {
+    let args = vec![
+        "run".to_owned(),
+        "--mode".to_owned(),
+        "away".to_owned(),
+        "--detach".to_owned(),
+    ];
+    let argv = glance_gate::away::detach_argv(std::path::Path::new("/bin/glance-gate"), &args);
+    assert_eq!(
+        argv,
+        vec![
+            "/bin/glance-gate".to_owned(),
+            "run".to_owned(),
+            "--mode".to_owned(),
+            "away".to_owned()
+        ]
+    );
+    assert_eq!(glance_gate::away::NOHUP, "/usr/bin/nohup");
 }

@@ -25,8 +25,9 @@ use crate::verdict::{FailureClass, StageOutcome, Verdict};
 
 /// How often the runner checks a started process.
 pub const POLL_INTERVAL_MS: u64 = 50;
-/// How often the runner samples the guard while a stage runs.
-pub const GUARD_INTERVAL_MS: u64 = 1_000;
+/// How often the runner samples the guard while a stage runs. The lead's morning script checks
+/// Discord and the devices twice a second, so a call is noticed within about a second.
+pub const GUARD_INTERVAL_MS: u64 = 500;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PreflightOutcome {
@@ -368,11 +369,11 @@ pub fn prepare(
     // The away path must not quit the user's Glance when the machine is already busy. Discord,
     // a call, a locked screen or real input is refused here, before the user app is touched.
     if plan.mode == Mode::Away {
-        match guard.sample(GuardSample::Visible) {
+        match guard.sample(GuardSample::AwayStart) {
             Ok(snapshot) => {
                 if let Some(first) = plan.stages.first()
                     && let Some(reason) =
-                        blocked_reason(&first.stage, &snapshot, GuardSample::Visible, true)
+                        blocked_reason(&first.stage, &snapshot, GuardSample::AwayStart, true)
                 {
                     return refuse_before_stages(
                         report,
@@ -481,14 +482,6 @@ pub fn run_with_lanes(
     )
 }
 
-/// Update the idle baseline from a full sample. A lower reading means a HID event arrived.
-fn note_idle(idle: Option<u64>, last: &mut Option<u64>) -> bool {
-    let Some(idle) = idle else { return false };
-    let reset = last.is_some_and(|before| idle < before);
-    *last = Some(idle);
-    reset
-}
-
 /// One live stage: a process the runner started and has not judged yet.
 struct ActiveStage {
     index: usize,
@@ -502,7 +495,6 @@ struct ActiveStage {
     handle: ProcessHandle,
     stage_started: u64,
     /// The start sample saw a call; new stages then get the background priority.
-    call_active: bool,
     /// The stage overlapped another running stage at some point.
     overlapped: bool,
     /// Set by the timeout, interrupt or guard branch; judged as that verdict.
@@ -518,7 +510,6 @@ enum Start {
     Recorded {
         result: Box<StageResult>,
         hard: bool,
-        call_active: bool,
     },
 }
 
@@ -562,15 +553,37 @@ fn start_stage(
     guard: &mut dyn Guard,
     journal: &mut dyn Journal,
     options: &mut RunOptions<'_>,
-    last_idle: &mut Option<u64>,
-    input_active: &mut bool,
 ) -> Start {
     let stage = &planned.stage;
     let mut result = empty_result(planned);
+    if stage.certification
+        && let Some(warned) = report.stages.iter().find(|result| {
+            matches!(result.status, StageOutcome::Warn { .. })
+                && plan
+                    .stage(&result.stage_id)
+                    .map(|planned| !planned.stage.evidence_only)
+                    .unwrap_or(true)
+        })
+    {
+        result.status = StageOutcome::Skipped {
+            reason: format!(
+                "not a certification: {} warned; the record and the final verdict are not written",
+                warned.stage_id
+            ),
+        };
+        return Start::Recorded {
+            result: Box::new(result),
+            hard: false,
+        };
+    }
     // Away mode is a full visible-guard run even for a hidden-tier stage.
     let visible = plan.mode == Mode::Away || stage.requires_away_approval();
     let first_sample = if visible {
-        GuardSample::Visible
+        if index == 0 {
+            GuardSample::VisibleStart
+        } else {
+            GuardSample::Visible
+        }
     } else {
         GuardSample::HiddenStart
     };
@@ -583,15 +596,12 @@ fn start_stage(
             return Start::Recorded {
                 result: Box::new(result),
                 hard: true,
-                call_active: false,
             };
         }
     };
+    // The listen-only detector is the authoritative source: it sees untagged user events and
+    // drops them. HIDIdleTime is not used here because our own synthetic events reset it.
     result.real_input = before.real_input_since_last;
-    if note_idle(before.hid_idle, last_idle) {
-        *input_active = true;
-    }
-    let call_active = before.call_active();
     if let Some(reason) = blocked_reason(stage, &before, first_sample, visible) {
         result.status = StageOutcome::Fail {
             verdict: Verdict::environment(reason),
@@ -599,7 +609,6 @@ fn start_stage(
         return Start::Recorded {
             result: Box::new(result),
             hard: true,
-            call_active,
         };
     }
     let priority = if !visible && before.call_active() {
@@ -625,7 +634,6 @@ fn start_stage(
             return Start::Recorded {
                 result: Box::new(result),
                 hard: true,
-                call_active,
             };
         }
         let stage_started = clock.now_ms();
@@ -639,7 +647,6 @@ fn start_stage(
                 return Start::Recorded {
                     result: Box::new(result),
                     hard: true,
-                    call_active,
                 };
             }
         };
@@ -662,14 +669,14 @@ fn start_stage(
             }
         };
         if !verdict.is_pass() && only_safety_failures(&result.checks) {
-            verdict = if result.real_input {
+            verdict = if attributed_user_input(&result.checks) {
                 Verdict::environment(
-                    "real input arrived during the stage; the cursor/front change is not a product verdict"
+                    "the tool attributed the cursor/front change to real user input; it is not a product verdict"
                         .to_owned(),
                 )
             } else {
                 Verdict::harness(
-                    "cursor/front changed without real input; the harness may have moved it"
+                    "cursor/front changed and the tool attributed no real user input; the harness moved it"
                         .to_owned(),
                 )
             };
@@ -696,7 +703,6 @@ fn start_stage(
         return Start::Recorded {
             result: Box::new(result),
             hard,
-            call_active,
         };
     }
 
@@ -712,7 +718,6 @@ fn start_stage(
             return Start::Recorded {
                 result: Box::new(result),
                 hard: true,
-                call_active,
             };
         }
     };
@@ -765,7 +770,6 @@ fn start_stage(
                         return Start::Recorded {
                             result: Box::new(result),
                             hard: false,
-                            call_active,
                         };
                     }
                     result.note = Some(
@@ -803,7 +807,6 @@ fn start_stage(
             return Start::Recorded {
                 result: Box::new(result),
                 hard: true,
-                call_active,
             };
         }
     }
@@ -817,7 +820,6 @@ fn start_stage(
             return Start::Recorded {
                 result: Box::new(result),
                 hard: false,
-                call_active,
             };
         }
         Err(error) => {
@@ -828,7 +830,6 @@ fn start_stage(
             return Start::Recorded {
                 result: Box::new(result),
                 hard: true,
-                call_active,
             };
         }
     };
@@ -852,7 +853,6 @@ fn start_stage(
         return Start::Recorded {
             result: Box::new(result),
             hard: true,
-            call_active,
         };
     }
     let stage_started = clock.now_ms();
@@ -867,7 +867,6 @@ fn start_stage(
         command,
         handle,
         stage_started,
-        call_active,
         overlapped: false,
         stopped: None,
     }))
@@ -937,11 +936,6 @@ fn finish_stage(
                     cleanup_failed_stage(plan, executor, stage, &handle, &mut active.result);
                     return active.result;
                 }
-                // Idle shorter than the stage means input arrived during it. Comparing with the
-                // idle time at the start would miss input early in a long stage.
-                if let Some(idle_ns) = snapshot.hid_idle {
-                    active.result.real_input |= idle_ns < active.result.duration_ms * 1_000_000;
-                }
             }
             Err(error) => {
                 active.result.note = Some(format!("hidden end input sample failed: {error}"));
@@ -976,14 +970,15 @@ fn finish_stage(
                 "cursor/front changed while stages ran concurrently ({context}); this cannot be \
                  blamed on one stage; repeat the gate serially"
             ))
-        } else if active.result.real_input {
+        } else if attributed_user_input(&active.result.checks) {
             Verdict::environment(
-                "real input arrived during the stage; the cursor/front change is not a product verdict"
+                "the tool attributed the cursor/front change to real user input; it is not a product verdict"
                     .to_owned(),
             )
         } else {
             Verdict::harness(
-                "cursor/front changed without real input; the harness may have moved it".to_owned(),
+                "cursor/front changed and the tool attributed no real user input; the harness moved it"
+                    .to_owned(),
             )
         };
     }
@@ -1149,21 +1144,12 @@ pub fn run_prepared_with_lanes(
     let mut held: std::collections::BTreeMap<usize, Vec<Held>> = std::collections::BTreeMap::new();
     let mut next_guard = clock.now_ms().saturating_add(GUARD_INTERVAL_MS);
     let mut watch_tick = 0u32;
-    let mut call_active = false;
-    // The last full-sample HIDIdleTime. A lower reading means the user touched the Mac; new
-    // starts then reduce to one lane, because input cannot be attributed across lanes.
-    let mut last_idle: Option<u64> = None;
-    let mut input_active = false;
     let mut stopping: Option<Verdict> = None;
 
     loop {
         // Start every stage that fits a free lane and its resources, lowest lane first.
         if stopping.is_none() {
-            let lane_limit = if call_active || input_active {
-                1usize
-            } else {
-                usize::from(lanes)
-            };
+            let lane_limit = usize::from(lanes);
             for lane in 0..lanes {
                 if running.iter().any(|active| active.lane == lane) {
                     continue;
@@ -1201,11 +1187,8 @@ pub fn run_prepared_with_lanes(
                         guard,
                         journal,
                         &mut options,
-                        &mut last_idle,
-                        &mut input_active,
                     ) {
                         Start::Running(mut active) => {
-                            call_active = active.call_active;
                             if !running.is_empty() {
                                 for other in &mut running {
                                     other.overlapped = true;
@@ -1217,13 +1200,8 @@ pub fn run_prepared_with_lanes(
                             pending.remove(&index);
                             break;
                         }
-                        Start::Recorded {
-                            result,
-                            hard,
-                            call_active: active_call,
-                        } => {
+                        Start::Recorded { result, hard } => {
                             let result = *result;
-                            call_active = active_call;
                             holdings.release(&assignment, index as u32);
                             pending.remove(&index);
                             if hard {
@@ -1368,12 +1346,6 @@ pub fn run_prepared_with_lanes(
             watch_tick = watch_tick.wrapping_add(1);
             match guard.sample(kind) {
                 Ok(snapshot) => {
-                    if kind == GuardSample::HiddenStart {
-                        call_active = snapshot.call_active();
-                        if note_idle(snapshot.hid_idle, &mut last_idle) {
-                            input_active = true;
-                        }
-                    }
                     if snapshot.real_input_since_last {
                         for active in &mut running {
                             active.result.real_input = true;
@@ -1676,7 +1648,7 @@ fn blocked_reason(
         (false, WatcherHealth::Violation) => {
             return Some("the hidden watcher reported a violation".to_owned());
         }
-        (true, WatcherHealth::Healthy) => {
+        (true, WatcherHealth::Healthy) if sample != GuardSample::AwayStart => {
             return Some(
                 "the hidden watcher is running; visible stages need it stopped".to_owned(),
             );
@@ -1686,7 +1658,10 @@ fn blocked_reason(
         }
         _ => {}
     }
-    if sample != GuardSample::Visible {
+    if !matches!(
+        sample,
+        GuardSample::AwayStart | GuardSample::VisibleStart | GuardSample::Visible
+    ) {
         return None;
     }
     if let Some(pid) = snapshot.discord_process {
@@ -1698,8 +1673,17 @@ fn blocked_reason(
     if snapshot.camera.blocks_visible() {
         return Some("the camera is in use or its state is unknown".to_owned());
     }
-    if snapshot.screen_locked {
-        return Some("the screen is locked".to_owned());
+    // The screen lock and a playing video are the morning script's pre-start checks. Its
+    // half-second in-flight loop checks Discord and the devices only, so the runner does too.
+    if matches!(sample, GuardSample::AwayStart | GuardSample::VisibleStart) {
+        if snapshot.screen_locked {
+            return Some("the screen is locked".to_owned());
+        }
+        if snapshot.video_playing {
+            return Some(
+                "a video is playing (another process holds a display assertion)".to_owned(),
+            );
+        }
     }
     if snapshot.real_input_since_last {
         return Some("real input arrived during an away run".to_owned());
@@ -1717,6 +1701,20 @@ fn only_safety_failures(checks: &[CheckObservation]) -> bool {
         && failed
             .iter()
             .all(|id| matches!(*id, "real_cursor_unchanged" | "front_app_unchanged"))
+}
+
+/// The scenario tool owns attribution: its safety checks carry `"attribution": "none" | "user"
+/// | "harness"` and the `real_events` count from its untagged-event log. HIDIdleTime is not used:
+/// our own synthetic events reset it. A safety failure without `"user"` is a harness failure.
+fn attributed_user_input(checks: &[CheckObservation]) -> bool {
+    checks.iter().filter(|check| !check.ok).any(|check| {
+        check
+            .detail
+            .as_ref()
+            .and_then(|detail| detail.get("attribution"))
+            .and_then(serde_json::Value::as_str)
+            == Some("user")
+    })
 }
 
 struct Judged {

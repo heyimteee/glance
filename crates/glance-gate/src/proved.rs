@@ -1,0 +1,414 @@
+//! `glance-gate proved`: the hidden tier is proved only by one complete run.
+//!
+//! Every storable hidden stage must have a stored pass for exactly the current inputs, and all
+//! of those passes must name the same run. That run's journal must contain every planned stage
+//! exactly once, every repeat, a Pass for every certifying stage and no stored pass (the run was
+//! fresh, not assembled from earlier runs). `probe.focus.end` is not storable: it must have
+//! passed in that same run's journal. A later failure of any stage with the same key, in any
+//! journal in the directory, cancels the proof.
+//!
+//! It starts nothing. It reads the store, the journals and the input files.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use crate::executor::Executor;
+use crate::journal::JournalEvent;
+use crate::plan::{Host, Plan, Request, plan};
+use crate::stored::{StageKey, StoredVerdicts, stage_key};
+use crate::verdict::{StageOutcome, Verdict};
+
+/// One stage in a proof. Stored stages name their pass; journal-only stages name the run.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ProvedStage {
+    pub stage_id: String,
+    pub run_id: String,
+    /// Wall-clock milliseconds for a stored pass, or a run-relative `+Nms` for a journal stage.
+    pub time: String,
+    pub stored: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct Proof {
+    pub run_id: String,
+    pub stages: Vec<ProvedStage>,
+}
+
+impl Proof {
+    pub fn render(&self) -> String {
+        let mut lines = vec![format!(
+            "proved: {} hidden stages from one complete fresh run {}",
+            self.stages.len(),
+            self.run_id
+        )];
+        for stage in &self.stages {
+            lines.push(format!(
+                "  {:<46} run={} {} at={}",
+                stage.stage_id,
+                stage.run_id,
+                if stage.stored { "stored" } else { "journal" },
+                stage.time
+            ));
+        }
+        lines.join("\n")
+    }
+}
+
+/// The proof or every reason it is not one.
+pub fn prove(
+    host: &Host,
+    store: &mut dyn StoredVerdicts,
+    executor: &mut dyn Executor,
+    journal_dir: &Path,
+) -> Result<Proof, Vec<String>> {
+    let hidden = match hidden_plan(host) {
+        Ok(plan) => plan,
+        Err(error) => return Err(vec![error]),
+    };
+    let mut problems = Vec::new();
+    let mut keys: BTreeMap<String, StageKey> = BTreeMap::new();
+    let mut passes: BTreeMap<String, (String, u64)> = BTreeMap::new();
+    let mut runs: BTreeSet<String> = BTreeSet::new();
+
+    for planned in &hidden.stages {
+        let stage = &planned.stage;
+        let declared_env = stage
+            .action
+            .command()
+            .map(|command| command.env.clone())
+            .unwrap_or_default();
+        let inputs = match executor.resolve(&stage.inputs, &declared_env) {
+            Ok(inputs) => inputs,
+            Err(error) => {
+                problems.push(format!(
+                    "{}: current inputs are unreadable ({error})",
+                    stage.id
+                ));
+                continue;
+            }
+        };
+        let key = match stage_key(stage, &inputs) {
+            Ok(key) => key,
+            Err(error) => {
+                problems.push(format!("{}: {error}", stage.id));
+                continue;
+            }
+        };
+        keys.insert(stage.id.clone(), key.clone());
+        if !stage.storable.is_storable() {
+            continue;
+        }
+        match store.lookup(&key) {
+            Ok(found) => {
+                for ignored in &found.ignored {
+                    problems.push(format!(
+                        "{}: unreadable stored pass at {} ({})",
+                        stage.id, ignored.path, ignored.reason
+                    ));
+                }
+                if let Some(pass) = found.pass {
+                    runs.insert(pass.run_id.clone());
+                    passes.insert(
+                        stage.id.clone(),
+                        (pass.run_id.clone(), pass.recorded_unix_ms),
+                    );
+                } else {
+                    problems.push(format!(
+                        "{}: no stored pass for the current inputs",
+                        stage.id
+                    ));
+                }
+            }
+            Err(error) => problems.push(format!("{}: store lookup failed: {error}", stage.id)),
+        }
+    }
+
+    if runs.len() > 1 {
+        problems.push(format!(
+            "the stored passes come from {} runs ({}); one complete run is required",
+            runs.len(),
+            runs.iter().cloned().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    let Some(run_id) = runs.iter().next().cloned() else {
+        problems.push("no stored pass names a run".to_owned());
+        return Err(problems);
+    };
+
+    let journal_path = journal_dir.join(format!("{run_id}.jsonl"));
+    let journal = match read_journal(&journal_path) {
+        Ok(journal) => journal,
+        Err(error) => {
+            problems.push(format!("read the proving run's journal: {error}"));
+            return Err(problems);
+        }
+    };
+    prove_journal(&hidden, &journal, &keys, &mut problems);
+
+    // A later failure with the same key cancels the proof, even when that run stored nothing.
+    cancel_on_later_failure(journal_dir, &journal_path, &hidden, &keys, &mut problems);
+
+    if !problems.is_empty() {
+        return Err(problems);
+    }
+
+    let mut stages = Vec::new();
+    for planned in &hidden.stages {
+        let stage = &planned.stage;
+        if let Some((pass_run, recorded)) = passes.get(&stage.id) {
+            stages.push(ProvedStage {
+                stage_id: stage.id.clone(),
+                run_id: pass_run.clone(),
+                time: recorded.to_string(),
+                stored: true,
+            });
+        } else {
+            let time = journal
+                .stage_finished(&stage.id)
+                .map(|finished| format!("+{}ms", finished.time_ms))
+                .unwrap_or_else(|| "journal".to_owned());
+            stages.push(ProvedStage {
+                stage_id: stage.id.clone(),
+                run_id: run_id.clone(),
+                time,
+                stored: false,
+            });
+        }
+    }
+    Ok(Proof { run_id, stages })
+}
+
+fn hidden_plan(host: &Host) -> Result<Plan, String> {
+    let table = crate::catalog::hidden_gate(host);
+    plan(&table, &Request::hidden("prove"), host).map_err(|error| error.to_string())
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Finished {
+    pub outcome: StageOutcome,
+    pub repeats: u32,
+    pub stored: bool,
+    pub key: Option<String>,
+    pub time_ms: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ParsedJournal {
+    pub mode: Option<String>,
+    pub stage_ids: Option<Vec<String>>,
+    pub finished: BTreeMap<String, Finished>,
+    pub verdict: Option<Verdict>,
+}
+
+impl ParsedJournal {
+    pub(crate) fn stage_finished(&self, id: &str) -> Option<&Finished> {
+        self.finished.get(id)
+    }
+}
+
+pub(crate) fn read_journal(path: &Path) -> Result<ParsedJournal, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| format!("read {}: {error}", path.display()))?;
+    let mut journal = ParsedJournal::default();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for (index, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let event: JournalEvent = serde_json::from_str(line)
+            .map_err(|error| format!("{}:{}: {error}", path.display(), index + 1))?;
+        match event {
+            JournalEvent::RunStarted {
+                mode, stage_ids, ..
+            } => {
+                journal.mode = Some(mode);
+                journal.stage_ids = Some(stage_ids);
+            }
+            JournalEvent::StageFinished {
+                stage_id,
+                outcome,
+                repeats,
+                stored,
+                key,
+                time_ms,
+                ..
+            } => {
+                if !seen.insert(stage_id.clone()) {
+                    return Err(format!(
+                        "{}: stage {stage_id} finished more than once",
+                        path.display()
+                    ));
+                }
+                journal.finished.insert(
+                    stage_id,
+                    Finished {
+                        outcome,
+                        repeats,
+                        stored: stored.is_some(),
+                        key,
+                        time_ms,
+                    },
+                );
+            }
+            JournalEvent::RunFinished { verdict, .. } => {
+                journal.verdict = Some(verdict);
+            }
+            _ => {}
+        }
+    }
+    Ok(journal)
+}
+
+fn prove_journal(
+    plan: &Plan,
+    journal: &ParsedJournal,
+    keys: &BTreeMap<String, StageKey>,
+    problems: &mut Vec<String>,
+) {
+    if journal.mode.as_deref() != Some("hidden") {
+        problems.push("the proving run is not a hidden run".to_owned());
+    }
+    let planned: BTreeSet<String> = plan
+        .stages
+        .iter()
+        .map(|planned| planned.stage.id.clone())
+        .collect();
+    if let Some(ids) = &journal.stage_ids {
+        let started: BTreeSet<String> = ids.iter().cloned().collect();
+        if started != planned {
+            problems.push(format!(
+                "the proving run did not start this plan (started {}, planned {})",
+                started.len(),
+                planned.len()
+            ));
+        }
+    } else {
+        problems.push("the proving run has no RunStarted record".to_owned());
+    }
+    if !matches!(journal.verdict, Some(Verdict::Pass)) {
+        problems.push("the proving run did not finish with a pass".to_owned());
+    }
+    for planned in &plan.stages {
+        let stage = &planned.stage;
+        let Some(finished) = journal.stage_finished(&stage.id) else {
+            problems.push(format!("{}: no finish record in the proving run", stage.id));
+            continue;
+        };
+        if finished.repeats != stage.repeats.max(1) {
+            problems.push(format!(
+                "{}: {} of {} repeats in the proving run",
+                stage.id,
+                finished.repeats,
+                stage.repeats.max(1)
+            ));
+        }
+        let acceptable = match &finished.outcome {
+            StageOutcome::Pass => true,
+            StageOutcome::Warn { .. } => stage.evidence_only,
+            _ => false,
+        };
+        if !acceptable {
+            problems.push(format!(
+                "{}: {:?} in the proving run; a certification needs a pass",
+                stage.id, finished.outcome
+            ));
+        }
+        if finished.stored {
+            problems.push(format!(
+                "{}: came from the store inside the proving run; one fresh run is required",
+                stage.id
+            ));
+        }
+        if let Some(key) = keys.get(&stage.id)
+            && let Some(journal_key) = &finished.key
+            && journal_key != key.as_str()
+        {
+            problems.push(format!(
+                "{}: the journal key differs from the current inputs",
+                stage.id
+            ));
+        }
+    }
+}
+
+fn cancel_on_later_failure(
+    journal_dir: &Path,
+    proving: &Path,
+    plan: &Plan,
+    keys: &BTreeMap<String, StageKey>,
+    problems: &mut Vec<String>,
+) {
+    let Ok(entries) = std::fs::read_dir(journal_dir) else {
+        return;
+    };
+    let evidence_only: BTreeSet<&str> = plan
+        .stages
+        .iter()
+        .filter(|planned| planned.stage.evidence_only)
+        .map(|planned| planned.stage.id.as_str())
+        .collect();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == proving || path.extension().and_then(|value| value.to_str()) != Some("jsonl") {
+            continue;
+        }
+        let Ok(journal) = read_journal(&path) else {
+            continue;
+        };
+        for (stage_id, finished) in &journal.finished {
+            let Some(key) = keys.get(stage_id) else {
+                continue;
+            };
+            if finished.key.as_deref() != Some(key.as_str()) {
+                continue;
+            }
+            let acceptable = match &finished.outcome {
+                StageOutcome::Pass => true,
+                StageOutcome::Warn { .. } => evidence_only.contains(stage_id.as_str()),
+                _ => false,
+            };
+            if !acceptable {
+                problems.push(format!(
+                    "{}: a later run {} failed this stage with the same inputs",
+                    stage_id,
+                    path.file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                ));
+            }
+        }
+    }
+}
+
+/// The journal directory the CLI uses, kept in one place.
+pub fn journal_dir(host: &Host) -> PathBuf {
+    host.root.join("target/glance-gate")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_journal_line_that_is_not_json_is_refused() {
+        let dir = std::env::temp_dir().join(format!(
+            "glance-gate-proved-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("bad.jsonl");
+        std::fs::write(&path, "not json\n").expect("write");
+        assert!(read_journal(&path).is_err());
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn an_empty_journal_does_not_block_the_parser() {
+        let journal = ParsedJournal::default();
+        assert!(journal.stage_finished("x").is_none());
+    }
+}

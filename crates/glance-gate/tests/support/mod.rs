@@ -106,6 +106,7 @@ pub fn stage(id: &str, tier: Tier, phase: Phase, likelihood: u8, cost_ms: u64) -
         evidence_only: false,
         storable: Storable::Storable,
         warn_only: false,
+        certification: false,
         allowed_exit_codes: Vec::new(),
         stdout_path: None,
         evidence: Vec::new(),
@@ -203,6 +204,15 @@ pub struct FakeExecutor {
     pub interrupt_after_calls: usize,
     pub interrupt_calls: usize,
     pub dropped_env: Vec<String>,
+    /// When true, `write_text` creates the file as the real executor does.
+    pub write_to_disk: bool,
+    /// Per-token stdout for a scenario command started by `start`.
+    pub started_outputs: BTreeMap<u64, String>,
+    /// Fail `start` when the program contains this text.
+    pub fail_program: Option<String>,
+    /// Build a scenario output from `start`'s own arguments. A test with scripted executions
+    /// leaves this off so the scripted output wins.
+    pub scenario_output_from_start: bool,
     /// When set, `start`/`poll` record the virtual time of each stage interval.
     pub clock: Option<SharedClock>,
     pub started_at: BTreeMap<u64, u64>,
@@ -236,6 +246,10 @@ impl Default for FakeExecutor {
             interrupt_after_calls: 0,
             interrupt_calls: 0,
             dropped_env: Vec::new(),
+            write_to_disk: false,
+            started_outputs: BTreeMap::new(),
+            fail_program: None,
+            scenario_output_from_start: false,
             clock: None,
             started_at: BTreeMap::new(),
             finished_at: BTreeMap::new(),
@@ -274,6 +288,10 @@ impl FakeExecutor {
     }
 }
 
+fn command_program(command: &CommandSpec) -> &str {
+    &command.program
+}
+
 impl Executor for FakeExecutor {
     fn preflight(&mut self, check: &PreflightCheck) -> Result<PreflightResult, ExecutorError> {
         Ok(self
@@ -305,6 +323,16 @@ impl Executor for FakeExecutor {
         if let Some(error) = self.fail_start_once.take() {
             return Err(error);
         }
+        if self
+            .fail_program
+            .as_ref()
+            .is_some_and(|needle| _command.program.contains(needle))
+        {
+            return Err(ExecutorError::new(format!(
+                "fixture refuses {}",
+                _command.program
+            )));
+        }
         self.start_priority.push(priority);
         let handle = ProcessHandle {
             token: self.next_token,
@@ -314,6 +342,24 @@ impl Executor for FakeExecutor {
         self.next_token += 1;
         self.next_pid += 1;
         self.started.insert(handle.token, handle);
+        if self.scenario_output_from_start
+            && command_program(_command).ends_with("vsession-scenario")
+        {
+            let expect = _command
+                .args
+                .iter()
+                .find_map(|arg| arg.strip_prefix("--expect-fail="))
+                .map(|targets| targets.split(',').map(str::to_owned).collect::<Vec<_>>())
+                .unwrap_or_default();
+            let output = if expect.is_empty() {
+                write_scenario_output(&[("fixture", true)], true)
+            } else {
+                let checks: Vec<(&str, bool)> =
+                    expect.iter().map(|id| (id.as_str(), false)).collect();
+                write_scenario_output(&checks, false)
+            };
+            self.started_outputs.insert(handle.token, output);
+        }
         if let Some(clock) = &self.clock {
             self.started_at.insert(handle.token, clock.now());
         }
@@ -344,6 +390,9 @@ impl Executor for FakeExecutor {
     }
 
     fn output(&mut self, _handle: &ProcessHandle) -> Result<String, ExecutorError> {
+        if let Some(output) = self.started_outputs.get(&_handle.token) {
+            return Ok(output.clone());
+        }
         if let Some(output) = &self.output_override {
             return Ok(output.clone());
         }
@@ -375,6 +424,13 @@ impl Executor for FakeExecutor {
 
     fn write_text(&mut self, path: &str, text: &str) -> Result<(), ExecutorError> {
         self.written.push((path.to_owned(), text.to_owned()));
+        if self.write_to_disk {
+            if let Some(parent) = std::path::Path::new(path).parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|error| ExecutorError::new(error.to_string()))?;
+            }
+            std::fs::write(path, text).map_err(|error| ExecutorError::new(error.to_string()))?;
+        }
         Ok(())
     }
 
@@ -483,6 +539,7 @@ pub fn healthy() -> GuardSnapshot {
         microphone: glance_gate::guard::DeviceUse::Idle,
         camera: glance_gate::guard::DeviceUse::Idle,
         screen_locked: false,
+        video_playing: false,
         real_input_since_last: false,
         hidden_watcher: WatcherHealth::NotRequired,
         hid_idle: Some(1_000),

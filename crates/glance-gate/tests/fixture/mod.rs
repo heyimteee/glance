@@ -71,12 +71,10 @@ impl Fixture {
         fs::create_dir_all(&home).expect("home");
         let now_ms = 1_766_000_000_000;
         let settings = AwaySettings {
-            quiet_seconds: 600,
+            quiet_seconds: 30,
             real_cursor_rounds: 10,
-            remove_old_build_reg154: false,
-            remove_hidden_settings_gate: false,
             out_dir: temp.join("out"),
-            ab_evidence: None,
+            prepared_dir: temp.join("prepared"),
         };
         let approval = AwayApproval::new_at("coffee break", now_ms).expect("approval");
         let mut fixture = Self {
@@ -186,13 +184,11 @@ impl Fixture {
         );
         let evidence: Vec<String> = [
             "real-current.txt",
-            "real-reg154.txt",
             "settings-visible.log",
-            "settings-hidden/gate.log",
-            "settings-hidden/load.log",
-            "settings-hidden/summary.json",
-            "settings-compare.json",
+            "oracle.txt",
+            "fidelity.txt",
             "hidden-chain.json",
+            "calibration-evidence.json",
         ]
         .iter()
         .map(|name| format!("{out}/{name}"))
@@ -341,12 +337,22 @@ impl Fixture {
             false,
         );
         self.write("scripts/vsession-peer-tie.py", "print('peer')\n", false);
-        self.write("scripts/vsession-fidelity.sh", "#!/bin/sh\nset -eu\n", true);
         self.write(
-            "scripts/vsession-settings-compare.py",
-            "print('compare')\n",
+            "scripts/vsession-fidelity.py",
+            "#!/usr/bin/env python3\nprint('fidelity')\n",
             false,
         );
+        self.write(
+            "scripts/vsession-calibration-evidence.py",
+            "#!/usr/bin/env python3\nprint('evidence')\n",
+            false,
+        );
+        self.write(
+            "scripts/settings-level-order.swift",
+            "// level order\n",
+            false,
+        );
+        self.write("scripts/quit-glance.swift", "// quit helper\n", false);
         self.write("bin/footprint", "#!/bin/sh\nexit 0\n", true);
         self.write("bin/xcrun", "#!/bin/sh\nexit 0\n", true);
         for (path, source) in [
@@ -402,6 +408,19 @@ impl Fixture {
             "<plist><dict><key>CFBundleIdentifier</key><string>com.heyimteee.glance.dev.peer</string><key>CFBundleShortVersionString</key><string>1.3.5</string></dict></plist>\n",
             false,
         );
+        let prepared = self.settings.prepared_dir.clone();
+        fs::create_dir_all(&prepared).expect("prepared dir");
+        for tool in ["settings-level-order", "real-input-gate", "quit-glance"] {
+            let path = prepared.join(tool);
+            fs::write(&path, "#!/bin/sh\nexit 0\n").expect("prepared tool");
+            let mut permissions = fs::metadata(&path).expect("metadata").permissions();
+            permissions.set_mode(0o755);
+            fs::set_permissions(&path, permissions).expect("chmod");
+        }
+        fs::write(prepared.join("hidden-chain.json"), "{\"scenarios\": []}\n")
+            .expect("hidden chain");
+        fs::write(prepared.join("fidelity-hidden.json"), "{\"pass\": true}\n")
+            .expect("hidden fidelity");
         self.write("tools/vsession/calibration/.keep", "", false);
         self.write_app(
             "release app",
@@ -549,6 +568,7 @@ pub fn stage(id: &str, order: u32, action: Action, stdout: Option<String>) -> St
         },
         evidence: Vec::new(),
         warn_only: false,
+        certification: false,
         allowed_exit_codes: Vec::new(),
         stdout_path: stdout,
         action,

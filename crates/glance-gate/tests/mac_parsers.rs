@@ -1,15 +1,6 @@
 use glance_gate::guard::DeviceUse;
 use glance_gate::guard::Guard;
-use glance_gate::mac::{parse_hid_idle, parse_pgrep, parse_pmset, parse_screen_lock};
-
-#[test]
-fn pgrep_zero_is_running_one_is_not_running_anything_else_blocks() {
-    assert_eq!(parse_pgrep(Some(0), "4242\n"), Ok(Some(4242)));
-    assert!(parse_pgrep(Some(0), "").is_err());
-    assert_eq!(parse_pgrep(Some(1), ""), Ok(None));
-    assert!(parse_pgrep(Some(2), "").is_err());
-    assert!(parse_pgrep(None, "").is_err());
-}
+use glance_gate::mac::{parse_assertions, parse_discord_ps, parse_screen_lock};
 
 #[test]
 fn pmset_assertions_detect_microphone_camera_and_failure() {
@@ -19,12 +10,15 @@ Assertion status system-wide:
    com.apple.audio.audio-in       1
    com.apple.cameracaptured-idle  1
 ";
-    assert_eq!(
-        parse_pmset(Some(recorded)),
-        (DeviceUse::InUse, DeviceUse::InUse)
-    );
-    assert_eq!(parse_pmset(Some("")), (DeviceUse::Idle, DeviceUse::Idle));
-    assert_eq!(parse_pmset(None), (DeviceUse::Unknown, DeviceUse::Unknown));
+    let assertions = parse_assertions(Some(recorded));
+    assert_eq!(assertions.microphone, DeviceUse::InUse);
+    assert_eq!(assertions.camera, DeviceUse::InUse);
+    let idle = parse_assertions(Some(""));
+    assert_eq!(idle.microphone, DeviceUse::Idle);
+    assert_eq!(idle.camera, DeviceUse::Idle);
+    let unknown = parse_assertions(None);
+    assert_eq!(unknown.microphone, DeviceUse::Unknown);
+    assert_eq!(unknown.camera, DeviceUse::Unknown);
 }
 
 #[test]
@@ -51,18 +45,6 @@ fn screen_lock_absent_key_means_unlocked_but_unreadable_means_locked() {
     }
     assert!(parse_screen_lock(Some("no console users entry")));
     assert!(parse_screen_lock(None));
-}
-
-#[test]
-fn hid_idle_reads_nanoseconds_and_missing_is_none() {
-    let recorded = r#"
-    | {
-    |   "HIDIdleTime" = 123456789
-    | }
-"#;
-    assert_eq!(parse_hid_idle(Some(recorded)), Some(123_456_789));
-    assert_eq!(parse_hid_idle(Some("no idle time")), None);
-    assert_eq!(parse_hid_idle(None), None);
 }
 
 #[test]
@@ -107,4 +89,100 @@ fn a_visible_sample_without_the_user_input_detector_blocks() {
             .is_err()
     );
     let _removed = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn discord_is_found_by_bundle_path_or_by_its_command_name() {
+    let ps =
+        "  100 /usr/libexec/something\n  4242 /Applications/Discord.app/Contents/MacOS/Discord\n";
+    assert_eq!(parse_discord_ps(ps), Some(4242));
+    let helper = "  7 /Applications/Discord.app/Contents/Frameworks/Discord Helper (Renderer)\n";
+    assert_eq!(parse_discord_ps(helper), Some(7));
+    for name in [
+        "  9 Discord\n",
+        "  9 /opt/discord\n",
+        "  9 /usr/local/bin/discord\n",
+    ] {
+        assert_eq!(parse_discord_ps(name), Some(9), "{name}");
+    }
+    assert_eq!(
+        parse_discord_ps(
+            "  1 /usr/bin/glance\n  2 /Applications/Glance.app/Contents/MacOS/Glance\n"
+        ),
+        None
+    );
+}
+
+#[test]
+fn a_playing_video_is_another_process_display_assertion_not_caffeinate() {
+    let video = "\n   pid 999(QuickTime Player): [0x1] 00:01:00 PreventUserIdleDisplaySleep named: \"video\"\n";
+    assert!(parse_assertions(Some(video)).video_playing);
+    let caffeinate = "\n   pid 12(caffeinate): [0x1] 00:01:00 PreventUserIdleDisplaySleep named: \"caffeinate\"\n";
+    assert!(!parse_assertions(Some(caffeinate)).video_playing);
+    assert!(!parse_assertions(Some("")).video_playing);
+    assert!(!parse_assertions(None).video_playing);
+}
+
+#[test]
+fn the_hidden_watcher_stops_on_stop_and_comes_back_on_restart() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!(
+        "glance-gate-watcher-stop-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).expect("dir");
+    let watcher = dir.join("hidden-watch");
+    std::fs::write(
+        &watcher,
+        format!(
+            "#!/bin/sh\necho $$ > \"{}/watch.pid\"\nwhile [ ! -e \"{}/STOP\" ]; do sleep 0.05; done\n",
+            dir.display(),
+            dir.display()
+        ),
+    )
+    .expect("watch script");
+    let mut permissions = std::fs::metadata(&watcher).expect("metadata").permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&watcher, permissions).expect("chmod");
+    // Start the watcher from a shell that exits at once, so it is not this process's child and
+    // a killed watcher can be reaped by init exactly as the morning script's watcher is.
+    std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(format!("\"{}\" >/dev/null 2>&1 &", watcher.display()))
+        .status()
+        .expect("start");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !dir.join("watch.pid").exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    let mut guard = glance_gate::mac::SystemGuard::with_watcher_dir(dir.clone(), dir.clone());
+    guard.stop_watcher().expect("stop");
+    assert!(dir.join("STOP").exists());
+    assert_ne!(
+        glance_gate::mac::watcher_health(&dir),
+        glance_gate::guard::WatcherHealth::Healthy
+    );
+    guard.restart_watcher().expect("restart");
+    assert!(!dir.join("STOP").exists());
+    assert_eq!(
+        glance_gate::mac::watcher_health(&dir),
+        glance_gate::guard::WatcherHealth::Healthy
+    );
+    let pid: i32 = std::fs::read_to_string(dir.join("watch.pid"))
+        .expect("pid")
+        .trim()
+        .parse()
+        .expect("number");
+    drop(
+        std::process::Command::new("/bin/kill")
+            .arg(pid.to_string())
+            .status(),
+    );
+    drop(std::fs::remove_dir_all(dir));
 }

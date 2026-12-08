@@ -4,12 +4,16 @@
 use std::path::PathBuf;
 
 use glance_gate::away::{
-    AwayFacts, AwayPlan, AwayReport, AwayRequest, AwayRun, AwaySettings, plan_away, run_away,
+    AwayFacts, AwayPlan, AwayReport, AwayRequest, AwayRun, AwaySettings, diagnostic_plan,
+    plan_away, render_final_block, run_away,
 };
 use glance_gate::catalog::hidden_gate;
 use glance_gate::clock::SystemClock;
 use glance_gate::journal::FileJournal;
 use glance_gate::plan::{AwayApproval, Host, HostOs, Mode, Plan, Request, plan};
+use glance_gate::prepare::{PrepareRequest, prepare, require_prepared};
+use glance_gate::progress::{ProgressJournal, ProgressWriter};
+use glance_gate::proved;
 use glance_gate::rehearse::{
     PathRequest, Request as RehearsalRequest, Scope, SystemFacts, build_path, rehearse,
     require_start,
@@ -41,6 +45,8 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
     match command {
         "plan" | "dry-run" => plan_command(&args[1..]),
         "run" => run_command(&args[1..]),
+        "prepare" => prepare_command(&args[1..]),
+        "proved" => proved_command(&args[1..]),
         "rehearse" => rehearse_command(&args[1..]),
         "quick" => glance_gate::quick::command(&args[1..]),
         "nightly" => glance_gate::nightly_cli::command(&args[1..]),
@@ -58,21 +64,21 @@ fn usage() -> String {
                     [--away-words WORDS --away-at-ms EPOCH_MS]
                     [--allow-quit-user-glance]
                     [--quiet-seconds N] [--real-cursor-rounds N]
-                    [--remove-old-build-reg154] [--remove-hidden-settings-gate]
-                    [--away-out DIR] [--ab-evidence FILE]
-                    [--old-app APP] [--old-app-sha SHA]
+                    [--away-out DIR] [--prepared-dir DIR]
                     [--app-commit COMMIT] [--app-sha SHA]
                     [--resume RUN_ID] [--lanes N] [--session-slots N]
                     [--session-pointers]
                     [--root DIR] [--app APP] [--run-id ID] [--json]
-  glance-gate run   [same options] [--journal PATH]
+  glance-gate run   [same options] [--journal PATH] [--detach]
                     [--stored-verdicts | --fresh] [--store DIR]
+  glance-gate prepare --for away [same plan options] [--json]
+  glance-gate proved --app APP [--store DIR] [--root DIR] [--json]
   glance-gate rehearse --for away|release [same plan options] [--token PATH] [--json]
   glance-gate quick [--base REF] [--dry-run] [--first] [--root DIR] [--app APP]
                     [--run-id ID] [--journal PATH] [--store DIR] [--fresh] [--json]
   glance-gate nightly [--seed N] [--replay SEED] [--rounds N] [--minutes N]
                     [--min-free-gib N] [--max-identical-failures N]
-                    [--user-idle-seconds N] [--evidence DIR] [--journal PATH]
+                    [--user-idle-seconds N (accepted, no effect)] [--evidence DIR] [--journal PATH]
                     [--root DIR] [--app APP] [--run-id ID] [--dry-run]
   glance-gate dry-run  (alias of plan)
 
@@ -88,10 +94,24 @@ shared `current` pointer. Both default to today's behaviour.
 Without --stored-verdicts or --fresh, run is unchanged: every stage runs. --fresh ignores
 stored passes and re-proves them. Release runs refuse stored passes until the user approves.
 
+prepare --for away does every hidden step while the user still works: it compiles the Swift
+tools, checks or builds the bundles, runs the hidden gate with its ten-run soak (stored verdicts
+on, fresh), proves it, runs the hidden chain and the hidden fidelity half and the rehearsal, and
+ends with `ready` or a list of what is missing. The away run refuses to start without a fresh
+manifest from it.
+proved starts nothing. It prints each hidden stage with the run and time that proved it. It
+exits 0 only when every hidden stage, including the soak, has a pass from one complete fresh run
+with exactly the current inputs, and no later run failed any of those stages with the same
+inputs.
+--detach starts the away run under nohup, detached from this terminal, and returns at once:
+  nohup <this binary> run --mode away ... >> target/glance-gate/away.stdout 2>&1 &
+A dead SSH session then cannot kill or orphan the run; follow target/glance-gate/<run>.jsonl,
+the progress file in the away out directory, or the final block.
 nightly runs hidden stages only, in one background lane, and never reads or records stored
 verdicts. Each round is ordered by a recorded seed; --replay repeats one round exactly. It
-pauses while Discord, the microphone, the camera or the user is active. The ten-run soak stays
-in the gate and is not part of a night. --dry-run prints the seeded plan on Linux."
+pauses while Discord, the microphone or the camera is active; HIDIdleTime is not used because
+our own synthetic events reset it. The ten-run soak stays in the gate and is not part of a
+night. --dry-run prints the seeded plan on Linux."
         .to_owned()
 }
 
@@ -105,13 +125,9 @@ struct Options {
     allow_quit_user_glance: bool,
     quiet_seconds: u64,
     real_cursor_rounds: u32,
-    remove_old_build_reg154: bool,
-    remove_hidden_settings_gate: bool,
     away_out: Option<PathBuf>,
-    ab_evidence: Option<PathBuf>,
-    old_app: Option<PathBuf>,
-    old_app_bundle_id: String,
-    old_app_sha: Option<String>,
+    prepared_dir: Option<PathBuf>,
+    detach: bool,
     app_commit: Option<String>,
     app_sha: Option<String>,
     app_bundle_id: String,
@@ -143,15 +159,10 @@ impl Options {
             away_at_ms: None,
             allow_quit_user_glance: false,
             quiet_seconds: glance_gate::away::DEFAULT_QUIET_SECONDS,
-            real_cursor_rounds: 10,
-            remove_old_build_reg154: false,
-            remove_hidden_settings_gate: false,
+            real_cursor_rounds: glance_gate::away::REAL_CURSOR_ROUNDS,
             away_out: None,
-            ab_evidence: std::env::var_os("GLANCE_AB_EVIDENCE").map(PathBuf::from),
-            old_app: std::env::var_os("GLANCE_453E07B_APP").map(PathBuf::from),
-            old_app_bundle_id: std::env::var("GLANCE_453E07B_BID")
-                .unwrap_or_else(|_| "com.heyimteee.glance.dev.e2epre".to_owned()),
-            old_app_sha: std::env::var("GLANCE_453E07B_SHA").ok(),
+            prepared_dir: std::env::var_os("GLANCE_GATE_PREPARED_DIR").map(PathBuf::from),
+            detach: false,
             app_commit: std::env::var("GLANCE_APP_COMMIT").ok(),
             app_sha: std::env::var("GLANCE_APP_SHA256").ok(),
             app_bundle_id: std::env::var("GLANCE_APP_BUNDLE_ID")
@@ -237,32 +248,16 @@ impl Options {
                         .map_err(|_| "--real-cursor-rounds needs an integer".to_owned())?;
                     index += 2;
                 }
-                "--remove-old-build-reg154" => {
-                    options.remove_old_build_reg154 = true;
-                    index += 1;
+                "--prepared-dir" => {
+                    options.prepared_dir = Some(PathBuf::from(next("--prepared-dir")?));
+                    index += 2;
                 }
-                "--remove-hidden-settings-gate" => {
-                    options.remove_hidden_settings_gate = true;
+                "--detach" => {
+                    options.detach = true;
                     index += 1;
                 }
                 "--away-out" => {
                     options.away_out = Some(PathBuf::from(next("--away-out")?));
-                    index += 2;
-                }
-                "--ab-evidence" => {
-                    options.ab_evidence = Some(PathBuf::from(next("--ab-evidence")?));
-                    index += 2;
-                }
-                "--old-app" => {
-                    options.old_app = Some(PathBuf::from(next("--old-app")?));
-                    index += 2;
-                }
-                "--old-app-bundle-id" => {
-                    options.old_app_bundle_id = next("--old-app-bundle-id")?;
-                    index += 2;
-                }
-                "--old-app-sha" => {
-                    options.old_app_sha = Some(next("--old-app-sha")?);
                     index += 2;
                 }
                 "--app-commit" => {
@@ -372,10 +367,11 @@ impl Options {
         AwaySettings {
             quiet_seconds: self.quiet_seconds,
             real_cursor_rounds: self.real_cursor_rounds,
-            remove_old_build_reg154: self.remove_old_build_reg154,
-            remove_hidden_settings_gate: self.remove_hidden_settings_gate,
             out_dir,
-            ab_evidence: self.ab_evidence.clone(),
+            prepared_dir: self
+                .prepared_dir
+                .clone()
+                .unwrap_or_else(|| self.root.join("target/glance-gate/prepared-away")),
         }
     }
 
@@ -387,9 +383,6 @@ impl Options {
                 .unwrap_or_else(|| "unknown".to_owned()),
             app_code_sha256: self.app_sha.clone().unwrap_or_default(),
             app_bundle_id: self.app_bundle_id.clone(),
-            old_app: self.old_app.clone(),
-            old_app_bundle_id: self.old_app_bundle_id.clone(),
-            old_app_code_sha256: self.old_app_sha.clone(),
             settings_open_mb: std::env::var("GLANCE_SETTINGS_OPEN_MB").unwrap_or_default(),
             settings_closed_mb: std::env::var("GLANCE_SETTINGS_CLOSED_MB").unwrap_or_default(),
         }
@@ -558,10 +551,12 @@ fn print_away_plan(away: &AwayPlan) {
         away.estimate_ms / 1_000,
         away.deferred_ms
     );
-    println!("switches:");
-    for line in away.render_switches().lines() {
-        println!("  {line}");
-    }
+    println!(
+        "settings: quiet={}s real-cursor-rounds={} prepared={}",
+        away.settings.quiet_seconds,
+        away.settings.real_cursor_rounds,
+        away.settings.prepared_dir.display()
+    );
     println!("preflight:");
     for check in &away.plan.preflight {
         println!("  - {}: {}", check.id, check.description);
@@ -617,6 +612,162 @@ fn print_deferred(deferred: &[glance_gate::plan::DeferredStage]) {
         );
         if !entry.change.is_empty() {
             println!("      change: {}", entry.change);
+        }
+    }
+}
+
+fn prepare_command(args: &[String]) -> Result<i32, String> {
+    let options = Options::parse(args)?;
+    if options.scope != Some(Scope::Away) {
+        return Err("prepare needs --for away".to_owned());
+    }
+    let host = options.host();
+    if host.os != HostOs::MacOs {
+        eprintln!("environment: prepare must run on the Mac; the hidden gate needs macOS");
+        return Ok(EXIT_ENVIRONMENT);
+    }
+    let mut request = options.away_request(true)?;
+    resolve_facts(&host, &mut request, true)?;
+    let away = plan_away(&host, &request).map_err(|error| error.to_string())?;
+    let token_path = options
+        .token
+        .clone()
+        .unwrap_or_else(|| host.root.join("target/glance-gate/rehearsal-away.json"));
+    let journal_path = host
+        .root
+        .join("target/glance-gate")
+        .join(format!("prepare-{}.jsonl", request.run_id));
+    let mut journal = FileJournal::create(&journal_path)
+        .map_err(|error| format!("journal {}: {error}", journal_path.display()))?;
+    let mut executor = glance_gate::process::ProcessExecutor::new(host.clone());
+    let mut clock = SystemClock::new();
+    #[cfg(target_os = "macos")]
+    let mut guard = glance_gate::mac::SystemGuard::new(host.root.clone());
+    #[cfg(not(target_os = "macos"))]
+    let mut guard = glance_gate::cli::unreachable_guard();
+    let facts = SystemFacts::new();
+    let outcome = prepare(
+        &PrepareRequest {
+            host: &host,
+            settings: &away.settings,
+            approval: &away.approval,
+            facts: &away.facts,
+            run_id: request.run_id.clone(),
+            now_ms: request.now_ms,
+            token_path,
+            schedule: options.schedule_options()?,
+            quit_helper_source: glance_gate::prepare::quit_helper_source(),
+        },
+        &mut executor,
+        &mut clock,
+        &mut guard,
+        &mut journal,
+        &facts,
+    );
+    if options.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&outcome)
+                .map_err(|error| format!("serialise prepare: {error}"))?
+        );
+    } else if outcome.ready {
+        println!("prepare --for away: ready");
+        for note in &outcome.notes {
+            println!("NOTE {note}");
+        }
+    } else {
+        println!("prepare --for away: NOT READY");
+        for finding in &outcome.findings {
+            println!("MISSING {finding}");
+        }
+        for note in &outcome.notes {
+            println!("NOTE {note}");
+        }
+    }
+    Ok(if outcome.ready { 0 } else { EXIT_ENVIRONMENT })
+}
+
+fn proved_command(args: &[String]) -> Result<i32, String> {
+    let root = std::env::current_dir().map_err(|error| error.to_string())?;
+    let mut root = root;
+    let mut app: Option<String> = None;
+    let mut store: Option<PathBuf> = None;
+    let mut json = false;
+    let mut index = 0;
+    while index < args.len() {
+        let value = |index: usize| {
+            args.get(index + 1)
+                .cloned()
+                .ok_or_else(|| format!("{} needs a value", args[index]))
+        };
+        match args[index].as_str() {
+            "--app" => {
+                app = Some(value(index)?);
+                index += 2;
+            }
+            "--store" => {
+                store = Some(PathBuf::from(value(index)?));
+                index += 2;
+            }
+            "--root" => {
+                root = PathBuf::from(value(index)?);
+                index += 2;
+            }
+            "--json" => {
+                json = true;
+                index += 1;
+            }
+            "--help" | "-h" => {
+                println!("{}", usage());
+                return Ok(0);
+            }
+            other => return Err(format!("proved: unknown argument {other}")),
+        }
+    }
+    let Some(app) = app else {
+        return Err("proved needs --app APP".to_owned());
+    };
+    let mut host = Host::for_repo(root.clone());
+    host.app.fixed = PathBuf::from(app);
+    let store_path = store.unwrap_or_else(|| root.join("target/glance-gate/verdicts"));
+    let mut store = VerdictStore::new(store_path);
+    let mut executor = glance_gate::process::ProcessExecutor::new(host.clone());
+    let result = proved::prove(
+        &host,
+        &mut store,
+        &mut executor,
+        &proved::journal_dir(&host),
+    );
+    match result {
+        Ok(proof) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&proof)
+                        .map_err(|error| format!("serialise proof: {error}"))?
+                );
+            } else {
+                println!("{}", proof.render());
+            }
+            Ok(0)
+        }
+        Err(problems) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "proved": false,
+                        "problems": problems
+                    }))
+                    .map_err(|error| format!("serialise proof: {error}"))?
+                );
+            } else {
+                println!("proved: NOT PROVED");
+                for problem in problems {
+                    println!("  {problem}");
+                }
+            }
+            Ok(1)
         }
     }
 }
@@ -708,6 +859,9 @@ fn rehearse_command(args: &[String]) -> Result<i32, String> {
 
 fn run_command(args: &[String]) -> Result<i32, String> {
     let options = Options::parse(args)?;
+    if options.detach && options.mode != Mode::Away {
+        return Err("--detach is only available for --mode away".to_owned());
+    }
     if options.mode == Mode::Away && (options.stored || options.fresh || options.store.is_some()) {
         return Err(
             "run --mode away proves every stage; --stored-verdicts/--fresh/--store are for \
@@ -775,6 +929,9 @@ fn run_command(args: &[String]) -> Result<i32, String> {
 }
 
 fn run_away_command(options: &Options, host: &Host) -> Result<i32, String> {
+    if options.detach {
+        return detach_away(options);
+    }
     let mut request = options.away_request(true)?;
     let now_ms = request.now_ms;
     let mut resume = None;
@@ -823,6 +980,22 @@ fn run_away_command(options: &Options, host: &Host) -> Result<i32, String> {
         now_ms: request.now_ms,
     })?;
     let away = built.away;
+    let settings = away.settings.clone();
+    let out_dir = settings.out_dir.clone();
+    let schedule = options.schedule_options()?;
+    let prepared = match require_prepared(host, &away.plan, &settings, schedule) {
+        Ok(manifest) => manifest,
+        Err(problems) => {
+            eprintln!(
+                "environment: the away run has no fresh preparation in {}",
+                settings.prepared_dir.display()
+            );
+            for problem in problems {
+                eprintln!("  {problem}");
+            }
+            return Ok(EXIT_ENVIRONMENT);
+        }
+    };
     let token_path = options
         .token
         .clone()
@@ -831,7 +1004,7 @@ fn run_away_command(options: &Options, host: &Host) -> Result<i32, String> {
     let rehearsal = RehearsalRequest {
         scope: Scope::Away,
         plan: &away.plan,
-        settings: &away.settings,
+        settings: &settings,
         approval: &away.approval,
         root: &host.root,
         token_path: Some(&token_path),
@@ -849,35 +1022,79 @@ fn run_away_command(options: &Options, host: &Host) -> Result<i32, String> {
         }
         return Ok(EXIT_ENVIRONMENT);
     }
+    let diagnostic = resume.is_some();
+    let plan = if diagnostic {
+        diagnostic_plan(&away.plan)
+    } else {
+        away.plan.clone()
+    };
+    if !diagnostic {
+        // The preparation can age while the user works or a later hidden run can fail one of its
+        // stages. Prove it again before the user's Glance is touched, so a stale proof costs no
+        // away time.
+        let mut proof_executor = glance_gate::process::ProcessExecutor::new(host.clone());
+        let mut proof_store = VerdictStore::new(proved::journal_dir(host).join("verdicts"));
+        match proved::prove(
+            host,
+            &mut proof_store,
+            &mut proof_executor,
+            &proved::journal_dir(host),
+        ) {
+            Ok(proof) => println!(
+                "proved: {} hidden stages from {}",
+                proof.stages.len(),
+                proof.run_id
+            ),
+            Err(problems) => {
+                eprintln!("environment: the away run's hidden proof is stale");
+                for problem in problems {
+                    eprintln!("  {problem}");
+                }
+                return Ok(EXIT_ENVIRONMENT);
+            }
+        }
+    }
     let journal_path = options.journal.clone().unwrap_or_else(|| {
         host.root
             .join("target/glance-gate")
-            .join(format!("{}.jsonl", away.plan.run_id))
+            .join(format!("{}.jsonl", plan.run_id))
     });
-    let mut journal = FileJournal::create(&journal_path)
-        .map_err(|error| format!("journal {}: {error}", journal_path.display()))?;
-    glance_gate::away::create_artifact_dirs(&away.plan).map_err(|error| {
+    glance_gate::away::create_artifact_dirs(&plan).map_err(|error| {
         format!(
             "create away evidence directories under {}: {error}",
-            away.settings.out_dir.display()
+            out_dir.display()
         )
     })?;
+    let mut file_journal = FileJournal::create(&journal_path)
+        .map_err(|error| format!("journal {}: {error}", journal_path.display()))?;
+    let progress_path = out_dir.join("progress.log");
+    let progress = ProgressWriter::create(&progress_path, &plan)
+        .map_err(|error| format!("progress {}: {error}", progress_path.display()))?;
+    let mut journal = ProgressJournal::new(&mut file_journal, progress);
+
     let mut executor = glance_gate::process::ProcessExecutor::new(host.clone());
     let mut clock = SystemClock::new();
     #[cfg(target_os = "macos")]
     let mut guard = glance_gate::mac::SystemGuard::new(host.root.clone());
     #[cfg(not(target_os = "macos"))]
     let mut guard = glance_gate::cli::unreachable_guard();
-    let mut user_app = SystemUserGlance::new();
+    let mut user_app = SystemUserGlance::with_helper(prepared.quit_helper.clone());
+    #[cfg(target_os = "macos")]
+    let _display = DisplaySleeper::start();
+    #[cfg(target_os = "macos")]
+    let _watcher = WatcherRestarter::new(host.root.clone());
+    let run = AwayRun {
+        plan: &plan,
+        approval: &away.approval,
+        facts: away.facts.clone(),
+        out_dir: out_dir.clone(),
+        estimate_ms: away.estimate_ms,
+        now_ms,
+        diagnostic,
+    };
     let report = if let Some(reader) = resume.as_mut() {
         glance_gate::away::run_away_with(
-            AwayRun {
-                plan: &away.plan,
-                approval: &away.approval,
-                switches: away.switches.clone(),
-                estimate_ms: away.estimate_ms,
-                now_ms,
-            },
+            run,
             &mut executor,
             &mut clock,
             &mut guard,
@@ -890,13 +1107,7 @@ fn run_away_command(options: &Options, host: &Host) -> Result<i32, String> {
         )
     } else {
         run_away(
-            AwayRun {
-                plan: &away.plan,
-                approval: &away.approval,
-                switches: away.switches.clone(),
-                estimate_ms: away.estimate_ms,
-                now_ms,
-            },
+            run,
             &mut executor,
             &mut clock,
             &mut guard,
@@ -906,6 +1117,94 @@ fn run_away_command(options: &Options, host: &Host) -> Result<i32, String> {
     };
     print_away_report(&report, &journal_path);
     Ok(report.report.exit_code)
+}
+
+/// Start the away run detached from this terminal. `nohup` ignores SIGHUP, so a dead SSH
+/// session cannot kill the child; the progress file and the journal are the handles.
+fn detach_away(options: &Options) -> Result<i32, String> {
+    let settings = options.away_settings();
+    if let Err(error) = std::fs::create_dir_all(&settings.out_dir) {
+        return Err(format!("create {}: {error}", settings.out_dir.display()));
+    }
+    let log_path = settings.out_dir.join("away.stdout");
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .map_err(|error| format!("open {}: {error}", log_path.display()))?;
+    let exe = std::env::current_exe().map_err(|error| format!("current exe: {error}"))?;
+    let args = glance_gate::away::detach_argv(&exe, &std::env::args().skip(1).collect::<Vec<_>>());
+    let mut command = std::process::Command::new(glance_gate::away::NOHUP);
+    command.args(&args);
+    command
+        .stdout(std::process::Stdio::from(
+            log.try_clone().map_err(|error| error.to_string())?,
+        ))
+        .stderr(std::process::Stdio::from(log))
+        .stdin(std::process::Stdio::null());
+    let child = command.spawn().map_err(|error| format!("nohup: {error}"))?;
+    println!(
+        "started detached pid={} progress={} journal={} stdout={}",
+        child.id(),
+        settings.out_dir.join("progress.log").display(),
+        options
+            .journal
+            .clone()
+            .unwrap_or_else(|| options
+                .root
+                .join("target/glance-gate")
+                .join(format!("{}.jsonl", options.run_id)))
+            .display(),
+        settings.out_dir.join("away.stdout").display()
+    );
+    Ok(0)
+}
+
+#[cfg(target_os = "macos")]
+struct DisplaySleeper(std::process::Child);
+
+#[cfg(target_os = "macos")]
+impl DisplaySleeper {
+    fn start() -> Option<Self> {
+        std::process::Command::new("/usr/bin/caffeinate")
+            .args(["-di", "-w", &std::process::id().to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .ok()
+            .map(Self)
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for DisplaySleeper {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A panic-safe watcher restart. The library restarts on every normal exit path; this Drop is
+/// the net for an unwinding run.
+#[cfg(target_os = "macos")]
+struct WatcherRestarter {
+    root: PathBuf,
+}
+
+#[cfg(target_os = "macos")]
+impl WatcherRestarter {
+    fn new(root: PathBuf) -> Self {
+        Self { root }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for WatcherRestarter {
+    fn drop(&mut self) {
+        let mut guard = glance_gate::mac::SystemGuard::new(self.root.clone());
+        let _ = guard.restart_watcher();
+    }
 }
 
 /// Resolve the facts the existing tools read from the app bundles they are about to use. The
@@ -934,30 +1233,6 @@ fn resolve_facts(host: &Host, request: &mut AwayRequest, strict: bool) -> Result
             Ok(bundle) => request.facts.app_bundle_id = bundle,
             Err(error) if strict => return Err(error),
             Err(_) => {}
-        }
-    }
-    if let Some(old) = request.facts.old_app.clone() {
-        if request
-            .facts
-            .old_app_code_sha256
-            .as_deref()
-            .unwrap_or_default()
-            .is_empty()
-        {
-            match app_sha(&old) {
-                Ok(sha) => request.facts.old_app_code_sha256 = Some(sha),
-                Err(error) if strict => return Err(error),
-                Err(_) => {}
-            }
-        }
-        if request.facts.old_app_bundle_id.is_empty()
-            || request.facts.old_app_bundle_id == "com.heyimteee.glance.dev.e2epre"
-        {
-            match plist_value(&old, "CFBundleIdentifier") {
-                Ok(bundle) => request.facts.old_app_bundle_id = bundle,
-                Err(error) if strict => return Err(error),
-                Err(_) => {}
-            }
         }
     }
     for (field, key) in [
@@ -1049,15 +1324,13 @@ fn print_away_report(report: &AwayReport, journal_path: &std::path::Path) {
             "not allowed"
         }
     );
-    println!("estimate: {} ms; switches:", report.estimate_ms);
-    for line in report.render_switches().lines() {
-        println!("  {line}");
-    }
+    println!("estimate: {} ms", report.estimate_ms);
     print_deferred(&report.report.deferred);
     println!("user Glance:");
     for note in &report.user_glance {
         println!("  {note}");
     }
+    println!("{}", render_final_block(report));
 }
 
 fn print_report(report: &Report, journal_path: &std::path::Path) {

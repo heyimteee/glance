@@ -291,14 +291,14 @@ fn the_solo_types_are_decided_by_tier_and_group() {
         "a plain hidden stage is not solo"
     );
 
-    let plan = hidden_gate(&host);
-    let memory = plan
-        .deferred
+    let table = hidden_gate(&host);
+    let memory = table
+        .stages
         .iter()
-        .find(|entry| entry.stage.id == "release-gate.hidden-memory")
-        .expect("the deferred memory stage");
+        .find(|stage| stage.id == "release-gate.hidden-memory")
+        .expect("the hidden memory stage");
     assert!(
-        memory.stage.solo(),
+        memory.solo(),
         "the hidden memory stage is host-wide by type"
     );
 }
@@ -419,10 +419,10 @@ fn the_reported_estimate_table_is_what_the_plan_costs() {
             .map(|planned| planned.stage.cost_ms)
             .sum()
     };
-    assert_eq!(serial(&full), 669_000, "the full hidden gate today");
+    assert_eq!(serial(&full), 1_625_100, "the full hidden gate today");
     assert_eq!(
         serial(&without_soak),
-        381_000,
+        1_337_100,
         "the hidden gate without the soak"
     );
     assert_eq!(serial(&settings), 267_000, "a Settings edit");
