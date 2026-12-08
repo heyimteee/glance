@@ -6,6 +6,7 @@ mod support;
 
 use glance_gate::away::{AwayFacts, AwayRequest, plan_away};
 use glance_gate::prepare::{PrepareRequest, prepare, require_prepared, write_manifest};
+use glance_gate::rehearse::{Fact, HostFacts, ProcessFact};
 use glance_gate::schedule::ScheduleOptions;
 use glance_gate::stage::{AppRole, Tool};
 
@@ -26,6 +27,25 @@ fn host(fixture: &Fixture) -> glance_gate::plan::Host {
     let mut host = fixture::host(fixture.root.clone(), fixture.home.clone(), fixture.facts.os);
     host.app.fixed = fixture.root.join("dist/Glance Dev.app");
     host
+}
+
+/// The facts a real run resolves from the app preparation just built. Tests start with
+/// pre-build request facts, so the expectation after `prepare` uses this.
+fn resolved_facts(
+    fixture: &Fixture,
+    host: &glance_gate::plan::Host,
+    mut facts: AwayFacts,
+) -> AwayFacts {
+    if let Fact::Known(value) = fixture.facts.app_commit(&host.app.fixed) {
+        facts.app_commit = value;
+    }
+    if let Fact::Known(value) = fixture.facts.app_code_sha256(&host.app.fixed) {
+        facts.app_code_sha256 = value;
+    }
+    if let Fact::Known(value) = fixture.facts.app_bundle_id(&host.app.fixed) {
+        facts.app_bundle_id = value;
+    }
+    facts
 }
 
 fn request<'a>(
@@ -97,7 +117,11 @@ fn prepare_writes_a_manifest_that_unlocks_the_away_run() {
     assert!(manifest.tools.contains_key("real-input-gate"));
     assert!(manifest.tools.contains_key("settings-level-order"));
 
-    let away = plan(&fixture, &host, &facts);
+    let away = plan(
+        &fixture,
+        &host,
+        &resolved_facts(&fixture, &host, facts.clone()),
+    );
     let checked = require_prepared(
         request.host,
         &away.plan,
@@ -119,6 +143,161 @@ fn prepare_writes_a_manifest_that_unlocks_the_away_run() {
         .map(|command| command.env["GLANCE_APP_NAME"].as_str())
         .collect();
     assert_eq!(production, ["GlanceProduction"]);
+}
+
+/// `app.commit-plan` is checked against the app preparation just built, not against the facts
+/// the CLI resolved before the rebuild. Starting with the old commit must not make preparation
+/// fail; the plan now records the freshly built app's commit, digest and bundle id while the
+/// Settings ceilings survive from the request.
+#[test]
+fn prepare_refreshes_the_app_facts_the_build_changed() {
+    let fixture = Fixture::mac();
+    let host = host(&fixture);
+    let mut facts = facts();
+    facts.app_commit = "old-commit".to_owned();
+    facts.app_code_sha256 = "old-sha".to_owned();
+    facts.settings_open_mb = "31.5".to_owned();
+    facts.settings_closed_mb = "27.5".to_owned();
+    let request = request(&fixture, &host, &facts);
+    let mut executor = FakeExecutor {
+        write_to_disk: true,
+        scenario_output_from_start: true,
+        ..FakeExecutor::default()
+    };
+    let outcome = prepare(
+        &request,
+        &mut executor,
+        &mut VirtualClock::default(),
+        &mut ScriptedGuard::healthy(),
+        &mut support::RecordingJournal::default(),
+        &fixture.facts,
+    );
+    assert!(outcome.ready, "{:#?}", outcome.findings);
+    assert!(
+        !outcome
+            .findings
+            .iter()
+            .any(|finding| finding.contains("app.commit-plan")),
+        "{:#?}",
+        outcome.findings
+    );
+
+    // The manifest must cover the plan the away run will build after its own fact resolution:
+    // new commit, new executable digest, same bundle id, and the request's ceilings unchanged.
+    let expected = plan(
+        &fixture,
+        &host,
+        &resolved_facts(&fixture, &host, facts.clone()),
+    );
+    require_prepared(
+        &host,
+        &expected.plan,
+        fixture.settings(),
+        ScheduleOptions::default(),
+    )
+    .expect("the manifest covers the freshly built app and the request's other facts");
+}
+
+/// The refresh runs only after the bundle build succeeded. A builder that exits 0 but leaves no
+/// app is still a named refusal, not a refreshed plan over a stale bundle.
+#[test]
+fn a_build_that_leaves_no_app_still_fails_before_the_facts_refresh() {
+    let fixture = Fixture::mac();
+    let host = host(&fixture);
+    std::fs::remove_dir_all(host.app.fixed.clone()).expect("remove the built app");
+    let facts = facts();
+    let request = request(&fixture, &host, &facts);
+    let mut executor = FakeExecutor {
+        write_to_disk: true,
+        scenario_output_from_start: true,
+        ..FakeExecutor::default()
+    };
+    let outcome = prepare(
+        &request,
+        &mut executor,
+        &mut VirtualClock::default(),
+        &mut ScriptedGuard::healthy(),
+        &mut support::RecordingJournal::default(),
+        &fixture.facts,
+    );
+    assert!(!outcome.ready);
+    assert!(
+        outcome
+            .findings
+            .iter()
+            .any(|finding| finding.contains("left no") && finding.contains("Glance Dev.app")),
+        "{:#?}",
+        outcome.findings
+    );
+}
+
+/// While the user works, their `/Applications/Glance.app` is naturally running and there is no
+/// real away approval yet. Prepare's rehearsal may cover the plan with a synthetic approval, but
+/// it must never quit or touch that app.
+#[test]
+fn prepare_rehearses_beside_a_running_user_glance_without_touching_it() {
+    let fixture = Fixture::mac();
+    let host = host(&fixture);
+    let facts = facts();
+    let request = request(&fixture, &host, &facts);
+    let mut host_facts = fixture.facts.clone();
+    host_facts.processes = Fact::Known(vec![ProcessFact {
+        pid: 12345,
+        command: "/Applications/Glance.app/Contents/MacOS/Glance".to_owned(),
+    }]);
+    let mut executor = FakeExecutor {
+        write_to_disk: true,
+        scenario_output_from_start: true,
+        ..FakeExecutor::default()
+    };
+    let outcome = prepare(
+        &request,
+        &mut executor,
+        &mut VirtualClock::default(),
+        &mut ScriptedGuard::healthy(),
+        &mut support::RecordingJournal::default(),
+        &host_facts,
+    );
+    assert!(outcome.ready, "{:#?}", outcome.findings);
+    assert!(
+        !outcome
+            .findings
+            .iter()
+            .any(|finding| finding.contains("approval.scope")),
+        "prepare's rehearsal must not fail approval.scope: {:#?}",
+        outcome.findings
+    );
+
+    // Prepare only compiles the quit helper. It never starts it, and it never runs the away
+    // runner's user-Glance quit path.
+    assert!(
+        executor
+            .commands
+            .iter()
+            .all(|command| !command.program.ends_with("quit-glance")),
+        "prepare started the quit helper: {:#?}",
+        executor
+            .commands
+            .iter()
+            .map(|command| command.program.clone())
+            .collect::<Vec<_>>()
+    );
+
+    // The synthetic permission is a rehearsal detail only: the real approval still builds the
+    // same plan key, so the manifest unlocks the away run; the standalone rehearsal test proves
+    // that the real approval still reports approval.scope when it lacks the permission.
+    let away = plan(
+        &fixture,
+        &host,
+        &resolved_facts(&fixture, &host, facts.clone()),
+    );
+    require_prepared(
+        &host,
+        &away.plan,
+        fixture.settings(),
+        ScheduleOptions::default(),
+    )
+    .expect("the synthetic permission does not change the plan key");
 }
 
 /// Finding 4a (review item 17): the hidden chain and the hidden fidelity half both drive the

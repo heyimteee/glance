@@ -77,7 +77,9 @@ fn usage() -> String {
                     [--root DIR] [--app APP] [--run-id ID] [--json]
   glance-gate run   [same options] [--journal PATH] [--detach]
                     [--stored-verdicts | --fresh] [--store DIR]
-  glance-gate prepare --for away [same plan options] [--json]   (no approval words needed)
+  glance-gate prepare --for away [same plan options] [--json]   (no approval words needed; the
+      rehearsal's synthetic permission may cover a running user Glance, but prepare never quits
+      or touches it; a real away run and rehearse still enforce approval.scope)
   glance-gate proved --app APP [--store DIR] [--root DIR] [--expect-runner SHA256] [--json]
   glance-gate bundle-digest --app APP [--shipping] [--json]
   glance-gate check-final [--root DIR] [--app APP] [--user-approved-away TOKEN]
@@ -108,7 +110,13 @@ prepare --for away does every hidden step while the user still works: it compile
 tools, checks or builds the bundles, runs the hidden gate with its ten-run soak (stored verdicts
 on, fresh), proves it, runs the hidden chain and the hidden fidelity half and the rehearsal, and
 ends with `ready` or a list of what is missing. The away run refuses to start without a fresh
-manifest from it.
+manifest from it. The rehearsal covers the plan with a synthetic approval that permits quitting
+a running user Glance, because the user is naturally at the Mac and there is no real away
+approval yet; prepare itself compiles the quit helper but never starts it, never quits and never
+touches the user's Glance. A real `run --mode away`, and a standalone `rehearse --for away` with
+the user's approval, still refuse `approval.scope` unless the user allowed quitting it. The
+rehearsal walks the plan built from the app facts of the bundle preparation just built (commit,
+executable digest and bundle id), never the pre-build facts.
 proved starts nothing. It prints exactly one `GLANCE_PROOF {json}` line: schema, run id, the
 SHA-256 of the proving journal, the app executable and the runner, one lane, one slot, and every
 hidden stage with its key and Unix time. `--expect-runner SHA256` binds the proof to the runner

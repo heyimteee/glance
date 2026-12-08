@@ -245,27 +245,43 @@ impl Walk<'_> {
         {
             return;
         }
-        if let Some(path) = self.repo_program(arg) {
-            if !path.exists() {
-                self.finding(
-                    "path.missing",
-                    format!("{label} reads {}, which does not exist", path.display()),
-                    format!("restore {}", path.display()),
-                );
-            }
-            return;
-        }
+        // An out-directory path is a document that an earlier stage writes during the run, so
+        // the rehearsal must consult the producers before the filesystem (the file does not
+        // exist yet on the Mac; that is what preparation is for). A path under the out
+        // directory that no earlier stage produces is still refused; when it is an absolute
+        // checkout path this keeps the pre-existing `path.missing` report.
         if let Some(path) = self.under_out(Path::new(arg)) {
-            if self.is_out_dir(Path::new(arg)) {
+            if self.is_out_dir(Path::new(arg)) || self.produced.contains_key(&path) {
                 return;
             }
-            if !self.produced.contains_key(&path) {
-                self.finding(
-                    "path.not-produced",
-                    format!("{label} reads {arg}, which no earlier stage produces"),
-                    "move the producing stage before this one".to_owned(),
-                );
+            match self.repo_program(arg) {
+                Some(path) if !path.exists() => {
+                    self.finding(
+                        "path.missing",
+                        format!("{label} reads {}, which does not exist", path.display()),
+                        format!("restore {}", path.display()),
+                    );
+                    return;
+                }
+                Some(_) => {}
+                None => {
+                    self.finding(
+                        "path.not-produced",
+                        format!("{label} reads {arg}, which no earlier stage produces"),
+                        "move the producing stage before this one".to_owned(),
+                    );
+                    return;
+                }
             }
+        }
+        if let Some(path) = self.repo_program(arg)
+            && !path.exists()
+        {
+            self.finding(
+                "path.missing",
+                format!("{label} reads {}, which does not exist", path.display()),
+                format!("restore {}", path.display()),
+            );
         }
     }
 
@@ -436,6 +452,29 @@ impl Walk<'_> {
         for path in &stage.evidence {
             self.produced
                 .insert(normalize(Path::new(path)), producer.clone());
+        }
+        // A stage also declares outputs without `stdout_path`/`evidence`: an output argument
+        // (`--out`, `--report-out`, a `cp` destination) or an environment variable that names a
+        // path under the away out directory (`GLANCE_GATE_OUT`, `GLANCE_DATA_DIR`, ...). Derive
+        // them from the command the stage declares, so a document a later stage reads is
+        // produced by the earlier stage that writes it, not by a name whitelist. The walk is
+        // sequential, so only stages before the reader are in `produced`.
+        if let Some(command) = action_command(&stage.action) {
+            for (index, arg) in command.args.iter().enumerate() {
+                let output = is_output_argument(command.args.as_slice(), index)
+                    || (command.program.ends_with("/cp") && index + 1 == command.args.len());
+                if !output {
+                    continue;
+                }
+                if let Some(path) = self.under_out(Path::new(arg)) {
+                    self.produced.insert(path, producer.clone());
+                }
+            }
+            for value in command.env.values() {
+                if let Some(path) = self.under_out(Path::new(value)) {
+                    self.produced.insert(path, producer.clone());
+                }
+            }
         }
     }
 

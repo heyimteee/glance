@@ -557,3 +557,23 @@ fn shell_supplied(name: &str) -> bool {
             | "RLENGTH"
     ) || name.starts_with("LC_")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The real release script is the one the release/away paths run. Its `PROOF_ARGS` is
+    /// non-empty today, but the rehearsal check cannot prove that statically; bash 3.2 still
+    /// rejects `${array[@]}` under `set -u` when the array is empty. This test is the
+    /// red-first guard: it fails when a new unguarded empty array appears in the script.
+    #[test]
+    fn the_release_script_has_no_unguarded_bash32_array() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let script = read(&root.join("scripts/verify-release-gate.sh"), &root).expect("read");
+        assert!(
+            script.unguarded_arrays.is_empty(),
+            "the rehearsal would report script.bash32 for {:?}",
+            script.unguarded_arrays
+        );
+    }
+}

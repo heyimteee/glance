@@ -82,6 +82,89 @@ pub trait HostFacts {
     fn calibration(&self, root: &Path) -> Fact<Vec<CalibrationRecord>>;
 
     fn modified_ms(&self, path: &Path) -> Fact<u64>;
+
+    /// The app-owned facts preparation reads again after it rebuilds the bundles. The default
+    /// implementation reads the app on disk; a test fake may override one method to answer a
+    /// different value, and an unreadable answer is never silently treated as fresh.
+    fn app_commit(&self, app: &Path) -> Fact<String> {
+        app_commit(app)
+    }
+
+    fn app_code_sha256(&self, app: &Path) -> Fact<String> {
+        app_code_sha256(app)
+    }
+
+    fn app_bundle_id(&self, app: &Path) -> Fact<String> {
+        app_bundle_id(app)
+    }
+}
+
+/// The commit the built app records beside its binary.
+pub fn app_commit(app: &Path) -> Fact<String> {
+    let path = app.join("Contents/Resources/GlanceCommit");
+    match std::fs::read_to_string(&path) {
+        Ok(text) => {
+            let commit = text.trim();
+            if commit.is_empty() {
+                Fact::Missing
+            } else {
+                Fact::Known(commit.to_owned())
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Fact::Missing,
+        Err(error) => Fact::Unreadable(format!("read {}: {error}", path.display())),
+    }
+}
+
+/// The bundle's own identifier.
+pub fn app_bundle_id(app: &Path) -> Fact<String> {
+    plist_string(app, "CFBundleIdentifier")
+}
+
+/// SHA-256 of the app executable, the value the calibration record calls `app_code_sha256`.
+pub fn app_code_sha256(app: &Path) -> Fact<String> {
+    let executable = match plist_string(app, "CFBundleExecutable") {
+        Fact::Known(value) => value,
+        other => return other,
+    };
+    let binary = app.join("Contents/MacOS").join(executable);
+    if !binary.is_file() {
+        return Fact::Missing;
+    }
+    match crate::proved::sha256_file(&binary) {
+        Some(sha) if !sha.is_empty() => Fact::Known(sha),
+        Some(_) => Fact::Missing,
+        None => Fact::Unreadable(format!("shasum did not hash {}", binary.display())),
+    }
+}
+
+/// One `<key>...</key><string>...</string>` value from the app's Info.plist. The plist is a small
+/// local XML file; this is a host fact, not a general plist parser.
+fn plist_string(app: &Path, key: &str) -> Fact<String> {
+    let path = app.join("Contents/Info.plist");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Fact::Missing,
+        Err(error) => return Fact::Unreadable(format!("read {}: {error}", path.display())),
+    };
+    let marker = format!("<key>{key}</key>");
+    let Some(start) = text.find(&marker) else {
+        return Fact::Missing;
+    };
+    let tail = &text[start + marker.len()..];
+    let Some(value_start) = tail.find("<string>") else {
+        return Fact::Missing;
+    };
+    let value = &tail[value_start + "<string>".len()..];
+    let Some(value_end) = value.find("</string>") else {
+        return Fact::Missing;
+    };
+    let value = value[..value_end].trim();
+    if value.is_empty() {
+        Fact::Missing
+    } else {
+        Fact::Known(value.to_owned())
+    }
 }
 
 /// The real adapter. Every command it starts is a host query (`sw_vers`, `ps`, `df`, `git tag`),
