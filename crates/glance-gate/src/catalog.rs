@@ -477,8 +477,6 @@ pub fn stages(host: &Host) -> Vec<Stage> {
                                 .to_string_lossy()
                                 .into_owned(),
                         ),
-                        ("GLANCE_SETTINGS_ABOVE_DISCORD", "1".to_owned()),
-                        ("GLANCE_PEER_LEVEL", "4".to_owned()),
                         ("GLANCE_PEER_ORIGIN", "40,40".to_owned()),
                         ("GLANCE_REAL_INPUT_ABOVE_USER", "1".to_owned()),
                         (

@@ -145,21 +145,10 @@ impl Walk<'_> {
             }
         };
         let own = std::process::id();
-        let gate = [
-            "glance-gate run",
-            "vsession-mac-gate.sh",
-            "vsession-away-bundle.sh",
-            "verify-release-gate.sh",
-            "settings-interaction-matrix.sh",
-            "vsession-soak.sh",
-            "vsession-final-calibration.sh",
-            "vsession-hidden-consistency.sh",
-        ];
         let temp = std::env::temp_dir().to_string_lossy().into_owned();
         if let Some(process) = processes.iter().find(|process| {
             process.pid != own
-                && gate.iter().any(|pattern| process.command.contains(pattern))
-                && !process.command.contains("rehearse")
+                && runs_a_gate(&process.command)
                 // A coverage test runs the same scripts from a temporary fixture root; that is
                 // not a Gate on this checkout.
                 && !process.command.contains(&temp)
@@ -308,4 +297,60 @@ pub(crate) fn check_host_facts(
     walk.check_environment();
     walk.check_apps();
     walk.check_tools();
+}
+
+/// Whether a process really runs a Gate: its program, or the script its interpreter runs. A shell
+/// command, an editor or a search that only mentions a script's name isn't one.
+fn runs_a_gate(command: &str) -> bool {
+    let mut words = command.split_whitespace();
+    while let Some(word) = words.next() {
+        match word.rsplit('/').next().unwrap_or(word) {
+            "sh" | "bash" | "zsh" | "-zsh" | "-bash" | "nohup" | "caffeinate" => {}
+            "nice" => {
+                // `nice -n 19 program`
+                let mut rest = words.clone();
+                if rest.next() == Some("-n") {
+                    words.next();
+                    words.next();
+                }
+            }
+            "glance-gate" => return words.next() == Some("run"),
+            "vsession-mac-gate.sh"
+            | "vsession-away-bundle.sh"
+            | "verify-release-gate.sh"
+            | "settings-interaction-matrix.sh"
+            | "vsession-soak.sh"
+            | "vsession-final-calibration.sh"
+            | "vsession-hidden-consistency.sh" => return true,
+            _ => return false,
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::runs_a_gate;
+
+    #[test]
+    fn only_a_process_that_runs_a_gate_counts() {
+        for command in [
+            "/bin/bash ./scripts/verify-release-gate.sh --final",
+            "sh /Users/x/dev/r135/scripts/vsession-soak.sh 10",
+            "nice -n 19 ./scripts/vsession-mac-gate.sh",
+            "/Users/x/target/release/glance-gate run --mode hidden",
+            "/usr/bin/nohup /Users/x/glance-gate run --mode away",
+        ] {
+            assert!(runs_a_gate(command), "{command}");
+        }
+        for command in [
+            "/usr/bin/zsh -c grep -n x scripts/verify-release-gate.sh",
+            "vim scripts/vsession-soak.sh",
+            "grep -rn glance-gate run",
+            "/Users/x/glance-gate rehearse --for away",
+            "sh mac-lock.sh gates-away ./gates-away.sh",
+        ] {
+            assert!(!runs_a_gate(command), "{command}");
+        }
+    }
 }

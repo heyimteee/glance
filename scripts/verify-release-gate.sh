@@ -267,7 +267,9 @@ fi
 #                       rounds; the old-build REG-154 rounds left the away run, FAST-135)
 #   real-display-perf   this script's /usr/bin/footprint + GATE_ memory stages
 echo "==> Dev test bundle"
-if [[ -z "${VSESSION_FIXED:-}" ]]; then
+# Only --visible-only keeps the app it proved above; every other mode sets the app itself, so an
+# exported VSESSION_FIXED can never put an older build under test.
+if [[ "${VISIBLE_ONLY}" -ne 1 ]]; then
   if [[ -n "${GLANCE_HIDDEN_DEV_APP:-}" ]]; then
     export VSESSION_FIXED="${GLANCE_HIDDEN_DEV_APP}"
   else

@@ -1562,31 +1562,42 @@ for run in 0..<runs {
     let requestTime = requestLine.flatMap { logTime(String($0)) }
     let openMs = showTime.flatMap { show in requestTime.map { show > $0 ? show - $0 : 0 } } ?? 0
     openLatencies.append(openMs)
-    // KEEPS: with the peer frontmost and key, a harmless real key must reach the peer and the
-    // Settings panel must still be non-key. Never post it unless the peer is verified frontmost
-    // and owns the key window. The peer may have lost the front to the status menu; the repo
-    // peer is the only app this harness may reactivate.
-    if let peerRunning = NSRunningApplication(processIdentifier: peerPID) {
-        peerRunning.activate(options: [.activateAllWindows])
-        _ = waitFor(0.15) { NSWorkspace.shared.frontmostApplication?.processIdentifier == peerPID }
+    // KEEPS: opening Settings must leave the keyboard with the peer. Read that state before this
+    // harness reactivates anything here: an activation would hand the keyboard back and hide a
+    // takeover. (A warm round restored the peer once above, because it had activated the test
+    // build itself.) The short wait only covers the status menu closing. The harmless key is
+    // posted only while the peer is frontmost and key; otherwise nothing is posted and the round
+    // fails this check.
+    let undisturbed = waitFor(0.5) {
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == peerPID,
+              let state = peerKeyState() else { return false }
+        return state.active && state.key
     }
-    let frontForKey = NSWorkspace.shared.frontmostApplication?.processIdentifier
-    guard frontForKey == peerPID, let peerKeys = peerKeyState(),
-          peerKeys.active, peerKeys.key else {
-        report.append("REAL ABORT peer_not_key front_pid=\(String(describing: frontForKey)) expected_peer=\(String(describing: peerPID)) state=\(String(describing: peerKeyState()))")
+    var keeps = false
+    var keysBefore = -1
+    var keysAfter = -1
+    if undisturbed, let peerKeys = peerKeyState() {
+        keysBefore = peerKeys.keys
+        key(0) // harmless 'a'
+        // Keep the whole 250 ms and read both sides afterwards, so a late takeover or a second
+        // key is still seen.
+        sleepMs(250)
+        let after = peerKeyState()
+        keysAfter = after?.keys ?? -1
+        let stillPeer = (after?.active ?? false) && (after?.key ?? false)
+        keeps = keysAfter == keysBefore + 1 && stillPeer
+            && !readState(from: before).contains("key_window=1")
+    } else {
+        report.append("REAL run=\(run) keeps=FAIL peer_lost_keyboard front_pid=\(NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0) expected_peer=\(peerPID) state=\(String(describing: peerKeyState()))")
         print(report.last!)
-        noteRoundTiming(run: run, cold: cold, result: "peer_not_key", watch: watch)
-        break
+        if let peerRunning = NSRunningApplication(processIdentifier: peerPID) {
+            peerRunning.activate(options: [.activateAllWindows])
+            sleepMs(150)
+        }
     }
-    key(0) // harmless 'a'
-    // The check is that the key reached the peer; wait for the peer's own count, not 250 ms.
-    // A key the panel swallowed never increments, so the check still fails.
-    _ = waitFor(0.25) { (peerKeyState()?.keys ?? -1) == peerKeys.keys + 1 }
-    let keysAfter = peerKeyState()?.keys ?? -1
-    let keeps = keysAfter == peerKeys.keys + 1 && !log.contains("key_window=1")
     if keeps { passKeeps += 1 }
     if openMs == 0 || !keeps {
-        print("REAL timing request=\(requestLine ?? "nil") show=\(showLine ?? "nil") keys_before=\(peerKeys.keys) keys_after=\(keysAfter) key_window=\(log.contains("key_window=1"))")
+        print("REAL timing request=\(requestLine ?? "nil") show=\(showLine ?? "nil") keys_before=\(keysBefore) keys_after=\(keysAfter) key_window=\(log.contains("key_window=1"))")
     }
     watch.lap("keeps")
 

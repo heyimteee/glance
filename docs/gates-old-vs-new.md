@@ -64,6 +64,11 @@ The old-to-new test asserts the same values on the matched Settings, scenario, f
 peer-tie, real-gate and record calls. `GLANCE_USER_APPROVED_AWAY` is the typed approval; the
 preparation does not need it, the away run does.
 
+The Settings gate (visible and hidden) runs without `GLANCE_SETTINGS_ABOVE_DISCORD` and
+`GLANCE_PEER_LEVEL`. With them the panel stays at level 4 in every state, so the gate's level check
+(`target4`) always failed and the old bundle ignored it. Without them the shipped level change is
+checked and timed. This is stricter than the old bundle (found by the lead's review).
+
 ### The exception list, with reasons
 
 1. **REG-154 rounds and the 453e07b clone/build.** Removed by the user's approval; the old-build

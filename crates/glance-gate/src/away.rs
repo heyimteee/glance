@@ -409,8 +409,10 @@ fn away_stages(host: &Host, request: &AwayRequest, facts: &AwayFacts, out: &str)
             command_with_env(
                 &host.root.join("scripts/gate-settings.sh").to_string_lossy(),
                 &["--user-approved-away", words, "--quiet-done"],
+                // The shipped window levels: the override would hold the panel at 4 in every
+                // state, fail target4 and hide the real level change from the timing.
                 &merged(
-                    &exported,
+                    &without_level_override(&exported),
                     &[
                         ("GLANCE_GATE_APP", fixed.clone()),
                         ("GLANCE_GATE_OUT", format!("{out}/settings-visible.log")),
@@ -962,6 +964,14 @@ fn exported_env(host: &Host, words: &str) -> Vec<(&'static str, String)> {
         ),
         ("VSESSION_FIXED", host.app(AppRole::Fixed)),
     ]
+}
+
+fn without_level_override(exported: &[(&'static str, String)]) -> Vec<(&'static str, String)> {
+    exported
+        .iter()
+        .filter(|(name, _)| !matches!(*name, "GLANCE_SETTINGS_ABOVE_DISCORD" | "GLANCE_PEER_LEVEL"))
+        .cloned()
+        .collect()
 }
 
 fn merged(
