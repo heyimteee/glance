@@ -9,7 +9,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSEdgeInsets, NSPoint, NSRect, NSSize, NSString};
 
-use glance_core::config::FullscreenAutoHide;
+use glance_core::config::{CompactPillLayout, FullscreenAutoHide};
 use glance_core::motion::MotionSpeedTier;
 use glance_core::settings::{
     BUDGET_LEDGER_LABELS, DEEP_DORMANT_PRESETS_SECS, HOVER_DELAY_MS_MAX, MotionPresentation,
@@ -39,17 +39,20 @@ pub struct GeneralPane {
     pub capture: Retained<views::ToggleView>,
     pub menubar: Retained<views::ToggleView>,
     pub stack: Retained<objc2_app_kit::NSStackView>,
+    pub layout: views::PageLayout,
     pub focus_chain: Vec<Retained<NSView>>,
 }
 
 pub struct MediaPane {
     pub helper_chip: views::Chip,
     pub media_switch: Retained<views::ToggleView>,
+    pub compact_layout: Retained<NSSegmentedControl>,
     pub calendar_switch: Retained<views::ToggleView>,
     pub auth_chip: views::Chip,
     pub calendar_cta: Retained<NSButton>,
     pub calendar_note: Retained<views::ThemedLabel>,
     pub stack: Retained<objc2_app_kit::NSStackView>,
+    pub layout: views::PageLayout,
     pub focus_chain: Vec<Retained<NSView>>,
 }
 
@@ -77,6 +80,7 @@ pub struct MemoryPane {
     pub ledger_active: Cell<usize>,
     pub ledger_dark: Cell<bool>,
     pub stack: Retained<objc2_app_kit::NSStackView>,
+    pub layout: views::PageLayout,
     pub focus_chain: Vec<Retained<NSView>>,
 }
 
@@ -149,7 +153,12 @@ pub const GENERAL_CONTROLS: &[&str] = &[
     "menu-bar-icon",
 ];
 
-pub const MEDIA_CONTROLS: &[&str] = &["media-remote", "calendar-enabled", "calendar-cta"];
+pub const MEDIA_CONTROLS: &[&str] = &[
+    "media-remote",
+    "compact-pill-layout",
+    "calendar-enabled",
+    "calendar-cta",
+];
 
 pub const MEMORY_CONTROLS: &[&str] = &["refresh-memory", "trim-park"];
 
@@ -169,15 +178,8 @@ pub fn expected_controls(tab: glance_core::platform::SettingsTab) -> &'static [&
     }
 }
 
-fn page_document(
-    mtm: MainThreadMarker,
-    stack: &Retained<objc2_app_kit::NSStackView>,
-) -> Retained<NSView> {
-    views::page_document(mtm, stack)
-}
-
 pub struct GeneralDraft {
-    pub page: Retained<objc2_app_kit::NSStackView>,
+    pub page: views::PageScaffold,
     pub focus_chain: Vec<Retained<NSView>>,
     pub display_popup: Retained<NSPopUpButton>,
     pub auto_switch: Retained<views::ToggleView>,
@@ -192,7 +194,7 @@ pub fn start_general(
     let cfg = session.model().config();
     let display = display_selection(session.model());
     super::gate::trace_mark("gen_begin");
-    let page = views::vstack(mtm, 0.0);
+    let page = views::PageScaffold::new(mtm, controller.page_layout_mode(), 5.0);
     let mut focus_chain: Vec<Retained<NSView>> = Vec::new();
 
     let (title, subtitle) = tab_header(glance_core::platform::SettingsTab::General);
@@ -202,15 +204,15 @@ pub fn start_general(
     // the layout queue, its first layout absorbed the whole page-document layout (9-11 ms).
     header.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(450.0, 96.0)));
     header.layoutSubtreeIfNeeded();
-    page.addArrangedSubview(&header);
-    page.setCustomSpacing_afterView(8.0, &header);
+    page.page.addArrangedSubview(&header);
+    page.page.setCustomSpacing_afterView(8.0, &header);
     super::gate::trace_mark("gen_header");
 
     // Display & visibility ----------------------------------------------------------------------
     let section = views::section_header(mtm, "Display & Visibility");
     views::set_identifier(&section, SECTION_DISPLAY);
-    page.addArrangedSubview(&section);
-    page.setCustomSpacing_afterView(6.0, &section);
+    page.left.addArrangedSubview(&section);
+    page.left.setCustomSpacing_afterView(6.0, &section);
 
     let (display_card, display_stack) = views::card(mtm);
     views::set_identifier(&display_card, CARD_DISPLAY);
@@ -285,8 +287,8 @@ pub fn start_general(
     focus_chain.push(Retained::into_super(Retained::into_super(
         fullscreen.clone(),
     )));
-    views::add_full(&page, &display_card);
-    page.setCustomSpacing_afterView(5.0, &display_card);
+    views::add_full(&page.left, &display_card);
+    page.left.setCustomSpacing_afterView(5.0, &display_card);
     super::gate::trace_mark("gen_display");
     GeneralDraft {
         page,
@@ -317,8 +319,8 @@ pub fn finish_general(
     // Timing & dormancy -------------------------------------------------------------------------
     let section = views::section_header(mtm, "Timing & Dormancy");
     views::set_identifier(&section, SECTION_TIMING);
-    page.addArrangedSubview(&section);
-    page.setCustomSpacing_afterView(6.0, &section);
+    page.right.addArrangedSubview(&section);
+    page.right.setCustomSpacing_afterView(6.0, &section);
 
     let (timing_card, timing_stack) = views::card(mtm);
     views::set_identifier(&timing_card, CARD_TIMING);
@@ -510,15 +512,15 @@ pub fn finish_general(
         &motion_caption,
         &motion_cluster,
     ));
-    views::add_full(&page, &timing_card);
-    page.setCustomSpacing_afterView(5.0, &timing_card);
+    views::add_full(&page.right, &timing_card);
+    page.right.setCustomSpacing_afterView(5.0, &timing_card);
     super::gate::trace_mark("gen_timing");
 
     // Privacy -----------------------------------------------------------------------------------
     let section = views::section_header(mtm, "Privacy & System");
     views::set_identifier(&section, SECTION_PRIVACY);
-    page.addArrangedSubview(&section);
-    page.setCustomSpacing_afterView(6.0, &section);
+    page.right.addArrangedSubview(&section);
+    page.right.setCustomSpacing_afterView(6.0, &section);
 
     let (privacy_card, privacy_stack) = views::card(mtm);
     views::set_identifier(&privacy_card, CARD_PRIVACY);
@@ -559,11 +561,11 @@ pub fn finish_general(
     focus_chain.push(Retained::into_super(Retained::into_super(
         Retained::into_super(menubar.clone()),
     )));
-    views::add_full(&page, &privacy_card);
+    views::add_full(&page.right, &privacy_card);
     super::gate::trace_mark("gen_privacy");
 
-    let stack = page.clone();
-    let view = page_document(mtm, &page);
+    let stack = page.page.clone();
+    let (view, layout) = page.document(mtm);
     (
         view,
         GeneralPane {
@@ -581,6 +583,7 @@ pub fn finish_general(
             capture,
             menubar,
             stack,
+            layout,
             focus_chain,
         },
     )
@@ -594,18 +597,18 @@ pub fn build_media(
     let cfg = session.model().config();
     let helper = media_helper_presentation(session.model().media_helper());
     let calendar = calendar_presentation(session.model().calendar_auth());
-    let page = views::vstack(mtm, 0.0);
+    let page = views::PageScaffold::new(mtm, controller.page_layout_mode(), 8.0);
 
     let (title, subtitle) = tab_header(glance_core::platform::SettingsTab::MediaAndCalendar);
     let header = views::page_header(mtm, title, subtitle);
     views::set_identifier(&header, PAGE_HEADER);
-    page.addArrangedSubview(&header);
-    page.setCustomSpacing_afterView(8.0, &header);
+    page.page.addArrangedSubview(&header);
+    page.page.setCustomSpacing_afterView(8.0, &header);
 
     let section = views::section_header(mtm, "Media Sources");
     views::set_identifier(&section, SECTION_MEDIA);
-    page.addArrangedSubview(&section);
-    page.setCustomSpacing_afterView(6.0, &section);
+    page.left.addArrangedSubview(&section);
+    page.left.setCustomSpacing_afterView(6.0, &section);
 
     let (media_card, media_stack) = views::card(mtm);
     views::set_identifier(&media_card, CARD_MEDIA);
@@ -656,8 +659,23 @@ pub fn build_media(
         "Show Now Playing from browsers and other players",
         &media_switch,
     ));
-    views::add_full(&page, &media_card);
-    page.setCustomSpacing_afterView(8.0, &media_card);
+    media_stack.addArrangedSubview(&views::rule(mtm, 16.0));
+    let compact_layout = views::segmented(
+        mtm,
+        &["Full", "Minimal", "None"],
+        compact_layout_index(cfg.compact_pill_layout),
+        controller,
+        objc2::sel!(compactPillLayoutChanged:),
+    );
+    views::set_identifier(&compact_layout, "compact-pill-layout");
+    media_stack.addArrangedSubview(&views::setting_row(
+        mtm,
+        "Compact Pill",
+        "Layout shown while audio plays",
+        &compact_layout,
+    ));
+    views::add_full(&page.left, &media_card);
+    page.left.setCustomSpacing_afterView(8.0, &media_card);
 
     let helper_note = views::text(
         mtm,
@@ -667,13 +685,13 @@ pub fn build_media(
         theme::Ink::Tertiary,
     );
     views::set_identifier(&helper_note, NOTE_MEDIA);
-    page.addArrangedSubview(&helper_note);
-    page.setCustomSpacing_afterView(8.0, &helper_note);
+    page.left.addArrangedSubview(&helper_note);
+    page.left.setCustomSpacing_afterView(8.0, &helper_note);
 
     let section = views::section_header(mtm, "Calendar & Reminders");
     views::set_identifier(&section, SECTION_CALENDAR);
-    page.addArrangedSubview(&section);
-    page.setCustomSpacing_afterView(6.0, &section);
+    page.right.addArrangedSubview(&section);
+    page.right.setCustomSpacing_afterView(6.0, &section);
 
     let (calendar_card, calendar_stack) = views::card(mtm);
     views::set_identifier(&calendar_card, CARD_CALENDAR);
@@ -727,8 +745,8 @@ pub fn build_media(
         .constraintGreaterThanOrEqualToConstant(52.0)
         .setActive(true);
     calendar_stack.addArrangedSubview(&auth_host);
-    views::add_full(&page, &calendar_card);
-    page.setCustomSpacing_afterView(8.0, &calendar_card);
+    views::add_full(&page.right, &calendar_card);
+    page.right.setCustomSpacing_afterView(8.0, &calendar_card);
 
     let calendar_note = views::text(
         mtm,
@@ -738,12 +756,13 @@ pub fn build_media(
         theme::Ink::Secondary,
     );
     views::set_identifier(&calendar_note, NOTE_CALENDAR);
-    page.addArrangedSubview(&calendar_note);
+    page.right.addArrangedSubview(&calendar_note);
 
     let mut focus_chain = vec![
         Retained::into_super(Retained::into_super(Retained::into_super(
             media_switch.clone(),
         ))),
+        Retained::into_super(Retained::into_super(compact_layout.clone())),
         Retained::into_super(Retained::into_super(Retained::into_super(
             calendar_switch.clone(),
         ))),
@@ -754,21 +773,31 @@ pub fn build_media(
     ) {
         focus_chain.push(Retained::into_super(Retained::into_super(manage.clone())));
     }
-    let stack = page.clone();
-    let view = page_document(mtm, &page);
+    let stack = page.page.clone();
+    let (view, layout) = page.document(mtm);
     (
         view,
         MediaPane {
             helper_chip,
             media_switch: media_switch.clone(),
+            compact_layout: compact_layout.clone(),
             calendar_switch: calendar_switch.clone(),
             auth_chip,
             calendar_cta: manage,
             calendar_note,
             stack,
+            layout,
             focus_chain,
         },
     )
+}
+
+fn compact_layout_index(layout: CompactPillLayout) -> isize {
+    match layout {
+        CompactPillLayout::Full => 0,
+        CompactPillLayout::Minimal => 1,
+        CompactPillLayout::None => 2,
+    }
 }
 
 fn tone_ink(tone: StatusTone) -> theme::Ink {
@@ -789,13 +818,13 @@ pub fn build_memory(
     let memory = memory_presentation(session);
     let motion = motion_presentation(session.model(), controller.reduced_motion());
     let _ = motion;
-    let page = views::vstack(mtm, 0.0);
+    let page = views::PageScaffold::new(mtm, controller.page_layout_mode(), 16.0);
 
     let (title, subtitle) = tab_header(glance_core::platform::SettingsTab::MemoryAndPerformance);
     let header = views::page_header(mtm, title, subtitle);
     views::set_identifier(&header, PAGE_HEADER);
-    page.addArrangedSubview(&header);
-    page.setCustomSpacing_afterView(8.0, &header);
+    page.page.addArrangedSubview(&header);
+    page.page.setCustomSpacing_afterView(8.0, &header);
 
     // Cockpit -----------------------------------------------------------------------------------
     let (cockpit, cockpit_stack) = views::card(mtm);
@@ -902,8 +931,7 @@ pub fn build_memory(
     stats_host.addSubview(&stats);
     views::pin(&stats, &stats_host, 6.0, 18.0, 6.0, 18.0);
     views::add_full(&cockpit_stack, &stats_host);
-    views::add_full(&page, &cockpit);
-    page.setCustomSpacing_afterView(16.0, &cockpit);
+    views::add_full(&page.left, &cockpit);
 
     // Subsystem breakdown -----------------------------------------------------------------------
     let header_row = views::hstack(mtm, 10.0);
@@ -922,8 +950,8 @@ pub fn build_memory(
     header_row.addArrangedSubview(&updated);
     header_row.addArrangedSubview(&refresh);
     views::set_identifier(&header_row, HEADER_BREAKDOWN);
-    page.addArrangedSubview(&header_row);
-    page.setCustomSpacing_afterView(6.0, &header_row);
+    page.right.addArrangedSubview(&header_row);
+    page.right.setCustomSpacing_afterView(6.0, &header_row);
 
     let (breakdown, breakdown_stack) = views::card(mtm);
     views::set_identifier(&breakdown, CARD_BREAKDOWN);
@@ -971,14 +999,14 @@ pub fn build_memory(
         sub_bars.push(bar);
         sub_values.push(value_label);
     }
-    views::add_full(&page, &breakdown);
-    page.setCustomSpacing_afterView(12.0, &breakdown);
+    views::add_full(&page.right, &breakdown);
+    page.right.setCustomSpacing_afterView(12.0, &breakdown);
 
     // Footer ------------------------------------------------------------------------------------
     let ledger = views::budget_ledger(mtm);
     views::set_identifier(&ledger.view, CARD_LEDGER);
-    views::add_full(&page, &ledger.view);
-    page.setCustomSpacing_afterView(8.0, &ledger.view);
+    views::add_full(&page.right, &ledger.view);
+    page.right.setCustomSpacing_afterView(8.0, &ledger.view);
 
     let footer = views::hstack(mtm, 14.0);
     let footer_left = views::vstack(mtm, 2.0);
@@ -1022,7 +1050,7 @@ pub fn build_memory(
     footer.addArrangedSubview(&views::spacer(mtm));
     footer.addArrangedSubview(&park);
     views::set_identifier(&footer, CARD_FOOTER);
-    views::add_full(&page, &footer);
+    views::add_full(&page.right, &footer);
 
     let active_ledger = memory
         .ledger
@@ -1035,8 +1063,8 @@ pub fn build_memory(
         Retained::into_super(Retained::into_super(refresh.clone())),
         Retained::into_super(Retained::into_super(park_button.clone())),
     ];
-    let stack = page.clone();
-    let view = page_document(mtm, &page);
+    let stack = page.page.clone();
+    let (view, layout) = page.document(mtm);
     (
         view,
         MemoryPane {
@@ -1063,6 +1091,7 @@ pub fn build_memory(
             ledger_active: Cell::new(active_ledger),
             ledger_dark: Cell::new(theme::is_dark()),
             stack,
+            layout,
             focus_chain,
         },
     )
@@ -1135,6 +1164,8 @@ pub fn update_media(pane: &MediaPane, session: &SettingsSession) {
     let calendar = calendar_presentation(session.model().calendar_auth());
     pane.media_switch
         .set_state_value(cfg.universal_media_remote);
+    pane.compact_layout
+        .setSelectedSegment(compact_layout_index(cfg.compact_pill_layout));
     views::set_chip(&pane.helper_chip, &helper.status_label, helper.tone);
     pane.calendar_switch.set_state_value(cfg.calendar_enabled);
     views::set_chip(&pane.auth_chip, calendar.status_label, calendar.tone);

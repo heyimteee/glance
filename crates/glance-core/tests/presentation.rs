@@ -1,6 +1,9 @@
 use glance_core::display::{NotchDimensions, NotchGeometry, Rect};
 use glance_core::motion::{MotionSpec, MotionSpeed};
-use glance_core::presentation::{PRIME_RETARGET_SECS, ShellPresentation, ShellPresentationMode};
+use glance_core::platform::PlatformCommand;
+use glance_core::presentation::{
+    PRIME_RETARGET_SECS, ShellPresentation, ShellPresentationMode, defer_until_collapse_lands,
+};
 
 const CONTENT_MOUNT_DELAY_SECS: f64 = MotionSpec::STANDARD.content_mount_delay_secs;
 const COLLAPSE_SETTLE_SECS: f64 = MotionSpec::STANDARD.collapse_settle_secs;
@@ -23,6 +26,46 @@ fn geometry_of(presentation: &ShellPresentation) -> Rect {
         .expect("visible presentation must expose shell geometry")
 }
 
+// REG-T125-1: see docs/regressions.md
+#[test]
+fn two_polls_before_a_rendered_frame_must_not_retarget_the_shell() {
+    let mut presentation = ShellPresentation::default();
+    presentation.begin_expand(closed(), expanded(), 10.0);
+
+    // Two `poll`s can run before Rune renders the priming commit: a resting wake polls alone and
+    // the frame it asks for is skipped while a cold surface is created, or an update expands and
+    // the next frame's poll arrives before the commit. Neither may retarget the shell `to` before
+    // a frame has actually rendered `from`, or the first painted frame snaps open.
+    let first = presentation.advance(10.0, false);
+    assert!(first.prime_pending);
+    assert!(!first.shape_advanced);
+    let second = presentation.advance(10.0 + PRIME_RETARGET_SECS, false);
+    assert!(
+        second.prime_pending,
+        "a poll before the render must keep asking for the priming frame"
+    );
+    assert!(
+        !second.shape_advanced,
+        "the shell must not retarget before the priming frame has been rendered"
+    );
+    assert_eq!(presentation.mode(), ShellPresentationMode::Priming);
+    assert_eq!(presentation.dimensions(), Some(closed()));
+
+    // The frame that renders `from` is now behind us: the next poll retargets and the grow
+    // measures its settle deadline from the frame that actually starts it.
+    let flipped = presentation.advance(10.4, true);
+    assert!(flipped.shape_advanced);
+    assert_eq!(presentation.mode(), ShellPresentationMode::Growing);
+    assert_eq!(presentation.dimensions(), Some(expanded()));
+    let due = presentation
+        .growth_settle_deadline()
+        .expect("the grow has a settle deadline");
+    assert!(
+        (due - (10.4 + 0.36)).abs() < 1e-6,
+        "the settle deadline measures from the rendered retarget, not begin_expand: {due}"
+    );
+}
+
 // REG-020: see docs/regressions.md
 #[test]
 fn first_expanded_frame_keeps_previous_geometry_centered_in_the_new_canvas() {
@@ -36,16 +79,16 @@ fn first_expanded_frame_keeps_previous_geometry_centered_in_the_new_canvas() {
         Rect::new(233.0, 0.0, 214.0, 38.0)
     );
 
-    // The first committed frame consumes the priming state; the next poll retargets.
-    let first = presentation.advance(10.0);
-    assert!(first.priming_committed);
+    // The frame that renders `from` consumes the priming state; the next poll retargets.
+    let first = presentation.advance(10.0, false);
+    assert!(first.prime_pending);
     assert!(
         !first.shape_advanced,
         "the first visible frame must render at the previous geometry"
     );
     assert_eq!(presentation.dimensions(), Some(closed()));
 
-    let second = presentation.advance(1.0 / 120.0);
+    let second = presentation.advance(1.0 / 120.0, true);
     assert!(second.shape_advanced);
     assert_eq!(presentation.mode(), ShellPresentationMode::Growing);
     assert_eq!(
@@ -67,8 +110,8 @@ fn previous_compact_geometry_is_centered_and_both_growth_axes_share_one_center()
         );
         assert_eq!(from_rect.y, 0.0, "the shell stays flush with the top edge");
 
-        presentation.advance(0.0);
-        presentation.advance(1.0 / 120.0);
+        presentation.advance(0.0, false);
+        presentation.advance(1.0 / 120.0, true);
         let to_rect = geometry_of(&presentation);
         assert_eq!(
             to_rect.x * 2.0 + to_rect.width,
@@ -94,8 +137,8 @@ fn content_is_present_on_the_first_visible_grow_frame() {
     );
     assert_eq!(presentation.dimensions(), Some(closed()));
 
-    let first = presentation.advance(5.0);
-    assert!(first.priming_committed);
+    let first = presentation.advance(5.0, false);
+    assert!(first.prime_pending);
     assert!(presentation.shows_content(false));
     assert_eq!(
         presentation.dimensions(),
@@ -103,7 +146,7 @@ fn content_is_present_on_the_first_visible_grow_frame() {
         "the first visible frame still primes at the previous geometry"
     );
 
-    let grown = presentation.advance(5.0 + PRIME_RETARGET_SECS);
+    let grown = presentation.advance(5.0 + PRIME_RETARGET_SECS, true);
     assert!(grown.shape_advanced);
     assert!(presentation.shows_content(false));
 }
@@ -131,8 +174,8 @@ fn reduced_motion_collapse_finishes_on_the_first_advance_without_the_260ms_hold(
     let mut presentation = ShellPresentation::default();
     presentation.set_motion(MotionSpec::reduced());
     presentation.begin_expand(compact(), expanded(), 20.0);
-    presentation.advance(20.0);
-    presentation.advance(20.0 + PRIME_RETARGET_SECS);
+    presentation.advance(20.0, false);
+    presentation.advance(20.0 + PRIME_RETARGET_SECS, true);
 
     assert!(presentation.begin_collapse(expanded(), closed(), 21.0));
     assert_eq!(
@@ -140,7 +183,7 @@ fn reduced_motion_collapse_finishes_on_the_first_advance_without_the_260ms_hold(
         Some(21.0),
         "Reduce Motion must hand off immediately, not after the full-motion settle"
     );
-    let tick = presentation.advance(21.0);
+    let tick = presentation.advance(21.0, true);
     assert!(tick.collapse_finished);
     assert_eq!(presentation.mode(), ShellPresentationMode::Idle);
     assert_eq!(presentation.dimensions(), None);
@@ -150,8 +193,8 @@ fn reduced_motion_collapse_finishes_on_the_first_advance_without_the_260ms_hold(
 fn collapse_renders_the_target_shape_until_the_settle_deadline() {
     let mut presentation = ShellPresentation::default();
     presentation.begin_expand(compact(), expanded(), 20.0);
-    presentation.advance(20.0);
-    presentation.advance(1.0 / 120.0);
+    presentation.advance(20.0, false);
+    presentation.advance(1.0 / 120.0, true);
 
     presentation.begin_collapse(expanded(), compact(), 21.0);
     assert_eq!(presentation.mode(), ShellPresentationMode::Collapsing);
@@ -166,11 +209,11 @@ fn collapse_renders_the_target_shape_until_the_settle_deadline() {
     );
 
     assert_eq!(COLLAPSE_SETTLE_SECS, 0.26);
-    let before = presentation.advance(21.0 + COLLAPSE_SETTLE_SECS - 0.001);
+    let before = presentation.advance(21.0 + COLLAPSE_SETTLE_SECS - 0.001, true);
     assert!(!before.collapse_finished);
     assert_eq!(presentation.dimensions(), Some(compact()));
 
-    let finished = presentation.advance(21.0 + COLLAPSE_SETTLE_SECS);
+    let finished = presentation.advance(21.0 + COLLAPSE_SETTLE_SECS, true);
     assert!(finished.collapse_finished);
     assert_eq!(presentation.mode(), ShellPresentationMode::Idle);
     assert_eq!(presentation.dimensions(), None);
@@ -181,8 +224,8 @@ fn collapse_renders_the_target_shape_until_the_settle_deadline() {
 fn reopening_during_a_collapse_does_not_prime_from_an_empty_root() {
     let mut presentation = ShellPresentation::default();
     presentation.begin_expand(compact(), expanded(), 30.0);
-    presentation.advance(30.0);
-    presentation.advance(1.0 / 120.0);
+    presentation.advance(30.0, false);
+    presentation.advance(1.0 / 120.0, true);
     presentation.begin_collapse(expanded(), compact(), 31.0);
 
     presentation.begin_expand(compact(), expanded(), 31.1);
@@ -202,13 +245,13 @@ fn deadlines_expose_exactly_one_shot_wakes() {
         presentation.next_deadline(),
         Some(40.0 + PRIME_RETARGET_SECS)
     );
-    presentation.advance(40.0);
+    presentation.advance(40.0, false);
     assert_eq!(
         presentation.next_deadline(),
         Some(40.0 + PRIME_RETARGET_SECS),
         "the priming frame keeps its retarget deadline"
     );
-    let grown = presentation.advance(40.0 + PRIME_RETARGET_SECS);
+    let grown = presentation.advance(40.0 + PRIME_RETARGET_SECS, true);
     assert!(grown.shape_advanced);
     assert!(
         presentation.content_ready(),
@@ -225,7 +268,7 @@ fn deadlines_expose_exactly_one_shot_wakes() {
         presentation.next_deadline(),
         Some(41.0 + COLLAPSE_SETTLE_SECS)
     );
-    presentation.advance(41.0 + COLLAPSE_SETTLE_SECS);
+    presentation.advance(41.0 + COLLAPSE_SETTLE_SECS, true);
     assert_eq!(presentation.next_deadline(), None);
 }
 
@@ -236,12 +279,12 @@ fn a_stalled_priming_frame_still_offers_content_at_the_closed_geometry() {
 
     // Even on a long stall the body is mounted immediately; the view clips it to the closed
     // shell's bounds, so it cannot spill or force target-sized content under a closed shell.
-    let first = presentation.advance(50.0 + 1.0);
-    assert!(first.priming_committed);
+    let first = presentation.advance(50.0 + 1.0, false);
+    assert!(first.prime_pending);
     assert!(presentation.shows_content(false));
     assert_eq!(presentation.dimensions(), Some(closed()));
 
-    let second = presentation.advance(50.0 + 1.0 + PRIME_RETARGET_SECS);
+    let second = presentation.advance(50.0 + 1.0 + PRIME_RETARGET_SECS, true);
     assert!(second.shape_advanced);
     assert_eq!(presentation.dimensions(), Some(expanded()));
     assert!(presentation.shows_content(false));
@@ -257,7 +300,7 @@ fn first_frame_content_is_speed_independent_and_collapse_follows_the_shared_spee
             presentation.shows_content(false),
             "{speed}x: the body must be eligible on the first visible frame"
         );
-        presentation.advance(60.0);
+        presentation.advance(60.0, false);
         assert!(presentation.shows_content(false));
         assert_eq!(
             presentation.next_deadline(),
@@ -269,22 +312,22 @@ fn first_frame_content_is_speed_independent_and_collapse_follows_the_shared_spee
     let mut snappy = ShellPresentation::default();
     snappy.set_motion(MotionSpec::from_speed(MotionSpeed::new(2.0)));
     snappy.begin_expand(compact(), expanded(), 61.0);
-    snappy.advance(61.0);
-    snappy.advance(61.0 + PRIME_RETARGET_SECS);
+    snappy.advance(61.0, false);
+    snappy.advance(61.0 + PRIME_RETARGET_SECS, true);
     snappy.begin_collapse(expanded(), compact(), 62.0);
     assert_eq!(
         snappy.next_deadline(),
         Some(62.0 + 0.13),
         "Snappy settles the collapse at half the Balanced delay"
     );
-    let finished = snappy.advance(62.0 + 0.13);
+    let finished = snappy.advance(62.0 + 0.13, true);
     assert!(finished.collapse_finished);
 
     let mut calm = ShellPresentation::default();
     calm.set_motion(MotionSpec::from_speed(MotionSpeed::new(0.5)));
     calm.begin_expand(compact(), expanded(), 70.0);
-    calm.advance(70.0);
-    calm.advance(70.0 + PRIME_RETARGET_SECS);
+    calm.advance(70.0, false);
+    calm.advance(70.0 + PRIME_RETARGET_SECS, true);
     calm.begin_collapse(expanded(), compact(), 71.0);
     assert_eq!(calm.next_deadline(), Some(71.0 + 0.52));
 }
@@ -298,11 +341,11 @@ fn growth_settle_deadline_is_read_only_evidence_after_the_priming_frame() {
         .growth_settle_deadline()
         .expect("the grow has a settle deadline");
     assert!((due - (80.0 + PRIME_RETARGET_SECS + 0.36)).abs() < 1e-6);
-    presentation.advance(80.0);
-    presentation.advance(80.0 + PRIME_RETARGET_SECS);
+    presentation.advance(80.0, false);
+    presentation.advance(80.0 + PRIME_RETARGET_SECS, true);
     assert!(!presentation.growth_settled());
     assert_eq!(presentation.growth_settle_deadline(), Some(due));
-    let landed = presentation.advance(due);
+    let landed = presentation.advance(due, true);
     assert!(landed.growth_settled);
     assert!(presentation.growth_settled());
     presentation.begin_collapse(expanded(), compact(), 81.0);
@@ -318,4 +361,30 @@ fn idle_presentation_has_no_geometry_or_deadline() {
     assert!(!presentation.is_visible());
     assert_eq!(presentation.shell_rect(680.0), None);
     assert_eq!(presentation.next_deadline(), None);
+}
+
+// REG-T139-2: see docs/regressions.md
+#[test]
+fn the_passive_monitor_arms_with_the_collapse_instead_of_after_it() {
+    // A collapsing shell has no hit region, so the passive monitor is the only pointer source
+    // while the spring shrinks. Holding its arm until the shell lands loses a re-entry made
+    // during those 260 ms and then debounces the parked-cursor path twice (120 ms + hover delay).
+    assert!(!defer_until_collapse_lands(
+        &PlatformCommand::SetPassiveEdgeMonitor { enabled: true }
+    ));
+    assert!(!defer_until_collapse_lands(
+        &PlatformCommand::SetPassiveEdgeMonitor { enabled: false }
+    ));
+    // The surface handoff still waits for the shrink: the overlay must not resize or hide
+    // under the shell that is still painting.
+    assert!(defer_until_collapse_lands(
+        &PlatformCommand::EnterWarmDormant
+    ));
+    assert!(defer_until_collapse_lands(&PlatformCommand::ShowOverlay));
+    assert!(defer_until_collapse_lands(
+        &PlatformCommand::ResizeOverlay {
+            width: 460.0,
+            height: 38.0,
+        }
+    ));
 }

@@ -385,8 +385,60 @@ fn reduced_motion_settles_on_the_expanded_shape_without_a_grow_trace() {
     }
 }
 
+// REG-T125-1: see docs/regressions.md
 #[test]
-fn reduce_motion_collapse_skips_the_260ms_hold() {
+fn a_poll_before_the_first_render_never_retargets_the_shell_to_the_expanded_shape() {
+    let (mut rt, _) = make_runtime();
+
+    // The same entrance a hover timer takes: Warm Dormant -> explicit open.
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::ToggleNotch, tx);
+    });
+
+    // A poll can run before Rune has rendered the priming commit: a resting wake polls alone,
+    // then the frame it asked for is skipped while a cold surface is created, or an update
+    // expands and the next frame's poll arrives before the commit. Two polls must not retarget
+    // the shell past the frame that shows the closed notch.
+    rt.update(|state, tx| {
+        let now = tx.clock();
+        let _ = poll(state, now, tx);
+    });
+    rt.update(|state, tx| {
+        let now = tx.clock() + 1.0 / 120.0;
+        let _ = poll(state, now, tx);
+    });
+
+    rt.frame(1.0 / 120.0);
+    let (first, _) = rt
+        .presented(KEY_NOTCH_SILHOUETTE)
+        .expect("the priming frame must be the first visible frame");
+    rect_approx(first, [233.0, 0.0, 214.0, 38.0], 0.6);
+
+    // The grow that follows still animates through intermediate sizes instead of snapping.
+    let mut last = first;
+    let mut intermediate = false;
+    for _ in 0..120 {
+        rt.frame(1.0 / 120.0);
+        let (rect, _) = rt
+            .presented(KEY_NOTCH_SILHOUETTE)
+            .expect("the shell stays present while growing");
+        if rect[2] > 320.5 && rect[2] < 639.5 && rect[3] > 38.5 && rect[3] < 189.5 {
+            intermediate = true;
+        }
+        last = rect;
+        if rect[2] >= 639.5 && rect[3] >= 189.5 {
+            break;
+        }
+    }
+    assert!(
+        intermediate,
+        "the grow must show intermediate widths/heights, not snap from 214x38 to 640x190"
+    );
+    rect_approx(last, [20.0, 0.0, 640.0, 190.0], 0.6);
+}
+
+#[test]
+fn reduced_motion_collapse_skips_the_260ms_hold() {
     let (mut rt, commands) = make_runtime();
     rt.set_system_reduced_motion(true);
     expand_from_compact(&mut rt);
@@ -428,6 +480,57 @@ fn reduce_motion_collapse_skips_the_260ms_hold() {
         PlatformCommand::ResizeOverlay { width, height }
             if (*width, *height) == NotchDimensions::warm_dormant_canvas_size()
     )));
+}
+
+// REG-T139-2: see docs/regressions.md
+#[test]
+fn a_collapse_arms_the_passive_monitor_and_a_reentry_cancels_the_shrink() {
+    let (mut rt, commands) = make_runtime();
+    expand_from_compact(&mut rt);
+    step_seconds(&mut rt, 0.6);
+    assert_eq!(rt.state.machine().phase(), NotchPhase::ExpandedNotch);
+
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::MediaActivityChanged { active: false }, tx);
+    });
+    commands.lock().expect("commands lock").clear();
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Escape,
+        mods: rune::Mods::default(),
+    });
+    rt.frame(1.0 / 120.0);
+    assert_eq!(rt.state.machine().phase(), NotchPhase::WarmDormant);
+
+    // The collapsing shell publishes no hit region, so the passive monitor is the only pointer
+    // source during the shrink. It must be armed now, not after the 260 ms settle, or a cursor
+    // that leaves and returns during the collapse is never heard and the hover is dropped.
+    assert!(
+        commands
+            .lock()
+            .expect("commands lock")
+            .contains(&PlatformCommand::SetPassiveEdgeMonitor { enabled: true }),
+        "the passive monitor must be armed when the collapse starts"
+    );
+
+    // A real entry during the collapse cancels it: the shell retargets the grow from wherever
+    // it is shrinking and the deferred warm handoff is discarded.
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::PointerEnteredNotch, tx);
+    });
+    rt.frame(1.0 / 120.0);
+    assert_eq!(rt.state.machine().phase(), NotchPhase::ExpandedNotch);
+    step_seconds(&mut rt, 0.5);
+    assert!(
+        rt.presented(KEY_NOTCH_SILHOUETTE).is_some(),
+        "the cancelled collapse must leave the expanded shell visible"
+    );
+    assert!(
+        !commands
+            .lock()
+            .expect("commands lock")
+            .contains(&PlatformCommand::EnterWarmDormant),
+        "a collapse cancelled by a re-entry must not hand off to warm dormant"
+    );
 }
 
 #[test]

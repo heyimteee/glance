@@ -2,6 +2,7 @@ mod common;
 
 use std::time::Duration;
 
+use glance_core::config::{AppConfig, CompactPillLayout};
 use glance_core::display::{DisplayGeometry, NotchDimensions, Rect};
 use glance_core::machine::{NotchConfig, NotchPhase, NotchSession, NotchTab};
 use glance_core::media::{MediaProvider, MediaTrack, PlaybackState, RepeatMode};
@@ -1315,4 +1316,79 @@ fn preview_reveals_then_collapses_on_its_timer_and_every_user_action_cancels_it(
         NotchPhase::WarmDormant,
         "ending the preview must collapse the notch instead of leaving it expanded"
     );
+}
+
+#[test]
+fn compact_pill_layout_none_keeps_music_dormant_but_battery_alerts_still_show() {
+    let config = AppConfig {
+        compact_pill_layout: CompactPillLayout::None,
+        ..AppConfig::default()
+    };
+    let mut session =
+        NotchSession::start_with_config(config, FakePlatform::new(vec![macbook_display()]));
+    assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
+
+    // Music alone must never wake the automatic pill.
+    session.dispatch(PlatformEvent::MediaActivityChanged { active: true });
+    assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
+    assert!(!session.platform().overlay_visible());
+
+    // A battery alert is a different live activity and keeps working.
+    session.dispatch(PlatformEvent::BatteryAlertChanged { active: true });
+    assert_eq!(session.machine().phase(), NotchPhase::CompactPill);
+    assert!(session.platform().overlay_visible());
+    assert_eq!(
+        session.machine().dimensions(),
+        NotchDimensions::compact_battery_pill(session.machine().geometry())
+    );
+
+    // Clearing the alert with music still active returns to dormancy, not the music pill.
+    session.dispatch(PlatformEvent::BatteryAlertChanged { active: false });
+    assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
+    assert!(!session.platform().overlay_visible());
+}
+
+#[test]
+fn compact_pill_layout_minimal_sizes_tight_wings_and_follows_live_config_changes() {
+    let config = AppConfig {
+        compact_pill_layout: CompactPillLayout::Minimal,
+        ..AppConfig::default()
+    };
+    let mut session =
+        NotchSession::start_with_config(config.clone(), FakePlatform::new(vec![macbook_display()]));
+    session.dispatch(PlatformEvent::MediaActivityChanged { active: true });
+    assert_eq!(session.machine().phase(), NotchPhase::CompactPill);
+
+    let geometry = session.machine().geometry();
+    let minimal = NotchDimensions::compact_pill_for_layout(geometry, CompactPillLayout::Minimal);
+    let full = NotchDimensions::compact_pill(geometry);
+    assert_eq!(session.machine().dimensions(), minimal);
+    assert_eq!(
+        minimal.core_width,
+        geometry.width + 2.0 * NotchDimensions::COMPACT_MINIMAL_WING_WIDTH
+    );
+    assert!(minimal.total_width() < full.total_width());
+    let focus = session.platform().passive_edge_focus().expect("pill focus");
+    assert!((focus.width - minimal.total_width()).abs() < 0.01);
+
+    // None while the pill is live drops it to WarmDormant without a music wake.
+    let mut none = config.clone();
+    none.compact_pill_layout = CompactPillLayout::None;
+    session.dispatch(PlatformEvent::ConfigUpdated(Box::new(none)));
+    assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
+
+    // Back to Full with music active restores the shipped pill.
+    let mut full_config = config.clone();
+    full_config.compact_pill_layout = CompactPillLayout::Full;
+    session.dispatch(PlatformEvent::ConfigUpdated(Box::new(full_config)));
+    assert_eq!(session.machine().phase(), NotchPhase::CompactPill);
+    assert_eq!(
+        session.machine().dimensions(),
+        NotchDimensions::compact_pill(geometry)
+    );
+    let full_focus = session
+        .platform()
+        .passive_edge_focus()
+        .expect("full pill focus");
+    assert!((full_focus.width - full.total_width()).abs() < 0.01);
 }

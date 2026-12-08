@@ -18,12 +18,13 @@ use objc2_app_kit::{
     NSBox, NSBoxType, NSButton, NSButtonType, NSColor, NSControlStateValueOff,
     NSControlStateValueOn, NSEvent, NSFocusRingType, NSFontAttributeName,
     NSForegroundColorAttributeName, NSImage, NSImageScaling, NSImageView, NSKernAttributeName,
-    NSLayoutAttribute, NSLayoutConstraintOrientation, NSLayoutPriorityDefaultHigh,
-    NSLayoutPriorityDefaultLow, NSLayoutPriorityRequired, NSLineBreakMode, NSPopUpButton,
-    NSResponder, NSScrollView, NSSegmentStyle, NSSegmentSwitchTracking, NSSegmentedControl,
-    NSSlider, NSStackView, NSStackViewDistribution, NSTableRowView, NSTableView, NSTextField,
-    NSTitlePosition, NSTrackingArea, NSTrackingAreaOptions, NSUserInterfaceLayoutOrientation,
-    NSView, NSViewBoundsDidChangeNotification, NSWindowStyleMask,
+    NSLayoutAttribute, NSLayoutConstraint, NSLayoutConstraintOrientation,
+    NSLayoutPriorityDefaultHigh, NSLayoutPriorityDefaultLow, NSLayoutPriorityRequired,
+    NSLineBreakMode, NSPopUpButton, NSResponder, NSScrollView, NSSegmentStyle,
+    NSSegmentSwitchTracking, NSSegmentedControl, NSSlider, NSStackView, NSStackViewDistribution,
+    NSTableRowView, NSTableView, NSTextField, NSTitlePosition, NSTrackingArea,
+    NSTrackingAreaOptions, NSUserInterfaceLayoutOrientation, NSView,
+    NSViewBoundsDidChangeNotification, NSWindowStyleMask,
 };
 use objc2_core_foundation::{
     CFRunLoop, CFRunLoopActivity, CFRunLoopObserver, CFType, CGPoint, CGRect, CGSize,
@@ -42,6 +43,7 @@ use glance_core::settings::{
     SettingsKeyAction, SettingsKeyHandover, SettingsKeyPhase, SettingsKeyTrigger, StatusTone,
     settings_may_take_keys,
 };
+use glance_core::settings_geometry::SettingsLayoutMode;
 
 use super::theme::{Ink, Palette, RgbColor, font, medium, mono_font, palette, regular, semibold};
 
@@ -2556,52 +2558,206 @@ pub fn page_scroll_shell(mtm: MainThreadMarker) -> Retained<NSScrollView> {
     scroll
 }
 
-/// Builds a pane document (centered 760 pt column + stack) without installing the clip-width
-/// constraint; the controller activates that only while the document is attached.
-pub fn page_document(mtm: MainThreadMarker, stack: &NSStackView) -> Retained<NSView> {
-    let doc = FlippedView::new(mtm);
-    doc.setTranslatesAutoresizingMaskIntoConstraints(false);
-    doc.setContentHuggingPriority_forOrientation(
-        NSLayoutPriorityDefaultLow,
-        NSLayoutConstraintOrientation::Horizontal,
-    );
-    doc.setContentCompressionResistancePriority_forOrientation(
-        1.0,
-        NSLayoutConstraintOrientation::Horizontal,
-    );
-    let column = NSView::new(mtm);
-    column.setTranslatesAutoresizingMaskIntoConstraints(false);
-    doc.addSubview(&column);
-    column
-        .topAnchor()
-        .constraintEqualToAnchor(&doc.topAnchor())
-        .setActive(true);
-    column
-        .centerXAnchor()
-        .constraintEqualToAnchor(&doc.centerXAnchor())
-        .setActive(true);
-    doc.bottomAnchor()
-        .constraintEqualToAnchor(&column.bottomAnchor())
-        .setActive(true);
-    column
-        .widthAnchor()
-        .constraintLessThanOrEqualToAnchor(&doc.widthAnchor())
-        .setActive(true);
-    column
-        .widthAnchor()
-        .constraintLessThanOrEqualToConstant(760.0)
-        .setActive(true);
-    let fill = column
-        .widthAnchor()
-        .constraintEqualToAnchor(&doc.widthAnchor());
-    fill.setPriority(250.0);
-    fill.setActive(true);
+/// The built page document's responsive layout: the centered column, the body that either stacks
+/// its two columns or puts them side by side, and the constraints that switch between the two.
+/// It owns no frames; Auto Layout derives every one from the page stack and the detail width.
+pub struct PageLayout {
+    body: Retained<NSStackView>,
+    left: Retained<NSStackView>,
+    right: Retained<NSStackView>,
+    max_width: Retained<NSLayoutConstraint>,
+    /// In the one-column page each column fills the body, so rows keep the exact existing width.
+    narrow_left: Retained<NSLayoutConstraint>,
+    narrow_right: Retained<NSLayoutConstraint>,
+    /// The gutter the rows had where the one-column page stacked the two groups.
+    single_gap: f64,
+    two_column: Cell<bool>,
+}
 
-    stack.setTranslatesAutoresizingMaskIntoConstraints(false);
-    column.addSubview(stack);
-    pin(stack, &column, 0.0, 0.0, 0.0, 0.0);
+impl PageLayout {
+    /// Applies `mode` and reports whether it changed. Resize calls this every pass; the cheap
+    /// comparison keeps the constraint churn at the breakpoint crossings only.
+    pub fn set_mode(&self, mode: SettingsLayoutMode) -> bool {
+        let two_column = mode.is_two_column();
+        if self.two_column.replace(two_column) == two_column {
+            return false;
+        }
+        self.max_width.setConstant(f64::from(mode.max_width()));
+        self.narrow_left.setActive(!two_column);
+        self.narrow_right.setActive(!two_column);
+        if two_column {
+            self.body
+                .setOrientation(NSUserInterfaceLayoutOrientation::Horizontal);
+            self.body
+                .setDistribution(NSStackViewDistribution::FillEqually);
+            self.body.setAlignment(NSLayoutAttribute::Top);
+            self.body.setSpacing(f64::from(mode.column_gap()));
+        } else {
+            self.body
+                .setOrientation(NSUserInterfaceLayoutOrientation::Vertical);
+            self.body.setDistribution(NSStackViewDistribution::Fill);
+            self.body.setAlignment(NSLayoutAttribute::Leading);
+            self.body.setSpacing(self.single_gap);
+        }
+        true
+    }
 
-    Retained::into_super(doc)
+    /// The page's logical top-level rows in build order. The page stack holds the header and the
+    /// responsive body; the body holds the two columns. Descending only through those known
+    /// containers keeps cards opaque, exactly like the old direct arranged-subview roster.
+    pub fn rows(&self, page: &NSStackView) -> Vec<Retained<NSView>> {
+        let mut rows = Vec::new();
+        for view in page.arrangedSubviews().iter() {
+            let is_body = std::ptr::eq(
+                &*view as *const NSView,
+                &*self.body as *const NSStackView as *const NSView,
+            );
+            if is_body {
+                for column in [&self.left, &self.right] {
+                    for row in column.arrangedSubviews().iter() {
+                        rows.push(row);
+                    }
+                }
+            } else {
+                rows.push(view);
+            }
+        }
+        rows
+    }
+}
+
+/// Builds the page's two-column scaffold without installing a document. The builder adds the
+/// header to `page`, and each top-level section/card/note to `left` or `right` in build order;
+/// [`PageScaffold::document`] then attaches the responsive body and wraps everything in the
+/// centered page document.
+pub struct PageScaffold {
+    pub page: Retained<NSStackView>,
+    pub left: Retained<NSStackView>,
+    pub right: Retained<NSStackView>,
+    body: Retained<NSStackView>,
+    narrow_left: Retained<NSLayoutConstraint>,
+    narrow_right: Retained<NSLayoutConstraint>,
+    single_gap: f64,
+    mode: SettingsLayoutMode,
+}
+
+impl PageScaffold {
+    /// `single_gap` is the vertical spacing the old one-column stack had between the two groups
+    /// at the seam (so the two groups stack with exactly the previous spacing).
+    pub fn new(mtm: MainThreadMarker, mode: SettingsLayoutMode, single_gap: f64) -> Self {
+        let page = vstack(mtm, 0.0);
+        let body = vstack(mtm, single_gap);
+        let left = vstack(mtm, 0.0);
+        let right = vstack(mtm, 0.0);
+        body.addArrangedSubview(&left);
+        body.addArrangedSubview(&right);
+        let narrow_left = left
+            .widthAnchor()
+            .constraintEqualToAnchor(&body.widthAnchor());
+        let narrow_right = right
+            .widthAnchor()
+            .constraintEqualToAnchor(&body.widthAnchor());
+        let scaffold = Self {
+            page,
+            left,
+            right,
+            body,
+            narrow_left,
+            narrow_right,
+            single_gap,
+            mode,
+        };
+        if mode.is_two_column() {
+            scaffold
+                .body
+                .setOrientation(NSUserInterfaceLayoutOrientation::Horizontal);
+            scaffold
+                .body
+                .setDistribution(NSStackViewDistribution::FillEqually);
+            scaffold.body.setAlignment(NSLayoutAttribute::Top);
+            scaffold.body.setSpacing(f64::from(mode.column_gap()));
+        } else {
+            scaffold.narrow_left.setActive(true);
+            scaffold.narrow_right.setActive(true);
+        }
+        scaffold
+    }
+
+    /// Attaches the body under the header and builds the pane document (centered column with
+    /// the mode's width cap + stack) without installing the clip-width constraint; the controller
+    /// activates that only while the document is attached.
+    pub fn document(self, mtm: MainThreadMarker) -> (Retained<NSView>, PageLayout) {
+        let PageScaffold {
+            page,
+            left,
+            right,
+            body,
+            narrow_left,
+            narrow_right,
+            single_gap,
+            mode,
+        } = self;
+        page.addArrangedSubview(&body);
+        let body_width = body
+            .widthAnchor()
+            .constraintEqualToAnchor(&page.widthAnchor());
+        body_width.setPriority(NSLayoutPriorityDefaultHigh);
+        body_width.setActive(true);
+
+        let doc = FlippedView::new(mtm);
+        doc.setTranslatesAutoresizingMaskIntoConstraints(false);
+        doc.setContentHuggingPriority_forOrientation(
+            NSLayoutPriorityDefaultLow,
+            NSLayoutConstraintOrientation::Horizontal,
+        );
+        doc.setContentCompressionResistancePriority_forOrientation(
+            1.0,
+            NSLayoutConstraintOrientation::Horizontal,
+        );
+        let column = NSView::new(mtm);
+        column.setTranslatesAutoresizingMaskIntoConstraints(false);
+        doc.addSubview(&column);
+        column
+            .topAnchor()
+            .constraintEqualToAnchor(&doc.topAnchor())
+            .setActive(true);
+        column
+            .centerXAnchor()
+            .constraintEqualToAnchor(&doc.centerXAnchor())
+            .setActive(true);
+        doc.bottomAnchor()
+            .constraintEqualToAnchor(&column.bottomAnchor())
+            .setActive(true);
+        column
+            .widthAnchor()
+            .constraintLessThanOrEqualToAnchor(&doc.widthAnchor())
+            .setActive(true);
+        let max_width = column
+            .widthAnchor()
+            .constraintLessThanOrEqualToConstant(f64::from(mode.max_width()));
+        max_width.setActive(true);
+        let fill = column
+            .widthAnchor()
+            .constraintEqualToAnchor(&doc.widthAnchor());
+        fill.setPriority(250.0);
+        fill.setActive(true);
+
+        page.setTranslatesAutoresizingMaskIntoConstraints(false);
+        column.addSubview(&page);
+        pin(&page, &column, 0.0, 0.0, 0.0, 0.0);
+
+        let layout = PageLayout {
+            body,
+            left,
+            right,
+            max_width,
+            narrow_left,
+            narrow_right,
+            single_gap,
+            two_column: Cell::new(mode.is_two_column()),
+        };
+        (Retained::into_super(doc), layout)
+    }
 }
 
 pub fn observe_scroll_edge(target: &AnyObject, scroll: &NSScrollView) {

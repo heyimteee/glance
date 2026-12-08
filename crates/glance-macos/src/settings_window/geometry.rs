@@ -53,11 +53,14 @@ pub fn snapshot(ui: &Ui) -> Option<SettingsGeometry> {
         let Some(stack) = page_stack(ui, index) else {
             continue;
         };
-        let rows: Vec<SettingsRowGeometry> = stack
-            .arrangedSubviews()
+        let Some(layout) = page_layout(ui, index) else {
+            continue;
+        };
+        let rows: Vec<SettingsRowGeometry> = layout
+            .rows(stack)
             .iter()
             .enumerate()
-            .map(|(ordinal, row)| row_snapshot(&row, ordinal, &document))
+            .map(|(ordinal, row)| row_snapshot(row, ordinal, &document))
             .collect();
         let content_height = rows
             .iter()
@@ -157,6 +160,17 @@ fn page_stack(ui: &Ui, index: usize) -> Option<&objc2_app_kit::NSStackView> {
         _ => None,
     }?;
     Some(stack)
+}
+
+/// The page's responsive container. It expands the page stack's two logical rows (header and
+/// body) back into the flat top-level row roster in both the one-column and two-column tree.
+fn page_layout(ui: &Ui, index: usize) -> Option<&super::views::PageLayout> {
+    match index {
+        0 => ui.general.as_ref().map(|pane| &pane.layout),
+        1 => ui.media.as_ref().map(|pane| &pane.layout),
+        2 => ui.memory.as_ref().map(|pane| &pane.layout),
+        _ => None,
+    }
 }
 
 /// Every expected control under `root`, with its frame in page-document coordinates. Control

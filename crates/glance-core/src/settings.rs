@@ -5,7 +5,7 @@
 //! `visible && active_tab == SettingsTab::MemoryAndPerformance`.
 
 use crate::calendar::CalendarAuthStatus;
-use crate::config::{AppConfig, FullscreenAutoHide};
+use crate::config::{AppConfig, CompactPillLayout, FullscreenAutoHide};
 use crate::display::DisplayGeometry;
 use crate::machine::NotchPhase;
 use crate::media_adapter::{MediaHelperInfo, MediaHelperStatus};
@@ -644,6 +644,16 @@ impl SettingsModel {
             return None;
         }
         self.config.fullscreen_auto_hide = policy;
+        self.bump_revision();
+        Some(SettingsAction::ConfigChanged(Box::new(self.config.clone())))
+    }
+
+    /// Selects how the closed notch presents live music (`Full`, `Minimal`, or `None`).
+    pub fn set_compact_pill_layout(&mut self, layout: CompactPillLayout) -> Option<SettingsAction> {
+        if self.config.compact_pill_layout == layout {
+            return None;
+        }
+        self.config.compact_pill_layout = layout;
         self.bump_revision();
         Some(SettingsAction::ConfigChanged(Box::new(self.config.clone())))
     }
@@ -1642,6 +1652,13 @@ impl SettingsSession {
 
     pub fn set_hover_delay_ms(&mut self, ms: u64) -> bool {
         let action = self.model.set_hover_delay_ms(ms);
+        let changed = action.is_some();
+        self.emit(action);
+        changed
+    }
+
+    pub fn set_compact_pill_layout(&mut self, layout: CompactPillLayout) -> bool {
+        let action = self.model.set_compact_pill_layout(layout);
         let changed = action.is_some();
         self.emit(action);
         changed

@@ -1,6 +1,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use glance_core::config::{AppConfig, CompactPillLayout};
 use glance_core::display::{NotchDimensions, NotchGeometry};
 use glance_core::machine::{NotchConfig, NotchPhase, NotchTab};
 use glance_core::media::{
@@ -8,7 +9,8 @@ use glance_core::media::{
     RepeatMode, bound_rgba_and_extract_accent,
 };
 use glance_core::media_time::{
-    MediaTimeUpdate, NATIVE_MEDIA_TIME_TICK_SECS, media_time_text_width,
+    CompactMediaGeometry, MediaTimeFrame, MediaTimeUpdate, NATIVE_MEDIA_TIME_TICK_SECS,
+    media_time_text_width,
 };
 use glance_core::motion::REDUCED_MOTION_FEEDBACK_SECS;
 use glance_core::platform::{PlatformCommand, PlatformEvent};
@@ -1743,4 +1745,169 @@ fn without_a_native_sink_the_rune_seek_visuals_stay_visible_and_no_timer_runs() 
     );
     let (fill_rect, _) = rt.presented(KEY_MUSIC_SEEK_FILL).expect("Rune seek fill");
     assert!(fill_rect[2] > 0.0, "Rune fallback fill remains drawn");
+}
+
+fn assert_compact_row_centred_on_spectrum(geometry: &CompactMediaGeometry) {
+    let spectrum_centre = geometry.spectrum.y + geometry.spectrum.height * 0.5;
+    let elapsed_centre = geometry.elapsed.y + geometry.elapsed.height * 0.5;
+    assert!(
+        (elapsed_centre - spectrum_centre).abs() <= 0.01,
+        "elapsed centre {elapsed_centre} must equal the spectrum centre {spectrum_centre}: {geometry:?}"
+    );
+    for piece in geometry.slash.iter().chain(geometry.duration.iter()) {
+        assert!(
+            (piece.y + piece.height * 0.5 - spectrum_centre).abs() <= 0.01,
+            "every time piece must share the spectrum centre: {geometry:?}"
+        );
+        assert_eq!(piece.height, geometry.elapsed.height);
+    }
+}
+
+// REG-T154-3: see docs/regressions.md
+#[test]
+fn compact_time_geometry_ignores_rune_transient_y_and_centres_on_the_spectrum() {
+    let (mut rt, _log) = make_runtime_with_native(false);
+    let track = sample_track(PlaybackState::Playing);
+    let mut geometry = None;
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::MediaPlaybackUpdated(track.clone()), tx);
+        state.set_compact_spectrum_layout([128.0, 12.5, 11.5, 13.0], tx);
+        // A transient time-cluster box from Rune's track-change layout: its y/height must not
+        // decide the native row's vertical position.
+        state.set_compact_time_layout([227.0, 400.0, 40.0, 2.0], tx);
+        let frame = MediaTimeFrame::at(&track, state.machine().media().clock(), 0.0);
+        geometry = state.compact_media_geometry(&frame);
+    });
+    let geometry = geometry.expect("a laid-out spectrum and time cluster produce geometry");
+    assert_compact_row_centred_on_spectrum(&geometry);
+}
+
+// REG-T154-3: see docs/regressions.md
+#[test]
+fn compact_time_geometry_stays_centred_across_short_long_unknown_and_hour_long_tracks() {
+    let (mut rt, log) = make_runtime_with_native(true);
+    let cases = [
+        (237.0_f64, 5.0_f64, "3:57"),
+        (1_471.0, 1.0, "24:31"),
+        (0.0, 1.0, ""),
+        (9_296.0, 3_722.0, "2:34:56"),
+    ];
+    for (index, (duration, position, expected_duration)) in cases.into_iter().enumerate() {
+        let mut track = sample_track(PlaybackState::Playing);
+        track.track_id = format!("track-{index}");
+        track.title = format!("Track {index}");
+        track.duration_secs = duration;
+        track.position_secs = position;
+        track.position_known = true;
+        rt.update(|state, tx| {
+            let _ = state.dispatch(PlatformEvent::MediaPlaybackUpdated(track.clone()), tx);
+        });
+        step_seconds(&mut rt, 0.1);
+        let updates = native_updates(&log);
+        let Some((geometry, frame)) = updates.into_iter().rev().find_map(|update| match update {
+            MediaTimeUpdate::ShowCompact {
+                geometry, frame, ..
+            } => Some((geometry, frame)),
+            _ => None,
+        }) else {
+            panic!("case {index}: compact native frame");
+        };
+        assert_compact_row_centred_on_spectrum(&geometry);
+        assert_eq!(
+            frame.duration_known,
+            duration > 0.0,
+            "case {index}: duration text {expected_duration}"
+        );
+        if duration > 0.0 {
+            assert_eq!(frame.duration_text, expected_duration);
+        }
+    }
+}
+
+#[test]
+fn compact_pill_minimal_layout_keeps_only_the_bars_and_album_art_in_tight_wings() {
+    let (mut rt, log) = make_runtime_with_native(true);
+    let minimal = AppConfig {
+        compact_pill_layout: CompactPillLayout::Minimal,
+        ..AppConfig::default()
+    };
+    let track = sample_track(PlaybackState::Playing);
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::ConfigUpdated(Box::new(minimal)), tx);
+        let _ = state.dispatch(PlatformEvent::MediaPlaybackUpdated(track), tx);
+    });
+    step_seconds(&mut rt, 0.5);
+    assert_eq!(rt.state.machine().phase(), NotchPhase::CompactPill);
+
+    let geometry = NotchGeometry::macbook_pro_default();
+    let dims = NotchDimensions::compact_pill_for_layout(geometry, CompactPillLayout::Minimal);
+    let (core_rect, _) = rt.presented(KEY_NOTCH_CORE).expect("compact core");
+    assert!(
+        (core_rect[2] - dims.core_width).abs() < 0.5,
+        "minimal core width {} must be {}",
+        core_rect[2],
+        dims.core_width
+    );
+    assert!(core_rect[2] < NotchDimensions::compact_pill(geometry).core_width);
+
+    // Left wing: the 3 bars only. Right wing: the album cover only.
+    assert!(rt.presented(KEY_COMPACT_SPECTRUM).is_some());
+    assert!(
+        rt.presented(KEY_COMPACT_ART).is_some() || rt.presented(KEY_MUSIC_FALLBACK_ART).is_some(),
+        "the right wing keeps an album cover"
+    );
+    for key in [
+        KEY_COMPACT_TIME,
+        KEY_COMPACT_ELAPSED,
+        KEY_COMPACT_DURATION,
+        KEY_COMPACT_TITLE,
+        KEY_COMPACT_ARTIST,
+    ] {
+        assert!(
+            rt.presented(key).is_none(),
+            "{key} must not be rendered in the minimal pill"
+        );
+    }
+
+    // The native update still animates the synth bars but owns no clock and arms no timer.
+    let compact = native_updates(&log)
+        .into_iter()
+        .rev()
+        .find_map(|update| match update {
+            MediaTimeUpdate::ShowCompact {
+                time_visible,
+                synth,
+                geometry,
+                ..
+            } => Some((time_visible, synth, geometry)),
+            _ => None,
+        })
+        .expect("minimal compact native frame");
+    assert!(!compact.0, "minimal pill hides the native clock");
+    assert!(compact.1.animate, "minimal pill keeps the synth animation");
+    assert_eq!(compact.2.duration, None);
+    assert_eq!(compact.2.elapsed.width, 0.0);
+}
+
+#[test]
+fn compact_pill_layout_none_never_presents_the_music_pill() {
+    let (mut rt, log) = make_runtime_with_native(true);
+    let none = AppConfig {
+        compact_pill_layout: CompactPillLayout::None,
+        ..AppConfig::default()
+    };
+    let track = sample_track(PlaybackState::Playing);
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::ConfigUpdated(Box::new(none)), tx);
+        let _ = state.dispatch(PlatformEvent::MediaPlaybackUpdated(track), tx);
+    });
+    step_seconds(&mut rt, 0.5);
+    assert_eq!(rt.state.machine().phase(), NotchPhase::WarmDormant);
+    assert!(rt.presented(KEY_NOTCH_CORE).is_none());
+    assert!(rt.presented(KEY_COMPACT_SPECTRUM).is_none());
+    assert!(
+        !native_updates(&log)
+            .iter()
+            .any(|update| matches!(update, MediaTimeUpdate::ShowCompact { .. }))
+    );
 }
