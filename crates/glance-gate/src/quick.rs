@@ -811,6 +811,7 @@ pub fn stage_status(outcome: &StageOutcome) -> &'static str {
         StageOutcome::Fail { .. } => "FAIL",
         StageOutcome::Skipped { .. } => "skip",
         StageOutcome::NotFinished { .. } => "not finished",
+        StageOutcome::Invalid { .. } => "invalid",
     }
 }
 

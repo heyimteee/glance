@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use glance_gate::catalog::hidden_gate;
-use glance_gate::journal::FileJournal;
+use glance_gate::journal::{FileJournal, JOURNAL_SCHEMA_VERSION};
 use glance_gate::plan::{Host, HostOs, Request, plan};
 use glance_gate::proved;
 use glance_gate::run::{RunOptions, StoredPolicy, run_with};
@@ -561,6 +561,76 @@ fn the_machine_line_is_accepted_by_the_release_proof_checker() {
         "proof checker refused the machine line: {}{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
+    );
+    drop(std::fs::remove_dir_all(&root));
+}
+
+fn insert_attempt(host: &Host, run_id: &str, stage_id: &str, reason: &str) {
+    let path = proved::journal_dir(host).join(format!("{run_id}.jsonl"));
+    let text = std::fs::read_to_string(&path).expect("journal");
+    let mut lines = Vec::new();
+    for line in text.lines() {
+        if line.contains(&format!("\"stage_id\":\"{stage_id}\""))
+            && line.contains("\"kind\":\"stage_finished\"")
+        {
+            let attempt = serde_json::json!({
+                "kind": "stage_attempt",
+                "schema": JOURNAL_SCHEMA_VERSION,
+                "run_id": run_id,
+                "stage_id": stage_id,
+                "sequence": 1,
+                "attempt": 1,
+                "outcome": {"outcome": "invalid", "reason": reason},
+                "checks": [{
+                    "id": "real_cursor_unchanged",
+                    "ok": false,
+                    "detail": {"attribution": "user", "real_events": 2}
+                }],
+                "duration_ms": 1,
+                "time_ms": 1
+            });
+            lines.push(serde_json::to_string(&attempt).expect("attempt"));
+        }
+        lines.push(line.to_owned());
+    }
+    std::fs::write(&path, lines.join("\n") + "\n").expect("rewrite");
+}
+
+#[test]
+fn a_user_invalid_attempt_before_a_valid_pass_is_accepted() {
+    let root = temp_root();
+    std::fs::create_dir_all(&root).expect("root");
+    let (host, mut executor, mut store) = fixture(&root);
+    fresh_run(&host, &mut executor, &mut store, "hidden-retried");
+    insert_attempt(
+        &host,
+        "hidden-retried",
+        "scenario.preflight.fixed",
+        glance_gate::run::USER_INPUT_INVALID,
+    );
+    let proof = prove(&host, &mut executor, &mut store).expect("a retried pass is a proof");
+    assert_eq!(proof.run_id, "hidden-retried");
+    drop(std::fs::remove_dir_all(&root));
+}
+
+#[test]
+fn an_invalid_attempt_for_another_reason_cancels_the_proof() {
+    let root = temp_root();
+    std::fs::create_dir_all(&root).expect("root");
+    let (host, mut executor, mut store) = fixture(&root);
+    fresh_run(&host, &mut executor, &mut store, "hidden-bad-attempt");
+    insert_attempt(
+        &host,
+        "hidden-bad-attempt",
+        "scenario.preflight.fixed",
+        "a tool crashed",
+    );
+    let problems = prove(&host, &mut executor, &mut store).expect_err("not user input");
+    assert!(
+        problems
+            .iter()
+            .any(|problem| problem.contains("reason other than real user input")),
+        "{problems:?}"
     );
     drop(std::fs::remove_dir_all(&root));
 }

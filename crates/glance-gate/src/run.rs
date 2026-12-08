@@ -37,6 +37,17 @@ pub struct PreflightOutcome {
     pub verdict: Verdict,
 }
 
+/// One attempt at a stage. Invalid attempts are kept for the report and journal; the final
+/// attempt is the one that decides the stage.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StageAttempt {
+    pub attempt: u32,
+    pub outcome: StageOutcome,
+    pub duration_ms: u64,
+    pub checks: Vec<CheckObservation>,
+    pub reason: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StageResult {
     pub stage_id: String,
@@ -71,6 +82,8 @@ pub struct StageResult {
     /// result table so a failure's output stays available to the user.
     pub output_path: Option<String>,
     pub note: Option<String>,
+    /// Every attempt, including this one. More than one only for user-input invalid attempts.
+    pub attempts: Vec<StageAttempt>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -545,6 +558,7 @@ fn empty_result(planned: &PlannedStage) -> StageResult {
         cleanup: None,
         output_path: None,
         note: None,
+        attempts: Vec::new(),
     }
 }
 
@@ -955,17 +969,22 @@ fn finish_stage(
     }
     active.result.checks = judged.checks;
     let mut verdict = judged.verdict;
+    if !verdict.is_pass() && unexpected_user_safety_only(stage, &active.result.checks) {
+        // This attempt is invalid, not a failure: only the user moved the cursor or changed
+        // the front app. The lane loop repeats the same stage; nothing is stored or blamed.
+        active.result.status = StageOutcome::Invalid {
+            reason: USER_INPUT_INVALID.to_owned(),
+        };
+        discard_stored(options, key.as_ref(), &mut active.result.note);
+        cleanup_failed_stage(plan, executor, stage, &handle, &mut active.result);
+        return active.result;
+    }
     if !verdict.is_pass() && only_safety_failures(&active.result.checks) {
         verdict = if let Some(context) = &ambiguous {
             Verdict::harness(format!(
                 "cursor/front changed while stages ran concurrently ({context}); this cannot be \
                  blamed on one stage; repeat the gate serially"
             ))
-        } else if attributed_user_input(&active.result.checks) {
-            Verdict::environment(
-                "the tool attributed the cursor/front change to real user input; it is not a product verdict"
-                    .to_owned(),
-            )
         } else {
             Verdict::harness(
                 "cursor/front changed and the tool attributed no real user input; the harness moved it"
@@ -1068,6 +1087,23 @@ fn not_finished(
     active.result
 }
 
+/// A rough remaining time for the environment message. The plan's own costs are the estimate
+/// the dry run prints; a minute is the minimum the user is asked to leave the mouse alone.
+fn estimate_remaining(plan: &Plan, pending: &BTreeSet<usize>) -> String {
+    let ms: u64 = plan
+        .stages
+        .iter()
+        .filter(|planned| pending.contains(&(planned.sequence as usize - 1)))
+        .map(|planned| planned.stage.cost_ms)
+        .sum();
+    let seconds = ms.div_ceil(1_000).max(60);
+    if seconds >= 120 {
+        format!("about {} minutes", seconds.div_ceil(60))
+    } else {
+        "about 1 minute".to_owned()
+    }
+}
+
 fn stage_names(stages: impl Iterator<Item = String>) -> String {
     stages.collect::<Vec<_>>().join(", ")
 }
@@ -1120,6 +1156,22 @@ pub fn run_prepared_with_lanes(
     }
     report.lanes = schedule_options.lanes;
     report.session_slots = schedule_options.session_slots;
+    // One listen-only detector for the whole hidden run. It posts nothing and needs no window;
+    // every stage gets its JSONL path. If it cannot start, no stage gets a path and attribution
+    // stays exactly as strict as today.
+    if plan.mode == Mode::Hidden {
+        let watch = plan
+            .host
+            .root
+            .join("target/glance-gate")
+            .join(format!("user-input-{}.jsonl", plan.run_id));
+        if crate::journal::ensure_parent(&watch).is_ok()
+            && guard.start_user_input(&watch).is_ok()
+            && watch.is_file()
+        {
+            executor.set_user_input_watch(&watch);
+        }
+    }
     if !plan.host.app.fixed.as_os_str().is_empty() {
         report.bundle_digest = crate::digest::bundle_whole(&plan.host.app.fixed);
     }
@@ -1139,6 +1191,9 @@ pub fn run_prepared_with_lanes(
     let mut next_guard = clock.now_ms().saturating_add(GUARD_INTERVAL_MS);
     let mut watch_tick = 0u32;
     let mut stopping: Option<Verdict> = None;
+    let mut attempts: std::collections::BTreeMap<usize, u32> = std::collections::BTreeMap::new();
+    let mut invalid_attempts: std::collections::BTreeMap<usize, Vec<StageAttempt>> =
+        std::collections::BTreeMap::new();
 
     loop {
         // Start every stage that fits a free lane and its resources, lowest lane first.
@@ -1409,7 +1464,7 @@ pub fn run_prepared_with_lanes(
         for active in to_finish {
             let index = active.index;
             let ambiguous = active.overlapped.then(|| all_names.clone());
-            let result = finish_stage(
+            let mut result = finish_stage(
                 plan,
                 active,
                 executor,
@@ -1421,6 +1476,64 @@ pub fn run_prepared_with_lanes(
             if let Some(item) = held.remove(&index) {
                 holdings.release(&item, index as u32);
             }
+            let mut converted_invalid = false;
+            if let StageOutcome::Invalid { reason } = &result.status {
+                let attempt = attempts.entry(index).or_insert(0);
+                *attempt += 1;
+                let attempt_number = *attempt;
+                let record = StageAttempt {
+                    attempt: attempt_number,
+                    outcome: result.status.clone(),
+                    duration_ms: result.duration_ms,
+                    checks: result.checks.clone(),
+                    reason: reason.clone(),
+                };
+                invalid_attempts.entry(index).or_default().push(record);
+                if let Err(error) = journal.record(JournalEvent::StageAttempt {
+                    schema: JOURNAL_SCHEMA_VERSION,
+                    run_id: plan.run_id.clone(),
+                    stage_id: result.stage_id.clone(),
+                    sequence: result.sequence,
+                    attempt: attempt_number,
+                    outcome: result.status.clone(),
+                    checks: result.checks.clone(),
+                    duration_ms: result.duration_ms,
+                    time_ms: clock.now_ms(),
+                }) {
+                    let verdict = journal_failure(&error);
+                    report.verdict = keep_unless_pass(&report.verdict, verdict.clone());
+                    hard_failure = Some((index, verdict));
+                }
+                if hard_failure.is_none() && attempt_number < 3 {
+                    // Invalid, not passed and not failed. Repeat exactly this stage; every
+                    // other stage waits, so the user's next movement has one window to blame.
+                    pending.insert(index);
+                    continue;
+                }
+                if hard_failure.is_none() {
+                    let message = format!(
+                        "real user input moved the cursor or changed the front app in all 3 \
+                         attempts; leave the mouse alone for a minute and rerun; {} remain",
+                        estimate_remaining(plan, &pending)
+                    );
+                    result.status = StageOutcome::Fail {
+                        verdict: Verdict::environment(message),
+                    };
+                    converted_invalid = true;
+                }
+            }
+            let mut records = invalid_attempts.remove(&index).unwrap_or_default();
+            if !converted_invalid {
+                let final_attempt = records.len() as u32 + 1;
+                records.push(StageAttempt {
+                    attempt: final_attempt,
+                    outcome: result.status.clone(),
+                    duration_ms: result.duration_ms,
+                    checks: result.checks.clone(),
+                    reason: String::new(),
+                });
+            }
+            result.attempts = records;
             if matches!(result.status, StageOutcome::Fail { .. }) && hard_failure.is_none() {
                 let verdict = failure_from(&result);
                 // Set the run verdict before the stage is journaled, as the serial runner did,
@@ -1698,9 +1811,6 @@ fn only_safety_failures(checks: &[CheckObservation]) -> bool {
             .all(|id| matches!(*id, "real_cursor_unchanged" | "front_app_unchanged"))
 }
 
-/// The scenario tool owns attribution: its safety checks carry `"attribution": "none" | "user"
-/// | "harness"` and the `real_events` count from its untagged-event log. HIDIdleTime is not used:
-/// our own synthetic events reset it. A safety failure without `"user"` is a harness failure.
 fn attributed_user_input(checks: &[CheckObservation]) -> bool {
     checks.iter().filter(|check| !check.ok).any(|check| {
         check
@@ -1710,6 +1820,38 @@ fn attributed_user_input(checks: &[CheckObservation]) -> bool {
             .and_then(serde_json::Value::as_str)
             == Some("user")
     })
+}
+
+/// The reason an invalid attempt carries. `proved` accepts earlier attempts only with this
+/// exact reason, so a new retry cause cannot slip into a proof.
+pub const USER_INPUT_INVALID: &str = "real user input moved the cursor or changed the front app";
+
+/// The only unexpected failures in this attempt are the safety checks, and the tool attributed
+/// every one of them to real user input. Expected canary failures are not unexpected.
+pub(crate) fn unexpected_user_safety_only(stage: &Stage, checks: &[CheckObservation]) -> bool {
+    let expected: BTreeSet<&str> = match &stage.action {
+        Action::Scenario {
+            expectation: crate::stage::ScenarioExpectation::Canary { must_fail },
+            ..
+        } => must_fail.iter().map(String::as_str).collect(),
+        _ => BTreeSet::new(),
+    };
+    let unexpected: Vec<&CheckObservation> = checks
+        .iter()
+        .filter(|check| !check.ok && !expected.contains(check.id.as_str()))
+        .collect();
+    !unexpected.is_empty()
+        && unexpected.iter().all(|check| {
+            matches!(
+                check.id.as_str(),
+                "real_cursor_unchanged" | "front_app_unchanged"
+            ) && check
+                .detail
+                .as_ref()
+                .and_then(|detail| detail.get("attribution"))
+                .and_then(serde_json::Value::as_str)
+                == Some("user")
+        })
 }
 
 struct Judged {
@@ -1814,6 +1956,7 @@ fn failure_from(result: &StageResult) -> Verdict {
         StageOutcome::Warn { .. } => Verdict::pass(),
         StageOutcome::Skipped { reason } => Verdict::harness(reason.clone()),
         StageOutcome::NotFinished { .. } => Verdict::pass(),
+        StageOutcome::Invalid { reason } => Verdict::environment(reason.clone()),
         StageOutcome::Pass => Verdict::pass(),
     }
 }

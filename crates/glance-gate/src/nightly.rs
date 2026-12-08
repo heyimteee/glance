@@ -1799,6 +1799,7 @@ fn count_outcome(outcome: &StageOutcome) -> OutcomeCount {
         } => count.environment = 1,
         StageOutcome::Warn { .. } => count.warnings = 1,
         StageOutcome::Skipped { .. } | StageOutcome::NotFinished { .. } => count.skipped = 1,
+        StageOutcome::Invalid { .. } => count.environment = 1,
         StageOutcome::Fail {
             verdict: Verdict::Pass,
         } => {}

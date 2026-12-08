@@ -824,35 +824,51 @@ fn hid_snapshot(idle: u64) -> GuardSnapshot {
     }
 }
 
+fn user_safety_output(check: &str, extra: &[(&str, bool)]) -> String {
+    let mut checks: Vec<serde_json::Value> = extra
+        .iter()
+        .map(|(id, ok)| {
+            serde_json::json!({
+                "id": id,
+                "ok": ok,
+                "detail": {},
+            })
+        })
+        .collect();
+    checks.push(serde_json::json!({
+        "id": check,
+        "ok": false,
+        "detail": {"attribution": "user", "real_events": 2, "hid_idle": 1.5}
+    }));
+    let fail = checks.iter().filter(|check| check["ok"] == false).count();
+    serde_json::to_string_pretty(&serde_json::json!({
+        "ok": fail == 0,
+        "scenario": "fixture",
+        "pass": checks.len() - fail,
+        "fail": fail,
+        "checks": checks
+    }))
+    .expect("fixture JSON")
+}
+
+fn scenario_pass_output() -> String {
+    serde_json::to_string_pretty(&serde_json::json!({
+        "ok": true,
+        "scenario": "fixture",
+        "pass": 1,
+        "fail": 0,
+        "checks": [{"id": "fixture", "ok": true, "detail": {}}]
+    }))
+    .expect("fixture JSON")
+}
+
 #[test]
-fn safety_only_failures_attributed_to_the_user_are_environment_not_a_pass() {
+fn user_caused_safety_failure_is_invalid_and_retried_to_a_valid_pass() {
     for check in ["real_cursor_unchanged", "front_app_unchanged"] {
-        let output = serde_json::to_string_pretty(&serde_json::json!({
-            "ok": false,
-            "scenario": "fixture",
-            "pass": 0,
-            "fail": 1,
-            "checks": [{
-                "id": check,
-                "ok": false,
-                "detail": {"attribution": "user", "real_events": 2, "hid_idle": 1.5}
-            }]
-        }))
-        .expect("fixture JSON");
-        let mut executor = FakeExecutor::default().with_execution(FakeExecution {
-            output,
-            exit: glance_gate::executor::ExitStatus::success(0),
-            running_polls: 70,
-        });
-        let mut guard = ScriptedGuard::with_samples(vec![
-            hid_snapshot(1_000),
-            healthy(),
-            healthy(),
-            healthy(),
-            // Idle is longer than at the start but shorter than the 3.5 s stage, so the user
-            // touched the Mac during it.
-            hid_snapshot(2_000_000_000),
-        ]);
+        let mut executor = FakeExecutor::default()
+            .with_execution(FakeExecution::pass(user_safety_output(check, &[])))
+            .with_execution(FakeExecution::pass(scenario_pass_output()));
+        let mut journal = RecordingJournal::default();
         let stage = scenario_stage(
             "scenario",
             glance_gate::stage::AppRole::Fixed,
@@ -863,12 +879,122 @@ fn safety_only_failures_attributed_to_the_user_are_environment_not_a_pass() {
             &hidden_plan(vec![stage]),
             &mut executor,
             &mut VirtualClock::default(),
-            &mut guard,
-            &mut RecordingJournal::default(),
+            &mut ScriptedGuard::healthy(),
+            &mut journal,
         );
-        assert!(report.verdict.is_environment(), "{check}");
-        assert_eq!(report.exit_code, EXIT_ENVIRONMENT, "{check}");
+        assert!(report.verdict.is_pass(), "{check}: {:?}", report.verdict);
+        assert_eq!(executor.commands.len(), 2, "{check}");
+        assert_eq!(report.stages[0].attempts.len(), 2, "{check}");
+        assert!(matches!(
+            report.stages[0].attempts[0].outcome,
+            StageOutcome::Invalid { .. }
+        ));
+        assert!(
+            journal
+                .events
+                .iter()
+                .any(|event| matches!(event, JournalEvent::StageAttempt { attempt: 1, .. }))
+        );
     }
+}
+
+#[test]
+fn three_user_caused_invalid_attempts_are_environment_with_a_time_estimate() {
+    let output = user_safety_output("real_cursor_unchanged", &[]);
+    let mut executor = FakeExecutor::default()
+        .with_execution(FakeExecution::pass(output.clone()))
+        .with_execution(FakeExecution::pass(output.clone()))
+        .with_execution(FakeExecution::pass(output));
+    let mut journal = RecordingJournal::default();
+    let stage = scenario_stage(
+        "scenario",
+        glance_gate::stage::AppRole::Fixed,
+        "hidden-flow",
+        glance_gate::stage::ScenarioExpectation::Pass,
+    );
+    let report = run(
+        &hidden_plan(vec![stage]),
+        &mut executor,
+        &mut VirtualClock::default(),
+        &mut ScriptedGuard::healthy(),
+        &mut journal,
+    );
+    assert!(report.verdict.is_environment(), "{:?}", report.verdict);
+    let reason = match &report.verdict {
+        Verdict::Environment { reason } => reason,
+        other => panic!("{other:?}"),
+    };
+    assert!(reason.contains("leave the mouse alone"), "{reason}");
+    assert!(reason.contains("minute"), "{reason}");
+    assert_eq!(executor.commands.len(), 3);
+    assert_eq!(report.stages[0].attempts.len(), 3);
+}
+
+#[test]
+fn a_canary_expected_failure_plus_user_safety_failure_is_invalid_then_valid() {
+    let mut executor = FakeExecutor::default()
+        .with_execution(FakeExecution::pass(user_safety_output(
+            "real_cursor_unchanged",
+            &[("hover_opens_with_settings_behind_another_app", false)],
+        )))
+        .with_execution(FakeExecution::pass(
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": false,
+                "scenario": "fixture",
+                "pass": 0,
+                "fail": 1,
+                "checks": [{
+                    "id": "hover_opens_with_settings_behind_another_app",
+                    "ok": false,
+                    "detail": {}
+                }]
+            }))
+            .expect("canary JSON"),
+        ));
+    let stage = scenario_stage(
+        "canary",
+        glance_gate::stage::AppRole::Fixed,
+        "reg027",
+        glance_gate::stage::ScenarioExpectation::Canary {
+            must_fail: vec!["hover_opens_with_settings_behind_another_app".to_owned()],
+        },
+    );
+    let report = run(
+        &hidden_plan(vec![stage]),
+        &mut executor,
+        &mut VirtualClock::default(),
+        &mut ScriptedGuard::healthy(),
+        &mut RecordingJournal::default(),
+    );
+    assert!(report.verdict.is_pass(), "{:?}", report.verdict);
+    assert_eq!(executor.commands.len(), 2);
+    assert_eq!(report.stages[0].attempts.len(), 2);
+}
+
+#[test]
+fn user_safety_failure_plus_another_failure_is_not_retried() {
+    let output = user_safety_output("real_cursor_unchanged", &[("product_check", false)]);
+    let mut executor = FakeExecutor::default()
+        .with_execution(FakeExecution::pass(output))
+        .with_execution(FakeExecution::pass(scenario_pass_output()));
+    let report = run(
+        &hidden_plan(vec![scenario_stage(
+            "scenario",
+            glance_gate::stage::AppRole::Fixed,
+            "hidden-flow",
+            glance_gate::stage::ScenarioExpectation::Pass,
+        )]),
+        &mut executor,
+        &mut VirtualClock::default(),
+        &mut ScriptedGuard::healthy(),
+        &mut RecordingJournal::default(),
+    );
+    assert!(!report.verdict.is_pass(), "{:?}", report.verdict);
+    assert_eq!(
+        executor.commands.len(),
+        1,
+        "only user-only safety failures repeat"
+    );
 }
 
 #[test]
@@ -1068,5 +1194,32 @@ fn a_call_starting_mid_hidden_stage_is_noticed_and_the_stage_continues_low() {
         executor.start_priority,
         vec![glance_gate::executor::Priority::Background],
         "hidden work always runs at the background priority"
+    );
+}
+
+#[test]
+fn a_whole_script_failure_is_never_retried_even_when_the_user_is_active() {
+    let mut executor = FakeExecutor::default()
+        .with_execution(FakeExecution {
+            output: "script failed".to_owned(),
+            exit: glance_gate::executor::ExitStatus {
+                code: Some(1),
+                signal: None,
+            },
+            running_polls: 0,
+        })
+        .with_execution(FakeExecution::pass("should not run"));
+    let report = run(
+        &hidden_plan(vec![stage("script", Tier::Hidden, Phase::Normal, 5, 100)]),
+        &mut executor,
+        &mut VirtualClock::default(),
+        &mut ScriptedGuard::healthy(),
+        &mut RecordingJournal::default(),
+    );
+    assert!(!report.verdict.is_pass());
+    assert_eq!(
+        executor.commands.len(),
+        1,
+        "only scenario stages can repeat"
     );
 }

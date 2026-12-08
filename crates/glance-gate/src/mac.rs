@@ -1,7 +1,7 @@
 //! macOS guard adapter. Parsing is pure and fixture-tested; the adapter only runs commands and
 //! reads their output. It fails closed.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::Duration;
 
@@ -353,6 +353,15 @@ impl SystemGuard {
 }
 
 impl Guard for SystemGuard {
+    fn start_user_input(&mut self, watch: &Path) -> Result<(), GuardError> {
+        if self.detector.is_some() {
+            return Ok(());
+        }
+        self.detector_file = watch.to_path_buf();
+        self.detector_offset = 0;
+        self.ensure_detector()
+    }
+
     fn sample(&mut self, sample: GuardSample) -> Result<GuardSnapshot, GuardError> {
         let watcher = self.watcher();
         match sample {

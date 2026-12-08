@@ -67,6 +67,47 @@ func attributeCursorChange(moved: Bool, idleReset: Bool) -> SafetyChange {
     return idleReset ? .user : .harness
 }
 
+/// The listen-only detector is authoritative when it is running. A cursor move is the user's
+/// only when an untagged foreign movement event ends at the new cursor position. An untagged
+/// event from this process is a harness bug even if the user also moved.
+func attributeCursorWithDetector(moved: Bool, movementMatches: Bool,
+                                 ownUntagged: Bool) -> SafetyChange {
+    if !moved { return .none }
+    if ownUntagged { return .harness }
+    return movementMatches ? .user : .harness
+}
+
+func attributeFrontWithDetector(changed: Bool, foreignInput: Bool,
+                                ownUntagged: Bool) -> SafetyChange {
+    if !changed { return .none }
+    if ownUntagged { return .harness }
+    return foreignInput ? .user : .harness
+}
+
+struct DetectorEvent {
+    let ts: Double
+    let x: Double
+    let y: Double
+    let type: Int
+    let pid: Int32
+}
+
+func readDetectorEvents(_ path: String) -> [DetectorEvent] {
+    guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return [] }
+    return text.split(separator: "\n").compactMap { line in
+        guard let data = String(line).data(using: .utf8),
+              let raw = try? JSONSerialization.jsonObject(with: data),
+              let object = raw as? [String: Any],
+              let ts = object["ts"] as? NSNumber,
+              let x = object["x"] as? NSNumber,
+              let y = object["y"] as? NSNumber,
+              let type = object["type"] as? NSNumber,
+              let pid = object["pid"] as? NSNumber else { return nil }
+        return DetectorEvent(ts: ts.doubleValue, x: x.doubleValue, y: y.doubleValue,
+                             type: type.intValue, pid: pid.int32Value)
+    }
+}
+
 func safetySelfTest() -> Bool {
     let testPID: Int32 = 42
     let cases: [(String, SafetyChange)] = [
@@ -87,8 +128,21 @@ func safetySelfTest() -> Bool {
                                                testPIDs: [testPID], idleReset: false)),
         ("user-cursor", attributeCursorChange(moved: true, idleReset: true)),
         ("harness-cursor", attributeCursorChange(moved: true, idleReset: false)),
+        ("detector-user", attributeCursorWithDetector(moved: true, movementMatches: true,
+                                                      ownUntagged: false)),
+        ("detector-move-no-match", attributeCursorWithDetector(moved: true,
+                                                               movementMatches: false,
+                                                               ownUntagged: false)),
+        ("detector-own-untagged", attributeCursorWithDetector(moved: true,
+                                                              movementMatches: true,
+                                                              ownUntagged: true)),
+        ("detector-front-user", attributeFrontWithDetector(changed: true, foreignInput: true,
+                                                           ownUntagged: false)),
+        ("detector-front-none", attributeFrontWithDetector(changed: true, foreignInput: false,
+                                                           ownUntagged: false)),
     ]
-    let expected: [SafetyChange] = [.none, .harness, .harness, .user, .harness, .user, .harness]
+    let expected: [SafetyChange] = [.none, .harness, .harness, .user, .harness, .user, .harness,
+                                    .user, .harness, .harness, .user, .harness]
     for (index, item) in cases.enumerated() where item.1 != expected[index] {
         print("FAIL safety_self_test case=\(item.0) got=\(item.1.rawValue)")
         return false
@@ -109,6 +163,8 @@ final class VSRunner {
     let startFrontBundle: String
     let startHIDIdle: Double
     let safetyLogOffset: UInt64
+    let startWall: Date
+    let detectorPath: String?
 
     func record(_ path: ScenarioPath) { paths.insert(path) }
 
@@ -124,6 +180,10 @@ final class VSRunner {
         self.startFrontBundle = environment["VSESSION_BASELINE_FRONT_BUNDLE"]
             ?? focus["front_bundle"] as? String ?? "?"
         self.startHIDIdle = (focus["hid_idle_seconds"] as? NSNumber)?.doubleValue ?? 0
+        self.startWall = environment["GLANCE_STAGE_STARTED_MS"]
+            .flatMap(Double.init)
+            .map { Date(timeIntervalSince1970: $0 / 1000.0) } ?? Date()
+        self.detectorPath = environment["GLANCE_USER_INPUT_WATCH"]
         self.safetyLogOffset = ((try? FileManager.default.attributesOfItem(atPath: session.logPath))?[.size] as? NSNumber)?.uint64Value ?? 0
         logOffset = ((try? FileManager.default.attributesOfItem(atPath: session.logPath))?[.size] as? NSNumber)?.uint64Value ?? 0
     }
@@ -135,18 +195,48 @@ final class VSRunner {
     func finishSafetyChecks() {
         let focus = focusObject()
         let idleNow = (focus["hid_idle_seconds"] as? NSNumber)?.doubleValue ?? 0
-        // Synthetic postToPid events also reset HIDIdleTime. Real user input is the untagged
-        // event log (the dylib drops and logs it); that is the authoritative signal.
-        let realEvents = userInputCountSinceStart()
-        let idleReset = realEvents > 0
+        // HIDIdleTime is reset by our own synthetic events, so it cannot attribute a change.
+        // The listen-only detector is the authoritative source; without it the old strict
+        // attribution stays in place.
+        let dylibEvents = userInputCountSinceStart()
+        let detectorAvailable = detectorPath.map { FileManager.default.fileExists(atPath: $0) } ?? false
+        let detectorEvents: [DetectorEvent] = {
+            guard let path = detectorPath else { return [] }
+            let now = Date().timeIntervalSince1970
+            return readDetectorEvents(path).filter {
+                $0.ts >= startWall.timeIntervalSince1970 && $0.ts <= now
+            }
+        }()
+        // An untagged event posted by this scenario or by the test app is a harness bug, even
+        // when the user is also moving. The detector already dropped our tagged posts.
+        let ownUntagged = detectorEvents.contains { $0.pid == getpid() || $0.pid == session.pid }
+        let foreign = detectorEvents.filter { $0.pid != getpid() }
+        let realEvents = detectorAvailable ? foreign.count : dylibEvents
+        let idleReset = dylibEvents > 0 || realEvents > 0
         let cursorNow = CGEvent(source: nil)?.location
         let cursorMoved = cursorNow != startRealCursor
-        let cursorChange = attributeCursorChange(moved: cursorMoved, idleReset: idleReset)
+        let movementTypes: Set<Int> = [5, 6, 7, 27] // moved, left/right/other dragged
+        // A front-app change needs an event that can actually change the front app. A bare
+        // movement is not one, so a harness front change while the user moves stays a harness
+        // failure.
+        let frontInputTypes: Set<Int> = [1, 2, 3, 4, 10, 11, 12, 25, 26]
+        let movementMatches: Bool = {
+            guard let cursorNow else { return false }
+            return foreign.contains { event in
+                movementTypes.contains(event.type)
+                    && hypot(event.x - cursorNow.x, event.y - cursorNow.y) <= 3.0
+            }
+        }()
+        let cursorChange = detectorAvailable
+            ? attributeCursorWithDetector(moved: cursorMoved, movementMatches: movementMatches,
+                                          ownUntagged: ownUntagged)
+            : attributeCursorChange(moved: cursorMoved, idleReset: idleReset)
         check("real_cursor_unchanged", cursorChange != .harness,
               ["before": startRealCursor.map { [$0.x, $0.y] } ?? [],
                "after": cursorNow.map { [$0.x, $0.y] } ?? [],
                "attribution": cursorChange.rawValue, "hid_idle": idleNow,
-               "real_events": realEvents])
+               "real_events": realEvents,
+               "user_input_source": detectorAvailable ? "detector" : "dylib"])
         if cursorChange == .user {
             check("user_activity_attributed", true,
                   ["kind": "real_cursor", "before": startRealCursor.map { [$0.x, $0.y] } ?? [],
@@ -155,16 +245,30 @@ final class VSRunner {
         }
         let frontPID = (focus["front_pid"] as? NSNumber)?.int32Value ?? 0
         let frontBundle = focus["front_bundle"] as? String ?? "?"
-        let frontChange = attributeFrontChange(beforePID: startFrontPID,
+        let frontChanged = !(frontPID == startFrontPID && frontBundle == startFrontBundle)
+        let frontChange: SafetyChange
+        if !frontChanged {
+            frontChange = .none
+        } else if [session.pid].contains(frontPID) || frontBundle.hasPrefix("com.heyimteee.glance.dev") {
+            frontChange = .harness
+        } else if detectorAvailable {
+            frontChange = attributeFrontWithDetector(
+                changed: true,
+                foreignInput: foreign.contains { frontInputTypes.contains($0.type) },
+                ownUntagged: ownUntagged)
+        } else {
+            frontChange = attributeFrontChange(beforePID: startFrontPID,
                                                beforeBundle: startFrontBundle,
                                                afterPID: frontPID, afterBundle: frontBundle,
                                                testPIDs: [session.pid], idleReset: idleReset)
+        }
         check("front_app_unchanged", frontChange != .harness,
               ["before": startFront ?? "?", "after": focus["front"] as? String ?? "?",
                "before_pid": startFrontPID, "after_pid": frontPID,
                "before_bundle": startFrontBundle, "after_bundle": frontBundle,
                "attribution": frontChange.rawValue, "hid_idle": idleNow,
-               "real_events": realEvents])
+               "real_events": realEvents,
+               "user_input_source": detectorAvailable ? "detector" : "dylib"])
         if frontChange == .user {
             check("user_activity_attributed", true,
                   ["kind": "front_app", "before": startFrontBundle,

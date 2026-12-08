@@ -473,3 +473,29 @@ fn a_dev_glance_the_gate_did_not_start_is_found_by_its_exact_app_path() {
         None
     );
 }
+
+#[test]
+fn the_one_user_input_watch_is_in_every_stage_environment() {
+    let mut executor = fixture_executor(host(HostOs::Linux))
+        .with_user_input_watch("/tmp/opencode/glance-user-input-watch.jsonl");
+    let handle = executor
+        .start(
+            &shell("printf '%s' \"$GLANCE_USER_INPUT_WATCH\""),
+            Priority::Normal,
+        )
+        .expect("start");
+    loop {
+        match executor.poll(&handle).expect("poll") {
+            Poll::Running => sleep(Duration::from_millis(5)),
+            Poll::Finished(status) => {
+                assert!(status.is_success());
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        executor.output(&handle).expect("output"),
+        "/tmp/opencode/glance-user-input-watch.jsonl"
+    );
+    executor.cleanup_all().expect("cleanup");
+}

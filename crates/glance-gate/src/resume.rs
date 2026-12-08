@@ -81,6 +81,7 @@ impl JournalResume {
                     resume.run_id = run_id;
                     resume.out_dir = out_dir.map(PathBuf::from);
                 }
+                JournalEvent::StageAttempt { .. } => {}
                 JournalEvent::StageFinished {
                     run_id,
                     stage_id,

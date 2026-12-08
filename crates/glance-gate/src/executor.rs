@@ -185,6 +185,10 @@ pub trait Executor {
     /// Stop every process this executor still owns. Called on every runner exit path.
     fn cleanup_all(&mut self) -> Result<(), ExecutorError>;
 
+    /// Give every stage the one user-input watch file. Adapters that do not run processes ignore
+    /// it; the real executor adds `GLANCE_USER_INPUT_WATCH` to each stage environment.
+    fn set_user_input_watch(&mut self, _watch: &std::path::Path) {}
+
     /// Release a stage's captured output file once the runner has judged it. `keep` leaves the
     /// file for the user and returns its path; otherwise the executor removes it and still
     /// returns the path it owned. A nightly deletes; the normal Gate keeps a failed stage's log.

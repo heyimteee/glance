@@ -114,8 +114,21 @@ pub const EXIT_PLAN: i32 = 64;
 #[serde(rename_all = "snake_case", tag = "outcome")]
 pub enum StageOutcome {
     Pass,
-    Warn { verdict: Verdict },
-    Fail { verdict: Verdict },
-    Skipped { reason: String },
-    NotFinished { reason: String },
+    Warn {
+        verdict: Verdict,
+    },
+    Fail {
+        verdict: Verdict,
+    },
+    Skipped {
+        reason: String,
+    },
+    NotFinished {
+        reason: String,
+    },
+    /// The attempt is invalid, not a pass and not a failure: only the user's real input moved
+    /// the cursor or changed the front app inside the stage window. The runner repeats it.
+    Invalid {
+        reason: String,
+    },
 }

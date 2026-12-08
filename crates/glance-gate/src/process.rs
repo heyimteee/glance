@@ -73,6 +73,8 @@ pub struct ProcessExecutor {
     plist_buddy: PathBuf,
     /// The watch-runner stage log. Every started stage appends its pid and start time.
     watch_stages: Option<PathBuf>,
+    /// The one listen-only user-input detector's JSONL file, passed to every stage.
+    user_input_watch: Option<PathBuf>,
 }
 
 impl ProcessExecutor {
@@ -104,12 +106,19 @@ impl ProcessExecutor {
             toolchains: BTreeMap::new(),
             plist_buddy: PathBuf::from("/usr/libexec/PlistBuddy"),
             watch_stages: None,
+            user_input_watch: None,
         }
     }
 
     /// Record every started stage for the detached watch-runner.
     pub fn with_watch_stages(mut self, path: impl Into<PathBuf>) -> Self {
         self.watch_stages = Some(path.into());
+        self
+    }
+
+    /// Pass the one user-input watch file to every stage.
+    pub fn with_user_input_watch(mut self, path: impl Into<PathBuf>) -> Self {
+        self.user_input_watch = Some(path.into());
         self
     }
 
@@ -198,6 +207,9 @@ impl ProcessExecutor {
         let values = self.stage_environment(&spec.env);
         command.env_clear();
         command.envs(values);
+        if let Some(watch) = &self.user_input_watch {
+            command.env("GLANCE_USER_INPUT_WATCH", watch);
+        }
         Ok(command)
     }
 
@@ -375,6 +387,10 @@ fn capture_result(output: std::process::Output) -> PreflightResult {
 }
 
 impl Executor for ProcessExecutor {
+    fn set_user_input_watch(&mut self, watch: &Path) {
+        self.user_input_watch = Some(watch.to_path_buf());
+    }
+
     fn preflight(&mut self, check: &PreflightCheck) -> Result<PreflightResult, ExecutorError> {
         match &check.spec {
             PreflightSpec::EnvUnset { name } => {
