@@ -83,7 +83,8 @@ def fixture(root: Path):
             path.write_text(content, encoding="utf-8")
 
 
-def evidence(run_dir: Path, reg154_runs: int = 6, reg154_click: int = 4, current_runs: int = 10):
+def evidence(run_dir: Path, reg154_runs: int = 6, reg154_click: int = 4, current_runs: int = 10,
+             open_mb: str = "27.00", closed_mb: str = "24.00"):
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "settings-hidden").mkdir(exist_ok=True)
     (run_dir / "real-current.txt").write_text(
@@ -114,8 +115,8 @@ def evidence(run_dir: Path, reg154_runs: int = 6, reg154_click: int = 4, current
         "GATE idle pane=1 cpu_pct=0.050 seconds=10 pointer_inside=false threads=[]\n"
         "GATE idle pane=2 cpu_pct=0.070 seconds=10 pointer_inside=false threads=[]\n"
         "GATE level_open level=Some(0) expected=0\n"
-        "GATE memory_open_mb=27.00 memory_open_resident_mb=30.00 open_graphics_mb=0.00\n"
-        "GATE close10_mb=24.00 graphics_mb=0.00\n"
+        f"GATE memory_open_mb={open_mb} memory_open_resident_mb=30.00 open_graphics_mb=0.00\n"
+        f"GATE close10_mb={closed_mb} graphics_mb=0.00\n"
         "GATE PASS\n"
         "GATE done\n",
         encoding="utf-8",
@@ -326,7 +327,7 @@ class CalibrationRecordTest(unittest.TestCase):
             release = Path(tmp) / "release.toml"
             release.write_text(
                 release.read_text(encoding="utf-8").replace(
-                    "open_mb = 28.0", "open_mb = 29.0"
+                    "open_mb = 33.0", "open_mb = 34.0"
                 ),
                 encoding="utf-8",
             )
@@ -336,6 +337,64 @@ class CalibrationRecordTest(unittest.TestCase):
             self.assertIn("ceilings changed", stale.stderr)
             self.assertIn("settings.memory.open_mb", stale.stderr)
             self.assertIn("re-record", stale.stderr)
+
+    def test_visible_memory_range_verdict_is_recorded(self):
+        # The record stores the floor, the maximum and the verdict for each memory row; an
+        # above-floor reading passes and is not turned into the goal (ADR 0006, #176). The log
+        # is a complete, valid Settings run: the strict parser needs GATE done and both numbers.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fixture(root)
+            run_dir = root / "run"
+            evidence(run_dir, open_mb="28.50")
+            written = write_record(tmp, run_dir)
+            self.assertEqual(written.returncode, 0, written.stderr)
+            record = json.loads(record_files(tmp)[0].read_text(encoding="utf-8"))
+            visible = record["visible_memory"]
+            self.assertEqual(visible["open_floor_mb"], 28.0)
+            self.assertEqual(visible["open_max_mb"], 33.0)
+            self.assertEqual(visible["open_verdict"], "above_floor")
+            self.assertEqual(visible["after_floor_mb"], 24.4)
+            self.assertEqual(visible["after_max_mb"], 29.4)
+            self.assertEqual(visible["after_verdict"], "within")
+            self.assertTrue(visible["passed"])
+
+    def test_partial_visible_log_is_refused_with_memory_ranges(self):
+        # #176 adds the floor report; it never softens item 19. A log that lost `GATE done`,
+        # the open number or the close number has nothing to classify, so memory must not be
+        # recorded as passed (the old range parser defaulted memory_passed to true here).
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fixture(root)
+            ceilings = cal.release_ceilings.load(root)
+            base = root / "base"
+            evidence(base)
+            text = (base / "settings-visible.log").read_text(encoding="utf-8")
+            kept_without = lambda needle: "".join(
+                line for line in text.splitlines(keepends=True) if needle not in line
+            )
+            mutations = {
+                "empty": ("", None, None),
+                "no-done": (text.replace("GATE done\n", ""), "within", "within"),
+                "no-open-number": (kept_without("GATE memory_open_mb="), None, "within"),
+                "no-close-number": (kept_without("GATE close10_mb="), "within", None),
+                "done-without-memory": (
+                    "GATE open_ms=20 first_frame_ms=30\nGATE PASS\nGATE done\n", None, None
+                ),
+            }
+            for label, (content, open_verdict, after_verdict) in mutations.items():
+                parsed = cal.parse_settings_gate(content, ceilings=ceilings)
+                self.assertFalse(parsed["memory_passed"], label)
+                self.assertFalse(parsed["passed"], label)
+                self.assertEqual(parsed["open_verdict"], open_verdict, label)
+                self.assertEqual(parsed["after_verdict"], after_verdict, label)
+                case = root / f"case-{label}"
+                shutil.copytree(base, case)
+                (case / "settings-visible.log").write_text(content, encoding="utf-8")
+                refused = write_record(tmp, case)
+                self.assertNotEqual(
+                    refused.returncode, 0, f"{label} was accepted: {refused.stdout}"
+                )
 
     def test_write_refuses_without_the_committed_ceilings(self):
         # REG-197

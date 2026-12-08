@@ -30,6 +30,18 @@ fn mb(document: &toml::Value, section: &str, key: &str) -> f64 {
     number
 }
 
+/// Reads one floor and refuses a floor above its maximum, naming both keys. The floor is the
+/// development goal; the existing key stays the enforced maximum.
+fn floor(document: &toml::Value, section: &str, floor_key: &str, max_key: &str) -> f64 {
+    let floor = mb(document, section, floor_key);
+    let max = mb(document, section, max_key);
+    assert!(
+        floor <= max,
+        "release.toml {section}.{floor_key} ({floor}) must not exceed {section}.{max_key} ({max})"
+    );
+    floor
+}
+
 fn count(document: &toml::Value, section: &str, key: &str) -> u64 {
     let path = format!("{section}.{key}");
     let value = value(document, &path);
@@ -60,7 +72,13 @@ fn main() {
     generated.push_str("// Generated from release.toml by build.rs. Do not edit.\n");
     generated.push_str("pub const COMMITTED: Ceilings = Ceilings {\n");
     for (field, section, key) in [
+        ("settings_open_floor_mb", "settings.memory", "open_floor_mb"),
         ("settings_open_mb", "settings.memory", "open_mb"),
+        (
+            "settings_closed_floor_mb",
+            "settings.memory",
+            "closed_floor_mb",
+        ),
         ("settings_closed_mb", "settings.memory", "closed_mb"),
         ("settings_graphics_mb", "settings.memory", "graphics_mb"),
         (
@@ -99,10 +117,31 @@ fn main() {
             "settings.latency",
             "preview_drops",
         ),
+        (
+            "notch_deep_dormant_floor_mb",
+            "notch.memory",
+            "deep_dormant_floor_mb",
+        ),
         ("notch_deep_dormant_mb", "notch.memory", "deep_dormant_mb"),
+        (
+            "notch_warm_dormant_floor_mb",
+            "notch.memory",
+            "warm_dormant_floor_mb",
+        ),
         ("notch_warm_dormant_mb", "notch.memory", "warm_dormant_mb"),
+        ("notch_compact_floor_mb", "notch.memory", "compact_floor_mb"),
         ("notch_compact_mb", "notch.memory", "compact_mb"),
+        (
+            "notch_expanded_floor_mb",
+            "notch.memory",
+            "expanded_floor_mb",
+        ),
         ("notch_expanded_mb", "notch.memory", "expanded_mb"),
+        (
+            "notch_warmed_deep_dormant_floor_mb",
+            "notch.memory",
+            "warmed_deep_dormant_floor_mb",
+        ),
         (
             "notch_warmed_deep_dormant_mb",
             "notch.memory",
@@ -114,6 +153,18 @@ fn main() {
                 generated,
                 "    {field}: {}u64,",
                 count(&document, section, key)
+            )
+            .expect("write committed ceilings constants");
+        } else if field.ends_with("_floor_mb") {
+            // A missing floor or a floor above its maximum fails the build by name.
+            let base = key
+                .strip_suffix("_floor_mb")
+                .expect("a floor field maps to a floor key");
+            let max_key = format!("{base}_mb");
+            writeln!(
+                generated,
+                "    {field}: {:?}f64,",
+                floor(&document, section, key, &max_key)
             )
             .expect("write committed ceilings constants");
         } else {

@@ -366,8 +366,25 @@ def parse_settings_gate(text: str, hidden=False, ceilings=None):
     ceilings = ceilings or {}
     open_ceiling = ceilings.get("settings.memory.open_mb")
     closed_ceiling = ceilings.get("settings.memory.closed_mb")
-    if open_ceiling is None or closed_ceiling is None:
-        raise CalibrationError("the committed Settings memory ceilings are missing")
+    open_floor = ceilings.get("settings.memory.open_floor_mb")
+    closed_floor = ceilings.get("settings.memory.closed_floor_mb")
+    # Every range is required (ADR 0006, #176): a missing floor is refused by name, never
+    # defaulted, because a floor invented in code would silently move the goal.
+    missing_ranges = [
+        name
+        for name, value in (
+            ("settings.memory.open_mb", open_ceiling),
+            ("settings.memory.open_floor_mb", open_floor),
+            ("settings.memory.closed_mb", closed_ceiling),
+            ("settings.memory.closed_floor_mb", closed_floor),
+        )
+        if value is None
+    ]
+    if missing_ranges:
+        raise CalibrationError(
+            "the committed Settings memory ranges are missing: "
+            + ", ".join(missing_ranges)
+        )
 
     def number(pattern):
         match = re.search(pattern, text, re.M)
@@ -424,11 +441,25 @@ def parse_settings_gate(text: str, hidden=False, ceilings=None):
     numbers_ok = done and idle_ok and all(
         value is not None for value in numbers.values()
     )
+    # The range verdict needs a number: an empty or truncated log has nothing to classify, so
+    # it never certifies memory. Both memory numbers and `GATE done` are required (#176 keeps
+    # the floor report; item 19 keeps memory_passed from defaulting to true).
+    open_verdict = (
+        release_ceilings.classify(numbers["memory_open_mb"], open_floor, open_ceiling)
+        if numbers["memory_open_mb"] is not None
+        else None
+    )
+    after_verdict = (
+        release_ceilings.classify(numbers["close10_mb"], closed_floor, closed_ceiling)
+        if numbers["close10_mb"] is not None
+        else None
+    )
     memory_ok = (
-        numbers["memory_open_mb"] is not None
-        and numbers["close10_mb"] is not None
-        and numbers["memory_open_mb"] <= open_ceiling
-        and numbers["close10_mb"] <= closed_ceiling
+        done
+        and open_verdict is not None
+        and after_verdict is not None
+        and open_verdict != "over"
+        and after_verdict != "over"
     )
     # The visible Settings gate is the memory and timing certifier. Every measurement failure
     # blocks except the known v1.3.4 target7 cycle residual, so a graphics failure cannot be
@@ -438,7 +469,8 @@ def parse_settings_gate(text: str, hidden=False, ceilings=None):
             memory_ok = False
     result = {
         # Start from not passed. Every field below needs evidence: GATE PASS, no contract
-        # failure, GATE done, every certified number present and valid, memory under ceilings.
+        # failure, GATE done, every certified number present and valid, memory within its
+        # approved floor-maximum range.
         "passed": (
             "GATE PASS" in text
             and not failures
@@ -458,7 +490,13 @@ def parse_settings_gate(text: str, hidden=False, ceilings=None):
         "open_ms": numbers["open_ms"],
         "first_frame_ms": numbers["first_frame_ms"],
         "open_mb": numbers["memory_open_mb"],
+        "open_floor_mb": open_floor,
+        "open_max_mb": open_ceiling,
+        "open_verdict": open_verdict,
         "after_mb": numbers["close10_mb"],
+        "after_floor_mb": closed_floor,
+        "after_max_mb": closed_ceiling,
+        "after_verdict": after_verdict,
     }
     return result
 
@@ -912,6 +950,31 @@ def check(root, key, ceilings, live_commit=None, live_code=None, require_live=Fa
             file=sys.stderr,
         )
         return 1
+    # The range fields are part of the proof (#176). A record that lost a floor, a maximum or
+    # a verdict, or stored one the evidence does not produce, is refused instead of printed as
+    # a pass; a None range is never accepted as "no reading to judge".
+    for field in (
+        "open_mb",
+        "open_floor_mb",
+        "open_max_mb",
+        "open_verdict",
+        "after_mb",
+        "after_floor_mb",
+        "after_max_mb",
+        "after_verdict",
+    ):
+        if visible_memory.get(field) is None:
+            print(
+                f"calibration required: visible memory {field} is missing",
+                file=sys.stderr,
+            )
+            return 1
+        if visible_memory.get(field) != visible_evidence.get(field):
+            print(
+                f"calibration required: visible memory {field} changed",
+                file=sys.stderr,
+            )
+            return 1
     if visible_memory.get("gate_done") is not True:
         print("calibration required: visible Settings log has no GATE done", file=sys.stderr)
         return 1
@@ -949,7 +1012,13 @@ def check(root, key, ceilings, live_commit=None, live_code=None, require_live=Fa
     print(
         "MEMORY certified=visible tier=visible "
         f"open_mb={visible_memory.get('open_mb')} "
+        f"open_floor_mb={visible_memory.get('open_floor_mb')} "
+        f"open_max_mb={visible_memory.get('open_max_mb')} "
+        f"open_verdict={visible_memory.get('open_verdict')} "
         f"close10_mb={visible_memory.get('after_mb')} "
+        f"close10_floor_mb={visible_memory.get('after_floor_mb')} "
+        f"close10_max_mb={visible_memory.get('after_max_mb')} "
+        f"close10_verdict={visible_memory.get('after_verdict')} "
         f"hidden=deferred hidden_open_mb={hidden.get('open_mb')} "
         f"hidden_close10_mb={hidden.get('close10_mb')} "
         f"overhead_open_mb={overhead.get('open_mb')} "
@@ -1047,7 +1116,13 @@ def write(root, key, ceilings, run_dir, app_commit, code_sha, ab_path):
             "passed": bool(visible.get("memory_passed")),
             "app": app,
             "open_mb": visible.get("open_mb"),
+            "open_floor_mb": visible.get("open_floor_mb"),
+            "open_max_mb": visible.get("open_max_mb"),
+            "open_verdict": visible.get("open_verdict"),
             "after_mb": visible.get("after_mb"),
+            "after_floor_mb": visible.get("after_floor_mb"),
+            "after_max_mb": visible.get("after_max_mb"),
+            "after_verdict": visible.get("after_verdict"),
             "first_switch_ms": (visible.get("numbers") or {}).get("first_switch_ms"),
             "preview_ms": (visible.get("numbers") or {}).get("preview_ms"),
             "idle_cpu_max": (visible.get("numbers") or {}).get("idle_cpu_max"),
