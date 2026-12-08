@@ -69,6 +69,8 @@ fn the_away_order_is_the_documented_order() {
             "away.focusprobe.start",
             "away.settings.visible",
             "away.settings.check",
+            "away.settings.compare",
+            "away.settings.compare.check",
             "away.window-order",
             "away.real.current",
             "away.real.check",
@@ -107,7 +109,6 @@ fn the_old_build_rounds_and_the_hidden_settings_gate_are_gone_from_the_away_plan
         "away.reg154.check",
         "away.settings.hidden",
         "away.settings.hidden.check",
-        "away.settings.compare",
         "away.settings.memory",
         "away.hidden.chain",
         "away.real.build",
@@ -574,4 +575,50 @@ fn the_detached_start_uses_nohup_and_drops_the_parent_only_flag() {
         ]
     );
     assert_eq!(glance_gate::away::NOHUP, "/usr/bin/nohup");
+}
+
+#[test]
+fn the_settings_comparison_runs_against_the_prepared_hidden_evidence() {
+    let away = away_plan();
+    let compare = away
+        .plan
+        .stage("away.settings.compare")
+        .expect("Settings comparison");
+    let command = compare.stage.action.command().expect("command");
+    assert!(
+        command
+            .args
+            .iter()
+            .any(|arg| arg.ends_with("vsession-settings-compare.py")),
+        "{:?}",
+        command.args
+    );
+    for (flag, suffix) in [
+        ("--visible", "settings-visible.log"),
+        ("--hidden", "settings-hidden/gate.log"),
+        ("--hidden-load", "settings-hidden/load.log"),
+        ("--hidden-summary", "settings-hidden/summary.json"),
+    ] {
+        let value = command
+            .args
+            .windows(2)
+            .find(|pair| pair[0] == flag)
+            .map(|pair| pair[1].as_str())
+            .unwrap_or_else(|| panic!("{flag} is missing from {:?}", command.args));
+        assert!(value.ends_with(suffix), "{flag}={value}");
+        if flag != "--visible" {
+            assert!(value.contains("prepared"), "{flag}={value}");
+        }
+    }
+    assert_eq!(compare.stage.allowed_exit_codes, vec![75]);
+    let check = away
+        .plan
+        .stage("away.settings.compare.check")
+        .expect("comparison contract check");
+    assert!(matches!(
+        check.stage.action,
+        glance_gate::stage::Action::Check {
+            check: glance_gate::stage::ArtifactCheck::SettingsCompareDeferred { .. }
+        }
+    ));
 }

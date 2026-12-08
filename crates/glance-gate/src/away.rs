@@ -441,6 +441,64 @@ fn away_stages(host: &Host, request: &AwayRequest, facts: &AwayFacts, out: &str)
         FailureClass::Product,
     ));
 
+    stages.push(
+        draft(
+            "away.settings.compare",
+            "visible vs hidden Settings comparison",
+            Tier::Hidden,
+            StageGroup::AwaySettings,
+            6,
+            1_000,
+            4,
+            "every deterministic Settings row agrees between the visible run and the proving hidden run",
+            &[],
+            false,
+            command_with_env(
+                "python3",
+                &[
+                    &host
+                        .root
+                        .join("scripts/vsession-settings-compare.py")
+                        .to_string_lossy(),
+                    "--visible",
+                    &format!("{out}/settings-visible.log"),
+                    "--hidden",
+                    &format!("{prepared}/settings-hidden/gate.log"),
+                    "--hidden-load",
+                    &format!("{prepared}/settings-hidden/load.log"),
+                    "--hidden-summary",
+                    &format!("{prepared}/settings-hidden/summary.json"),
+                    "--out",
+                    &format!("{out}/settings-compare.json"),
+                ],
+                &exported,
+            ),
+        )
+        .inputs(vec![
+            Input::Script("scripts/vsession-settings-compare.py".to_owned()),
+            Input::Constant(format!(
+                "settings.hidden={prepared}/settings-hidden/gate.log"
+            )),
+        ])
+        .stdout(Some(format!("{out}/settings-compare.txt")))
+        .evidence(format!("{out}/settings-compare.json"))
+        .allowed_exit_codes(vec![75])
+        .timeout(120_000)
+        .build(),
+    );
+    stages.push(check_stage(
+        "away.settings.compare.check",
+        "hidden memory is deferred to the visible tier",
+        Tier::Hidden,
+        StageGroup::AwaySettings,
+        7,
+        "the comparison reports hidden memory as deferred and not certified (ADR 0006 section 5)",
+        ArtifactCheck::SettingsCompareDeferred {
+            path: format!("{out}/settings-compare.json"),
+        },
+        FailureClass::Harness,
+    ));
+
     stages.push(focus_stage(
         "away.focus.start",
         "record the front app baseline",
@@ -466,7 +524,7 @@ fn away_stages(host: &Host, request: &AwayRequest, facts: &AwayFacts, out: &str)
             "window order (compiled beforehand)",
             Tier::Visible,
             StageGroup::AwayVisible,
-            6,
+            8,
             WINDOW_ORDER_MS,
             4,
             "the Settings window is above the user's windows and below Discord, as level-order.swift proves",
@@ -495,7 +553,7 @@ fn away_stages(host: &Host, request: &AwayRequest, facts: &AwayFacts, out: &str)
             &format!("real-cursor current build ({rounds} runs)"),
             Tier::RealCursor,
             StageGroup::AwayRealCursor,
-            7,
+            9,
             u64::from(settings.real_cursor_rounds) * REAL_CURSOR_ROUND_MS,
             5,
             "the real HID path matches the hidden matrix on every compared step and restores the cursor",
@@ -539,7 +597,7 @@ fn away_stages(host: &Host, request: &AwayRequest, facts: &AwayFacts, out: &str)
         "real-cursor cursor and user-window check",
         Tier::RealCursor,
         StageGroup::AwayRealCursor,
-        8,
+        10,
         "the real gate restored the cursor within one pixel and changed no user window",
         ArtifactCheck::RealCursorReport {
             path: format!("{out}/real-current.txt"),
@@ -553,7 +611,7 @@ fn away_stages(host: &Host, request: &AwayRequest, facts: &AwayFacts, out: &str)
             "visible routing oracle (one process)",
             Tier::Visible,
             StageGroup::AwayVisible,
-            9,
+            11,
             ORACLE_MS,
             4,
             "the visible routing model agrees with WindowServer on every point",
@@ -586,7 +644,7 @@ fn away_stages(host: &Host, request: &AwayRequest, facts: &AwayFacts, out: &str)
             "peer otherFront tie model",
             Tier::Visible,
             StageGroup::AwayVisible,
-            10,
+            12,
             PEER_TIE_MS,
             3,
             "a real peer activation makes the virtual otherFront tie model true",
@@ -628,7 +686,7 @@ fn away_stages(host: &Host, request: &AwayRequest, facts: &AwayFacts, out: &str)
             "visible reference vs the hidden fidelity half",
             Tier::Visible,
             StageGroup::AwayVisible,
-            11,
+            13,
             FIDELITY_MS,
             4,
             "the hidden path matches the visible reference on decisions, regions and geometry",
@@ -665,7 +723,7 @@ fn away_stages(host: &Host, request: &AwayRequest, facts: &AwayFacts, out: &str)
             "copy the prepared hidden chain",
             Tier::Hidden,
             StageGroup::AwayVisible,
-            12,
+            14,
             1_000,
             1,
             "the calibration evidence reads the hidden chain this run proved",
@@ -684,7 +742,7 @@ fn away_stages(host: &Host, request: &AwayRequest, facts: &AwayFacts, out: &str)
     stages.push(focusprobe_stage(
         "away.focusprobe.mid",
         "focus probe after the visible measurements",
-        13,
+        15,
         &host.tool(Tool::FocusProbe),
         &format!("{out}/focusprobe-mid.txt"),
         &exported,
@@ -697,7 +755,7 @@ fn away_stages(host: &Host, request: &AwayRequest, facts: &AwayFacts, out: &str)
             "comparison and calibration evidence",
             Tier::Hidden,
             StageGroup::AwayRecord,
-            14,
+            16,
             EVIDENCE_MS,
             3,
             "the bundle's inline comparison is written from the current hidden and visible evidence",
@@ -731,7 +789,7 @@ fn away_stages(host: &Host, request: &AwayRequest, facts: &AwayFacts, out: &str)
     stages.push(focus_stage(
         "away.focus.end",
         "record the end front app",
-        15,
+        17,
         &ctl,
         &format!("{out}/focus-end.json"),
         &exported,
@@ -740,7 +798,7 @@ fn away_stages(host: &Host, request: &AwayRequest, facts: &AwayFacts, out: &str)
     stages.push(focusprobe_stage(
         "away.focusprobe.end",
         "focus probe after the away stages",
-        16,
+        18,
         &host.tool(Tool::FocusProbe),
         &format!("{out}/focusprobe-end.txt"),
         &exported,
@@ -751,7 +809,7 @@ fn away_stages(host: &Host, request: &AwayRequest, facts: &AwayFacts, out: &str)
         "front app baseline restored",
         Tier::Hidden,
         StageGroup::AwayVisible,
-        17,
+        19,
         "the front app recorded at the start is the front app at the end",
         ArtifactCheck::FrontRestored {
             start: format!("{out}/focus-start.json"),
@@ -764,7 +822,7 @@ fn away_stages(host: &Host, request: &AwayRequest, facts: &AwayFacts, out: &str)
         "current real-cursor report is present",
         Tier::Hidden,
         StageGroup::AwayRealCursor,
-        18,
+        20,
         "the current real-cursor report has a summary and the recorded front app",
         ArtifactCheck::Contains {
             path: format!("{out}/real-current.txt"),
@@ -779,7 +837,7 @@ fn away_stages(host: &Host, request: &AwayRequest, facts: &AwayFacts, out: &str)
             "one-time calibration record (schema 6)",
             Tier::Hidden,
             StageGroup::AwayRecord,
-            19,
+            21,
             RECORD_MS,
             3,
             "the environment-bound calibration record is written from this run's evidence",
@@ -820,7 +878,7 @@ fn away_stages(host: &Host, request: &AwayRequest, facts: &AwayFacts, out: &str)
             "release gate --final --visible-only",
             Tier::Visible,
             StageGroup::AwayMemory,
-            20,
+            22,
             FINAL_MS,
             3,
             "the visible memory stages and the final verdict pass, and the hidden tier is proved from one complete run",

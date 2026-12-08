@@ -348,6 +348,16 @@ impl Fixture {
             false,
         );
         self.write(
+            "scripts/vsession-settings-compare.py",
+            "#!/usr/bin/env python3\nimport json,sys\nargs=sys.argv[1:]\nout=args[args.index('--out')+1]\nopen(out,'w').write('{\"passed\": true, \"memory\": {\"tier\": \"deferred-to-visible\", \"certified\": false}}\\n')\nprint('compare')\n",
+            false,
+        );
+        self.write(
+            "scripts/vsession-app-identity.py",
+            "#!/usr/bin/env python3\nimport sys\nprint('identity')\nargs=sys.argv[1:]\nif '--out' in args:\n    open(args[args.index('--out')+1],'w').write('{\"passed\": true}\\n')\n",
+            false,
+        );
+        self.write(
             "scripts/settings-level-order.swift",
             "// level order\n",
             false,
@@ -421,10 +431,37 @@ impl Fixture {
             .expect("hidden chain");
         fs::write(prepared.join("fidelity-hidden.json"), "{\"pass\": true}\n")
             .expect("hidden fidelity");
+        fs::write(prepared.join("app-identity.json"), "{\"passed\": true}\n")
+            .expect("app identity");
+        self.write(
+            "target/glance-gate/hidden-settings/gate.log",
+            "GATE done\n",
+            false,
+        );
+        self.write(
+            "target/glance-gate/hidden-settings/summary.json",
+            "{\"structural_failures\": [], \"load_flagged\": false}\n",
+            false,
+        );
+        self.write(
+            "target/glance-gate/hidden-settings/load.log",
+            "GATE_LOAD_SUMMARY samples=1 busy_samples=0\n",
+            false,
+        );
         self.write("tools/vsession/calibration/.keep", "", false);
         self.write_app(
             "release app",
             &self.root.join("dist/Glance.app"),
+            "com.heyimteee.glance",
+        );
+        self.write_app(
+            "fixed app",
+            &self.root.join("dist/Glance Dev.app"),
+            "com.heyimteee.glance.dev",
+        );
+        self.write_app(
+            "production app",
+            &self.root.join("dist/GlanceProduction.app"),
             "com.heyimteee.glance",
         );
         self.write_app(

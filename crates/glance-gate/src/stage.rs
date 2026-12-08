@@ -268,6 +268,9 @@ pub enum ArtifactCheck {
     /// `GATE done` is present and every `GATE fail=` is one of the two known from v1.3.4.
     /// Anything else stops the run after this stage.
     SettingsVerdict { log: String },
+    /// The visible-vs-hidden comparison keeps hidden memory explicitly deferred to the visible
+    /// tier (ADR 0006 section 5).
+    SettingsCompareDeferred { path: String },
     /// Every needle is present in the document (the bundle's `grep -q` checks).
     Contains { path: String, needles: Vec<String> },
 }

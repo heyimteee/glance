@@ -1156,3 +1156,33 @@ fn a_compare_and_record_name_the_warned_stage_their_inputs_came_from() {
         );
     }
 }
+
+#[test]
+fn a_stop_with_no_current_session_is_the_desired_state_not_an_error() {
+    let plan = away_plan(vec![stage("visible", Tier::Visible, Phase::Normal, 5, 100)]);
+    let mut executor = FakeExecutor {
+        session_stop_error: Some(glance_gate::executor::ExecutorError::new(
+            "vsessionctl stop: no current session",
+        )),
+        ..FakeExecutor::default()
+    }
+    .with_execution(FakeExecution::pass(""));
+    let mut user = FakeUserGlance::running(production_glance());
+    let report = run_with(
+        &plan,
+        &mut executor,
+        &mut VirtualClock::default(),
+        &mut ScriptedGuard::healthy(),
+        &mut user,
+    );
+    assert_eq!(report.report.verdict, Verdict::pass());
+    assert_eq!(user.reopen_calls, 1);
+    assert!(
+        report
+            .user_glance
+            .iter()
+            .any(|note| note.contains("vsessionctl stop: no virtual session left")),
+        "{:?}",
+        report.user_glance
+    );
+}

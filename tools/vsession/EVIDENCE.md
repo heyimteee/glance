@@ -102,9 +102,10 @@ Activation canary: copied app binary selector string `activateIgnoringOtherApps:
 ## (A) Fidelity guard redesign — visible reference (2026-12-04)
 
 The old guard compared hidden-full vs hidden-minimal; both shared the hidden level, so it passed
-while the spring was frozen. New guard: `scripts/vsession-fidelity.sh` (visible minimal reference
-vs hidden full candidate) compares decisions, regions, geometry and timing. It refuses to run
-unless `HIDIdleTime > 600 s`; the away bundle invokes it. Hidden all-vs-minimal is now
+while the spring was frozen. New guard: `scripts/vsession-fidelity.py` (visible minimal reference
+vs hidden full candidate) compares decisions, regions, geometry and timing. Explicit
+`--user-approved-away` is the gate; `HIDIdleTime` is only the input-reset baseline. The away run
+invokes the hidden half in preparation and the visible half after the user leaves. Hidden all-vs-minimal is now
 `scripts/vsession-hidden-consistency.sh` and is explicitly **not** called fidelity. The gate
 reports `PASS (hidden tier; visible fidelity pending an away window)`.
 
@@ -234,16 +235,19 @@ no current session.
 
 ## (E) Release-gate tiers
 
-`scripts/verify-release-gate.sh` now always runs the hidden gate and the 10-chain soak-lite;
-`--final` additionally runs the away bundle (visible oracle/fidelity, real cursor, REG-154,
-perf/RSS). Every `docs/regressions.md` row has a Tier (`headless`, `hidden`, `visible`,
+`scripts/verify-release-gate.sh` runs the hidden gate and the 10-chain soak-lite for a plain
+`--final`; `--final --visible-only` proves that hidden tier with `glance-gate proved` and runs the
+visible memory stages. The away run (visible oracle/fidelity, ten real-cursor rounds, perf/RSS)
+is the gate runner's away mode; REG-154 is retired. Every `docs/regressions.md` row has a Tier (`headless`, `hidden`, `visible`,
 `real-cursor`, `real-display-perf`); `regression_guards.rs` rejects unknown/empty tiers and
 requires each tier to have a named release-gate step. 135 rows updated; reg_000 PASS.
 
 ## (D) Away-window bundle
 
-`scripts/vsession-away-bundle.sh` (one command, target <=25 min): visible oracle sweep, visible
-vs hidden fidelity, hidden chained reference, real-cursor current build (10 runs), REG-154 on
-453e07b (clone/build or `GLANCE_453E07B_APP`), and the hidden-vs-visible timing/RSS table. It
-enforces idle >600 s, Discord front, no current session, test bundle id, and aborts on returning
-input. Not run while the user is present.
+`scripts/vsession-away-bundle.sh` is the fallback bundle (one command): visible oracle sweep,
+visible vs hidden fidelity, hidden chained reference, real-cursor current build (10 runs). The
+release path is `glance-gate prepare --for away` (hidden gate + soak, hidden chain, hidden
+fidelity, compilation, rehearsal) and `glance-gate run --mode away` (30 s quiet, visible
+Settings, window order, ten real-cursor rounds, oracle, peer tie, visible fidelity, comparison,
+record, `--final --visible-only`). REG-154 is retired; the guard waits 30 s and stops on Discord,
+microphone, camera or real input. Not run while the user is present.

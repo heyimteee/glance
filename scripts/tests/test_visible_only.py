@@ -54,6 +54,8 @@ GATE_SETTINGS_HOST stage=settings_closed closed=true close_count=1 close_delta=1
 GATE_SETTINGS_HOST stage=settings_closed_warm closed=true close_count=2 close_delta=1 slot_open=false host=released
 GATE_SETTINGS_RAPID_REOPEN passed=true opens=1
 GATE_SUMMARY passed=true certified=true mode=final settings_host_released=true
+GATE_MODE mode=functional certified=false
+GATE_SUMMARY passed=true certified=false mode=functional settings_host_released=true
 """
 
 APP = """\
@@ -158,7 +160,40 @@ esac
     stub(scripts / "bundle-macos.sh")
     stub(scripts / "vsession-mac-gate.sh")
     stub(scripts / "vsession-soak.sh")
-    stub(scripts / "vsession-load.py")
+    write(
+        scripts / "vsession-load.py",
+        """#!/usr/bin/env python3
+import os, sys, time
+args = sys.argv[1:]
+out = args[args.index("--out") + 1]
+stop = args[args.index("--stop-file") + 1]
+while not os.path.exists(stop):
+    time.sleep(0.05)
+open(out, "a").close()
+""",
+        True,
+    )
+    write(
+        root / "tools/vsession/build/vsessionctl",
+        "#!/bin/sh\n"
+        + RECORDER
+        + """if [ "${1:-}" = "stop" ]; then
+    [ -f "${GLANCE_GATE_CTL_PID:-/tmp/glance-gate-ctl.pid}" ] && kill "$(cat "${GLANCE_GATE_CTL_PID}")" 2>/dev/null || true
+    exit 0
+fi
+run=$(mktemp -d "${TMPDIR:-/tmp}/glance-hidden-run.XXXXXX")
+cat > "$run/app.log" <<'GATE_LOG'
+"""
+        + GATE_LOG
+        + """GATE_LOG
+sleep 0.5 &
+pid=$!
+printf '%s' "$pid" > "${GLANCE_GATE_CTL_PID:-/tmp/glance-gate-ctl.pid}"
+printf '{"session":{"pid":%s,"runDir":"%s"}}\n' "$pid" "$run"
+exit 0
+""",
+        True,
+    )
 
     fake_gate = root / "stubs/glance-gate"
     write(
@@ -199,6 +234,7 @@ def run(temp: Path, extra_env=None, args=None):
             "GLANCE_GATE_RECORD": str(record),
             "GLANCE_EVIDENCE_ROOT": str(evidence),
             "GLANCE_GATE_PROOF_RC": "0",
+            "GLANCE_GATE_CTL_PID": str(temp / "ctl.pid"),
             "GLANCE_CHECK_RELEASE_RC": "0",
         }
     )

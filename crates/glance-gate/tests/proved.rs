@@ -331,3 +331,52 @@ fn the_proof_prints_one_line_per_stage_with_its_run_and_time() {
         );
     }
 }
+
+fn rewrite_settings_hidden_exit(host: &Host, run_id: &str, code: i64) {
+    let journal_path = proved::journal_dir(host).join(format!("{run_id}.jsonl"));
+    let text = std::fs::read_to_string(&journal_path).expect("journal");
+    let mut lines = Vec::new();
+    for line in text.lines() {
+        if line.contains("\"stage_id\":\"settings.hidden\"") {
+            let mut value: serde_json::Value = serde_json::from_str(line).expect("json");
+            value["outcome"] = serde_json::json!({
+                "outcome": "warn",
+                "verdict": {"verdict": "pass"}
+            });
+            value["exit"] = serde_json::json!({"code": code, "signal": null});
+            lines.push(serde_json::to_string(&value).expect("line"));
+        } else {
+            lines.push(line.to_owned());
+        }
+    }
+    std::fs::write(&journal_path, lines.join("\n") + "\n").expect("rewrite");
+}
+
+#[test]
+fn a_structural_settings_failure_cannot_be_accepted_as_a_warning() {
+    let root = temp_root();
+    std::fs::create_dir_all(&root).expect("root");
+    let (host, mut executor, mut store) = fixture(&root);
+    fresh_run(&host, &mut executor, &mut store, "hidden-structural");
+    rewrite_settings_hidden_exit(&host, "hidden-structural", 1);
+    let problems = prove(&host, &mut executor, &mut store).expect_err("exit 1 is a failure");
+    assert!(
+        problems
+            .iter()
+            .any(|problem| problem.contains("settings.hidden")),
+        "{problems:?}"
+    );
+    drop(std::fs::remove_dir_all(&root));
+}
+
+#[test]
+fn a_load_flagged_timing_warning_from_the_allowed_exit_is_accepted() {
+    let root = temp_root();
+    std::fs::create_dir_all(&root).expect("root");
+    let (host, mut executor, mut store) = fixture(&root);
+    fresh_run(&host, &mut executor, &mut store, "hidden-load");
+    rewrite_settings_hidden_exit(&host, "hidden-load", 75);
+    let proof = prove(&host, &mut executor, &mut store).expect("exit 75 is inconclusive");
+    assert_eq!(proof.run_id, "hidden-load");
+    drop(std::fs::remove_dir_all(&root));
+}

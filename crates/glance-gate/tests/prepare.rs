@@ -22,7 +22,9 @@ fn facts() -> AwayFacts {
 }
 
 fn host(fixture: &Fixture) -> glance_gate::plan::Host {
-    fixture::host(fixture.root.clone(), fixture.home.clone(), fixture.facts.os)
+    let mut host = fixture::host(fixture.root.clone(), fixture.home.clone(), fixture.facts.os);
+    host.app.fixed = fixture.root.join("dist/Glance Dev.app");
+    host
 }
 
 fn request<'a>(

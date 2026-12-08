@@ -178,3 +178,22 @@ fn the_manifest_creates_a_missing_parent() {
 fn _path_exists(path: &Path) -> bool {
     path.exists()
 }
+
+#[test]
+fn a_hidden_journal_outside_the_default_directory_is_copied_where_proved_looks() {
+    let dir = fresh("hidden-journal");
+    let root = dir.join("root");
+    std::fs::create_dir_all(&root).expect("root");
+    let host = glance_gate::plan::Host::for_repo(root.clone());
+    let elsewhere = dir.join("elsewhere/custom.jsonl");
+    FileJournal::create(&elsewhere).expect("custom journal");
+    let copied = glance_gate::proved::keep_journal(&host, "run-42", &elsewhere)
+        .expect("copy")
+        .expect("a copy");
+    assert_eq!(
+        copied,
+        glance_gate::proved::journal_dir(&host).join("run-42.jsonl")
+    );
+    assert!(copied.is_file());
+    drop(std::fs::remove_dir_all(&dir));
+}

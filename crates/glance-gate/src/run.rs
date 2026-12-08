@@ -207,9 +207,13 @@ pub fn run_with(
 /// runner and the away runner; callers format their own error word.
 pub fn stop_all(plan: &Plan, executor: &mut dyn Executor) -> Result<(), String> {
     let command = CommandSpec::new(plan.host.tool(Tool::Ctl)).args(["stop"]);
-    executor
-        .session_stop(&command)
-        .map_err(|error| error.to_string())
+    match executor.session_stop(&command) {
+        Ok(()) => Ok(()),
+        // A failed scenario can end its own session. `vsessionctl stop` then says there is no
+        // current session; that is the desired state, not an error.
+        Err(error) if error.message.contains("no current session") => Ok(()),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 /// Finish a prepared run that never starts a stage.

@@ -432,7 +432,7 @@ pub fn stages(host: &Host) -> Vec<Stage> {
             .cost(196_000)
             .likelihood(4)
             .timeout(900_000)
-            .warn_only()
+            .allowed_exit_codes(vec![75])
             .evidence_only(true)
             .not_storable(
                 "the hidden timing is evidence only and the visible Settings gate certifies the \
@@ -474,6 +474,17 @@ pub fn stages(host: &Host) -> Vec<Stage> {
                             "GLANCE_GATE_OUT",
                             hidden_settings
                                 .join("gate.log")
+                                .to_string_lossy()
+                                .into_owned(),
+                        ),
+                        ("GLANCE_SETTINGS_ABOVE_DISCORD", "1".to_owned()),
+                        ("GLANCE_PEER_LEVEL", "4".to_owned()),
+                        ("GLANCE_PEER_ORIGIN", "40,40".to_owned()),
+                        ("GLANCE_REAL_INPUT_ABOVE_USER", "1".to_owned()),
+                        (
+                            "GLANCE_REAL_INPUT_DYLIB",
+                            host.root
+                                .join("tools/vsession/build/vpointer.dylib")
                                 .to_string_lossy()
                                 .into_owned(),
                         ),
@@ -537,15 +548,15 @@ pub fn stages(host: &Host) -> Vec<Stage> {
             Input::Tool(Tool::VsSessionLoad),
             Input::Tool(Tool::Footprint),
             Input::App(AppRole::Release),
-            Input::Constant("verify-release-gate:--functional --hidden".to_owned()),
+            Input::Constant("verify-release-gate:--functional --hidden --memory-only".to_owned()),
             Input::Constant(format!(
                 "GLANCE_HIDDEN_DEV_APP={}",
                 host.app(AppRole::Fixed)
             )),
         ])
-        .cost(760_000)
+        .cost(176_000)
         .likelihood(1)
-        .timeout(1_800_000)
+        .timeout(900_000)
         .proves(
             "hidden memory is evidence only; it certifies nothing and is deferred to the visible \
              tier (ADR 0006, REG-187, REG-T152-1)",
@@ -555,7 +566,7 @@ pub fn stages(host: &Host) -> Vec<Stage> {
             command: script_command(
                 host,
                 "scripts/verify-release-gate.sh",
-                &["--functional", "--hidden"],
+                &["--functional", "--hidden", "--memory-only"],
                 &[
                     ("GLANCE_HIDDEN_DEV_APP", host.app(AppRole::Fixed)),
                     ("VSESSION_FIXED", host.app(AppRole::Fixed)),
@@ -809,6 +820,7 @@ struct Draft {
     storable: Storable,
     warn_only: bool,
     evidence: Vec<String>,
+    stage_allowed_exit_codes: Vec<i32>,
 }
 
 impl Draft {
@@ -836,6 +848,7 @@ impl Draft {
             storable: Storable::Storable,
             warn_only: false,
             evidence: Vec::new(),
+            stage_allowed_exit_codes: Vec::new(),
         }
     }
 
@@ -918,8 +931,8 @@ impl Draft {
         self
     }
 
-    fn warn_only(mut self) -> Self {
-        self.warn_only = true;
+    fn allowed_exit_codes(mut self, codes: Vec<i32>) -> Self {
+        self.stage_allowed_exit_codes = codes;
         self
     }
 
@@ -960,9 +973,9 @@ impl Draft {
             storable: self.storable,
             warn_only: self.warn_only,
             certification: false,
-            allowed_exit_codes: Vec::new(),
             stdout_path: None,
             evidence: self.evidence,
+            allowed_exit_codes: self.stage_allowed_exit_codes,
             action,
         }
     }
