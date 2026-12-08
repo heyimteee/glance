@@ -63,6 +63,33 @@ class LevelOrderCursorTest(unittest.TestCase):
         watch = function_body(text, "watchFileShowsUserInput")
         self.assertIn("GLANCE_USER_INPUT_WATCH", watch)
 
+    def test_the_watch_file_only_treats_hardware_pid_zero_as_the_user(self):
+        # A real watch file may hold events our own processes posted (`pid != 0`). Only a
+        # hardware event (`pid == 0`) is the user's; a process post must never latch the
+        # user's return, because that would excuse a failed order check.
+        watch = function_body(source(), "watchFileShowsUserInput")
+        self.assertIn("JSONSerialization", watch, "the watch lines are not parsed as JSON")
+        self.assertIn('"pid"', watch, "the watch event's pid is not read")
+        self.assertIn("== 0", watch, "a process-posted event is still treated as the user")
+        self.assertNotIn(
+            "contains {\n        !String($0)",
+            watch,
+            "the old any-non-empty-line rule is back",
+        )
+
+    def test_the_watch_file_only_changes_the_cursor_restore(self):
+        # The watch file is a reason to leave the pointer alone. It must never change the
+        # pass/fail verdict: a user movement cannot excuse a broken window order.
+        text = source()
+        self.assertEqual(
+            text.count("watchFileShowsUserInput()"),
+            2,
+            "the watch file is read somewhere other than its definition and noteUserReturn",
+        )
+        after_verdict = text[text.index("let windowsAfter"):]
+        self.assertNotIn("watchFileShowsUserInput", after_verdict)
+        self.assertNotIn("GLANCE_USER_INPUT_WATCH", after_verdict)
+
         restore_cursor = function_body(text, "restoreCursorIfAllowed")
         guard = restore_cursor.index("guard !userReturned, pendingSignal == 0 else { return }")
         warp = restore_cursor.index("CGWarpMouseCursorPosition(cursor)")

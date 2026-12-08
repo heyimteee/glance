@@ -43,6 +43,7 @@ def stage_finished(
     tier="hidden",
     inputs=None,
     evidence=None,
+    checks=None,
     time_ms=1,
 ):
     event = {
@@ -59,7 +60,7 @@ def stage_finished(
         "evidence": [] if evidence is None else evidence,
         "outcome": {"outcome": "pass"} if outcome is None else outcome,
         "duration_ms": 1,
-        "checks": [],
+        "checks": [] if checks is None else checks,
         "real_input": False,
         "time_ms": time_ms,
     }
@@ -92,6 +93,60 @@ def run_note(run_id, note="unrelated journal", time_ms=1):
         "schema": SCHEMA,
         "run_id": run_id,
         "note": note,
+        "time_ms": time_ms,
+    }
+
+
+# `run::USER_INPUT_INVALID`, the only reason `proved.rs` accepts on an earlier attempt.
+USER_INPUT_INVALID = "real user input moved the cursor or changed the front app"
+
+
+def user_input_check(
+    check_id="real_cursor_unchanged",
+    *,
+    source="detector",
+    attribution="user",
+    ok=False,
+    real_events=2,
+):
+    """The exact `CheckObservation` the scenario writes for a safety check."""
+    return {
+        "id": check_id,
+        "ok": ok,
+        "detail": {
+            "attribution": attribution,
+            "real_events": real_events,
+            "user_input_source": source,
+        },
+    }
+
+
+def stage_attempt(
+    run_id,
+    stage_id,
+    *,
+    attempt=1,
+    sequence=1,
+    reason=USER_INPUT_INVALID,
+    checks=None,
+    duration_ms=1,
+    time_ms=1,
+):
+    """The exact `JournalEvent::StageAttempt` serde encoding.
+
+    `StageOutcome` is internally tagged with `outcome`, so `Invalid` is
+    `{"outcome": "invalid", "reason": ...}` — not `{"kind": "invalid", ...}`.
+    """
+    return {
+        "kind": "stage_attempt",
+        "schema": SCHEMA,
+        "run_id": run_id,
+        "stage_id": stage_id,
+        "sequence": sequence,
+        "attempt": attempt,
+        "outcome": {"outcome": "invalid", "reason": reason},
+        "checks": [user_input_check()] if checks is None else checks,
+        "duration_ms": duration_ms,
         "time_ms": time_ms,
     }
 

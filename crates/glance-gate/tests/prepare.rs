@@ -387,6 +387,12 @@ fn a_manifest_without_its_key_is_not_a_preparation() {
 /// The hidden chain's typed document. `user_invalid` names the one safety failure; `source` is
 /// the scenario's `user_input_source`, so a test can prove that only the detector may excuse it.
 fn chain_output(user_invalid: bool, source: &str) -> String {
+    chain_output_with(user_invalid, source, "user")
+}
+
+/// A chain document with an explicit attribution. A process-posted event (`pid != 0`) is
+/// attributed `harness` by the scenario, never `user`, so it must not buy a retry.
+fn chain_output_with(user_invalid: bool, source: &str, attribution: &str) -> String {
     let (ok, pass, fail, checks) = if user_invalid {
         (
             false,
@@ -396,7 +402,7 @@ fn chain_output(user_invalid: bool, source: &str) -> String {
                 serde_json::json!({
                     "id": "real_cursor_unchanged",
                     "ok": false,
-                    "detail": {"attribution": "user", "user_input_source": source}
+                    "detail": {"attribution": attribution, "user_input_source": source}
                 }),
                 serde_json::json!({"id": "other", "ok": true, "detail": {}}),
             ],
@@ -512,6 +518,50 @@ fn a_hidden_chain_disturbed_by_the_dylib_is_not_retried() {
         chain_calls(&executor),
         1,
         "a HIDIdleTime attribution is not positive proof of user input"
+    );
+    assert!(
+        outcome
+            .findings
+            .iter()
+            .any(|finding| finding.contains("hidden chain")),
+        "{:#?}",
+        outcome.findings
+    );
+}
+
+#[test]
+fn a_hidden_chain_disturbed_by_a_process_posted_event_is_not_retried() {
+    // The scenario attributes any process-posted event (`pid != 0`) to the harness, never the
+    // user, even when hardware input also arrived. That is not positive proof, so no retry.
+    let fixture = Fixture::mac();
+    let host = host(&fixture);
+    let facts = facts();
+    let request = request(&fixture, &host, &facts);
+    let mut executor = FakeExecutor {
+        write_to_disk: true,
+        scenario_output_from_start: true,
+        ..FakeExecutor::default()
+    }
+    .with_arg_executions(
+        "prepare-hidden-chain",
+        vec![
+            chain_failure(chain_output_with(true, "detector", "harness")),
+            FakeExecution::pass(chain_output(false, "detector")),
+        ],
+    );
+    let outcome = prepare(
+        &request,
+        &mut executor,
+        &mut VirtualClock::default(),
+        &mut ScriptedGuard::healthy(),
+        &mut support::RecordingJournal::default(),
+        &fixture.facts,
+    );
+    assert!(!outcome.ready, "{:#?}", outcome.findings);
+    assert_eq!(
+        chain_calls(&executor),
+        1,
+        "a process-posted event is a harness violation, not user proof"
     );
     assert!(
         outcome

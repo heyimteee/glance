@@ -74,7 +74,18 @@ fn executions(plan: &glance_gate::plan::Plan) -> Vec<FakeExecution> {
             glance_gate::stage::Action::Scenario { expectation, .. } => {
                 Some(FakeExecution::pass(scenario_output(expectation)))
             }
-            glance_gate::stage::Action::Command { .. } => Some(FakeExecution::pass("")),
+            glance_gate::stage::Action::Command { .. } => {
+                if planned.stage.group == glance_gate::stage::StageGroup::Soak {
+                    // The real soak prints its summary line; the runner turns
+                    // `invalid_user_runs` into the check the proof checker requires.
+                    Some(FakeExecution::pass(
+                        "SOAK runs=10 fresh_matrices=0 chained=10 checks=100 \
+                         flake_runs=0 invalid_user_runs=0\n",
+                    ))
+                } else {
+                    Some(FakeExecution::pass(""))
+                }
+            }
             glance_gate::stage::Action::Check { .. } => None,
         })
         .collect()
@@ -523,25 +534,17 @@ fn the_journal_hash_is_sha256_of_the_proving_file() {
     drop(std::fs::remove_dir_all(&root));
 }
 
-#[test]
-fn the_machine_line_is_accepted_by_the_release_proof_checker() {
-    let root = temp_root();
-    std::fs::create_dir_all(&root).expect("root");
-    let (host, mut executor, mut store) = fixture(&root);
-    std::fs::create_dir_all(host.app.fixed.join("Contents/MacOS")).expect("app");
-    std::fs::write(host.app.fixed.join("Contents/MacOS/Glance"), "app").expect("binary");
-    fresh_run(&host, &mut executor, &mut store, "hidden-checker");
-    let proof = prove(&host, &mut executor, &mut store).expect("proof");
+fn run_proof_checker(host: &Host, proof: &proved::Proof, root: &Path) -> std::process::Output {
     let line = proof.machine_line().expect("machine line");
     let proof_path = root.join("proof.txt");
     std::fs::write(&proof_path, format!("{line}\n")).expect("proof file");
     let stages_path = root.join("stages.txt");
-    let hidden = hidden_gate(&host);
+    let hidden = hidden_gate(host);
     let ids: Vec<String> = hidden.stages.iter().map(|stage| stage.id.clone()).collect();
     std::fs::write(&stages_path, ids.join("\n") + "\n").expect("stages");
     let script =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/vsession-proof-check.py");
-    let output = std::process::Command::new("python3")
+    std::process::Command::new("python3")
         .arg(script)
         .args(["--proof", &proof_path.to_string_lossy()])
         .args(["--stages", &stages_path.to_string_lossy()])
@@ -552,10 +555,22 @@ fn the_machine_line_is_accepted_by_the_release_proof_checker() {
         ])
         .args([
             "--journal-dir",
-            &proved::journal_dir(&host).to_string_lossy(),
+            &proved::journal_dir(host).to_string_lossy(),
         ])
         .output()
-        .expect("proof checker");
+        .expect("proof checker")
+}
+
+#[test]
+fn the_machine_line_is_accepted_by_the_release_proof_checker() {
+    let root = temp_root();
+    std::fs::create_dir_all(&root).expect("root");
+    let (host, mut executor, mut store) = fixture(&root);
+    std::fs::create_dir_all(host.app.fixed.join("Contents/MacOS")).expect("app");
+    std::fs::write(host.app.fixed.join("Contents/MacOS/Glance"), "app").expect("binary");
+    fresh_run(&host, &mut executor, &mut store, "hidden-checker");
+    let proof = prove(&host, &mut executor, &mut store).expect("proof");
+    let output = run_proof_checker(&host, &proof, &root);
     assert!(
         output.status.success(),
         "proof checker refused the machine line: {}{}",
@@ -584,13 +599,19 @@ fn insert_attempts(
         if line.contains(&format!("\"stage_id\":\"{stage_id}\""))
             && line.contains("\"kind\":\"stage_finished\"")
         {
+            let finished: serde_json::Value =
+                serde_json::from_str(line).expect("the finish line is JSON");
+            let sequence = finished
+                .get("sequence")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(1);
             for attempt_number in 1..=count {
                 let attempt = serde_json::json!({
                     "kind": "stage_attempt",
                     "schema": JOURNAL_SCHEMA_VERSION,
                     "run_id": run_id,
                     "stage_id": stage_id,
-                    "sequence": 1,
+                    "sequence": sequence,
                     "attempt": attempt_number,
                     "outcome": {"outcome": "invalid", "reason": reason},
                     "checks": [{
@@ -624,6 +645,34 @@ fn a_user_invalid_attempt_before_a_valid_pass_is_accepted() {
     );
     let proof = prove(&host, &mut executor, &mut store).expect("a retried pass is a proof");
     assert_eq!(proof.run_id, "hidden-retried");
+    drop(std::fs::remove_dir_all(&root));
+}
+
+#[test]
+fn a_real_retried_journal_is_accepted_by_the_release_proof_checker() {
+    // End to end: the runner's own journal shape, one detector-proven invalid attempt, a fresh
+    // pass, and the independent Python checker that reads the exact same file. `proved.rs`
+    // accepting it is not enough; the script must accept it too.
+    let root = temp_root();
+    std::fs::create_dir_all(&root).expect("root");
+    let (host, mut executor, mut store) = fixture(&root);
+    std::fs::create_dir_all(host.app.fixed.join("Contents/MacOS")).expect("app");
+    std::fs::write(host.app.fixed.join("Contents/MacOS/Glance"), "app").expect("binary");
+    fresh_run(&host, &mut executor, &mut store, "hidden-checker-retried");
+    insert_attempt(
+        &host,
+        "hidden-checker-retried",
+        "scenario.preflight.fixed",
+        glance_gate::run::USER_INPUT_INVALID,
+    );
+    let proof = prove(&host, &mut executor, &mut store).expect("a retried pass is a proof");
+    let output = run_proof_checker(&host, &proof, &root);
+    assert!(
+        output.status.success(),
+        "proof checker refused a real retried journal: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
     drop(std::fs::remove_dir_all(&root));
 }
 

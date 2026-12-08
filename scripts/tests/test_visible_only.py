@@ -246,8 +246,26 @@ def stage_ids(root: Path):
 def journal_bytes(stages, run_id="run-proof-1"):
     events = [jf.run_started(run_id, stages)]
     for sequence, stage in enumerate(stages, 1):
+        checks = None
+        if stage.startswith("soak."):
+            # The runner reads `SOAK ... invalid_user_runs=N` and writes this check;
+            # a passing soak proof must carry it.
+            checks = [
+                {
+                    "id": "soak.invalid-user-runs",
+                    "ok": True,
+                    "detail": {"invalid_user_runs": 0},
+                }
+            ]
         events.append(
-            jf.stage_finished(run_id, stage, key="key-" + stage, sequence=sequence)
+            jf.stage_finished(
+                run_id,
+                stage,
+                key="key-" + stage,
+                sequence=sequence,
+                repeats=10 if stage == "soak.chained-10" else 1,
+                checks=checks,
+            )
         )
     events.append(jf.run_finished(run_id))
     return jf.render(events).encode()

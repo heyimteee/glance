@@ -33,11 +33,20 @@ JOURNAL_KINDS = {
     "run_started",
     "preflight_finished",
     "stage_started",
+    "stage_attempt",
     "stage_finished",
     "stored_ignored",
     "run_finished",
     "run_note",
 }
+
+# `run::USER_INPUT_INVALID`, the only reason `proved.rs` accepts on an earlier attempt.
+USER_INPUT_INVALID = "real user input moved the cursor or changed the front app"
+SAFETY_CHECKS = {"real_cursor_unchanged", "front_app_unchanged"}
+# `proved.rs` compares `stage_finished.repeats` to the plan's `stage.repeats.max(1)`.
+# The hidden catalog has one repeated stage: the soak's ten chained runs. Every other
+# hidden stage runs once.
+EXPECTED_REPEATS = {"soak.chained-10": 10}
 
 
 def fail(message: str) -> int:
@@ -193,7 +202,7 @@ def validate_verdict(value, path, index):
     shape_error(path, index, f"unknown verdict {kind!r}")
 
 
-def validate_outcome(value, path, index):
+def validate_outcome(value, path, index, *, allow_invalid=False):
     if not isinstance(value, dict):
         shape_error(path, index, "outcome is not an object")
     kind = value.get("outcome")
@@ -205,6 +214,16 @@ def validate_outcome(value, path, index):
     if kind in {"skipped", "not_finished"}:
         if not isinstance(value.get("reason"), str):
             shape_error(path, index, f"{kind} outcome has no reason")
+        return
+    if kind == "invalid":
+        if not allow_invalid:
+            shape_error(path, index, "an invalid outcome is only valid on a stage_attempt")
+        # `StageOutcome::Invalid` has exactly `outcome` and `reason`; the reason is the
+        # runner's one constant. `proved.rs` compares the same string exactly.
+        if set(value) != {"outcome", "reason"}:
+            shape_error(path, index, "an invalid outcome has unexpected fields")
+        if value.get("reason") != USER_INPUT_INVALID:
+            shape_error(path, index, "an invalid outcome reason is not real user input")
         return
     shape_error(path, index, f"unknown outcome {kind!r}")
 
@@ -329,6 +348,18 @@ def validate_event_shape(event, path: Path, index: int):
         require_str(event, "priority", path, index)
         if event.get("process") is not None:
             validate_process(event["process"], path, index)
+    elif kind == "stage_attempt":
+        require_str(event, "stage_id", path, index)
+        require_int_field(event, "sequence", path, index, minimum=1)
+        require_int_field(event, "attempt", path, index, minimum=1)
+        require_obj(event, "outcome", path, index)
+        outcome = event["outcome"]
+        if not isinstance(outcome, dict) or outcome.get("outcome") != "invalid":
+            shape_error(path, index, "a stage_attempt outcome is not invalid")
+        validate_outcome(outcome, path, index, allow_invalid=True)
+        require_list(event, "checks", path, index)
+        validate_checks(event["checks"], path, index)
+        require_int_field(event, "duration_ms", path, index, minimum=0)
     elif kind == "stage_finished":
         require_str(event, "stage_id", path, index)
         require_int_field(event, "sequence", path, index)
@@ -419,6 +450,79 @@ def accepted_outcome(event, stage_id):
     return False
 
 
+def expects_failures(stage_id):
+    # The hidden catalog's canaries and negative controls are named `.canary`,
+    # `-canary.N` or `.negative.N`; they are the only passing stages that may report
+    # failed checks (their declared `must_fail` targets).
+    return (
+        ".canary" in stage_id
+        or "-canary." in stage_id
+        or ".negative." in stage_id
+    )
+
+
+def user_input_safety_only(checks, expected_failed):
+    """Mirror `run::unexpected_user_safety_only`.
+
+    `expected_failed` is the failed-check set the final passing attempt also reports (a
+    canary's expected failures). Every other failed check must be one of the two safety
+    checks, attributed to the user by the live listen-only detector. A dylib/HIDIdleTime
+    attribution is not positive proof, and an unexpected product failure is never excused.
+    """
+    unexpected = [
+        check for check in checks if not check["ok"] and check["id"] not in expected_failed
+    ]
+    if not unexpected:
+        return False
+    for check in unexpected:
+        if check["id"] not in SAFETY_CHECKS:
+            return False
+        detail = check.get("detail")
+        if not isinstance(detail, dict):
+            return False
+        if detail.get("attribution") != "user":
+            return False
+        if detail.get("user_input_source") != "detector":
+            return False
+    return True
+
+
+def verify_soak_check(event, stage_id):
+    """The soak's internal replaced runs are not `stage_attempt` records.
+
+    `run.rs` reads `SOAK ... invalid_user_runs=N` and writes `soak.invalid-user-runs`;
+    a passing soak must show that check, at most two replaced runs and no failed
+    `soak.user-input-alive` check.
+    """
+    checks = {check["id"]: check for check in event["checks"]}
+    summary = checks.get("soak.invalid-user-runs")
+    if summary is None:
+        raise ValueError(
+            f"journal soak stage {stage_id} has no soak.invalid-user-runs check"
+        )
+    if summary.get("ok") is not True:
+        raise ValueError(
+            f"journal soak stage {stage_id} reports a failed soak.invalid-user-runs "
+            "check (invalid_user_runs)"
+        )
+    detail = summary.get("detail")
+    count = detail.get("invalid_user_runs") if isinstance(detail, dict) else None
+    if not is_int(count) or count < 0:
+        raise ValueError(
+            f"journal soak stage {stage_id} has no non-negative integer invalid_user_runs"
+        )
+    if count > 2:
+        raise ValueError(
+            f"journal soak stage {stage_id} replaced {count} runs; the runner allows two"
+        )
+    alive = checks.get("soak.user-input-alive")
+    if alive is not None and alive.get("ok") is not True:
+        raise ValueError(
+            f"journal soak stage {stage_id} replaced a run but the user-input detector "
+            "is not running"
+        )
+
+
 def verify_proving_journal(events, run_id, allowed, proof_keys):
     allowed_set = set(allowed)
     for event in events:
@@ -480,7 +584,8 @@ def verify_proving_journal(events, run_id, allowed, proof_keys):
         )
 
     stage_events = {}
-    for event in events:
+    positions = {}
+    for position, event in enumerate(events):
         if event["kind"] != "stage_finished":
             continue
         stage_id = event.get("stage_id")
@@ -495,9 +600,11 @@ def verify_proving_journal(events, run_id, allowed, proof_keys):
                 f"journal stage {stage_id} tier is {event.get('tier')!r}, expected 'hidden'"
             )
         repeats = event.get("repeats")
-        if not is_int(repeats) or repeats < 1:
+        expected_repeats = EXPECTED_REPEATS.get(stage_id, 1)
+        if not is_int(repeats) or repeats != expected_repeats:
             raise ValueError(
-                f"journal stage {stage_id} repeats is {repeats!r}, expected at least 1"
+                f"journal stage {stage_id} repeats is {repeats!r}, expected "
+                f"{expected_repeats}"
             )
         if event.get("stored") is not None:
             raise ValueError(
@@ -529,11 +636,67 @@ def verify_proving_journal(events, run_id, allowed, proof_keys):
             raise ValueError(
                 f"journal stage {stage_id} outcome is not a pass: {event.get('outcome')!r}"
             )
+        if stage_id.startswith("soak."):
+            verify_soak_check(event, stage_id)
+        failed = [check for check in event["checks"] if not check["ok"]]
+        if failed and not expects_failures(stage_id):
+            raise ValueError(
+                f"journal stage {stage_id} is not a canary but reports failed checks: "
+                f"{[check['id'] for check in failed]}"
+            )
         stage_events[stage_id] = event
+        positions[stage_id] = position
 
     missing = sorted(allowed_set - set(stage_events))
     if missing:
         raise ValueError(f"journal has no stage_finished for: {missing}")
+
+    attempts_by_stage = {}
+    for position, event in enumerate(events):
+        if event["kind"] != "stage_attempt":
+            continue
+        stage_id = event["stage_id"]
+        if stage_id not in allowed_set:
+            raise ValueError(f"journal stage_attempt names unlisted stage {stage_id}")
+        attempts_by_stage.setdefault(stage_id, []).append((position, event))
+    for stage_id, records in attempts_by_stage.items():
+        if stage_id not in stage_events:
+            raise ValueError(
+                f"journal has a stage_attempt for {stage_id} but no stage_finished"
+            )
+        finish = stage_events[stage_id]
+        if len(records) > 2:
+            raise ValueError(
+                f"journal stage {stage_id} has {len(records)} invalid attempts; the "
+                "runner allows two repeats (three attempts total) and then the stage "
+                "is environment, never a pass"
+            )
+        numbers = [event["attempt"] for _position, event in records]
+        if numbers != list(range(1, len(records) + 1)):
+            raise ValueError(
+                f"journal stage {stage_id} attempt numbers {numbers} are not "
+                f"1..{len(records)}"
+            )
+        expected_failed = {
+            check["id"] for check in finish["checks"] if not check["ok"]
+        }
+        for position, event in records:
+            if position > positions[stage_id]:
+                raise ValueError(
+                    f"journal stage {stage_id} attempt {event['attempt']} appears "
+                    "after its stage_finished; an attempt must appear before the finish"
+                )
+            if event["sequence"] != finish["sequence"]:
+                raise ValueError(
+                    f"journal stage {stage_id} attempt {event['attempt']} sequence "
+                    f"{event['sequence']} does not match the stage_finished sequence "
+                    f"{finish['sequence']}"
+                )
+            if not user_input_safety_only(event["checks"], expected_failed):
+                raise ValueError(
+                    f"journal stage {stage_id} attempt {event['attempt']} is invalid "
+                    "for a reason other than real user input"
+                )
     return stage_events
 
 
