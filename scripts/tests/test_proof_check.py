@@ -1,7 +1,12 @@
 #!/usr/bin/env python3
-"""Tests for the strict GLANCE_PROOF checker (FAST-135 item 18)."""
+"""Tests for the strict GLANCE_PROOF checker (FAST-135 item 18).
+
+The proof line is only a summary: every field it claims must be re-derived from the
+proving journal (and, when present, the store) before the checker accepts it.
+"""
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -12,17 +17,33 @@ ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts/vsession-proof-check.py"
 STAGES = ROOT / "scripts/glance-proof-stages.txt"
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import journal_fixture as jf  # noqa: E402
+
 
 def sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def payload(run_id="run-1", app="a" * 64, runner="b" * 64, stages=None, **extra):
-    stages = stages if stages is not None else [{"id": "gate.a", "key": "k1", "unix_ms": 1}]
+def default_stages(run_id="run-1"):
+    return [{"id": "gate.a", "key": "k1", "run_id": run_id, "unix_ms": 1}]
+
+
+def payload(run_id="run-1", app="a" * 64, runner="b" * 64, stages=None, journal=None,
+            **extra):
+    stages = default_stages(run_id) if stages is None else stages
+    if journal is None:
+        events = [jf.run_started(run_id, [stage["id"] for stage in stages])]
+        for sequence, stage in enumerate(stages, 1):
+            events.append(
+                jf.stage_finished(run_id, stage["id"], key=stage["key"], sequence=sequence)
+            )
+        events.append(jf.run_finished(run_id))
+        journal = jf.render(events)
     data = {
         "schema": 1,
         "run_id": run_id,
-        "journal_sha256": "c" * 64,
+        "journal_sha256": sha(journal if isinstance(journal, bytes) else journal.encode()),
         "app_sha256": app,
         "runner_sha256": runner,
         "lanes": 1,
@@ -34,8 +55,37 @@ def payload(run_id="run-1", app="a" * 64, runner="b" * 64, stages=None, **extra)
     return data
 
 
+def store_entry(stage_id="gate.a", key="k1", run_id="run-1", unix_ms=1, inputs=None,
+                evidence=None):
+    return {
+        "schema": 1,
+        "key": key,
+        "stage_id": stage_id,
+        "run_id": run_id,
+        "recorded_unix_ms": unix_ms,
+        "inputs": [] if inputs is None else inputs,
+        "tools": {},
+        "evidence": [] if evidence is None else evidence,
+        "harness_protocol": 1,
+        "gate_version": "test",
+    }
+
+
 class ProofCheckTest(unittest.TestCase):
-    def run_check(self, text, stages, journal=b"journal\n", app="a" * 64, runner="b" * 64):
+    def journal_from_proof(self, text, run_id):
+        line = text.splitlines()[0] if text.splitlines() else ""
+        if line.startswith("GLANCE_PROOF "):
+            try:
+                proof = json.loads(line[len("GLANCE_PROOF "):])
+                pairs = [(stage["id"], stage["key"]) for stage in proof["stages"]]
+                return jf.proof_journal(proof["run_id"], pairs)
+            except (KeyError, TypeError, ValueError):
+                pass
+        return jf.proof_journal(run_id, [("gate.a", "k1")])
+
+    def run_check(self, text, stages, journal=None, app="a" * 64, runner="b" * 64,
+                  store_entries=None, other_journals=None, run_id="run-1",
+                  extra_env=None):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             proof = root / "proof.txt"
@@ -44,25 +94,43 @@ class ProofCheckTest(unittest.TestCase):
             stage_file.write_text("\n".join(stages) + "\n", encoding="utf-8")
             journal_dir = root / "journals"
             journal_dir.mkdir()
-            (journal_dir / "run-1.jsonl").write_bytes(journal)
-            (journal_dir / "run-2.jsonl").write_bytes(b"second\n")
+            if journal is None:
+                journal = self.journal_from_proof(text, run_id)
+            journal_text = journal.decode() if isinstance(journal, bytes) else journal
+            (journal_dir / f"{run_id}.jsonl").write_text(journal_text, encoding="utf-8")
+            others = other_journals
+            if others is None:
+                others = {"run-2.jsonl": jf.render([jf.run_note("run-2")])}
+            for name, content in others.items():
+                if name == f"{run_id}.jsonl":
+                    continue
+                data = content if isinstance(content, bytes) else content.encode()
+                (journal_dir / name).write_bytes(data)
+            args = [
+                sys.executable, str(SCRIPT),
+                "--proof", str(proof),
+                "--stages", str(stage_file),
+                "--app-sha", app,
+                "--runner-sha", runner,
+                "--journal-dir", str(journal_dir),
+            ]
+            if store_entries is not None:
+                store = root / "store"
+                store.mkdir()
+                for key, entry in store_entries.items():
+                    (store / f"{key}.json").write_text(
+                        json.dumps(entry, separators=(",", ":")), encoding="utf-8"
+                    )
+                args += ["--store-dir", str(store)]
+            env = dict(os.environ)
+            env.pop("GLANCE_GATE_STORE", None)
+            env.update(extra_env or {})
             return subprocess.run(
-                [
-                    sys.executable, str(SCRIPT),
-                    "--proof", str(proof),
-                    "--stages", str(stage_file),
-                    "--app-sha", app,
-                    "--runner-sha", runner,
-                    "--journal-dir", str(journal_dir),
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
+                args, capture_output=True, text=True, check=False, env=env
             )
 
-    def good(self, **overrides):
-        data = payload(**overrides)
-        data["journal_sha256"] = sha(b"journal\n")
+    def good(self, *, run_id="run-1", stages=None, journal=None, **overrides):
+        data = payload(run_id=run_id, stages=stages, journal=journal, **overrides)
         return "GLANCE_PROOF " + json.dumps(data, separators=(",", ":")) + "\n"
 
     def test_valid_proof(self):
@@ -108,26 +176,23 @@ class ProofCheckTest(unittest.TestCase):
 
     def test_lanes_and_slots_must_be_one(self):
         data = payload(lanes=2)
-        data["journal_sha256"] = sha(b"journal\n")
         result = self.run_check("GLANCE_PROOF " + json.dumps(data), ["gate.a"])
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("lanes", result.stderr)
         data = payload(slots=4)
-        data["journal_sha256"] = sha(b"journal\n")
         result = self.run_check("GLANCE_PROOF " + json.dumps(data), ["gate.a"])
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("slots", result.stderr)
 
     def test_count_must_match(self):
         data = payload(count=2)
-        data["journal_sha256"] = sha(b"journal\n")
         result = self.run_check("GLANCE_PROOF " + json.dumps(data), ["gate.a"])
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("count", result.stderr)
 
     def test_unlisted_stage_is_refused(self):
-        stages = [{"id": "gate.a", "key": "k1", "unix_ms": 1},
-                  {"id": "gate.extra", "key": "k2", "unix_ms": 2}]
+        stages = [{"id": "gate.a", "key": "k1", "run_id": "run-1", "unix_ms": 1},
+                  {"id": "gate.extra", "key": "k2", "run_id": "run-1", "unix_ms": 2}]
         result = self.run_check(self.good(stages=stages), ["gate.a"])
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("unlisted", result.stderr)
@@ -138,6 +203,378 @@ class ProofCheckTest(unittest.TestCase):
         result = self.run_check("GLANCE_PROOF " + json.dumps(data), ["gate.a"])
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("journal_sha256", result.stderr)
+
+    def test_journal_run_started_lanes_must_be_one(self):
+        journal = jf.proof_journal("run-1", [("gate.a", "k1")], lanes=2)
+        result = self.run_check(
+            self.good(journal=journal), ["gate.a"], journal=journal
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("lanes", result.stderr)
+
+    def test_journal_run_started_slots_must_be_one(self):
+        journal = jf.proof_journal("run-1", [("gate.a", "k1")], session_slots=2)
+        result = self.run_check(
+            self.good(journal=journal), ["gate.a"], journal=journal
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("session slots", result.stderr)
+
+    def test_journal_mode_must_be_hidden(self):
+        journal = jf.proof_journal("run-1", [("gate.a", "k1")], mode="visible")
+        result = self.run_check(
+            self.good(journal=journal), ["gate.a"], journal=journal
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("hidden", result.stderr)
+
+    def test_journal_stage_ids_must_match_the_allowed_list(self):
+        journal = jf.proof_journal(
+            "run-1", [("gate.a", "k1"), ("gate.extra", "k2")]
+        )
+        result = self.run_check(
+            self.good(journal=journal), ["gate.a"], journal=journal
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("stage_ids", result.stderr)
+
+    def test_journal_key_must_match_the_proof_key(self):
+        journal = jf.proof_journal("run-1", [("gate.a", "k_other")])
+        result = self.run_check(
+            self.good(journal=journal), ["gate.a"], journal=journal
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("key", result.stderr)
+
+    def test_journal_stored_stage_is_refused(self):
+        journal = jf.proof_journal(
+            "run-1",
+            [("gate.a", "k1")],
+            stored={"gate.a": {"run_id": "old", "recorded_unix_ms": 1}},
+        )
+        result = self.run_check(
+            self.good(journal=journal), ["gate.a"], journal=journal
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("stored", result.stderr)
+
+    def test_journal_failing_stage_outcome_is_refused(self):
+        journal = jf.proof_journal(
+            "run-1",
+            [("gate.a", "k1")],
+            outcomes={
+                "gate.a": {
+                    "outcome": "fail",
+                    "verdict": {
+                        "verdict": "fail",
+                        "class": "product",
+                        "reason": "broken",
+                    },
+                }
+            },
+        )
+        result = self.run_check(
+            self.good(journal=journal), ["gate.a"], journal=journal
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("outcome", result.stderr)
+
+    def test_journal_run_finished_must_pass(self):
+        journal = jf.proof_journal(
+            "run-1",
+            [("gate.a", "k1")],
+            run_verdict={
+                "verdict": "fail",
+                "class": "product",
+                "reason": "broken",
+            },
+        )
+        result = self.run_check(
+            self.good(journal=journal), ["gate.a"], journal=journal
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("verdict", result.stderr)
+
+    def test_journal_missing_run_finished_is_refused(self):
+        events = [
+            jf.run_started("run-1", ["gate.a"]),
+            jf.stage_finished("run-1", "gate.a", key="k1"),
+        ]
+        journal = jf.render(events)
+        result = self.run_check(
+            self.good(journal=journal), ["gate.a"], journal=journal
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("run_finished", result.stderr)
+
+    def test_journal_missing_stage_finished_is_refused(self):
+        events = [
+            jf.run_started("run-1", ["gate.a"]),
+            jf.run_finished("run-1"),
+        ]
+        journal = jf.render(events)
+        result = self.run_check(
+            self.good(journal=journal), ["gate.a"], journal=journal
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("stage_finished", result.stderr)
+        self.assertIn("gate.a", result.stderr)
+
+    def test_journal_duplicate_stage_finished_is_refused(self):
+        events = [
+            jf.run_started("run-1", ["gate.a"]),
+            jf.stage_finished("run-1", "gate.a", key="k1", sequence=1),
+            jf.stage_finished("run-1", "gate.a", key="k1", sequence=2),
+            jf.run_finished("run-1"),
+        ]
+        journal = jf.render(events)
+        result = self.run_check(
+            self.good(journal=journal), ["gate.a"], journal=journal
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("more than once", result.stderr)
+
+    def test_journal_unknown_kind_is_refused(self):
+        events = [
+            jf.run_started("run-1", ["gate.a"]),
+            jf.stage_finished("run-1", "gate.a", key="k1"),
+            {"kind": "surprise", "schema": 5, "run_id": "run-1", "time_ms": 1},
+            jf.run_finished("run-1"),
+        ]
+        journal = jf.render(events)
+        result = self.run_check(
+            self.good(journal=journal), ["gate.a"], journal=journal
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("kind", result.stderr)
+
+    def test_journal_schema_must_be_known(self):
+        events = [
+            jf.run_started("run-1", ["gate.a"]),
+            jf.stage_finished("run-1", "gate.a", key="k1"),
+            jf.run_finished("run-1"),
+        ]
+        events[0]["schema"] = 99
+        journal = jf.render(events)
+        result = self.run_check(
+            self.good(journal=journal), ["gate.a"], journal=journal
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("schema", result.stderr)
+
+    def test_corrupt_journal_is_refused_even_with_a_matching_hash(self):
+        journal = b"not json\n"
+        result = self.run_check(
+            self.good(journal=journal), ["gate.a"], journal=journal
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("JSON", result.stderr)
+
+    def test_journal_with_a_non_json_constant_is_refused(self):
+        events = [
+            jf.run_started("run-1", ["gate.a"]),
+            jf.stage_finished("run-1", "gate.a", key="k1"),
+            jf.run_finished("run-1"),
+        ]
+        journal = jf.render(events) + (
+            '{"kind":"run_note","schema":5,"run_id":"run-1","note":NaN,"time_ms":1}\n'
+        )
+        result = self.run_check(
+            self.good(journal=journal), ["gate.a"], journal=journal
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("JSON", result.stderr)
+
+    def test_non_storable_stage_without_a_journal_key_is_accepted(self):
+        stages = [{"id": "probe.focus.end", "key": "k_probe", "run_id": "run-1",
+                   "unix_ms": 1}]
+        journal = jf.proof_journal("run-1", [("probe.focus.end", None)])
+        result = self.run_check(
+            self.good(stages=stages, journal=journal), ["probe.focus.end"],
+            journal=journal,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_check_stage_without_a_key_or_reason_is_accepted(self):
+        stages = [{"id": "settings.hidden.check", "key": "k_check",
+                   "run_id": "run-1", "unix_ms": 1}]
+        events = [
+            jf.run_started("run-1", ["settings.hidden.check"]),
+            {
+                "kind": "stage_started",
+                "schema": 5,
+                "run_id": "run-1",
+                "stage_id": "settings.hidden.check",
+                "sequence": 1,
+                "tier": "hidden",
+                "priority": "foreground",
+                "time_ms": 1,
+            },
+            jf.stage_finished("run-1", "settings.hidden.check"),
+            jf.run_finished("run-1"),
+        ]
+        journal = jf.render(events)
+        result = self.run_check(
+            self.good(stages=stages, journal=journal),
+            ["settings.hidden.check"],
+            journal=journal,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_keyless_command_stage_needs_a_reason(self):
+        stages = [{"id": "probe.focus.end", "key": "k_probe", "run_id": "run-1",
+                   "unix_ms": 1}]
+        events = [
+            jf.run_started("run-1", ["probe.focus.end"]),
+            {
+                "kind": "stage_started",
+                "schema": 5,
+                "run_id": "run-1",
+                "stage_id": "probe.focus.end",
+                "sequence": 1,
+                "tier": "hidden",
+                "priority": "background",
+                "process": {"token": 1, "pid": 2},
+                "time_ms": 1,
+            },
+            jf.stage_finished("run-1", "probe.focus.end"),
+            jf.run_finished("run-1"),
+        ]
+        journal = jf.render(events)
+        result = self.run_check(
+            self.good(stages=stages, journal=journal), ["probe.focus.end"],
+            journal=journal,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("neither a key", result.stderr)
+
+    def test_settings_hidden_warn_exit_75_is_accepted(self):
+        stages = [{"id": "settings.hidden", "key": "k_hidden", "run_id": "run-1",
+                   "unix_ms": 1}]
+        events = [
+            jf.run_started("run-1", ["settings.hidden"]),
+            jf.stage_finished(
+                "run-1",
+                "settings.hidden",
+                unstorable="the hidden timing is evidence only",
+                outcome={
+                    "outcome": "warn",
+                    "verdict": {
+                        "verdict": "fail",
+                        "class": "harness",
+                        "reason": "exit 75 (inconclusive)",
+                    },
+                },
+                exit={"code": 75, "signal": None},
+            ),
+            jf.run_finished("run-1"),
+        ]
+        journal = jf.render(events)
+        result = self.run_check(
+            self.good(stages=stages, journal=journal), ["settings.hidden"],
+            journal=journal,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_later_journal_failure_with_the_same_key_is_refused(self):
+        later = jf.render([
+            jf.stage_finished(
+                "run-2",
+                "gate.a",
+                key="k1",
+                outcome={
+                    "outcome": "fail",
+                    "verdict": {
+                        "verdict": "fail",
+                        "class": "product",
+                        "reason": "later failure",
+                    },
+                },
+            ),
+        ])
+        result = self.run_check(
+            self.good(), ["gate.a"],
+            other_journals={"run-2.jsonl": later},
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("later", result.stderr)
+
+    def test_unreadable_later_journal_is_refused(self):
+        result = self.run_check(
+            self.good(), ["gate.a"],
+            other_journals={"run-2.jsonl": b"not json\n"},
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("later", result.stderr)
+        self.assertIn("cannot be read", result.stderr)
+
+    def test_a_passing_later_journal_with_the_same_key_is_accepted(self):
+        later = jf.render([
+            jf.stage_finished("run-2", "gate.a", key="k1"),
+        ])
+        result = self.run_check(
+            self.good(), ["gate.a"],
+            other_journals={"run-2.jsonl": later},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_store_entry_must_name_the_proved_stage(self):
+        result = self.run_check(
+            self.good(), ["gate.a"],
+            store_entries={"k1": store_entry()},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_missing_store_entry_is_refused(self):
+        result = self.run_check(
+            self.good(), ["gate.a"], store_entries={}
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("store entry", result.stderr)
+
+    def test_store_entry_with_another_run_is_refused(self):
+        result = self.run_check(
+            self.good(), ["gate.a"],
+            store_entries={"k1": store_entry(run_id="another-run")},
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("store entry", result.stderr)
+
+    def test_store_entry_with_another_stage_is_refused(self):
+        result = self.run_check(
+            self.good(), ["gate.a"],
+            store_entries={"k1": store_entry(stage_id="gate.other")},
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("store entry", result.stderr)
+
+    def test_glance_gate_store_environment_is_used(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp)
+            (store / "k1.json").write_text(
+                json.dumps(store_entry(), separators=(",", ":")), encoding="utf-8"
+            )
+            result = self.run_check(
+                self.good(), ["gate.a"],
+                extra_env={"GLANCE_GATE_STORE": str(store)},
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_empty_glance_gate_store_environment_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.run_check(
+                self.good(), ["gate.a"],
+                extra_env={"GLANCE_GATE_STORE": tmp},
+            )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("store entry", result.stderr)
+
+    def test_proof_stage_run_id_must_match(self):
+        stages = [{"id": "gate.a", "key": "k1", "run_id": "another-run",
+                   "unix_ms": 1}]
+        result = self.run_check(self.good(stages=stages), ["gate.a"])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("run_id", result.stderr)
 
     def test_committed_stage_list_includes_the_soak(self):
         ids = [

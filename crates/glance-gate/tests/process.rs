@@ -163,6 +163,62 @@ fn a_failed_stage_keeps_its_output_path_for_the_report() {
 }
 
 #[test]
+fn a_started_stage_is_recorded_for_the_watch_runner() {
+    // Finding 1: the detached watch helper can only end the stages the runner recorded, by exact
+    // pid and start time. A started stage must therefore append one line to watch-stages.jsonl.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!(
+        "glance-gate-watch-stages-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let stages = dir.join("watch-stages.jsonl");
+    let mut executor = fixture_executor(host(HostOs::Linux)).with_watch_stages(&stages);
+    let handle = executor
+        .start(&shell("printf recorded; sleep 0.5"), Priority::Normal)
+        .expect("start");
+    loop {
+        match executor.poll(&handle).expect("poll") {
+            Poll::Running => sleep(Duration::from_millis(5)),
+            Poll::Finished(status) => {
+                assert!(status.is_success());
+                break;
+            }
+        }
+    }
+    let lines = glance_gate::watch::read_stages(&stages);
+    assert_eq!(
+        lines.len(),
+        1,
+        "every started stage appends exactly one line"
+    );
+    let record = &lines[0];
+    assert_eq!(
+        record.get("pid").and_then(serde_json::Value::as_u64),
+        Some(u64::from(handle.pid)),
+        "{record:?}"
+    );
+    assert_eq!(
+        record.get("stage").and_then(serde_json::Value::as_str),
+        Some("/bin/sh"),
+        "{record:?}"
+    );
+    let start = record
+        .get("start")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    assert!(
+        !start.is_empty(),
+        "the start time must be recorded: {record:?}"
+    );
+    executor.cleanup_all().expect("cleanup");
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+#[test]
 fn background_priority_requests_nice_19() {
     assert_eq!(glance_gate::process::BACKGROUND_NICE, 19);
 }

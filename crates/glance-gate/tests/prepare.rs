@@ -7,6 +7,7 @@ mod support;
 use glance_gate::away::{AwayFacts, AwayRequest, plan_away};
 use glance_gate::prepare::{PrepareRequest, prepare, require_prepared, write_manifest};
 use glance_gate::schedule::ScheduleOptions;
+use glance_gate::stage::{AppRole, Tool};
 
 use fixture::Fixture;
 use support::{FakeExecution, FakeExecutor, ScriptedGuard, VirtualClock};
@@ -118,6 +119,66 @@ fn prepare_writes_a_manifest_that_unlocks_the_away_run() {
         .map(|command| command.env["GLANCE_APP_NAME"].as_str())
         .collect();
     assert_eq!(production, ["GlanceProduction"]);
+}
+
+/// Finding 4a (review item 17): the hidden chain and the hidden fidelity half both drive the
+/// fixed app through the same compiled tools, so both must receive the explicit fixed app and
+/// tool paths. Removing `VSESSION_FIXED` from prepare's shared environment must fail this test.
+#[test]
+fn the_hidden_chain_and_fidelity_receive_the_fixed_app_and_its_tools() {
+    let fixture = Fixture::mac();
+    let host = host(&fixture);
+    let facts = facts();
+    let request = request(&fixture, &host, &facts);
+    let mut executor = FakeExecutor {
+        write_to_disk: true,
+        scenario_output_from_start: true,
+        ..FakeExecutor::default()
+    };
+    let outcome = prepare(
+        &request,
+        &mut executor,
+        &mut VirtualClock::default(),
+        &mut ScriptedGuard::healthy(),
+        &mut support::RecordingJournal::default(),
+        &fixture.facts,
+    );
+    assert!(outcome.ready, "{:#?}", outcome.findings);
+
+    let chain = executor
+        .commands
+        .iter()
+        .find(|command| {
+            command.program.ends_with("vsession-scenario")
+                && command.args.iter().any(|arg| arg == "chain")
+        })
+        .expect("the hidden chain command");
+    let fidelity = executor
+        .commands
+        .iter()
+        .find(|command| {
+            command.program == "python3" && command.args.iter().any(|arg| arg == "--hidden-only")
+        })
+        .expect("the hidden fidelity command");
+
+    let expected = [
+        ("VSESSION_FIXED", host.app(AppRole::Fixed)),
+        ("VSESSION_CTL", host.tool(Tool::Ctl)),
+        ("VSESSION_DYLIB", host.tool(Tool::Dylib)),
+        ("VSESSION_SCENARIO", host.tool(Tool::Scenario)),
+    ];
+    for (key, value) in expected {
+        assert_eq!(
+            chain.env.get(key),
+            Some(&value),
+            "the hidden chain does not run the fixed app's {key}"
+        );
+        assert_eq!(
+            fidelity.env.get(key),
+            Some(&value),
+            "the hidden fidelity half does not run the fixed app's {key}"
+        );
+    }
 }
 
 #[test]

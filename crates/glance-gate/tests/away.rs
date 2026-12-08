@@ -384,6 +384,27 @@ fn a_fact_needed_by_todays_tools_is_refused_instead_of_silently_defaulted() {
 }
 
 #[test]
+fn an_unknown_app_commit_is_refused_as_a_missing_fact() {
+    // Finding 7: "unknown" is a placeholder, not a commit. A real run must refuse it before the
+    // user's app is touched instead of failing at the final stage.
+    for value in ["unknown", "UNKNOWN", "  unknown  "] {
+        let mut req = request();
+        req.facts.app_commit = value.to_owned();
+        assert_eq!(
+            plan_away(&host(HostOs::MacOs), &req).expect_err(value),
+            PlanError::MissingFact("app commit"),
+            "{value:?}"
+        );
+    }
+    let mut req = request();
+    req.facts.app_commit.clear();
+    assert_eq!(
+        plan_away(&host(HostOs::MacOs), &req).expect_err("empty"),
+        PlanError::MissingFact("app commit")
+    );
+}
+
+#[test]
 fn a_dry_run_does_not_require_mac_facts_but_names_them() {
     let mut req = request();
     req.require_facts = false;

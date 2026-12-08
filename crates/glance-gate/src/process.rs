@@ -692,6 +692,11 @@ impl Executor for ProcessExecutor {
         };
         self.outputs.insert(token, output);
         let pid = child.id();
+        if let Some(path) = &self.watch_stages {
+            // The detached watch helper acts on this log when the runner dies. It is written at
+            // spawn, before the stage can become the process the helper must end.
+            crate::watch::append_stage(path, pid, &command.program);
+        }
         let handle = ProcessHandle {
             token,
             pid,

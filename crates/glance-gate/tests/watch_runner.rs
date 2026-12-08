@@ -4,11 +4,19 @@
 
 #![cfg(unix)]
 
+mod support;
+
+use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use glance_gate::executor::{Executor, Poll, Priority};
+use glance_gate::plan::HostOs;
+use glance_gate::process::ProcessExecutor;
+use glance_gate::watch::{Watch, WatchRunnerOptions, run_watch_runner};
 
 fn temp_dir() -> PathBuf {
     let nanos = SystemTime::now()
@@ -309,5 +317,148 @@ fn the_spawned_helper_runs_in_its_own_session() {
     assert_ne!(
         helper_session, own_session,
         "the helper stayed in the runner's session"
+    );
+}
+
+fn dead_runner() -> u32 {
+    let mut runner = sleeper();
+    let pid = runner.id();
+    kill(pid, "-KILL");
+    drop(runner.wait());
+    pid
+}
+
+#[test]
+fn the_watch_helper_ends_the_stage_recorded_by_the_real_executor() {
+    // Finding 1: the stage log the real executor writes is what the helper acts on. Without it a
+    // crashed runner leaves the test's child processes behind.
+    let case = WatchCase::new();
+    let runner_pid = dead_runner();
+    let watch =
+        Watch::create(&case.dir, runner_pid, case.watcher_dir.clone()).expect("watch state");
+    let safe = support::mac_safe::MacSafe::temporary("watch-stages");
+    safe.assert_complete();
+    let mut executor =
+        ProcessExecutor::with_parent_environment(support::host(HostOs::Linux), safe.parent_env())
+            .with_watch_stages(watch.stages_path());
+    let handle = executor
+        .start(
+            &glance_gate::stage::CommandSpec {
+                program: "/bin/sleep".to_owned(),
+                args: vec!["60".to_owned()],
+                env: BTreeMap::new(),
+                cwd: None,
+            },
+            Priority::Normal,
+        )
+        .expect("start a stage");
+    let recorded = glance_gate::watch::read_stages(watch.stages_path());
+    assert_eq!(
+        recorded.len(),
+        1,
+        "the executor must record the stage it started"
+    );
+
+    let output = run_watch_runner(&WatchRunnerOptions {
+        runner_pid,
+        state: case.state.clone(),
+        stages: case.stages.clone(),
+        ps: PathBuf::from("/bin/ps"),
+        kill: PathBuf::from("/bin/kill"),
+        open: case.dir.join("open"),
+        watcher_bin: Some(case.dir.join("hidden-watch")),
+        timeout_seconds: 10,
+    });
+    assert_eq!(output, 0, "watch-runner failed");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match executor.poll(&handle).expect("poll") {
+            Poll::Finished(status) => {
+                assert_eq!(
+                    status.signal,
+                    Some(15),
+                    "the recorded stage was not ended with TERM"
+                );
+                break;
+            }
+            Poll::Running => {
+                assert!(
+                    Instant::now() < deadline,
+                    "the watch helper did not end the recorded stage"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+    drop(fs::remove_dir_all(&safe.root));
+}
+
+#[test]
+fn the_watch_state_names_the_app_bundle_and_the_helper_opens_it() {
+    // Finding 2: the state must hold the bundle, so the liveness prefix and `open -g -a` use the
+    // bundle even when the caller hands the helper an executable path.
+    let case = WatchCase::new();
+    let mut watch = Watch::create(&case.dir, 1, case.watcher_dir.clone()).expect("watch state");
+    watch
+        .reopen(Path::new("/Applications/Glance.app/Contents/MacOS/Glance"))
+        .expect("record the reopen");
+    let state: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&case.state).expect("state")).expect("json");
+    assert_eq!(
+        state["app"], "/Applications/Glance.app",
+        "the state names the bundle, never its executable"
+    );
+
+    let ps = case.dir.join("ps");
+    script(&ps, "case \"$1\" in -axo) exit 0 ;; *) exit 1 ;; esac");
+    let runner_pid = dead_runner();
+    let output = run_watch_runner(&WatchRunnerOptions {
+        runner_pid,
+        state: case.state.clone(),
+        stages: case.stages.clone(),
+        ps,
+        kill: PathBuf::from("/bin/kill"),
+        open: case.dir.join("open"),
+        watcher_bin: Some(case.dir.join("hidden-watch")),
+        timeout_seconds: 10,
+    });
+    assert_eq!(output, 0, "watch-runner failed");
+    let open = fs::read_to_string(&case.open_record).expect("open record");
+    assert_eq!(
+        open.trim(),
+        "-g -a /Applications/Glance.app",
+        "the helper must open the bundle, never its executable"
+    );
+}
+
+#[test]
+fn the_watch_helper_sees_a_running_app_by_its_bundle_prefix() {
+    // Finding 2: liveness asks whether `"{app}/Contents/MacOS/"` is running. With an executable
+    // in the state the prefix would be doubled and the helper would open a second Glance.
+    let case = WatchCase::new();
+    let mut watch = Watch::create(&case.dir, 1, case.watcher_dir.clone()).expect("watch state");
+    watch
+        .reopen(Path::new("/Applications/Glance.app/Contents/MacOS/Glance"))
+        .expect("record the reopen");
+    let ps = case.dir.join("ps");
+    script(
+        &ps,
+        "case \"$1\" in -axo) printf ' 42 /Applications/Glance.app/Contents/MacOS/Glance\\n' ;; *) exit 1 ;; esac",
+    );
+    let runner_pid = dead_runner();
+    let output = run_watch_runner(&WatchRunnerOptions {
+        runner_pid,
+        state: case.state.clone(),
+        stages: case.stages.clone(),
+        ps,
+        kill: PathBuf::from("/bin/kill"),
+        open: case.dir.join("open"),
+        watcher_bin: Some(case.dir.join("hidden-watch")),
+        timeout_seconds: 10,
+    });
+    assert_eq!(output, 0, "watch-runner failed");
+    assert!(
+        !case.open_record.exists(),
+        "the app is running from the bundle prefix; it must not be opened again"
     );
 }

@@ -1700,6 +1700,24 @@ pub fn run_prepared_with_lanes(
         }
     }
     report.stages.sort_by_key(|stage| stage.sequence);
+    // The certified bundle is an input to the whole run: a stage that changes it (or a bundle
+    // that vanishes) means the verdict does not describe the app that was measured. Re-read it
+    // after every stage and record the end state, so the report can never claim a stale digest.
+    if !plan.host.app.fixed.as_os_str().is_empty() {
+        let end_digest = crate::digest::bundle_whole(&plan.host.app.fixed);
+        if end_digest != report.bundle_digest {
+            report.verdict = keep_unless_pass(
+                &report.verdict,
+                Verdict::harness(format!(
+                    "app bundle changed during the run: {} was {} at the start and {} at the end",
+                    plan.host.app.fixed.display(),
+                    report.bundle_digest.as_deref().unwrap_or("unreadable"),
+                    end_digest.as_deref().unwrap_or("unreadable"),
+                )),
+            );
+            report.bundle_digest = end_digest;
+        }
+    }
     finish_report(&mut report, executor, clock, journal, started_at);
     report
 }

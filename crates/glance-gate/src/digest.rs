@@ -2,9 +2,9 @@
 //! bytes of the things a stage reads. A bundle is hashed as its relative layout plus the content
 //! of every regular file, so two checkouts with identical bundles key the same.
 //!
-//! Symlinks contribute their relative name but not a second copy of their target; the target is
-//! hashed where it appears as a regular file. Absolute link targets would make the key
-//! checkout-dependent, which is exactly what this module avoids.
+//! Symlinks contribute their relative name and their target text. A retargeted link therefore
+//! changes the key, while a relative link keeps identical bundles in two checkouts keyed the
+//! same.
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
@@ -204,8 +204,13 @@ fn walk(root: &Path, relative: &Path, hasher: &mut blake3::Hasher) -> Option<()>
             hasher.update(digest.as_bytes());
             hasher.update(b"\n");
         } else if metadata.file_type().is_symlink() {
+            // The target is part of the identity: a retargeted link serves different bytes even
+            // when every regular file is unchanged. Mirrors `bundle_filtered`'s encoding.
+            let target = fs::read_link(&path).ok()?;
             hasher.update(child.to_string_lossy().as_bytes());
-            hasher.update(b"\0symlink\n");
+            hasher.update(b"\0symlink\0");
+            hasher.update(target.to_string_lossy().as_bytes());
+            hasher.update(b"\n");
         }
     }
     Some(())

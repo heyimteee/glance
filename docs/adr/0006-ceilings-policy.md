@@ -38,13 +38,13 @@ ceiling (13-F6, 13-F7, 10-F2, 11-F4, 11-F21).
    a dated amendment to this ADR, and a `release.toml` diff in the same change. A measurement
    that cannot meet a ceiling is reported to the user with its cost; it is not reclassified as
    advisory. A named, dated, user-approved **exception** is the only other path.
-4. **The approved values are** (recorded here as the approval of 2026-12-06; `release.toml` is
+4. **The approved values are** (recorded here as the approval of 2026-12-08; `release.toml` is
    what the gate reads):
-   - Settings memory: **28 MB open / 24.4 MB closed / 0 MB graphics**.
+   - Settings memory: **28-33 MB open / 24.4-29.4 MB closed / 0 MB graphics**.
    - Settings media first switch: **≤ 17 ms and ≤ 1 dropped frame**.
    - Settings Preview: **≤ 18 ms and ≤ 3 dropped frames**.
-   - Notch memory: **Deep Dormant 18 MB / Warm Dormant 22 MB / Compact Pill 30 MB /
-     Expanded Notch 46 MB**.
+   - Notch memory: **Deep Dormant 18-23 MB / Warm Dormant 22-27 MB / Compact Pill 30-35 MB /
+     Expanded Notch 46-51 MB** (warmed Deep Dormant 30-35 MB).
 5. **Tier honesty.** Hidden-tier memory is **deferred** to the visible tier, never filtered or
    silently passed. A final certification requires the visible record; a hidden run cannot
    certify absolute memory.
@@ -118,3 +118,43 @@ stage.
   [11-F4](../audit/2026-12/11-performance-efficiency.md#11-f4--settings-idle-cpu-exceeds-the-written-ceiling-and-v133-stopped-certifying-the-ceiling-p1),
   [11-F21](../audit/2026-12/11-performance-efficiency.md).
 - Spec #88: decision 8; user stories 67–68.
+
+## Amendment 2026-12-08: memory limits are ranges (floor and maximum)
+
+The user asked, verbatim: "update memory limits to be a range x-y so that it is more flexible".
+The first ranges were too tight, so the user set the size and the development rule, verbatim:
+"that's too tight, give 5MB of plus in ceil. but during development you must seek the floor as
+much as possible".
+
+A memory limit is now a **range**. The **floor** is what Glance builds for: below the floor is
+good, never a failure. The **maximum** is the floor + 5 MB and only decides whether a release is
+blocked. A reading above the floor but at or below the maximum passes and is reported with its
+number and distance to the floor (`GATE_RANGE ... over_floor_mb=..`); a reading above the
+maximum fails exactly as before. The Settings gate's `GATE fail=target7 ... ceiling=..` line
+keeps naming the maximum, so every existing reader still enforces the right number.
+
+| Limit | Floor | Maximum |
+|---|---|---|
+| Settings open | 28 MB | 33 MB |
+| Settings closed | 24.4 MB | 29.4 MB |
+| Deep Dormant | 18 MB | 23 MB |
+| Warm Dormant | 22 MB | 27 MB |
+| Compact Pill | 30 MB | 35 MB |
+| Expanded Notch | 46 MB | 51 MB |
+| Warmed Deep Dormant | 30 MB | 35 MB |
+| Settings graphics | 0 MB (not a range: 0 means no GPU device) | 0 MB |
+
+The range is standing, not bound to one version: the v1.3.5-only 29 MB exception is gone.
+`crates/glance-core` carries one typed range (floor, maximum) and one classification (`within`,
+`above_floor`, `over`), used by both `ReleaseGateMetrics::evaluate` and the Settings gate. The
+calibration record stores the floor, the maximum and the verdict for each memory row, and the
+settings digest covers both numbers, so a range change retires a stale record.
+
+**Development rule.** A change must not move a memory reading up towards the maximum without a
+measured reason. Work above the floor is reported with its number and a ticket; lower than the
+floor is the goal. The maximum is a release gate, not a target. Graphics stays exactly 0 MB,
+and deltas (churn, residual, spread, growth between closes), latency, CPU and fd limits are not
+ranges and are unchanged.
+
+Nothing else changes. #176 stays open: it finds and removes the extra open-Settings memory, and
+the floor remains its goal.

@@ -4,7 +4,7 @@
 use procwatch::Gauge;
 use serde::{Deserialize, Serialize};
 
-use crate::ceilings::COMMITTED;
+use crate::ceilings::{COMMITTED, MemoryRange, MemoryVerdict};
 use crate::machine::NotchPhase;
 use crate::media::ARTWORK_MAX_BYTES;
 use crate::shelf::THUMBNAIL_MAX_TOTAL_BYTES;
@@ -51,37 +51,69 @@ pub fn shelf_thumbnail_bytes() -> u64 {
 pub struct V1MemoryCeilings;
 
 impl V1MemoryCeilings {
+    /// The deep-dormant floor (the development goal; below it is good).
+    pub const DEEP_DORMANT_FLOOR_MB: f64 = COMMITTED.notch_deep_dormant_floor_mb;
+    /// The deep-dormant maximum; above it a release is blocked.
     pub const DEEP_DORMANT_MB: f64 = COMMITTED.notch_deep_dormant_mb;
+    pub const DEEP_DORMANT_RANGE: MemoryRange =
+        MemoryRange::new(Self::DEEP_DORMANT_FLOOR_MB, Self::DEEP_DORMANT_MB);
+    /// The warm-dormant floor (the development goal; below it is good).
+    pub const WARM_DORMANT_FLOOR_MB: f64 = COMMITTED.notch_warm_dormant_floor_mb;
+    /// The warm-dormant maximum; above it a release is blocked.
     pub const WARM_DORMANT_MB: f64 = COMMITTED.notch_warm_dormant_mb;
+    pub const WARM_DORMANT_RANGE: MemoryRange =
+        MemoryRange::new(Self::WARM_DORMANT_FLOOR_MB, Self::WARM_DORMANT_MB);
+    /// The compact-music floor (the development goal; below it is good).
+    pub const COMPACT_MUSIC_FLOOR_MB: f64 = COMMITTED.notch_compact_floor_mb;
+    /// The compact-music maximum; above it a release is blocked.
     pub const COMPACT_MUSIC_MB: f64 = COMMITTED.notch_compact_mb;
-    /// Expanded notch ceiling. The app's own surfaces, caches and live heap fit under 41 MB;
-    /// the extra 4 MB is Rune's immutable `2048x2048` CPU glyph-atlas page, which the framework
-    /// allocates on the first text mask and never returns while the overlay stays warm.
+    pub const COMPACT_MUSIC_RANGE: MemoryRange =
+        MemoryRange::new(Self::COMPACT_MUSIC_FLOOR_MB, Self::COMPACT_MUSIC_MB);
+    /// Expanded notch floor (the development goal; below it is good). The app's own surfaces,
+    /// caches and live heap fit under 41 MB; the extra 5 MB is Rune's immutable `2048x2048`
+    /// CPU glyph-atlas page, which the framework allocates on the first text mask and never
+    /// returns while the overlay stays warm.
+    pub const EXPANDED_FLOOR_MB: f64 = COMMITTED.notch_expanded_floor_mb;
+    /// Expanded notch maximum; above it a release is blocked.
     pub const EXPANDED_MB: f64 = COMMITTED.notch_expanded_mb;
-    /// Certified Settings-window footprint ceiling, sampled on open before any repaint
-    /// (`release.toml`; ADR 0006). This is the gate contract, not the Memory tab's advisory
-    /// budget below.
+    pub const EXPANDED_RANGE: MemoryRange =
+        MemoryRange::new(Self::EXPANDED_FLOOR_MB, Self::EXPANDED_MB);
+    /// Certified Settings-window footprint floor, sampled on open before any repaint
+    /// (`release.toml`; ADR 0006). This is the development goal shown by the Memory tab; the
+    /// maximum below is the gate contract, not the Memory tab's advisory budget.
+    pub const SETTINGS_OPEN_FLOOR_MB: f64 = COMMITTED.settings_open_floor_mb;
+    /// The Settings-open maximum; above it a release is blocked.
     pub const SETTINGS_OPEN_MB: f64 = COMMITTED.settings_open_mb;
-    /// Advisory Settings-open budget shown by the Memory tab. A budget is not a ceiling: the
+    pub const SETTINGS_OPEN_RANGE: MemoryRange =
+        MemoryRange::new(Self::SETTINGS_OPEN_FLOOR_MB, Self::SETTINGS_OPEN_MB);
+    /// Advisory Settings-open budget shown by the Memory tab. A budget is not a range: the
     /// window is part of its own measurement, so the cockpit gives it more headroom than the
     /// certifying gate. Never used to certify.
     pub const SETTINGS_BUDGET_MB: f64 = 55.0;
-    /// Warmed Deep Dormant ceiling (after media/shelf/Settings have populated Rune's fixed
-    /// 4 MB glyph and 1 MB image atlases). The cold Deep Dormant ceiling stays 18 MB.
+    /// Warmed Deep Dormant floor (after media/shelf/Settings have populated Rune's fixed 4 MB
+    /// glyph and 1 MB image atlases). The cold Deep Dormant floor stays 18 MB.
+    pub const WARMED_DEEP_DORMANT_FLOOR_MB: f64 = COMMITTED.notch_warmed_deep_dormant_floor_mb;
+    /// The warmed Deep Dormant maximum; above it a release is blocked.
     pub const WARMED_DEEP_DORMANT_MB: f64 = COMMITTED.notch_warmed_deep_dormant_mb;
+    pub const WARMED_DEEP_DORMANT_RANGE: MemoryRange = MemoryRange::new(
+        Self::WARMED_DEEP_DORMANT_FLOOR_MB,
+        Self::WARMED_DEEP_DORMANT_MB,
+    );
     pub const IDLE_CPU_PCT: f64 = 0.05;
     pub const CHURN_DELTA_MB: f64 = 2.0;
     pub const FD_LEAK_MAX: i64 = 0;
     pub const ARTWORK_MAX_BYTES: u64 = ARTWORK_MAX_BYTES as u64;
     pub const SHELF_THUMBNAILS_MAX_BYTES: u64 = THUMBNAIL_MAX_TOTAL_BYTES as u64;
 
-    /// Returns the active v1 physical-footprint ceiling in MiB for `phase`.
+    /// Returns the active v1 physical-footprint floor in MiB for `phase`. This is the value
+    /// the Memory tab compares against (below the floor is good); the enforced maximum is the
+    /// matching `*_MB` constant.
     pub const fn for_phase(phase: NotchPhase) -> f64 {
         match phase {
-            NotchPhase::DeepDormant => Self::DEEP_DORMANT_MB,
-            NotchPhase::WarmDormant => Self::WARM_DORMANT_MB,
-            NotchPhase::CompactPill => Self::COMPACT_MUSIC_MB,
-            NotchPhase::ExpandedNotch => Self::EXPANDED_MB,
+            NotchPhase::DeepDormant => Self::DEEP_DORMANT_FLOOR_MB,
+            NotchPhase::WarmDormant => Self::WARM_DORMANT_FLOOR_MB,
+            NotchPhase::CompactPill => Self::COMPACT_MUSIC_FLOOR_MB,
+            NotchPhase::ExpandedNotch => Self::EXPANDED_FLOOR_MB,
         }
     }
 }
@@ -634,11 +666,59 @@ impl GateCheck {
     }
 }
 
+/// One memory measurement against its approved range, for the `GATE_RANGE` log lines and the
+/// above-floor block. Every range row emits one, including rows below the floor.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MemoryRangeEvidence {
+    /// The matching gate row (`Check::name`), for the table's above-floor status.
+    pub check_name: &'static str,
+    /// The stable machine-readable name in `GATE_RANGE name=...`.
+    pub name: &'static str,
+    pub measured_mb: f64,
+    pub range: MemoryRange,
+    pub verdict: MemoryVerdict,
+}
+
+impl MemoryRangeEvidence {
+    /// The one machine-readable line for this measurement, including its distance to the
+    /// floor (`over_floor_mb` or `under_floor_mb`).
+    pub fn gate_line(&self) -> String {
+        self.range.gate_line(self.name, self.measured_mb)
+    }
+}
+
 /// Full release-gate evaluation outcome.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ReleaseGateResult {
     pub passed: bool,
     pub checks: Vec<GateCheck>,
+    /// Every memory-range measurement, in the same order as its gate row.
+    pub ranges: Vec<MemoryRangeEvidence>,
+}
+
+/// Builds one memory row and its range evidence from the approved floor/maximum.
+fn memory_rows(
+    checks: &mut Vec<GateCheck>,
+    ranges: &mut Vec<MemoryRangeEvidence>,
+    check_name: &'static str,
+    name: &'static str,
+    range: MemoryRange,
+    measured_mb: f64,
+) {
+    let verdict = range.classify(measured_mb);
+    ranges.push(MemoryRangeEvidence {
+        check_name,
+        name,
+        measured_mb,
+        range,
+        verdict,
+    });
+    checks.push(GateCheck {
+        name: check_name,
+        measured: format!("{measured_mb:.2} MB"),
+        ceiling: format!("{:.1}-{:.1} MB", range.floor_mb, range.max_mb),
+        passed: verdict.passed(),
+    });
 }
 
 /// Builds the gate check that guards the settled-sample contract for one stage.
@@ -694,150 +774,190 @@ fn settlement_frames_check(name: &'static str, settlement: &StageSettlement) -> 
 
 impl ReleaseGateMetrics {
     /// Evaluates every hard v1.0.0 ceiling and returns a detailed pass/fail breakdown.
+    ///
+    /// Memory rows are ranges: at or below the floor is the development goal, up to and
+    /// including the maximum passes with an above-floor report, and above the maximum fails.
     pub fn evaluate(&self) -> ReleaseGateResult {
-        let mut checks = vec![
-            GateCheck {
-                name: "Deep Dormant Footprint",
-                measured: format!("{:.2} MB", self.deep_dormant_mb),
-                ceiling: format!("<= {:.1} MB", V1MemoryCeilings::DEEP_DORMANT_MB),
-                passed: self.deep_dormant_mb <= V1MemoryCeilings::DEEP_DORMANT_MB,
-            },
-            GateCheck {
-                name: "Warmed Deep Dormant Footprint",
-                measured: format!("{:.2} MB", self.deep_dormant_warmed_mb),
-                ceiling: format!("<= {:.1} MB", V1MemoryCeilings::WARMED_DEEP_DORMANT_MB),
-                passed: self.deep_dormant_warmed_mb <= V1MemoryCeilings::WARMED_DEEP_DORMANT_MB,
-            },
-            GateCheck {
-                name: "Warm Dormant Footprint",
-                measured: format!("{:.2} MB", self.warm_dormant_mb),
-                ceiling: format!("<= {:.1} MB", V1MemoryCeilings::WARM_DORMANT_MB),
-                passed: self.warm_dormant_mb <= V1MemoryCeilings::WARM_DORMANT_MB,
-            },
-            GateCheck {
-                name: "Compact Live Music Footprint",
-                measured: format!("{:.2} MB", self.compact_music_mb),
-                ceiling: format!("<= {:.1} MB", V1MemoryCeilings::COMPACT_MUSIC_MB),
-                passed: self.compact_music_mb <= V1MemoryCeilings::COMPACT_MUSIC_MB,
-            },
-            settlement_check("Compact Settled Sample", &self.compact_music_settlement),
-            settlement_frames_check(
-                "Compact Settled Sample Frames",
-                &self.compact_music_settlement,
-            ),
-            GateCheck {
-                name: "Expanded Notch Footprint",
-                measured: format!("{:.2} MB", self.expanded_mb),
-                ceiling: format!("<= {:.1} MB", V1MemoryCeilings::EXPANDED_MB),
-                passed: self.expanded_mb <= V1MemoryCeilings::EXPANDED_MB,
-            },
-            settlement_check("Expanded Settled Sample", &self.expanded_settlement),
-            settlement_frames_check("Expanded Settled Sample Frames", &self.expanded_settlement),
-            GateCheck {
-                name: "Settings Open Footprint",
-                measured: format!("{:.2} MB", self.settings_open_mb),
-                ceiling: format!("<= {:.1} MB", V1MemoryCeilings::SETTINGS_OPEN_MB),
-                passed: self.settings_open_mb <= V1MemoryCeilings::SETTINGS_OPEN_MB,
-            },
-            settlement_check("Settings Settled Sample", &self.settings_open_settlement),
-            settlement_frames_check(
-                "Settings Settled Sample Frames",
-                &self.settings_open_settlement,
-            ),
-            GateCheck {
+        let mut checks = Vec::new();
+        let mut ranges = Vec::new();
+        memory_rows(
+            &mut checks,
+            &mut ranges,
+            "Deep Dormant Footprint",
+            "deep_dormant",
+            V1MemoryCeilings::DEEP_DORMANT_RANGE,
+            self.deep_dormant_mb,
+        );
+        memory_rows(
+            &mut checks,
+            &mut ranges,
+            "Warmed Deep Dormant Footprint",
+            "warmed_deep_dormant",
+            V1MemoryCeilings::WARMED_DEEP_DORMANT_RANGE,
+            self.deep_dormant_warmed_mb,
+        );
+        memory_rows(
+            &mut checks,
+            &mut ranges,
+            "Warm Dormant Footprint",
+            "warm_dormant",
+            V1MemoryCeilings::WARM_DORMANT_RANGE,
+            self.warm_dormant_mb,
+        );
+        memory_rows(
+            &mut checks,
+            &mut ranges,
+            "Compact Live Music Footprint",
+            "compact_music",
+            V1MemoryCeilings::COMPACT_MUSIC_RANGE,
+            self.compact_music_mb,
+        );
+        checks.push(settlement_check(
+            "Compact Settled Sample",
+            &self.compact_music_settlement,
+        ));
+        checks.push(settlement_frames_check(
+            "Compact Settled Sample Frames",
+            &self.compact_music_settlement,
+        ));
+        memory_rows(
+            &mut checks,
+            &mut ranges,
+            "Expanded Notch Footprint",
+            "expanded",
+            V1MemoryCeilings::EXPANDED_RANGE,
+            self.expanded_mb,
+        );
+        checks.push(settlement_check(
+            "Expanded Settled Sample",
+            &self.expanded_settlement,
+        ));
+        checks.push(settlement_frames_check(
+            "Expanded Settled Sample Frames",
+            &self.expanded_settlement,
+        ));
+        memory_rows(
+            &mut checks,
+            &mut ranges,
+            "Settings Open Footprint",
+            "settings_open",
+            V1MemoryCeilings::SETTINGS_OPEN_RANGE,
+            self.settings_open_mb,
+        );
+        checks.push(settlement_check(
+            "Settings Settled Sample",
+            &self.settings_open_settlement,
+        ));
+        checks.push(settlement_frames_check(
+            "Settings Settled Sample Frames",
+            &self.settings_open_settlement,
+        ));
+        if let Some(displayed_mb) = self.settings_displayed_mb {
+            memory_rows(
+                &mut checks,
+                &mut ranges,
+                "Settings Displayed Footprint",
+                "settings_displayed",
+                V1MemoryCeilings::SETTINGS_OPEN_RANGE,
+                displayed_mb,
+            );
+        } else {
+            checks.push(GateCheck {
                 name: "Settings Displayed Footprint",
-                measured: self
-                    .settings_displayed_mb
-                    .map_or_else(|| String::from("measuring"), |mb| format!("{mb:.2} MB")),
-                ceiling: format!("<= {:.1} MB", V1MemoryCeilings::SETTINGS_OPEN_MB),
-                passed: self
-                    .settings_displayed_mb
-                    .is_some_and(|mb| mb <= V1MemoryCeilings::SETTINGS_OPEN_MB),
-            },
-            GateCheck {
-                name: "Settings Open (warm) Footprint",
-                measured: format!("{:.2} MB", self.settings_open_warm_mb),
-                ceiling: format!("<= {:.1} MB", V1MemoryCeilings::SETTINGS_OPEN_MB),
-                passed: self.settings_open_warm_mb <= V1MemoryCeilings::SETTINGS_OPEN_MB,
-            },
-            settlement_check(
-                "Settings Warm Settled Sample",
-                &self.settings_open_warm_settlement,
-            ),
-            settlement_frames_check(
-                "Settings Warm Settled Sample Frames",
-                &self.settings_open_warm_settlement,
-            ),
-            GateCheck {
-                name: "Settings Idle Telemetry Timer",
-                measured: if self.settings_idle_no_timer {
-                    String::from("none")
-                } else {
-                    String::from("pending")
-                },
-                ceiling: String::from("none"),
-                passed: self.settings_idle_no_timer,
-            },
-            GateCheck {
-                name: "Settings Host Released on Close",
-                measured: if self.settings_host_released {
-                    String::from("released")
-                } else {
-                    String::from("retained")
-                },
-                ceiling: String::from("released"),
-                passed: self.settings_host_released,
-            },
-            GateCheck {
-                name: "Settings Idle CPU",
-                measured: format!("{:.4}%", self.settings_idle_cpu_pct),
-                ceiling: format!("< {:.2}%", V1MemoryCeilings::IDLE_CPU_PCT),
-                passed: self.settings_idle_cpu_pct < V1MemoryCeilings::IDLE_CPU_PCT,
-            },
-            GateCheck {
-                name: "Deep Dormant Idle CPU",
-                measured: format!("{:.4}%", self.deep_idle_cpu_pct),
-                ceiling: format!("< {:.2}%", V1MemoryCeilings::IDLE_CPU_PCT),
-                passed: self.deep_idle_cpu_pct < V1MemoryCeilings::IDLE_CPU_PCT,
-            },
-            GateCheck {
-                name: "Warm Dormant Idle CPU",
-                measured: format!("{:.4}%", self.warm_idle_cpu_pct),
-                ceiling: format!("< {:.2}%", V1MemoryCeilings::IDLE_CPU_PCT),
-                passed: self.warm_idle_cpu_pct < V1MemoryCeilings::IDLE_CPU_PCT,
-            },
-            GateCheck {
-                name: "Post-Churn Footprint Delta (10+ cycles)",
-                measured: format!("{:+.2} MB", self.post_churn_delta_mb),
-                ceiling: format!("< {:.1} MB", V1MemoryCeilings::CHURN_DELTA_MB),
-                passed: self.post_churn_delta_mb < V1MemoryCeilings::CHURN_DELTA_MB,
-            },
-            GateCheck {
-                name: "Open File Descriptor Delta",
-                measured: format!("{:+}", self.fd_delta),
-                ceiling: format!("<= {}", V1MemoryCeilings::FD_LEAK_MAX),
-                passed: self.fd_delta <= V1MemoryCeilings::FD_LEAK_MAX,
-            },
-            GateCheck {
-                name: "Album Artwork RGBA Gauge Peak",
-                measured: format_compact_bytes(self.artwork_peak_bytes),
+                measured: String::from("measuring"),
                 ceiling: format!(
-                    "<= {}",
-                    format_compact_bytes(V1MemoryCeilings::ARTWORK_MAX_BYTES)
+                    "{:.1}-{:.1} MB",
+                    V1MemoryCeilings::SETTINGS_OPEN_FLOOR_MB,
+                    V1MemoryCeilings::SETTINGS_OPEN_MB
                 ),
-                passed: self.artwork_peak_bytes <= V1MemoryCeilings::ARTWORK_MAX_BYTES,
+                passed: false,
+            });
+        }
+        memory_rows(
+            &mut checks,
+            &mut ranges,
+            "Settings Open (warm) Footprint",
+            "settings_open_warm",
+            V1MemoryCeilings::SETTINGS_OPEN_RANGE,
+            self.settings_open_warm_mb,
+        );
+        checks.push(settlement_check(
+            "Settings Warm Settled Sample",
+            &self.settings_open_warm_settlement,
+        ));
+        checks.push(settlement_frames_check(
+            "Settings Warm Settled Sample Frames",
+            &self.settings_open_warm_settlement,
+        ));
+        checks.push(GateCheck {
+            name: "Settings Idle Telemetry Timer",
+            measured: if self.settings_idle_no_timer {
+                String::from("none")
+            } else {
+                String::from("pending")
             },
-            GateCheck {
-                name: "Shelf Thumbnails LRU Gauge Peak",
-                measured: format_compact_bytes(self.shelf_thumbnails_peak_bytes),
-                ceiling: format!(
-                    "<= {}",
-                    format_compact_bytes(V1MemoryCeilings::SHELF_THUMBNAILS_MAX_BYTES)
-                ),
-                passed: self.shelf_thumbnails_peak_bytes
-                    <= V1MemoryCeilings::SHELF_THUMBNAILS_MAX_BYTES,
+            ceiling: String::from("none"),
+            passed: self.settings_idle_no_timer,
+        });
+        checks.push(GateCheck {
+            name: "Settings Host Released on Close",
+            measured: if self.settings_host_released {
+                String::from("released")
+            } else {
+                String::from("retained")
             },
-        ];
+            ceiling: String::from("released"),
+            passed: self.settings_host_released,
+        });
+        checks.push(GateCheck {
+            name: "Settings Idle CPU",
+            measured: format!("{:.4}%", self.settings_idle_cpu_pct),
+            ceiling: format!("< {:.2}%", V1MemoryCeilings::IDLE_CPU_PCT),
+            passed: self.settings_idle_cpu_pct < V1MemoryCeilings::IDLE_CPU_PCT,
+        });
+        checks.push(GateCheck {
+            name: "Deep Dormant Idle CPU",
+            measured: format!("{:.4}%", self.deep_idle_cpu_pct),
+            ceiling: format!("< {:.2}%", V1MemoryCeilings::IDLE_CPU_PCT),
+            passed: self.deep_idle_cpu_pct < V1MemoryCeilings::IDLE_CPU_PCT,
+        });
+        checks.push(GateCheck {
+            name: "Warm Dormant Idle CPU",
+            measured: format!("{:.4}%", self.warm_idle_cpu_pct),
+            ceiling: format!("< {:.2}%", V1MemoryCeilings::IDLE_CPU_PCT),
+            passed: self.warm_idle_cpu_pct < V1MemoryCeilings::IDLE_CPU_PCT,
+        });
+        checks.push(GateCheck {
+            name: "Post-Churn Footprint Delta (10+ cycles)",
+            measured: format!("{:+.2} MB", self.post_churn_delta_mb),
+            ceiling: format!("< {:.1} MB", V1MemoryCeilings::CHURN_DELTA_MB),
+            passed: self.post_churn_delta_mb < V1MemoryCeilings::CHURN_DELTA_MB,
+        });
+        checks.push(GateCheck {
+            name: "Open File Descriptor Delta",
+            measured: format!("{:+}", self.fd_delta),
+            ceiling: format!("<= {}", V1MemoryCeilings::FD_LEAK_MAX),
+            passed: self.fd_delta <= V1MemoryCeilings::FD_LEAK_MAX,
+        });
+        checks.push(GateCheck {
+            name: "Album Artwork RGBA Gauge Peak",
+            measured: format_compact_bytes(self.artwork_peak_bytes),
+            ceiling: format!(
+                "<= {}",
+                format_compact_bytes(V1MemoryCeilings::ARTWORK_MAX_BYTES)
+            ),
+            passed: self.artwork_peak_bytes <= V1MemoryCeilings::ARTWORK_MAX_BYTES,
+        });
+        checks.push(GateCheck {
+            name: "Shelf Thumbnails LRU Gauge Peak",
+            measured: format_compact_bytes(self.shelf_thumbnails_peak_bytes),
+            ceiling: format!(
+                "<= {}",
+                format_compact_bytes(V1MemoryCeilings::SHELF_THUMBNAILS_MAX_BYTES)
+            ),
+            passed: self.shelf_thumbnails_peak_bytes
+                <= V1MemoryCeilings::SHELF_THUMBNAILS_MAX_BYTES,
+        });
 
         if let Some(settings_delta) = self.settings_closed_delta_mb {
             checks.push(GateCheck {
@@ -849,7 +969,11 @@ impl ReleaseGateMetrics {
         }
 
         let passed = checks.iter().all(|c| c.passed);
-        ReleaseGateResult { passed, checks }
+        ReleaseGateResult {
+            passed,
+            checks,
+            ranges,
+        }
     }
 }
 
@@ -873,18 +997,41 @@ impl ReleaseGateResult {
         mode.certifies_memory() && self.passed
     }
 
+    /// Every memory row's machine-readable `GATE_RANGE` line, including rows below the floor.
+    /// Each carries the distance to the floor (`over_floor_mb` or `under_floor_mb`).
+    pub fn range_lines(&self) -> Vec<String> {
+        self.ranges
+            .iter()
+            .map(MemoryRangeEvidence::gate_line)
+            .collect()
+    }
+
+    /// The rows above the floor: reported with their number, never a failure by themselves.
+    pub fn above_floor_rows(&self) -> Vec<&MemoryRangeEvidence> {
+        self.ranges
+            .iter()
+            .filter(|evidence| evidence.verdict == MemoryVerdict::AboveFloor)
+            .collect()
+    }
+
     /// Renders a clean GitHub-flavored Markdown summary table for CI/release logs.
     pub fn to_markdown_table(&self) -> String {
         self.to_markdown_table_for(GateMode::Final)
     }
 
-    /// Renders the table for `mode`; over-ceiling memory evidence reads `INFO` in a functional run.
+    /// Renders the table for `mode`; over-ceiling memory evidence reads `INFO` in a functional
+    /// run, and a passing row above its floor reads `PASS (above floor)`.
     pub fn to_markdown_table_for(&self, mode: GateMode) -> String {
         let mut out = String::from(
-            "| Gate Metric | Measured | v1 Ceiling | Status |\n| --- | --- | --- | --- |\n",
+            "| Gate Metric | Measured | v1 Range | Status |\n| --- | --- | --- | --- |\n",
         );
         for check in &self.checks {
-            let status = if check.passed {
+            let above_floor = self.ranges.iter().any(|evidence| {
+                evidence.check_name == check.name && evidence.verdict == MemoryVerdict::AboveFloor
+            });
+            let status = if check.passed && above_floor {
+                "PASS (above floor)"
+            } else if check.passed {
                 "PASS"
             } else if !mode.certifies_memory() && check.is_memory_evidence() {
                 "INFO"
