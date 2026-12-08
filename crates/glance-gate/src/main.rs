@@ -1315,7 +1315,11 @@ fn run_away_command(options: &Options, host: &Host) -> Result<i32, String> {
         )
     };
     print_away_report(&report, &journal_path);
-    Ok(report.report.exit_code)
+    // Exit 0 means certified, nothing else.
+    Ok(match report.report.exit_code {
+        0 if !report.certified => EXIT_HARNESS,
+        code => code,
+    })
 }
 
 /// Start the away run detached from this terminal. `nohup` ignores SIGHUP, so a dead SSH

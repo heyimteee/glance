@@ -1835,6 +1835,28 @@ fn certification_problems(
         return Vec::new();
     }
     let mut problems = Vec::new();
+    // Every other planned stage must have produced a result in this run too. Pass and the
+    // warnings the old bundle continues after are results; unfinished isn't, and only a
+    // stage marked optional may be skipped.
+    for other in request
+        .plan
+        .stages
+        .iter()
+        .filter(|planned| !planned.stage.certification)
+    {
+        let judged = report.stages.iter().any(|result| {
+            result.stage_id == other.stage.id
+                && result.stored.is_none()
+                && match result.status {
+                    StageOutcome::Pass | StageOutcome::Warn { .. } => true,
+                    StageOutcome::Skipped { .. } => other.stage.optional,
+                    _ => false,
+                }
+        });
+        if !judged {
+            problems.push(format!("{}: no result in this run", other.stage.id));
+        }
+    }
     for planned in &planned {
         match report
             .stages
@@ -1908,7 +1930,12 @@ fn certification_problems(
 
     let final_log = request.out_dir.join("final.log");
     match std::fs::read_to_string(&final_log) {
-        Ok(text) if text.contains("RELEASE GATE PASSED: All Glance v1.3.5") => {}
+        Ok(text)
+            if text.contains(concat!(
+                "RELEASE GATE PASSED: All Glance v",
+                env!("CARGO_PKG_VERSION"),
+                " "
+            )) => {}
         Ok(_) => problems.push(format!(
             "{} has no release-passed line",
             final_log.display()
