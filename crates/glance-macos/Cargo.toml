@@ -92,6 +92,7 @@ objc2-app-kit = { workspace = true, features = [
 objc2-core-foundation = { workspace = true, features = [
     "std",
     "bitflags",
+    "block2",
     "objc2",
     "CFArray",
     "CFBase",

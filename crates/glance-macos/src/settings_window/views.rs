@@ -25,7 +25,9 @@ use objc2_app_kit::{
     NSTitlePosition, NSTrackingArea, NSTrackingAreaOptions, NSUserInterfaceLayoutOrientation,
     NSView, NSViewBoundsDidChangeNotification, NSWindowStyleMask,
 };
-use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+use objc2_core_foundation::{
+    CFRunLoop, CFRunLoopActivity, CFRunLoopObserver, CGPoint, CGRect, CGSize, kCFRunLoopCommonModes,
+};
 use objc2_foundation::{
     NSArray, NSAttributedString, NSDictionary, NSNotificationCenter, NSNumber, NSPoint, NSRect,
     NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSTimer,
@@ -1681,6 +1683,9 @@ pub struct SettingsWindowIvars {
     /// A real click on a control that does not track is followed by a separate mouse-up. The
     /// handover waits for that up; a tracking loop consumes the up and ends the click itself.
     awaiting_mouse_up: Cell<bool>,
+    /// One-shot Core Animation commit observer: the handover waits until the click's page
+    /// transaction has committed, then arms the display tick.
+    commit_observer: RefCell<Option<objc2_core_foundation::CFRetained<CFRunLoopObserver>>>,
     /// One-shot frame probe: the handover runs on the first frame after the click has committed.
     frame_link: RefCell<Option<Retained<CADisplayLink>>>,
     /// True while the NSWorkspace activation observer is installed.
@@ -1765,11 +1770,13 @@ define_class!(
         fn handover_frame(&self, _link: &CADisplayLink) {
             crate::objc_guard::guarded_void("settings_handover_frame", || {
                 super::gate::trace_mark("ho_frame");
-                self.invalidate_frame_link();
-                let action = self.ivars().key_handover.borrow_mut().on_frame_committed();
+                let action = self.ivars().key_handover.borrow_mut().on_tick();
                 if action != SettingsKeyAction::RequestKey {
+                    // A tick before the transaction commit is not a presentation boundary;
+                    // keep the link for the next tick.
                     return;
                 }
+                self.invalidate_frame_link();
                 self.request_key_after_click();
             });
         }
@@ -1858,6 +1865,7 @@ impl SettingsWindow {
             key_generation: Cell::new(0),
             key_allowed: Cell::new(false),
             awaiting_mouse_up: Cell::new(false),
+            commit_observer: RefCell::new(None),
             frame_link: RefCell::new(None),
             workspace_observer: Cell::new(false),
         });
@@ -1903,6 +1911,7 @@ impl SettingsWindow {
     pub fn cancel_key_handover(&self) {
         self.ivars().key_handover.borrow_mut().cancel();
         self.ivars().awaiting_mouse_up.set(false);
+        self.invalidate_commit_observer();
         self.invalidate_frame_link();
         self.ivars().key_allowed.set(false);
         self.setBecomesKeyOnlyIfNeeded(true);
@@ -1929,6 +1938,7 @@ impl SettingsWindow {
         self.ivars().key_handover.borrow_mut().on_keyed();
         self.ivars().key_allowed.set(true);
         self.ivars().awaiting_mouse_up.set(false);
+        self.invalidate_commit_observer();
         self.invalidate_frame_link();
         self.setBecomesKeyOnlyIfNeeded(false);
     }
@@ -1938,6 +1948,7 @@ impl SettingsWindow {
         self.ivars().key_handover.borrow_mut().on_resigned();
         self.ivars().key_allowed.set(false);
         self.ivars().awaiting_mouse_up.set(false);
+        self.invalidate_commit_observer();
         self.invalidate_frame_link();
         self.setBecomesKeyOnlyIfNeeded(true);
     }
@@ -1951,10 +1962,72 @@ impl SettingsWindow {
         let action = self.ivars().key_handover.borrow_mut().on_click_ended();
         super::gate::trace_mark("mk_click_end");
         if action == SettingsKeyAction::RequestKey {
-            // A frame cannot have committed before the click ended in this adapter, but keep
-            // the state machine's contract if that ever changes.
             self.request_key_after_click();
         } else {
+            self.arm_commit_observer();
+        }
+    }
+
+    /// Wait for the Core Animation transaction containing the click's page change to commit.
+    ///
+    /// A display tick can arrive before that commit (the 69c2c3a race), so the tick is only
+    /// armed from the commit observer, ordered after Core Animation's before-waiting observer.
+    fn arm_commit_observer(&self) {
+        if !self.isVisible() || self.isKeyWindow() {
+            self.cancel_key_handover();
+            return;
+        }
+        if self.ivars().commit_observer.borrow().is_some() {
+            return;
+        }
+        let Some(keep_alive) = (unsafe { Retained::retain(self as *const Self as *mut Self) })
+        else {
+            return;
+        };
+        let block = block2::RcBlock::new(move |_observer: *mut CFRunLoopObserver, _activity| {
+            keep_alive.commit_and_arm_tick();
+        });
+        // Core Animation commits its before-waiting transaction at order 2_000_000. Running one
+        // step later makes this observer see the commit, not race it.
+        const AFTER_CA_COMMIT_OBSERVER: isize = 2_000_001;
+        // SAFETY: the observer is a main-run-loop object, the block is copied by Core
+        // Foundation, and the callback only touches the retained window on the main thread.
+        let observer = unsafe {
+            CFRunLoopObserver::with_handler(
+                None,
+                CFRunLoopActivity::BeforeWaiting.bits(),
+                false,
+                AFTER_CA_COMMIT_OBSERVER,
+                Some(&block),
+            )
+        };
+        let Some(observer) = observer else {
+            return;
+        };
+        if let Some(run_loop) = CFRunLoop::main() {
+            // SAFETY: the common-mode constant is a Core Foundation static and the observer is
+            // a live main-run-loop observer.
+            unsafe {
+                run_loop.add_observer(Some(&observer), kCFRunLoopCommonModes);
+            }
+        }
+        *self.ivars().commit_observer.borrow_mut() = Some(observer);
+    }
+
+    fn commit_and_arm_tick(&self) {
+        self.invalidate_commit_observer();
+        super::gate::trace_mark("ho_commit");
+        if !self.isVisible() || self.isKeyWindow() {
+            self.cancel_key_handover();
+            return;
+        }
+        self.ivars().key_handover.borrow_mut().on_commit();
+        glance_core::diag::event(glance_core::diag::Level::Info, "settings.key")
+            .field("stage", "commit")
+            .field("generation", self.ivars().key_generation.get())
+            .emit();
+        let phase = self.ivars().key_handover.borrow().phase();
+        if phase == SettingsKeyPhase::Committed || phase == SettingsKeyPhase::ClickInFlight {
             self.arm_frame_link();
         }
     }
@@ -2015,6 +2088,18 @@ impl SettingsWindow {
         } else {
             super::gate::trace_mark("ho_key_failed");
             self.deny_key_request();
+        }
+    }
+
+    fn invalidate_commit_observer(&self) {
+        if let Some(observer) = self.ivars().commit_observer.borrow_mut().take() {
+            if let Some(run_loop) = CFRunLoop::main() {
+                // SAFETY: the observer was added to this run loop in common modes and is removed
+                // exactly once while it is alive.
+                unsafe {
+                    run_loop.remove_observer(Some(&observer), kCFRunLoopCommonModes);
+                }
+            }
         }
     }
 
