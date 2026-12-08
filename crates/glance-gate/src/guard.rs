@@ -110,6 +110,13 @@ pub trait Guard {
         None
     }
 
+    /// Whether the listen-only user-input detector is still running. A detector that exited (or
+    /// never started) cannot vouch for a missing event, so a failure it would have excused counts
+    /// as a real failure. Adapters without a detector return false.
+    fn user_input_alive(&mut self) -> bool {
+        false
+    }
+
     /// Stop the hidden watcher the way the morning script does: create the `STOP` file and wait
     /// for the recorded pid to exit. Adapters without a watcher do nothing.
     fn stop_hidden_watcher(&mut self) -> Result<(), GuardError> {

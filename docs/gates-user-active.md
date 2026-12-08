@@ -9,30 +9,37 @@ harness (`attribution: harness`, `real_events: 0`).
 
 One `user-input-detect --watch-out FILE` runs for the whole hidden run. It is listen-only, posts
 nothing and needs no window; if it cannot start (Accessibility/Input Monitoring), the runner gets
-no usable watch and attribution stays exactly as strict as today (a detector that starts late or
-dies leaves no matching event, so the failure counts).
+no usable watch and attribution stays exactly as strict as today. A detector that started late or
+died cannot vouch for a missing event, so the failure counts. A watch file that remains after its
+detector process exited is not proof either: the runner checks the detector is still alive before
+it excuses anything.
 
-A cursor or front-app change is the user's only if the detector recorded an untagged foreign
-event inside that stage's time window: for a cursor move a movement event whose end position
-fits the new cursor position, and for a front-app change a click or key event that can actually
-change the front app. An untagged event from the scenario or the test app is a harness bug, even
-when the user is also moving; anything else stays a harness violation.
+A cursor or front-app change is the user's only if the detector recorded a hardware event
+(`eventSourceUnixProcessID == 0`) inside that stage's time window: for a cursor move a hardware
+movement event whose end position fits the new cursor position, and for a front-app change a
+hardware click or key event that can actually change the front app. Any process-posted event
+(`pid != 0`) is a harness bug, even when hardware input also arrived, and even if it came from the
+scenario or the test app. The harness tags its own posts and the detector drops them; an untagged
+post is never proof. Anything else stays a harness violation.
 
-Only a safety check whose detail says `user_input_source=detector` may be excused. The old
-`dylib`/HIDIdleTime fallback is never proof: our own synthetic events reset HIDIdleTime, so it
-cannot show that the user acted. A `dylib` attribution, a harness attribution, an unnameable
-typed failure (the `fail` counter disagrees with the named checks), a reported scenario error, a
-missing or passed canary target, or any other failed check counts at once and is never retried.
-The scenario records an error and a canary mismatch as failed typed checks (`scenario_error`,
+Only a safety check whose detail says `user_input_source=detector` may be excused, and only while
+the detector is alive. The old `dylib`/HIDIdleTime fallback is never proof: our own synthetic
+events reset HIDIdleTime, so it cannot show that the user acted. A `dylib` attribution, a harness
+attribution, a detector-sourced attribution after the detector exited, an unnameable typed
+failure (the `fail` counter disagrees with the named checks), a reported scenario error, a missing
+or passed canary target, or any other failed check counts at once and is never retried. The
+scenario records an error and a canary mismatch as failed typed checks (`scenario_error`,
 `canary_target`) precisely so this rule can see them.
 
 An attempt invalidated only by such user-caused safety checks is neither passed nor failed. The
 runner repeats the same stage, up to three attempts in total, records every attempt in the
-journal and the report, and keeps every other failure immediate and unrepeated. After three
-invalid attempts the run ends as environment and asks the user to leave the mouse alone for a
-minute, with an estimated remaining time. A canary still has to show all of its expected
-failures in the valid attempt. `proved` accepts a stage whose last attempt is a valid pass and
-whose earlier attempts are invalid only for this reason.
+journal and the report, and keeps every other failure immediate and unrepeated. Before it records
+an invalid attempt it asks the guard whether the detector is still running; a detector that is
+gone cannot vouch for the missing event, so the failure becomes a harness failure and is never
+repeated. After three invalid attempts the run ends as environment and asks the user to leave the
+mouse alone for a minute, with an estimated remaining time. A canary still has to show all of its
+expected failures in the valid attempt. `proved` accepts a stage whose last attempt is a valid pass
+and whose earlier attempts are invalid only for this reason.
 
 ## What is covered
 
@@ -40,9 +47,9 @@ whose earlier attempts are invalid only for this reason.
   `front_app_unchanged`, including canary stages.
 - The runner starts the detector once per hidden run, passes `GLANCE_USER_INPUT_WATCH` to every
   stage, and retries only the scenario stages.
-- Without the detector, the scenario's old dylib/HIDIdle attribution remains, but the runner and
-  the soak never accept it as an excuse: a user move is judged exactly as before and a failure is
-  never retried as invalid.
+- Without the detector, the scenario's old dylib/HIDIdle attribution remains for the report, but a
+  user-attributed change fails `real_cursor_unchanged`/`front_app_unchanged`; the runner and the
+  soak never accept it as an excuse, so the failure counts and is never retried.
 
 ## Whole-script stages
 
@@ -63,14 +70,16 @@ product failure still fails the soak at once. See “The soak” below.
 
 ## What stays undetectable
 
-The detector records an untagged event's pid, so the scenario and the test app are known harness
-pids and are rejected even while the user moves. An untagged event from a different harness
-process that is not tagged and not in that list would look exactly like user input; the current
-harness processes tag their posts (`vsession` local/global/raw and the real-input gate). A
-harness move that ends at the same position as a user move in the same window is also
-indistinguishable by position alone. For a front-app change, a user click/key in the window can
-mask a simultaneous harness front change; the detector proves that the user acted, not which
-process changed the front app.
+The detector records the event's source pid. Real hardware HID events carry
+`eventSourceUnixProcessID == 0`; every event posted by a process carries that process's pid.
+Only pid 0 is proof. An untagged process-posted event from any process is rejected as a harness
+violation even when hardware input also arrived, so a harness process that forgets its tag cannot
+be mistaken for the user. A user-space input driver (a tablet driver, for example) also posts with
+a pid; its input is treated as a harness violation, not as hardware proof. That direction is
+deliberate: the gate fails a run it cannot prove, it never passes one. A harness move that ends at
+the same position as a hardware move in the same window is still indistinguishable by position
+alone. For a front-app change, a hardware click/key can mask a simultaneous harness front change;
+the detector proves that hardware input arrived, not which process changed the front app.
 
 **Cursor warps are invisible.** `CGWarpMouseCursorPosition` repositions the cursor without
 posting a movement event, so the listen-only detector cannot see it and the scenario's
@@ -98,6 +107,11 @@ disturbed soak never becomes a pass. The summary keeps `runs`, `fresh_matrices`,
 `checks` and `flake_runs` for the valid runs and adds `invalid_user_runs=N`. Without
 `GLANCE_USER_INPUT_WATCH`, a user-attributed failure is treated as a product failure.
 
+A soak report is only honest while the detector that attributed the repeats is still running.
+The runner checks the guard's detector liveness when the soak finishes; if the detector is gone, a
+reported `invalid_user_runs>0` is environment, not a pass, even when the script exited 0. The
+report carries a failed `soak.user-input-alive` check for that case.
+
 The runner reads the `SOAK ... invalid_user_runs=N` line, adds a `soak.invalid-user-runs` check
 and a note to the stage result, and the journal carries both. The note also records the warp
 limit above. The runner refuses an `N` above two as environment even if the script exited 0, so
@@ -116,11 +130,13 @@ soak stage; it does not need a new proof field.
   until that stage gets a typed safety result.
 - **Preparation's hidden chain** gets the same detector file and retries the chain up to 3
   times when its only failed checks are user safety checks from the detector; after 3 it reports
-  the leave-the-mouse-alone message. The attempt's typed document is captured whatever its exit
-  status (a failed attempt's document used to be discarded, so the retry could never fire), and
-  the previous attempt's document is cleared before each try, so a timeout cannot be classified
-  from a stale file. **The fidelity hidden half** has no real cursor/front check (`check_away`
-  only reads HIDIdleTime as a baseline), so a user move does not fail it.
+  the leave-the-mouse-alone message. The retry requires the guard's detector to still be alive: a
+  document that claims detector proof after the detector exited fails the chain at once instead.
+  The attempt's typed document is captured whatever its exit status (a failed attempt's document
+  used to be discarded, so the retry could never fire), and the previous attempt's document is
+  cleared before each try, so a timeout cannot be classified from a stale file. **The fidelity
+  hidden half** has no real cursor/front check (`check_away` only reads HIDIdleTime as a
+  baseline), so a user move does not fail it.
 
 ## Stored verdicts
 

@@ -463,6 +463,50 @@ fn a_hidden_chain_disturbed_by_the_dylib_is_not_retried() {
 }
 
 #[test]
+fn a_hidden_chain_with_a_dead_detector_is_not_retried() {
+    // The chain's document claims detector proof, but the detector is gone. A dead detector
+    // cannot vouch for the missing events, so the failed chain counts at once.
+    let fixture = Fixture::mac();
+    let host = host(&fixture);
+    let facts = facts();
+    let request = request(&fixture, &host, &facts);
+    let mut executor = FakeExecutor {
+        write_to_disk: true,
+        scenario_output_from_start: true,
+        ..FakeExecutor::default()
+    }
+    .with_arg_executions(
+        "prepare-hidden-chain",
+        vec![
+            chain_failure(chain_output(true, "detector")),
+            FakeExecution::pass(chain_output(false, "detector")),
+        ],
+    );
+    let outcome = prepare(
+        &request,
+        &mut executor,
+        &mut VirtualClock::default(),
+        &mut ScriptedGuard::healthy().with_dead_detector(),
+        &mut support::RecordingJournal::default(),
+        &fixture.facts,
+    );
+    assert!(!outcome.ready, "{:#?}", outcome.findings);
+    assert_eq!(
+        chain_calls(&executor),
+        1,
+        "a dead detector cannot buy the chain a retry"
+    );
+    assert!(
+        outcome
+            .findings
+            .iter()
+            .any(|finding| finding.contains("hidden chain")),
+        "{:#?}",
+        outcome.findings
+    );
+}
+
+#[test]
 fn a_hidden_chain_disturbed_three_times_never_gets_a_fourth_attempt() {
     let fixture = Fixture::mac();
     let host = host(&fixture);

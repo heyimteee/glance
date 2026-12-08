@@ -969,6 +969,7 @@ fn finish_stage(
     }
     active.result.checks = judged.checks;
     let mut soak_invalid_over_cap = false;
+    let mut soak_invalid_replaced = 0_u32;
     if stage.group == crate::stage::StageGroup::Soak
         && let Ok(output) = executor.output(&handle)
         && let Some(line) = output.lines().find(|line| line.starts_with("SOAK "))
@@ -981,6 +982,7 @@ fn finish_stage(
         // Two invalid repeats are allowed; the third ends the stage as environment. The script
         // enforces this itself, and the runner checks the reported count so an older or replaced
         // script cannot hand the gate a fourth attempt.
+        soak_invalid_replaced = count;
         soak_invalid_over_cap = count > 2;
         active.result.checks.push(CheckObservation {
             id: "soak.invalid-user-runs".to_owned(),
@@ -997,15 +999,42 @@ fn finish_stage(
             "soak reported more than two invalid user repeats; the stage is not proven".to_owned(),
         );
     }
+    // The soak's invalid repeats are only honest while the detector that attributed them is
+    // still running. A detector that died cannot vouch for the missing event, so the stage is
+    // not proven even when the script exited 0 after replacing the disturbed run.
+    if soak_invalid_replaced > 0 && !guard.user_input_alive() && verdict.is_pass() {
+        active.result.checks.push(CheckObservation {
+            id: "soak.user-input-alive".to_owned(),
+            ok: false,
+            detail: Some(serde_json::json!({
+                "invalid_user_runs": soak_invalid_replaced,
+                "problem": "the user-input detector is not running",
+            })),
+        });
+        verdict = Verdict::environment(
+            "the soak replaced a run as invalid but the user-input detector is not running; \
+             the repeat is not proof"
+                .to_owned(),
+        );
+    }
     if !verdict.is_pass() && unexpected_user_safety_only(stage, &active.result.checks) {
-        // This attempt is invalid, not a failure: only the user moved the cursor or changed
-        // the front app. The lane loop repeats the same stage; nothing is stored or blamed.
-        active.result.status = StageOutcome::Invalid {
-            reason: USER_INPUT_INVALID.to_owned(),
-        };
-        discard_stored(options, key.as_ref(), &mut active.result.note);
-        cleanup_failed_stage(plan, executor, stage, &handle, &mut active.result);
-        return active.result;
+        if !guard.user_input_alive() {
+            // The attempt claims detector proof, but the detector is gone. A failure it would
+            // have excused counts; fall through to the harness verdict, never an invalid retry.
+            append_note(
+                &mut active.result.note,
+                "the user-input detector is not running; the failure counts".to_owned(),
+            );
+        } else {
+            // This attempt is invalid, not a failure: only the user moved the cursor or changed
+            // the front app. The lane loop repeats the same stage; nothing is stored or blamed.
+            active.result.status = StageOutcome::Invalid {
+                reason: USER_INPUT_INVALID.to_owned(),
+            };
+            discard_stored(options, key.as_ref(), &mut active.result.note);
+            cleanup_failed_stage(plan, executor, stage, &handle, &mut active.result);
+            return active.result;
+        }
     }
     if !verdict.is_pass() && only_safety_failures(&active.result.checks) {
         verdict = if let Some(context) = &ambiguous {

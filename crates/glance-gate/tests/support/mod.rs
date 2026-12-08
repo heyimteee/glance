@@ -6,7 +6,7 @@ pub mod mac_safe;
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use glance_gate::clock::Clock;
@@ -535,6 +535,10 @@ pub struct ScriptedGuard {
     pub index: usize,
     pub error: Option<GuardError>,
     pub requested: Vec<GuardSample>,
+    /// Set by `start_user_input`; the hidden chain reads it like the real guard's watch.
+    pub user_input: Option<PathBuf>,
+    /// False models a detector that exited (or never started). A dead detector cannot excuse.
+    pub user_input_alive: bool,
 }
 
 impl ScriptedGuard {
@@ -544,6 +548,8 @@ impl ScriptedGuard {
             index: 0,
             error: None,
             requested: Vec::new(),
+            user_input: None,
+            user_input_alive: true,
         }
     }
 
@@ -553,7 +559,16 @@ impl ScriptedGuard {
             index: 0,
             error: None,
             requested: Vec::new(),
+            user_input: None,
+            user_input_alive: true,
         }
+    }
+
+    /// A guard whose detector is not running. Its watch file may still exist, like a detector
+    /// that died mid-run; only `user_input_alive` tells the runner the truth.
+    pub fn with_dead_detector(mut self) -> Self {
+        self.user_input_alive = false;
+        self
     }
 }
 
@@ -571,6 +586,19 @@ impl Guard for ScriptedGuard {
             .unwrap_or_else(healthy);
         self.index += 1;
         Ok(sample)
+    }
+
+    fn start_user_input(&mut self, watch: &Path) -> Result<(), GuardError> {
+        self.user_input = Some(watch.to_path_buf());
+        Ok(())
+    }
+
+    fn user_input_watch(&self) -> Option<&Path> {
+        self.user_input.as_deref()
+    }
+
+    fn user_input_alive(&mut self) -> bool {
+        self.user_input_alive
     }
 }
 

@@ -937,6 +937,91 @@ fn a_user_failure_attributed_by_the_dylib_is_not_retried() {
 }
 
 #[test]
+fn a_user_safety_failure_with_a_dead_detector_is_not_retried() {
+    // A detector that died cannot vouch for a missing event. The failure counts as a harness
+    // failure; the stage is never repeated as an invalid user attempt.
+    for check in ["real_cursor_unchanged", "front_app_unchanged"] {
+        let output = user_safety_output(check, &[]);
+        let mut executor = FakeExecutor::default()
+            .with_execution(FakeExecution::pass(output))
+            .with_execution(FakeExecution::pass(scenario_pass_output()));
+        let report = run(
+            &hidden_plan(vec![scenario_stage(
+                "scenario",
+                glance_gate::stage::AppRole::Fixed,
+                "hidden-flow",
+                glance_gate::stage::ScenarioExpectation::Pass,
+            )]),
+            &mut executor,
+            &mut VirtualClock::default(),
+            &mut ScriptedGuard::healthy().with_dead_detector(),
+            &mut RecordingJournal::default(),
+        );
+        assert!(!report.verdict.is_pass(), "{check}: {:?}", report.verdict);
+        assert_eq!(
+            executor.commands.len(),
+            1,
+            "{check}: a dead detector cannot buy a retry"
+        );
+        assert!(matches!(report.stages[0].status, StageOutcome::Fail { .. }));
+        assert!(
+            report.stages[0]
+                .attempts
+                .iter()
+                .all(|attempt| !matches!(attempt.outcome, StageOutcome::Invalid { .. })),
+            "{check}: no attempt may be recorded as an excused user disturbance"
+        );
+    }
+}
+
+#[test]
+fn a_soak_that_replaced_a_disturbed_run_with_a_dead_detector_is_not_proven() {
+    let mut soak = stage("soak", Tier::Hidden, Phase::Normal, 5, 100);
+    soak.group = glance_gate::stage::StageGroup::Soak;
+    let output =
+        "SOAK runs=1 fresh_matrices=0 chained=1 checks=40 flake_runs=0 invalid_user_runs=1\n";
+    let mut executor = FakeExecutor::default().with_execution(FakeExecution::pass(output));
+    let report = run(
+        &hidden_plan(vec![soak]),
+        &mut executor,
+        &mut VirtualClock::default(),
+        &mut ScriptedGuard::healthy().with_dead_detector(),
+        &mut RecordingJournal::default(),
+    );
+    assert!(!report.verdict.is_pass(), "{:?}", report.verdict);
+    assert!(
+        report.verdict.is_environment(),
+        "a dead detector leaves the soak unproven, not product-failed: {:?}",
+        report.verdict
+    );
+    assert!(
+        report.stages[0]
+            .checks
+            .iter()
+            .any(|check| check.id == "soak.invalid-user-runs"),
+        "{:?}",
+        report.stages[0].checks
+    );
+}
+
+#[test]
+fn a_soak_that_replaced_a_disturbed_run_with_a_live_detector_is_proven() {
+    let mut soak = stage("soak", Tier::Hidden, Phase::Normal, 5, 100);
+    soak.group = glance_gate::stage::StageGroup::Soak;
+    let output =
+        "SOAK runs=1 fresh_matrices=0 chained=1 checks=40 flake_runs=0 invalid_user_runs=1\n";
+    let mut executor = FakeExecutor::default().with_execution(FakeExecution::pass(output));
+    let report = run(
+        &hidden_plan(vec![soak]),
+        &mut executor,
+        &mut VirtualClock::default(),
+        &mut ScriptedGuard::healthy(),
+        &mut RecordingJournal::default(),
+    );
+    assert!(report.verdict.is_pass(), "{:?}", report.verdict);
+}
+
+#[test]
 fn a_user_move_found_by_the_detector_but_attributed_to_harness_is_not_retried() {
     // The user moved and an untagged harness event was also seen. The harness move wins.
     let output = serde_json::to_string_pretty(&serde_json::json!({

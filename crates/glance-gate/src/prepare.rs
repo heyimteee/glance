@@ -500,7 +500,12 @@ pub fn prepare(
                 break;
             }
             Err(error) => {
-                let user_invalid = chain_user_invalid(&hidden_chain);
+                // Only a live detector can vouch for a missing event. A document that claims
+                // detector proof after the detector exited is not a user disturbance; the chain
+                // failure counts at once.
+                let claims_user = chain_user_invalid(&hidden_chain);
+                let user_invalid =
+                    claims_user && user_input_watch.is_some() && guard.user_input_alive();
                 if user_invalid && attempt < 3 {
                     notes.push(format!(
                         "hidden chain attempt {attempt} invalid: real user input; retrying"
@@ -513,6 +518,11 @@ pub fn prepare(
                          alone for a minute and rerun"
                             .to_owned(),
                     );
+                } else if claims_user {
+                    findings.push(format!(
+                        "hidden chain: the document claims real user input but the user-input \
+                         detector is not running; the failure counts: {error}"
+                    ));
                 } else {
                     findings.push(format!("hidden chain: {error}"));
                 }

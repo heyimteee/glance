@@ -67,20 +67,21 @@ func attributeCursorChange(moved: Bool, idleReset: Bool) -> SafetyChange {
     return idleReset ? .user : .harness
 }
 
-/// The listen-only detector is authoritative when it is running. A cursor move is the user's
-/// only when an untagged foreign movement event ends at the new cursor position. An untagged
-/// event from this process is a harness bug even if the user also moved.
+/// The listen-only detector is authoritative when it is running. Only a hardware HID event
+/// (`eventSourceUnixProcessID == 0`) can prove the user acted; any process-posted event
+/// (`pid != 0`) is a harness bug, even when hardware input also arrived. A cursor move needs a
+/// hardware movement event that ends within 3 px of the new position.
 func attributeCursorWithDetector(moved: Bool, movementMatches: Bool,
-                                 ownUntagged: Bool) -> SafetyChange {
+                                 processPosted: Bool) -> SafetyChange {
+    if processPosted { return .harness }
     if !moved { return .none }
-    if ownUntagged { return .harness }
     return movementMatches ? .user : .harness
 }
 
 func attributeFrontWithDetector(changed: Bool, foreignInput: Bool,
-                                ownUntagged: Bool) -> SafetyChange {
+                                processPosted: Bool) -> SafetyChange {
     if !changed { return .none }
-    if ownUntagged { return .harness }
+    if processPosted { return .harness }
     return foreignInput ? .user : .harness
 }
 
@@ -90,6 +91,37 @@ struct DetectorEvent {
     let y: Double
     let type: Int
     let pid: Int32
+}
+
+let movementTypes: Set<Int> = [5, 6, 7, 27] // moved, left/right/other dragged
+let frontInputTypes: Set<Int> = [1, 2, 3, 4, 10, 11, 12, 25, 26]
+
+/// Cursor attribution from the detector's events, plus the number of real hardware events.
+/// Process-posted events (`pid != 0`) are never proof and make the attempt a harness violation;
+/// only `pid == 0` hardware movement that ends within 3 px of the new cursor counts.
+func attributeCursorFromEvents(events: [DetectorEvent], moved: Bool,
+                               cursorNow: CGPoint?) -> (SafetyChange, Int) {
+    let hardware = events.filter { $0.pid == 0 }
+    let processPosted = events.contains { $0.pid != 0 }
+    let movementMatches: Bool = {
+        guard let cursorNow else { return false }
+        return hardware.contains { event in
+            movementTypes.contains(event.type)
+                && hypot(event.x - cursorNow.x, event.y - cursorNow.y) <= 3.0
+        }
+    }()
+    return (attributeCursorWithDetector(moved: moved, movementMatches: movementMatches,
+                                        processPosted: processPosted), hardware.count)
+}
+
+/// Front-app attribution from the detector's events, plus the number of hardware events.
+/// A bare movement cannot change the front app; only a hardware click/key counts as proof.
+func attributeFrontFromEvents(events: [DetectorEvent], changed: Bool) -> (SafetyChange, Int) {
+    let hardware = events.filter { $0.pid == 0 }
+    let processPosted = events.contains { $0.pid != 0 }
+    let input = hardware.contains { frontInputTypes.contains($0.type) }
+    return (attributeFrontWithDetector(changed: changed, foreignInput: input,
+                                       processPosted: processPosted), hardware.count)
 }
 
 func readDetectorEvents(_ path: String) -> [DetectorEvent] {
@@ -110,6 +142,24 @@ func readDetectorEvents(_ path: String) -> [DetectorEvent] {
 
 func safetySelfTest() -> Bool {
     let testPID: Int32 = 42
+    let cursorNow = CGPoint(x: 100, y: 200)
+    let hardwareMove = DetectorEvent(ts: 10, x: 100, y: 200, type: 5, pid: 0)
+    let hardwareFar = DetectorEvent(ts: 10, x: 140, y: 200, type: 5, pid: 0)
+    let syntheticMove = DetectorEvent(ts: 10, x: 100, y: 200, type: 5, pid: 77)
+    let hardwareClick = DetectorEvent(ts: 10, x: 10, y: 10, type: 1, pid: 0)
+    let syntheticClick = DetectorEvent(ts: 10, x: 10, y: 10, type: 1, pid: 77)
+    let processMove = attributeCursorFromEvents(events: [syntheticMove], moved: true,
+                                                cursorNow: cursorNow)
+    let processAndHardware = attributeCursorFromEvents(
+        events: [syntheticMove, hardwareMove], moved: true, cursorNow: cursorNow)
+    let hardwareMoveResult = attributeCursorFromEvents(events: [hardwareMove], moved: true,
+                                                       cursorNow: cursorNow)
+    let hardwareFarResult = attributeCursorFromEvents(events: [hardwareFar], moved: true,
+                                                      cursorNow: cursorNow)
+    let processNoMove = attributeCursorFromEvents(events: [syntheticClick], moved: false,
+                                                  cursorNow: nil)
+    let frontProcess = attributeFrontFromEvents(events: [syntheticClick], changed: true)
+    let frontHardware = attributeFrontFromEvents(events: [hardwareClick], changed: true)
     let cases: [(String, SafetyChange)] = [
         ("none", attributeFrontChange(beforePID: 1, beforeBundle: "com.apple.finder",
                                       afterPID: 1, afterBundle: "com.apple.finder",
@@ -129,22 +179,37 @@ func safetySelfTest() -> Bool {
         ("user-cursor", attributeCursorChange(moved: true, idleReset: true)),
         ("harness-cursor", attributeCursorChange(moved: true, idleReset: false)),
         ("detector-user", attributeCursorWithDetector(moved: true, movementMatches: true,
-                                                      ownUntagged: false)),
+                                                      processPosted: false)),
         ("detector-move-no-match", attributeCursorWithDetector(moved: true,
                                                                movementMatches: false,
-                                                               ownUntagged: false)),
-        ("detector-own-untagged", attributeCursorWithDetector(moved: true,
-                                                              movementMatches: true,
-                                                              ownUntagged: true)),
+                                                               processPosted: false)),
+        ("detector-process-posted", attributeCursorWithDetector(moved: true,
+                                                                movementMatches: true,
+                                                                processPosted: true)),
         ("detector-front-user", attributeFrontWithDetector(changed: true, foreignInput: true,
-                                                           ownUntagged: false)),
+                                                           processPosted: false)),
         ("detector-front-none", attributeFrontWithDetector(changed: true, foreignInput: false,
-                                                           ownUntagged: false)),
+                                                           processPosted: false)),
+        ("detector-process-move", processMove.0),
+        ("detector-process-and-hardware", processAndHardware.0),
+        ("detector-hardware-move", hardwareMoveResult.0),
+        ("detector-hardware-far", hardwareFarResult.0),
+        ("detector-process-posted-no-move", processNoMove.0),
+        ("detector-front-process", frontProcess.0),
+        ("detector-front-hardware", frontHardware.0),
     ]
     let expected: [SafetyChange] = [.none, .harness, .harness, .user, .harness, .user, .harness,
-                                    .user, .harness, .harness, .user, .harness]
+                                    .user, .harness, .harness, .user, .harness,
+                                    .harness, .harness, .user, .harness, .harness, .harness, .user]
     for (index, item) in cases.enumerated() where item.1 != expected[index] {
         print("FAIL safety_self_test case=\(item.0) got=\(item.1.rawValue)")
+        return false
+    }
+    if processMove.1 != 0 || processAndHardware.1 != 1 || hardwareMoveResult.1 != 1
+        || hardwareFarResult.1 != 1 || frontHardware.1 != 1 {
+        print("FAIL safety_self_test case=hardware-count process=\(processMove.1) "
+            + "mixed=\(processAndHardware.1) hardware=\(hardwareMoveResult.1) "
+            + "far=\(hardwareFarResult.1) front=\(frontHardware.1)")
         return false
     }
     print("PASS safety_self_test cases=\(cases.count)")
@@ -188,10 +253,11 @@ final class VSRunner {
         logOffset = ((try? FileManager.default.attributesOfItem(atPath: session.logPath))?[.size] as? NSNumber)?.uint64Value ?? 0
     }
 
-    /// Attribute changes inside this scenario to the user or the harness. A real cursor/front
-    /// change with a HID input reset is user activity (record it, do not fail); without HID
-    /// input it is a harness violation. Any activation of the test build/peer is always a
-    /// harness violation, even if the user also moved.
+    /// Attribute changes inside this scenario. Only an unchanged real cursor and front app may
+    /// pass. A change is the user's only with `pid == 0` hardware detector proof; any
+    /// process-posted event (`pid != 0`) is a harness violation, even when hardware input also
+    /// arrived. Without the detector, the old strict HIDIdleTime attribution stays in place and
+    /// the runner/soak never accept it as an excuse.
     func finishSafetyChecks() {
         let focus = focusObject()
         let idleNow = (focus["hid_idle_seconds"] as? NSNumber)?.doubleValue ?? 0
@@ -207,31 +273,21 @@ final class VSRunner {
                 $0.ts >= startWall.timeIntervalSince1970 && $0.ts <= now
             }
         }()
-        // An untagged event posted by this scenario or by the test app is a harness bug, even
-        // when the user is also moving. The detector already dropped our tagged posts.
-        let ownUntagged = detectorEvents.contains { $0.pid == getpid() || $0.pid == session.pid }
-        let foreign = detectorEvents.filter { $0.pid != getpid() }
-        let realEvents = detectorAvailable ? foreign.count : dylibEvents
-        let idleReset = dylibEvents > 0 || realEvents > 0
         let cursorNow = CGEvent(source: nil)?.location
         let cursorMoved = cursorNow != startRealCursor
-        let movementTypes: Set<Int> = [5, 6, 7, 27] // moved, left/right/other dragged
-        // A front-app change needs an event that can actually change the front app. A bare
-        // movement is not one, so a harness front change while the user moves stays a harness
-        // failure.
-        let frontInputTypes: Set<Int> = [1, 2, 3, 4, 10, 11, 12, 25, 26]
-        let movementMatches: Bool = {
-            guard let cursorNow else { return false }
-            return foreign.contains { event in
-                movementTypes.contains(event.type)
-                    && hypot(event.x - cursorNow.x, event.y - cursorNow.y) <= 3.0
-            }
-        }()
-        let cursorChange = detectorAvailable
-            ? attributeCursorWithDetector(moved: cursorMoved, movementMatches: movementMatches,
-                                          ownUntagged: ownUntagged)
-            : attributeCursorChange(moved: cursorMoved, idleReset: idleReset)
-        check("real_cursor_unchanged", cursorChange != .harness,
+        let cursorChange: SafetyChange
+        let hardwareEvents: Int
+        if detectorAvailable {
+            let result = attributeCursorFromEvents(events: detectorEvents, moved: cursorMoved,
+                                                   cursorNow: cursorNow)
+            cursorChange = result.0
+            hardwareEvents = result.1
+        } else {
+            cursorChange = attributeCursorChange(moved: cursorMoved, idleReset: dylibEvents > 0)
+            hardwareEvents = dylibEvents
+        }
+        let realEvents = hardwareEvents
+        check("real_cursor_unchanged", cursorChange == .none,
               ["before": startRealCursor.map { [$0.x, $0.y] } ?? [],
                "after": cursorNow.map { [$0.x, $0.y] } ?? [],
                "attribution": cursorChange.rawValue, "hid_idle": idleNow,
@@ -247,32 +303,35 @@ final class VSRunner {
         let frontBundle = focus["front_bundle"] as? String ?? "?"
         let frontChanged = !(frontPID == startFrontPID && frontBundle == startFrontBundle)
         let frontChange: SafetyChange
+        let frontRealEvents: Int
         if !frontChanged {
             frontChange = .none
+            frontRealEvents = realEvents
         } else if [session.pid].contains(frontPID) || frontBundle.hasPrefix("com.heyimteee.glance.dev") {
             frontChange = .harness
+            frontRealEvents = realEvents
         } else if detectorAvailable {
-            frontChange = attributeFrontWithDetector(
-                changed: true,
-                foreignInput: foreign.contains { frontInputTypes.contains($0.type) },
-                ownUntagged: ownUntagged)
+            let result = attributeFrontFromEvents(events: detectorEvents, changed: true)
+            frontChange = result.0
+            frontRealEvents = result.1
         } else {
             frontChange = attributeFrontChange(beforePID: startFrontPID,
                                                beforeBundle: startFrontBundle,
                                                afterPID: frontPID, afterBundle: frontBundle,
-                                               testPIDs: [session.pid], idleReset: idleReset)
+                                               testPIDs: [session.pid], idleReset: dylibEvents > 0)
+            frontRealEvents = realEvents
         }
-        check("front_app_unchanged", frontChange != .harness,
+        check("front_app_unchanged", frontChange == .none,
               ["before": startFront ?? "?", "after": focus["front"] as? String ?? "?",
                "before_pid": startFrontPID, "after_pid": frontPID,
                "before_bundle": startFrontBundle, "after_bundle": frontBundle,
                "attribution": frontChange.rawValue, "hid_idle": idleNow,
-               "real_events": realEvents,
+               "real_events": frontRealEvents,
                "user_input_source": detectorAvailable ? "detector" : "dylib"])
         if frontChange == .user {
             check("user_activity_attributed", true,
                   ["kind": "front_app", "before": startFrontBundle,
-                   "after": frontBundle, "hid_idle": idleNow, "real_events": realEvents])
+                   "after": frontBundle, "hid_idle": idleNow, "real_events": frontRealEvents])
         }
     }
 
