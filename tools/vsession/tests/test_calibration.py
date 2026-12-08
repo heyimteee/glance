@@ -286,7 +286,7 @@ class CalibrationRecordTest(unittest.TestCase):
             release = Path(tmp) / "release.toml"
             release.write_text(
                 release.read_text(encoding="utf-8").replace(
-                    "open_mb = 28.0", "open_mb = 29.0"
+                    "open_mb = 29.0", "open_mb = 30.0"
                 ),
                 encoding="utf-8",
             )

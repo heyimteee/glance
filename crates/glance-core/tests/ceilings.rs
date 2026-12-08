@@ -7,6 +7,16 @@
 
 use glance_core::ceilings::{self, COMMITTED, Ceilings};
 
+/// 28 MB is the standing limit. 29 MB is the user's exception for v1.3.5 alone (#176); bumping the
+/// version without restoring 28.0 in release.toml fails these tests.
+fn approved_open_mb() -> f64 {
+    if env!("CARGO_PKG_VERSION") == "1.3.5" {
+        29.0
+    } else {
+        28.0
+    }
+}
+
 fn fixture(open_mb: &str, first_switch_ms: &str) -> String {
     format!(
         r#"
@@ -41,7 +51,7 @@ warmed_deep_dormant_mb = 30.0
 // REG-197: see docs/regressions.md
 fn committed_ceilings_match_the_user_approved_set() {
     // The approval recorded in ADR 0006 on 2026-12-06.
-    assert_eq!(COMMITTED.settings_open_mb, 28.0);
+    assert_eq!(COMMITTED.settings_open_mb, approved_open_mb());
     assert_eq!(COMMITTED.settings_closed_mb, 24.4);
     assert_eq!(COMMITTED.settings_graphics_mb, 0.0);
     assert_eq!(COMMITTED.settings_first_switch_ms, 17);
@@ -86,11 +96,11 @@ fn a_missing_ceiling_is_refused_instead_of_defaulting() {
 fn final_refuses_environment_ceiling_overrides() {
     let baseline = ceilings::settings_memory_for_run(true, None, None)
         .expect("final without overrides uses the committed ceilings");
-    assert_eq!(baseline.open_mb, 28.0);
+    assert_eq!(baseline.open_mb, approved_open_mb());
     assert_eq!(baseline.closed_mb, 24.4);
 
     for (open, close, variable) in [
-        (Some("29.0"), None, "GLANCE_GATE_OPEN_MB"),
+        (Some("30.5"), None, "GLANCE_GATE_OPEN_MB"),
         (None, Some("30.0"), "GLANCE_GATE_CLOSE_MB"),
     ] {
         let error = ceilings::settings_memory_for_run(true, open, close)
@@ -115,7 +125,7 @@ fn development_runs_may_measure_against_a_local_override() {
 
     let nonsense = ceilings::settings_memory_for_run(false, Some("not-a-number"), None)
         .expect("an invalid development override falls back to the committed value");
-    assert_eq!(nonsense.open_mb, 28.0);
+    assert_eq!(nonsense.open_mb, approved_open_mb());
 }
 
 #[test]

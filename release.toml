@@ -11,12 +11,15 @@
 schema = 1
 
 [approval]
-date = "2026-12-06"
+date = "2026-12-08"
 adr = "docs/adr/0006-ceilings-policy.md"
 
 [settings.memory]
 # Visible/real-display tier only; hidden memory is deferred, never compared with these.
-open_mb = 28.0
+# 29.0 is a one-release exception for v1.3.5 only, approved by the user on 2026-12-08 (ADR 0006
+# amendment, #176). The standing limit is 28.0; crates/glance-core/tests/ceilings.rs fails any
+# other version that still carries the exception.
+open_mb = 29.0
 closed_mb = 24.4
 # The accelerated owned-unmapped graphics pool after the first frame. "0 MB" is the approval:
 # a Rune/Metal device would be tens of MB.

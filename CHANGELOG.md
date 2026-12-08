@@ -34,6 +34,12 @@ Two fixes found in v1.3.4 user testing. No new features.
 - **The mouse pointer is no longer mistaken for a user window.** The system pointer hiding by
   itself used to abort a real-input run. (#156)
 
+### Known limits
+
+- **Settings may use up to 29 MB while open in this release,** instead of 28 MB. The user approved
+  this for v1.3.5 only: on the same day v1.3.4 read 28.05 MB and v1.3.5 up to 28.44 MB. The limit
+  returns to 28 MB with the next version. (#176)
+
 ## v1.3.4 — 2026-12-07
 
 Glance v1.3.4 is a safety and reliability release on top of the v1.3.3 Settings redesign.

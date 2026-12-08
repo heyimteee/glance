@@ -40,7 +40,8 @@ ceiling (13-F6, 13-F7, 10-F2, 11-F4, 11-F21).
    advisory. A named, dated, user-approved **exception** is the only other path.
 4. **The approved values are** (recorded here as the approval of 2026-12-06; `release.toml` is
    what the gate reads):
-   - Settings memory: **28 MB open / 24.4 MB closed / 0 MB graphics**.
+   - Settings memory: **29 MB open / 24.4 MB closed / 0 MB graphics**. 29 is for v1.3.5 only; the
+     standing open limit is 28 MB (amendment 2026-12-08 below).
    - Settings media first switch: **≤ 17 ms and ≤ 1 dropped frame**.
    - Settings Preview: **≤ 18 ms and ≤ 3 dropped frames**.
    - Notch memory: **Deep Dormant 18 MB / Warm Dormant 22 MB / Compact Pill 30 MB /
@@ -94,3 +95,15 @@ ceiling (13-F6, 13-F7, 10-F2, 11-F4, 11-F21).
   [11-F4](../audit/2026-12/11-performance-efficiency.md#11-f4--settings-idle-cpu-exceeds-the-written-ceiling-and-v133-stopped-certifying-the-ceiling-p1),
   [11-F21](../audit/2026-12/11-performance-efficiency.md).
 - Spec #88: decision 8; user stories 67–68.
+
+## Amendment 2026-12-08: Settings open memory, v1.3.5 only
+
+The user allowed v1.3.5 to use up to **29 MB** with Settings open instead of 28 MB, for that release
+only. Asked whether it may go "up to 29 MB instead of 28, for this release only", they answered
+"yes it may." Reason: in the same visible session v1.3.4 read 28.05 MB and v1.3.5 28.28 and
+28.44 MB, so the limit could block the keyboard fix (#155) by run-to-run variation.
+
+Nothing else changes: closed memory stays at 24.4 MB, graphics at 0 MB, and every latency and
+notch ceiling is the same. The measurement is the same. The standing limit is still 28 MB:
+`crates/glance-core/tests/ceilings.rs` fails any other version that keeps 29. #176 finds and
+removes the extra memory.
