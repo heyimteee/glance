@@ -91,14 +91,16 @@ keyboard input (Space, Cmd+C/V), but only when the user has deliberately selecte
   the next one. A tick alone never requests the key before the commit, so it cannot advance the
   state. When the commit observer is the second boundary, order `2_000_001` is already after
   Core Animation's own `2_000_000` commit observer for that turn, so the key request is posted to
-  the next normal main-run-loop turn (`CFRunLoopPerformBlock`, no timer and no delay). That block
-  runs before the next turn's Core Animation commit and flushes the level change and focus ring
-  in one turn; making the panel key inside `BeforeWaiting` after the flush spilled the transition
-  across 2-3 display frames. `Presented` — the window between the commit observer asking for the
-  key and the next-turn block acting on it — is part of the pending handover, so an app switch
-  there cancels the queued request. The handover re-checks `settings_may_take_keys`, the open
-  generation, the phase and visibility; closing, resigning, an app switch or a new open cancels
-  it. There are no delays, timers or retries in the path.
+  the run loop's next wakeup (`CFRunLoopPerformBlock`, no timer and no delay). That moves the key
+  transition into the next turn instead of adding it behind an already-flushed one. `Presented` —
+  the window between the commit observer asking for the key and the block acting on it — is part
+  of the pending handover, so an app switch there cancels the queued request. In the wave-3 hidden
+  trace the block ran 30–52 µs after `ho_commit` and `ho_key_begin` followed 58–86 µs after it,
+  but 2 of the 3 tick-first runs still split the switch into two 14–17 ms gaps; the remaining
+  gaps are the notch focus dispatch after `windowDidBecomeKey:`, not the commit ordering. One
+  tick-first run coalesced to a single 30 ms gap. The handover re-checks
+  `settings_may_take_keys`, the open generation, the phase and visibility; closing, resigning,
+  an app switch or a new open cancels it. There are no delays, timers or retries in the path.
 - A click into Settings therefore costs one keyboard transition after its frame. In the hidden
   trace that is one long inter-frame gap after the click's frame, not a late page change; the
   handover is reported and never moved outside the gate's measured window.
