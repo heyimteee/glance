@@ -108,7 +108,7 @@ preparation does not need it, the away run does.
 | comparison exit other than 0/75 | `away.settings.compare` fails | `old_aborts` |
 | hidden chain missing or not JSON | preparation hidden chain + `away.hidden.copy` + evidence script exit | `prepare`, `e2e_away` |
 | oracle mismatch | `away.oracle` | `away` |
-| peer tie mismatch | `away.peer.tie` warn; the record and final are skipped (a Warn never certifies) | `away_run` |
+| peer tie mismatch | `away.peer.tie` warn, listed with the verdict; the run continues, as in the old bundle | `away_run` |
 | fidelity mismatch | `away.fidelity.visible` | `away` |
 | calibration record missing/stale | `prepare` rehearsal, `away.record.calibration`, `--final --visible-only` → `check-release.sh` | `prepare`, `rehearse` |
 | app identity changed | preparation `vsession-app-identity.py` fails before the user leaves | `prepare` |

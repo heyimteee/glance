@@ -121,21 +121,13 @@ impl Walk<'_> {
                 format!("rebuild {}", path.display()),
             ),
         }
-        if role != "release app" && bundle.as_deref() == Some("com.heyimteee.glance") {
+        // Every app a stage launches keeps a dev identity; only dist/GlanceProduction.app, which is
+        // compared and never launched, has the production id (REG-152).
+        if bundle.as_deref() == Some("com.heyimteee.glance") {
             self.finding(
                 "app.production-id",
                 format!("the {role} is the production bundle"),
                 "point the plan at a dev/test app".to_owned(),
-            );
-        }
-        if role == "release app" && bundle.as_deref() != Some("com.heyimteee.glance") {
-            self.finding(
-                "app.release-id",
-                format!(
-                    "the release app has bundle id {:?}, expected com.heyimteee.glance",
-                    bundle
-                ),
-                "build the release app with scripts/bundle-macos.sh --production".to_owned(),
             );
         }
         if (role == "fixed test app" || role == "release app")

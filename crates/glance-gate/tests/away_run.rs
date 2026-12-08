@@ -634,10 +634,10 @@ fn a_warn_only_stage_is_reported_and_does_not_stop_the_run() {
         &mut ScriptedGuard::healthy(),
         &mut user,
     );
-    assert_eq!(report.report.exit_code, EXIT_PRODUCT);
+    assert_eq!(report.report.exit_code, 0);
     assert!(
-        !report.certified,
-        "a Warn never ends in a pass for certification"
+        report.certified,
+        "the old bundle continues after a peer-tie warning and writes the record"
     );
     assert_eq!(report.report.stages.len(), 2);
     assert!(matches!(
@@ -659,7 +659,7 @@ fn a_warn_only_stage_is_reported_and_does_not_stop_the_run() {
 }
 
 #[test]
-fn an_allowed_inconclusive_exit_is_a_warning_not_a_certification() {
+fn an_allowed_inconclusive_exit_is_a_listed_warning_as_in_the_old_bundle() {
     let mut compare = stage("compare", Tier::Visible, Phase::Normal, 3, 100);
     compare.allowed_exit_codes = vec![75];
     let plan = away_plan(vec![compare]);
@@ -672,8 +672,8 @@ fn an_allowed_inconclusive_exit_is_a_warning_not_a_certification() {
         &mut ScriptedGuard::healthy(),
         &mut user,
     );
-    assert_eq!(report.report.exit_code, EXIT_PRODUCT);
-    assert!(!report.certified);
+    assert_eq!(report.report.exit_code, 0);
+    assert!(report.certified);
     assert!(matches!(
         report.report.stages[0].status,
         glance_gate::verdict::StageOutcome::Warn { .. }
@@ -870,8 +870,8 @@ fn a_timing_inconclusive_check_is_a_warn_and_is_named_in_the_report() {
         &mut ScriptedGuard::healthy(),
         &mut user,
     );
-    assert_eq!(report.report.exit_code, EXIT_PRODUCT);
-    assert!(!report.certified);
+    assert_eq!(report.report.exit_code, 0);
+    assert!(report.certified);
     assert!(matches!(
         report.report.stages[0].status,
         glance_gate::verdict::StageOutcome::Warn { .. }

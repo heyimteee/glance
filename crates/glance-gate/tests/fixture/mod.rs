@@ -452,7 +452,7 @@ impl Fixture {
         self.write_app(
             "release app",
             &self.root.join("dist/Glance.app"),
-            "com.heyimteee.glance",
+            "com.heyimteee.glance.dev",
         );
         self.write_app(
             "fixed app",

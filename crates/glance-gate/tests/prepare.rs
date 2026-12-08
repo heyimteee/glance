@@ -105,6 +105,19 @@ fn prepare_writes_a_manifest_that_unlocks_the_away_run() {
     )
     .expect("the fresh preparation unlocks the plan");
     assert_eq!(checked.key, manifest.key);
+
+    // Only the bundle that is compared and never launched may carry the user's own identity.
+    let production: Vec<_> = executor
+        .commands
+        .iter()
+        .filter(|command| {
+            command.args.iter().any(|arg| arg == "--production")
+                || command.env.get("GLANCE_BUNDLE_ID").map(String::as_str)
+                    == Some("com.heyimteee.glance")
+        })
+        .map(|command| command.env["GLANCE_APP_NAME"].as_str())
+        .collect();
+    assert_eq!(production, ["GlanceProduction"]);
 }
 
 #[test]

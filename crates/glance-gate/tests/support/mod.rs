@@ -184,6 +184,8 @@ pub struct FakeExecutor {
     pub resolved: Vec<ResolvedInput>,
     pub executions: Vec<FakeExecution>,
     pub started: BTreeMap<u64, ProcessHandle>,
+    /// Every command passed to `start`, in order.
+    pub commands: Vec<CommandSpec>,
     pub start_priority: Vec<Priority>,
     pub stop_calls: Vec<(ProcessHandle, StopMode)>,
     pub cleanup_calls: usize,
@@ -226,6 +228,7 @@ impl Default for FakeExecutor {
             resolved: vec![ResolvedInput::fact("test", "fixture")],
             executions: Vec::new(),
             started: BTreeMap::new(),
+            commands: Vec::new(),
             start_priority: Vec::new(),
             stop_calls: Vec::new(),
             cleanup_calls: 0,
@@ -311,7 +314,7 @@ impl Executor for FakeExecutor {
 
     fn start(
         &mut self,
-        _command: &CommandSpec,
+        command: &CommandSpec,
         priority: Priority,
     ) -> Result<ProcessHandle, ExecutorError> {
         if self.panic_on_start {
@@ -326,11 +329,11 @@ impl Executor for FakeExecutor {
         if self
             .fail_program
             .as_ref()
-            .is_some_and(|needle| _command.program.contains(needle))
+            .is_some_and(|needle| command.program.contains(needle))
         {
             return Err(ExecutorError::new(format!(
                 "fixture refuses {}",
-                _command.program
+                command.program
             )));
         }
         self.start_priority.push(priority);
@@ -342,10 +345,11 @@ impl Executor for FakeExecutor {
         self.next_token += 1;
         self.next_pid += 1;
         self.started.insert(handle.token, handle);
+        self.commands.push(command.clone());
         if self.scenario_output_from_start
-            && command_program(_command).ends_with("vsession-scenario")
+            && command_program(command).ends_with("vsession-scenario")
         {
-            let expect = _command
+            let expect = command
                 .args
                 .iter()
                 .find_map(|arg| arg.strip_prefix("--expect-fail="))

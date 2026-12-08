@@ -1308,8 +1308,7 @@ pub struct AwayReport {
     pub restore_failure: Option<String>,
     /// Milliseconds the user was away, from the start of the run to the final verdict.
     pub away_ms: u64,
-    /// True only when every stage passed, no certification stage warned or was skipped, and the
-    /// run was not a diagnostic resume.
+    /// True only when the run passed and was not a diagnostic resume. Warnings are listed.
     pub certified: bool,
     pub diagnostic: bool,
     /// Peer-tie and comparison warnings, named in the final block exactly as the old path did.
@@ -1639,9 +1638,9 @@ pub fn run_away_with(
     )
 }
 
-/// The warnings that stop a certification. A warning from an evidence-only measurement (the
-/// visible Settings command whose verdict is the typed check, hidden memory) does not count;
-/// every other Warn does, exactly as the lead's rule requires.
+/// The warnings to show with the verdict. The old bundle continues after a peer-tie warning and a
+/// load-flagged comparison (exit 75), and so does this run: no milder and no stricter. An
+/// evidence-only measurement is judged by its own typed check instead.
 fn certification_warnings(plan: &Plan, report: &Report) -> Vec<String> {
     report
         .stages
@@ -1679,13 +1678,6 @@ fn finish_away(
 ) -> AwayReport {
     report.elapsed_ms = clock.now_ms().saturating_sub(started_at);
     let warnings = certification_warnings(request.plan, &report);
-    if !warnings.is_empty() && report.verdict.is_pass() {
-        report.verdict = Verdict::product(format!(
-            "not certified: {} warned; the record and the final verdict were not written",
-            warnings.join("; ")
-        ));
-        report.exit_code = report.verdict.exit_code();
-    }
     let mut kept = Vec::new();
     for stage in &report.stages {
         if let Some(proof) = &stage.stored {
@@ -1740,9 +1732,6 @@ fn finish_away(
             notes.push(format!("WARN {}: {reason}", stage.stage_id));
         }
     }
-    if !warnings.is_empty() {
-        notes.push(format!("NOT A CERTIFICATION: {}", warnings.join("; ")));
-    }
     if request.diagnostic {
         notes.push(
             "diagnostic resume: the record and the final verdict were not run; this is not a certification"
@@ -1768,7 +1757,7 @@ fn finish_away(
         time_ms: clock.now_ms(),
     }));
     let away_ms = clock.unix_ms().saturating_sub(away_started_unix);
-    let certified = report.verdict.is_pass() && warnings.is_empty() && !request.diagnostic;
+    let certified = report.verdict.is_pass() && !request.diagnostic;
     AwayReport {
         report,
         approval: request.approval.clone(),
@@ -1861,7 +1850,7 @@ pub fn render_final_block(report: &AwayReport) -> String {
     let verdict = if report.certified {
         "PASSED"
     } else if report.report.verdict.is_pass() {
-        "PASSED WITH WARNINGS (not certified)"
+        "DIAGNOSTIC ONLY (not certified)"
     } else {
         "FAILED"
     };

@@ -1422,3 +1422,23 @@ fn a_release_without_a_calibration_record_is_refused() {
         outcome.findings
     );
 }
+
+#[test]
+fn a_measured_app_with_the_users_own_identity_is_refused() {
+    let fixture = Fixture::mac();
+    fixture.write_app(
+        "release app",
+        &fixture.root.join("dist/Glance.app"),
+        "com.heyimteee.glance",
+    );
+    let plan = release(&fixture);
+    let outcome = run(&fixture, Scope::Release, &plan);
+    assert!(
+        outcome
+            .findings
+            .iter()
+            .any(|finding| finding.code == "app.production-id"),
+        "findings: {:#?}",
+        outcome.findings
+    );
+}

@@ -185,12 +185,14 @@ pub fn prepare(
             host.root.join("dist/Glance Dev.app"),
             false,
         ),
+        // The memory stages launch this bundle, so it must keep the dev identity: a production id
+        // would use the user's own settings and permissions (REG-152).
         (
-            "release app",
+            "measured app",
             "Glance",
-            "com.heyimteee.glance",
+            "com.heyimteee.glance.dev",
             host.root.join("dist/Glance.app"),
-            true,
+            false,
         ),
         (
             "production app",
