@@ -831,6 +831,18 @@ if [[ "${COMPACT_TIMER_FAILED}" -ne 0 ]]; then
   exit 1
 fi
 
+echo ""
+echo "=== Memory ranges (floor is the build goal; the maximum only blocks a release) ==="
+if grep -q "^GATE_RANGE " "${LOG_FILE}"; then
+  grep "^GATE_RANGE " "${LOG_FILE}"
+  RANGE_ROWS="$(grep '^GATE_RANGE ' "${LOG_FILE}" | sed -E 's/^GATE_RANGE name=([^ ]+).*/\1/' | sort -u | wc -l | tr -d ' ' || true)"
+  ABOVE_FLOOR_ROWS="$(grep '^GATE_RANGE ' "${LOG_FILE}" | grep 'verdict=above_floor' | sed -E 's/^GATE_RANGE name=([^ ]+).*/\1/' | sort -u | wc -l | tr -d ' ' || true)"
+  echo "GATE_RANGE_BLOCK rows=${RANGE_ROWS} above_floor=${ABOVE_FLOOR_ROWS}"
+  grep '^GATE_RANGE ' "${LOG_FILE}" | grep 'verdict=above_floor' || true
+else
+  echo "  (no GATE_RANGE lines)"
+fi
+
 if [[ "${MODE}" == "final" && "${HIDDEN}" -eq 1 ]]; then
   if ! grep -q "^GATE_SUMMARY passed=true certified=false mode=functional " "${LOG_FILE}"; then
     echo ""

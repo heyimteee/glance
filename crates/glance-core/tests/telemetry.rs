@@ -1,3 +1,4 @@
+use glance_core::ceilings::{MemoryRange, MemoryVerdict};
 use glance_core::machine::NotchPhase;
 use glance_core::telemetry::{
     BudgetHealth, CURRENT_FOOTPRINT_LABEL, GATE_SETTLE_TOLERANCE_MB, GAUGE_ARTWORK_RGBA,
@@ -33,17 +34,66 @@ fn settled_stage(footprint_mb: f64) -> StageSettlement {
     )
 }
 
+/// A clean run at the approved floors: every gate row passes.
+fn passing_metrics() -> ReleaseGateMetrics {
+    ReleaseGateMetrics {
+        deep_dormant_mb: 14.8,
+        deep_dormant_warmed_mb: 24.0,
+        warm_dormant_mb: 18.2,
+        compact_music_mb: 24.5,
+        compact_music_settlement: settled_stage(24.5),
+        expanded_mb: 33.4,
+        expanded_settlement: settled_stage(33.4),
+        settings_open_mb: 27.5,
+        settings_open_settlement: settled_stage(27.5),
+        settings_displayed_mb: Some(26.9),
+        settings_open_warm_mb: 27.8,
+        settings_open_warm_settlement: settled_stage(27.8),
+        settings_idle_no_timer: true,
+        settings_host_released: true,
+        settings_idle_cpu_pct: 0.00,
+        deep_idle_cpu_pct: 0.01,
+        warm_idle_cpu_pct: 0.02,
+        post_churn_delta_mb: 0.45,
+        fd_delta: 0,
+        settings_closed_delta_mb: Some(0.20),
+        artwork_peak_bytes: 123_904,
+        shelf_thumbnails_peak_bytes: 294_912,
+    }
+}
+
 #[test]
-fn v1_memory_ceilings_match_spec_and_classify_budget_health() {
-    assert_eq!(V1MemoryCeilings::DEEP_DORMANT_MB, 18.0);
-    assert_eq!(V1MemoryCeilings::WARM_DORMANT_MB, 22.0);
-    assert_eq!(V1MemoryCeilings::COMPACT_MUSIC_MB, 30.0);
-    assert_eq!(V1MemoryCeilings::EXPANDED_MB, 46.0);
-    assert_eq!(V1MemoryCeilings::WARMED_DEEP_DORMANT_MB, 30.0);
+fn v1_memory_ceilings_match_the_approved_ranges_and_classify_budget_health() {
+    // The enforced maxima (floor + 5 MB) and the floors (the development goal).
+    assert_eq!(V1MemoryCeilings::DEEP_DORMANT_MB, 23.0);
+    assert_eq!(V1MemoryCeilings::DEEP_DORMANT_FLOOR_MB, 18.0);
+    assert_eq!(V1MemoryCeilings::WARM_DORMANT_MB, 27.0);
+    assert_eq!(V1MemoryCeilings::WARM_DORMANT_FLOOR_MB, 22.0);
+    assert_eq!(V1MemoryCeilings::COMPACT_MUSIC_MB, 35.0);
+    assert_eq!(V1MemoryCeilings::COMPACT_MUSIC_FLOOR_MB, 30.0);
+    assert_eq!(V1MemoryCeilings::EXPANDED_MB, 51.0);
+    assert_eq!(V1MemoryCeilings::EXPANDED_FLOOR_MB, 46.0);
+    assert_eq!(V1MemoryCeilings::WARMED_DEEP_DORMANT_MB, 35.0);
+    assert_eq!(V1MemoryCeilings::WARMED_DEEP_DORMANT_FLOOR_MB, 30.0);
+    assert_eq!(V1MemoryCeilings::SETTINGS_OPEN_MB, 33.0);
+    assert_eq!(V1MemoryCeilings::SETTINGS_OPEN_FLOOR_MB, 28.0);
+    assert_eq!(
+        V1MemoryCeilings::DEEP_DORMANT_RANGE,
+        MemoryRange::new(18.0, 23.0)
+    );
+    assert_eq!(
+        V1MemoryCeilings::EXPANDED_RANGE,
+        MemoryRange::new(46.0, 51.0)
+    );
+    assert_eq!(
+        V1MemoryCeilings::SETTINGS_OPEN_RANGE,
+        MemoryRange::new(28.0, 33.0)
+    );
     assert_eq!(V1MemoryCeilings::IDLE_CPU_PCT, 0.05);
     assert_eq!(V1MemoryCeilings::CHURN_DELTA_MB, 2.0);
     assert_eq!(V1MemoryCeilings::FD_LEAK_MAX, 0);
 
+    // The Memory tab compares against the floor, so what the user sees is unchanged.
     assert_eq!(V1MemoryCeilings::for_phase(NotchPhase::DeepDormant), 18.0);
     assert_eq!(V1MemoryCeilings::for_phase(NotchPhase::WarmDormant), 22.0);
     assert_eq!(V1MemoryCeilings::for_phase(NotchPhase::CompactPill), 30.0);
@@ -107,32 +157,10 @@ fn settings_open_budget_rates_a_deep_dormant_settings_footprint_healthy() {
     );
 }
 
+// REG-T176-1: see docs/regressions.md
 #[test]
 fn release_gate_metrics_evaluate_passes_within_all_v1_ceilings_and_fails_any_breach() {
-    let passing = ReleaseGateMetrics {
-        deep_dormant_mb: 14.8,
-        deep_dormant_warmed_mb: 24.0,
-        warm_dormant_mb: 18.2,
-        compact_music_mb: 24.5,
-        compact_music_settlement: settled_stage(24.5),
-        expanded_mb: 33.4,
-        expanded_settlement: settled_stage(33.4),
-        settings_open_mb: 27.5,
-        settings_open_settlement: settled_stage(27.5),
-        settings_displayed_mb: Some(26.9),
-        settings_open_warm_mb: 27.8,
-        settings_open_warm_settlement: settled_stage(27.8),
-        settings_idle_no_timer: true,
-        settings_host_released: true,
-        settings_idle_cpu_pct: 0.00,
-        deep_idle_cpu_pct: 0.01,
-        warm_idle_cpu_pct: 0.02,
-        post_churn_delta_mb: 0.45,
-        fd_delta: 0,
-        settings_closed_delta_mb: Some(0.20),
-        artwork_peak_bytes: 123_904,
-        shelf_thumbnails_peak_bytes: 294_912,
-    };
+    let passing = passing_metrics();
 
     let result = passing.evaluate();
     assert!(result.passed, "expected all checks to pass: {result:?}");
@@ -142,9 +170,31 @@ fn release_gate_metrics_evaluate_passes_within_all_v1_ceilings_and_fails_any_bre
     assert!(md.contains("PASS"));
     assert!(!md.contains("FAIL"));
 
-    // Breaching Deep Dormant ceiling fails the gate.
+    // A reading between the floor and the maximum passes and is reported above the floor. The
+    // row shows both numbers and keeps the machine-readable PASS cell for within rows.
+    let mut above_deep = passing.clone();
+    above_deep.deep_dormant_mb = 18.5;
+    let res = above_deep.evaluate();
+    assert!(res.passed, "above-floor deep dormant must pass: {res:?}");
+    let evidence = res
+        .ranges
+        .iter()
+        .find(|evidence| evidence.name == "deep_dormant")
+        .expect("deep dormant range evidence");
+    assert_eq!(evidence.verdict, MemoryVerdict::AboveFloor);
+    assert_eq!(
+        evidence.gate_line(),
+        "GATE_RANGE name=deep_dormant measured_mb=18.50 floor_mb=18.00 max_mb=23.00 over_floor_mb=0.50 verdict=above_floor"
+    );
+    let md = res.to_markdown_table();
+    assert!(
+        md.contains("18.50 MB | 18.0-23.0 MB | PASS (above floor)"),
+        "the row must show both numbers and the above-floor verdict:\n{md}"
+    );
+
+    // Breaching the enforced maximum fails the gate.
     let mut bad_deep = passing.clone();
-    bad_deep.deep_dormant_mb = 18.1;
+    bad_deep.deep_dormant_mb = 23.1;
     let res = bad_deep.evaluate();
     assert!(!res.passed);
     assert!(
@@ -152,21 +202,26 @@ fn release_gate_metrics_evaluate_passes_within_all_v1_ceilings_and_fails_any_bre
             .iter()
             .any(|c| !c.passed && c.name.contains("Deep Dormant"))
     );
+    assert!(
+        res.ranges
+            .iter()
+            .any(|e| e.name == "deep_dormant" && e.verdict == MemoryVerdict::Over)
+    );
 
-    // Breaching Warm Dormant ceiling fails the gate.
+    // Breaching Warm Dormant maximum fails the gate.
     let mut bad_warm = passing.clone();
-    bad_warm.warm_dormant_mb = 22.1;
+    bad_warm.warm_dormant_mb = 27.1;
     assert!(!bad_warm.evaluate().passed);
 
-    // Breaching Compact Live Music ceiling fails the gate.
+    // Breaching Compact Live Music maximum fails the gate.
     let mut bad_compact = passing.clone();
-    bad_compact.compact_music_mb = 30.2;
+    bad_compact.compact_music_mb = 35.2;
     assert!(!bad_compact.evaluate().passed);
 
-    // Breaching Expanded ceiling fails the gate.
+    // Breaching Expanded maximum fails the gate.
     let mut bad_expanded = passing.clone();
-    bad_expanded.expanded_mb = 46.5;
-    bad_expanded.expanded_settlement = settled_stage(46.5);
+    bad_expanded.expanded_mb = 51.5;
+    bad_expanded.expanded_settlement = settled_stage(51.5);
     assert!(!bad_expanded.evaluate().passed);
 
     // Idle CPU >= 0.05% fails the gate.
@@ -174,7 +229,7 @@ fn release_gate_metrics_evaluate_passes_within_all_v1_ceilings_and_fails_any_bre
     bad_cpu.deep_idle_cpu_pct = 0.05;
     assert!(!bad_cpu.evaluate().passed);
 
-    // The displayed Settings footprint must be settled and within the release.toml ceiling.
+    // The displayed Settings footprint must be settled and within the release.toml range.
     let mut measuring_display = passing.clone();
     measuring_display.settings_displayed_mb = None;
     let res = measuring_display.evaluate();
@@ -183,8 +238,26 @@ fn release_gate_metrics_evaluate_passes_within_all_v1_ceilings_and_fails_any_bre
         !c.passed && c.name == "Settings Displayed Footprint" && c.measured == "measuring"
     }));
 
+    // 28.1 MB is above the 28 MB floor but inside the 33 MB maximum: it passes and is reported.
+    let mut above_display = passing.clone();
+    above_display.settings_displayed_mb = Some(28.1);
+    let res = above_display.evaluate();
+    assert!(
+        res.passed,
+        "a displayed footprint above the floor but within the range must pass: {res:?}"
+    );
+    assert!(res.checks.iter().any(|c| {
+        c.passed
+            && c.name == "Settings Displayed Footprint"
+            && c.measured == "28.10 MB"
+            && c.ceiling == "28.0-33.0 MB"
+    }));
+    assert!(res.to_markdown_table().contains(
+        "| Settings Displayed Footprint | 28.10 MB | 28.0-33.0 MB | PASS (above floor) |"
+    ));
+
     let mut bad_display = passing.clone();
-    bad_display.settings_displayed_mb = Some(28.1);
+    bad_display.settings_displayed_mb = Some(33.1);
     let res = bad_display.evaluate();
     assert!(!res.passed);
     assert!(
@@ -234,6 +307,137 @@ fn release_gate_metrics_evaluate_passes_within_all_v1_ceilings_and_fails_any_bre
     let mut bad_thumbs = passing;
     bad_thumbs.shelf_thumbnails_peak_bytes = 576 * 1024 + 4;
     assert!(!bad_thumbs.evaluate().passed);
+}
+
+// REG-T176-1: see docs/regressions.md
+#[test]
+fn memory_ranges_report_above_the_floor_and_still_fail_over_the_maximum() {
+    type Setter = fn(&mut ReleaseGateMetrics, f64);
+    let cases: [(&str, MemoryRange, Setter); 8] = [
+        (
+            "deep_dormant",
+            V1MemoryCeilings::DEEP_DORMANT_RANGE,
+            |metrics, value| metrics.deep_dormant_mb = value,
+        ),
+        (
+            "warmed_deep_dormant",
+            V1MemoryCeilings::WARMED_DEEP_DORMANT_RANGE,
+            |metrics, value| metrics.deep_dormant_warmed_mb = value,
+        ),
+        (
+            "warm_dormant",
+            V1MemoryCeilings::WARM_DORMANT_RANGE,
+            |metrics, value| metrics.warm_dormant_mb = value,
+        ),
+        (
+            "compact_music",
+            V1MemoryCeilings::COMPACT_MUSIC_RANGE,
+            |metrics, value| {
+                metrics.compact_music_mb = value;
+                metrics.compact_music_settlement = settled_stage(value);
+            },
+        ),
+        (
+            "expanded",
+            V1MemoryCeilings::EXPANDED_RANGE,
+            |metrics, value| {
+                metrics.expanded_mb = value;
+                metrics.expanded_settlement = settled_stage(value);
+            },
+        ),
+        (
+            "settings_open",
+            V1MemoryCeilings::SETTINGS_OPEN_RANGE,
+            |metrics, value| {
+                metrics.settings_open_mb = value;
+                metrics.settings_open_settlement = settled_stage(value);
+            },
+        ),
+        (
+            "settings_displayed",
+            V1MemoryCeilings::SETTINGS_OPEN_RANGE,
+            |metrics, value| metrics.settings_displayed_mb = Some(value),
+        ),
+        (
+            "settings_open_warm",
+            V1MemoryCeilings::SETTINGS_OPEN_RANGE,
+            |metrics, value| {
+                metrics.settings_open_warm_mb = value;
+                metrics.settings_open_warm_settlement = settled_stage(value);
+            },
+        ),
+    ];
+
+    for (name, range, set) in cases {
+        let mut within = passing_metrics();
+        set(&mut within, range.floor_mb);
+        let result = within.evaluate();
+        assert!(result.passed, "{name} at its floor must pass: {result:?}");
+        assert!(
+            result.ranges.iter().any(|evidence| {
+                evidence.name == name
+                    && evidence.verdict == MemoryVerdict::Within
+                    && evidence.measured_mb == range.floor_mb
+            }),
+            "{name} at its floor must be within, got {:?}",
+            result.ranges
+        );
+
+        let mut above = passing_metrics();
+        set(&mut above, range.floor_mb + 0.1);
+        let result = above.evaluate();
+        assert!(
+            result.passed,
+            "{name} above its floor but within the maximum must pass: {result:?}"
+        );
+        assert!(
+            result.ranges.iter().any(|evidence| {
+                evidence.name == name
+                    && evidence.verdict == MemoryVerdict::AboveFloor
+                    && evidence.measured_mb == range.floor_mb + 0.1
+            }),
+            "{name} above its floor must report above_floor, got {:?}",
+            result.ranges
+        );
+        assert!(
+            result
+                .range_lines()
+                .iter()
+                .any(|line| line.contains(&format!("name={name} "))
+                    && line.contains("verdict=above_floor")),
+            "{name} must emit a GATE_RANGE line"
+        );
+        assert!(
+            result
+                .above_floor_rows()
+                .iter()
+                .any(|evidence| evidence.name == name),
+            "{name} must appear in the above-floor block"
+        );
+
+        let mut over = passing_metrics();
+        set(&mut over, range.max_mb + 0.1);
+        let result = over.evaluate();
+        assert!(
+            !result.passed,
+            "{name} above its maximum must still fail the gate: {result:?}"
+        );
+        assert!(
+            result.ranges.iter().any(|evidence| {
+                evidence.name == name
+                    && evidence.verdict == MemoryVerdict::Over
+                    && !evidence.verdict.passed()
+            }),
+            "{name} above its maximum must classify over, got {:?}",
+            result.ranges
+        );
+        assert!(
+            result.checks.iter().any(|check| check.ceiling
+                == format!("{:.1}-{:.1} MB", range.floor_mb, range.max_mb)
+                && !check.passed),
+            "{name} must keep the failing gate row"
+        );
+    }
 }
 
 #[test]
@@ -585,7 +789,7 @@ fn a_presented_frame_fails_every_settled_stage_row_in_both_gate_modes() {
     assert!(result.passed_for(GateMode::Final));
 }
 
-// REG-092: see docs/regressions.md
+// REG-092, REG-T176-1: see docs/regressions.md
 #[test]
 fn release_gate_distinguishes_a_transient_settings_spike_from_a_stable_overage() {
     let passing = ReleaseGateMetrics {
@@ -663,10 +867,25 @@ fn release_gate_distinguishes_a_transient_settings_spike_from_a_stable_overage()
             .any(|c| c.name == "Settings Settled Sample" && c.passed)
     );
 
-    // A genuinely stable 28.5 MB Settings window fails the release.toml ceiling.
+    // A stable 28.5 MB Settings window is above the 28 MB floor but inside the 33 MB maximum:
+    // it passes and the range evidence names it above the floor.
+    let mut above = passing.clone();
+    above.settings_open_mb = 28.5;
+    above.settings_open_settlement = settled_stage(28.5);
+    let result = above.evaluate();
+    assert!(
+        result.passed,
+        "28.5 MB is above the floor but within the range: {result:?}"
+    );
+    assert!(result.ranges.iter().any(|e| e.name == "settings_open"
+        && e.verdict == MemoryVerdict::AboveFloor
+        && e.measured_mb == 28.5));
+    assert!(result.to_markdown_table().contains("PASS (above floor)"));
+
+    // A genuinely stable 33.5 MB Settings window fails the release.toml maximum.
     let mut stable = passing.clone();
-    stable.settings_open_mb = 28.5;
-    stable.settings_open_settlement = settled_stage(28.5);
+    stable.settings_open_mb = 33.5;
+    stable.settings_open_settlement = settled_stage(33.5);
     let result = stable.evaluate();
     assert!(!result.passed);
     assert!(
@@ -718,8 +937,8 @@ fn release_gate_distinguishes_a_transient_settings_spike_from_a_stable_overage()
     bad_compact.compact_music_settlement = StageSettlement::default();
     assert!(!bad_compact.evaluate().passed);
     let mut bad_warm = passing;
-    bad_warm.settings_open_warm_settlement = settled_stage(28.5);
-    bad_warm.settings_open_warm_mb = 28.5;
+    bad_warm.settings_open_warm_settlement = settled_stage(33.5);
+    bad_warm.settings_open_warm_mb = 33.5;
     let result = bad_warm.evaluate();
     assert!(!result.passed);
     assert!(
@@ -732,7 +951,7 @@ fn release_gate_distinguishes_a_transient_settings_spike_from_a_stable_overage()
 
 // REG-094: see docs/regressions.md
 #[test]
-fn expanded_stage_uses_the_late_plateau_and_keeps_the_46_mb_ceiling() {
+fn expanded_stage_uses_the_late_plateau_and_keeps_the_46_mb_floor() {
     // Fresh host evidence: the 9.4 s expanded sample reads 56.17 MB while the first-surface
     // graphics pool is resident, then settles at 41.48 MB from 14 s.
     let early_mb = 56.17;
@@ -758,7 +977,7 @@ fn expanded_stage_uses_the_late_plateau_and_keeps_the_46_mb_ceiling() {
     assert!(expanded.settled);
     assert!(
         expanded.is_transient_only_over(V1MemoryCeilings::EXPANDED_MB),
-        "an early 56 MB expanded spike that settles at 41 MB is a transient, not a 46 MB breach"
+        "an early 56 MB expanded spike that settles at 41 MB is a transient, not a range breach"
     );
     assert!((expanded.transient_release_mb() - 14.69).abs() < 1e-9);
 
@@ -809,11 +1028,33 @@ fn expanded_stage_uses_the_late_plateau_and_keeps_the_46_mb_ceiling() {
         .expect("expanded settlement check");
     assert!(!check.passed);
 
-    // A stable 47.2 MB expanded plateau is a real 46 MB ceiling breach, while the settled
-    // sample itself is stable (so the two failure modes stay distinguishable).
+    // A stable 47.2 MB expanded plateau is above the 46 MB floor but inside the 51 MB maximum:
+    // it passes with the above-floor note, while the settled sample itself is stable.
     let metrics = ReleaseGateMetrics {
         expanded_mb: 47.2,
         expanded_settlement: settled_stage(47.2),
+        ..ReleaseGateMetrics::default()
+    };
+    let result = metrics.evaluate();
+    assert!(
+        result
+            .checks
+            .iter()
+            .any(|c| c.passed && c.name == "Expanded Notch Footprint")
+    );
+    assert!(
+        result
+            .checks
+            .iter()
+            .any(|c| c.passed && c.name == "Expanded Settled Sample")
+    );
+    assert!(result.to_markdown_table().contains("PASS (above floor)"));
+
+    // A stable 51.2 MB expanded plateau is a real maximum breach, while the settled sample
+    // itself is stable (so the two failure modes stay distinguishable).
+    let metrics = ReleaseGateMetrics {
+        expanded_mb: 51.2,
+        expanded_settlement: settled_stage(51.2),
         ..ReleaseGateMetrics::default()
     };
     let result = metrics.evaluate();

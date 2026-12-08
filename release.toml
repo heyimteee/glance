@@ -7,6 +7,12 @@
 # `crates/glance-core/build.rs` compiles it into the product gate, so both sides see one copy.
 #
 # Do not add defaults here. A missing key fails the build and the gate by name.
+#
+# Memory limits are ranges: `<name>_floor_mb` is the development goal and `<name>_mb` is the
+# enforced maximum. Below the floor is good, never a failure; a reading between the floor and
+# the maximum passes and is reported as above the floor (with its distance). The maximum only
+# decides whether a release is blocked, and a change must not move a reading up towards it
+# without a measured reason.
 
 schema = 1
 
@@ -16,13 +22,14 @@ adr = "docs/adr/0006-ceilings-policy.md"
 
 [settings.memory]
 # Visible/real-display tier only; hidden memory is deferred, never compared with these.
-# 29.0 is a one-release exception for v1.3.5 only, approved by the user on 2026-12-08 (ADR 0006
-# amendment, #176). The standing limit is 28.0; crates/glance-core/tests/ceilings.rs fails any
-# other version that still carries the exception.
-open_mb = 29.0
-closed_mb = 24.4
+# Floor 28 MB, maximum 33 MB (floor + 5), standing for every release; approved by the user on
+# 2026-12-08 (ADR 0006 amendment, #176).
+open_mb = 33.0
+open_floor_mb = 28.0
+closed_mb = 29.4
+closed_floor_mb = 24.4
 # The accelerated owned-unmapped graphics pool after the first frame. "0 MB" is the approval:
-# a Rune/Metal device would be tens of MB.
+# a Rune/Metal device would be tens of MB. Graphics is not a range: 0 means no GPU device.
 graphics_mb = 0.0
 
 [settings.latency]
@@ -38,9 +45,14 @@ standard_switch_commit_ms = 9
 standard_switch_drops = 0
 
 [notch.memory]
-deep_dormant_mb = 18.0
-warm_dormant_mb = 22.0
-compact_mb = 30.0
-expanded_mb = 46.0
+deep_dormant_mb = 23.0
+deep_dormant_floor_mb = 18.0
+warm_dormant_mb = 27.0
+warm_dormant_floor_mb = 22.0
+compact_mb = 35.0
+compact_floor_mb = 30.0
+expanded_mb = 51.0
+expanded_floor_mb = 46.0
 # Deep Dormant after media/Settings warm Rune's fixed atlases.
-warmed_deep_dormant_mb = 30.0
+warmed_deep_dormant_mb = 35.0
+warmed_deep_dormant_floor_mb = 30.0

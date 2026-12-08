@@ -345,8 +345,10 @@ def parse_settings_gate(text: str, hidden=False, ceilings=None):
     ceilings = ceilings or {}
     open_ceiling = ceilings.get("settings.memory.open_mb")
     closed_ceiling = ceilings.get("settings.memory.closed_mb")
-    if open_ceiling is None or closed_ceiling is None:
-        raise CalibrationError("the committed Settings memory ceilings are missing")
+    open_floor = ceilings.get("settings.memory.open_floor_mb")
+    closed_floor = ceilings.get("settings.memory.closed_floor_mb")
+    if None in (open_ceiling, closed_ceiling, open_floor, closed_floor):
+        raise CalibrationError("the committed Settings memory ranges are missing")
     result = {
         "passed": "GATE PASS" in text and not failures,
         "memory_passed": True,
@@ -356,12 +358,26 @@ def parse_settings_gate(text: str, hidden=False, ceilings=None):
         "open_ms": int(open_match.group(1)) if open_match else None,
         "first_frame_ms": int(open_match.group(2)) if open_match else None,
         "open_mb": float(memory.group(1)) if memory else None,
+        "open_floor_mb": open_floor,
+        "open_max_mb": open_ceiling,
+        "open_verdict": None,
         "after_mb": float(close.group(1)) if close else None,
+        "after_floor_mb": closed_floor,
+        "after_max_mb": closed_ceiling,
+        "after_verdict": None,
     }
-    if result["open_mb"] is not None and result["open_mb"] > open_ceiling:
-        result["memory_passed"] = False
-    if result["after_mb"] is not None and result["after_mb"] > closed_ceiling:
-        result["memory_passed"] = False
+    if result["open_mb"] is not None:
+        result["open_verdict"] = release_ceilings.classify(
+            result["open_mb"], open_floor, open_ceiling
+        )
+        if result["open_verdict"] == "over":
+            result["memory_passed"] = False
+    if result["after_mb"] is not None:
+        result["after_verdict"] = release_ceilings.classify(
+            result["after_mb"], closed_floor, closed_ceiling
+        )
+        if result["after_verdict"] == "over":
+            result["memory_passed"] = False
     result["passed"] = result["passed"] and result["memory_passed"]
     return result
 
@@ -761,7 +777,13 @@ def check(root, key, ceilings, live_commit=None, live_code=None):
     print(
         "MEMORY certified=visible tier=visible "
         f"open_mb={visible_memory.get('open_mb')} "
+        f"open_floor_mb={visible_memory.get('open_floor_mb')} "
+        f"open_max_mb={visible_memory.get('open_max_mb')} "
+        f"open_verdict={visible_memory.get('open_verdict')} "
         f"close10_mb={visible_memory.get('after_mb')} "
+        f"close10_floor_mb={visible_memory.get('after_floor_mb')} "
+        f"close10_max_mb={visible_memory.get('after_max_mb')} "
+        f"close10_verdict={visible_memory.get('after_verdict')} "
         f"hidden=deferred hidden_open_mb={hidden.get('open_mb')} "
         f"hidden_close10_mb={hidden.get('close10_mb')} "
         f"overhead_open_mb={overhead.get('open_mb')} "
@@ -850,7 +872,13 @@ def write(root, key, ceilings, run_dir, app_commit, code_sha, ab_path):
             "passed": bool(visible.get("memory_passed")),
             "app": app,
             "open_mb": visible.get("open_mb"),
+            "open_floor_mb": visible.get("open_floor_mb"),
+            "open_max_mb": visible.get("open_max_mb"),
+            "open_verdict": visible.get("open_verdict"),
             "after_mb": visible.get("after_mb"),
+            "after_floor_mb": visible.get("after_floor_mb"),
+            "after_max_mb": visible.get("after_max_mb"),
+            "after_verdict": visible.get("after_verdict"),
             "source": "settings-visible.log",
         },
         "ab_evidence": ab,

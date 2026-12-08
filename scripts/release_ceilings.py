@@ -5,6 +5,8 @@
 `crates/glance-core/build.rs`; this module is the shell/Python side of the same file, so the
 gate scripts never carry a second copy of a ceiling. Every approved key is required: a missing,
 malformed or unexpected key is refused by name instead of falling back to a number in code.
+Memory limits are ranges: `<name>_floor_mb` is the development goal (below it is good) and
+`<name>_mb` is the enforced maximum; a floor above its maximum is refused by name.
 
 The parser is deliberately a small TOML subset (tables, `key = number|string|bool`) because
 the gate must run under the macOS system Python 3.9, which has no `tomllib`. The real file is
@@ -21,10 +23,13 @@ SCHEMA = 1
 ROOT_DEFAULT = Path(__file__).resolve().parent.parent
 FILE_NAME = "release.toml"
 
-# Every ceiling, in its gate unit (MiB, milliseconds or dropped frames).
+# Every ceiling, in its gate unit (MiB, milliseconds or dropped frames). Memory limits are
+# ranges: `<name>_floor_mb` is the development goal, `<name>_mb` the enforced maximum.
 REQUIRED = {
     "settings.memory.open_mb": float,
+    "settings.memory.open_floor_mb": float,
     "settings.memory.closed_mb": float,
+    "settings.memory.closed_floor_mb": float,
     "settings.memory.graphics_mb": float,
     "settings.latency.first_switch_ms": int,
     "settings.latency.first_switch_drops": int,
@@ -35,12 +40,28 @@ REQUIRED = {
     "settings.latency.preview_ms": int,
     "settings.latency.preview_drops": int,
     "notch.memory.deep_dormant_mb": float,
+    "notch.memory.deep_dormant_floor_mb": float,
     "notch.memory.warm_dormant_mb": float,
+    "notch.memory.warm_dormant_floor_mb": float,
     "notch.memory.compact_mb": float,
+    "notch.memory.compact_floor_mb": float,
     "notch.memory.expanded_mb": float,
+    "notch.memory.expanded_floor_mb": float,
     "notch.memory.warmed_deep_dormant_mb": float,
+    "notch.memory.warmed_deep_dormant_floor_mb": float,
 }
 CEILING_TABLES = ("settings.memory", "settings.latency", "notch.memory")
+
+# One memory maximum -> its floor. Below the floor is good; only above the maximum is a failure.
+MEMORY_FLOORS = {
+    "settings.memory.open_mb": "settings.memory.open_floor_mb",
+    "settings.memory.closed_mb": "settings.memory.closed_floor_mb",
+    "notch.memory.deep_dormant_mb": "notch.memory.deep_dormant_floor_mb",
+    "notch.memory.warm_dormant_mb": "notch.memory.warm_dormant_floor_mb",
+    "notch.memory.compact_mb": "notch.memory.compact_floor_mb",
+    "notch.memory.expanded_mb": "notch.memory.expanded_floor_mb",
+    "notch.memory.warmed_deep_dormant_mb": "notch.memory.warmed_deep_dormant_floor_mb",
+}
 
 # One release-gate stage -> the ceiling it is measured against.
 STAGE_CEILINGS = {
@@ -165,6 +186,13 @@ def parse(text):
         elif value < 0:
             raise CeilingsError(f"{FILE_NAME} ceiling {path} must be non-negative")
         ceilings[path] = value
+    for max_path, floor_path in MEMORY_FLOORS.items():
+        floor = ceilings[floor_path]
+        maximum = ceilings[max_path]
+        if floor > maximum:
+            raise CeilingsError(
+                f"{FILE_NAME} {floor_path} ({floor}) must not exceed {max_path} ({maximum})"
+            )
     return ceilings
 
 
@@ -182,6 +210,22 @@ def digest(ceilings):
     """Stable digest of the approved numbers, stored with a calibration record."""
     payload = json.dumps(ceilings, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()
+
+
+def classify(measured_mb, floor_mb, max_mb):
+    """The one memory-range classification: at/below floor, above floor, or over maximum."""
+    if measured_mb <= floor_mb:
+        return "within"
+    if measured_mb <= max_mb:
+        return "above_floor"
+    return "over"
+
+
+def memory_range(ceilings, max_path):
+    """The (floor, maximum) pair for one memory maximum key."""
+    if max_path not in MEMORY_FLOORS:
+        raise CeilingsError(f"{FILE_NAME} has no memory range for {max_path}")
+    return ceilings[MEMORY_FLOORS[max_path]], ceilings[max_path]
 
 
 def stage_ceiling(stage, ceilings=None):
