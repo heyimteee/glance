@@ -3,8 +3,11 @@
 - Status: Accepted for Glance v1.2; amended for Glance v1.3 (#60, clipboard shape);
   amended 2026-12-06 (#97, non-activating Settings with no focus restore; spec #88 decision 11);
   amended 2026-12-07 (#155, Settings keys on open only while Glance is already active);
-  amended 2026-12-08 (#155, page first then keyboard: the click handover runs after its frame)
-- Date: 2026-11-27 (Settings contract amended 2026-12-06 and 2026-12-07)
+  amended 2026-12-08 (#155, page first then keyboard: the click handover waits for the click to
+  end, the page transaction to commit and a post-click display tick; the later of the commit and
+  the tick hands over, and a key request settled by the commit observer is posted to the next
+  normal run-loop turn so Core Animation flushes it in one turn)
+- Date: 2026-11-27 (Settings contract amended 2026-12-06, 2026-12-07 and 2026-12-08)
 - Tickets: #45, #48 (completion #47); #60 hover-scoped paste; #97 Settings focus restore;
   #155 inactive Settings must not take the keyboard; v1.3 review clipboard note
 - Related: [ADR 0002](0002-media-session-truth.md)
@@ -78,11 +81,37 @@ keyboard input (Space, Cmd+C/V), but only when the user has deliberately selecte
   controls implement `acceptsFirstMouse:`, and a left click on a user-opened panel is acted on
   while the panel is not key. The page change and its first frame happen first; only then does
   the product hand the keyboard over. `SettingsKeyHandover` is the one owner of that sequence
-  (`Waiting -> ClickInFlight -> HandoverDue -> Key`): `canBecomeKeyWindow` declines AppKit's
-  click-to-key funnel while waiting, the mouse-up or the end of a control's tracking loop ends
-  the click, and the first display-link frame after that hands over. The handover re-checks
-  `settings_may_take_keys`, the open generation and visibility; closing, resigning, an app switch
-  or a new open cancels it. There are no delays, timers or retries in the path.
+  (`Waiting -> ClickInFlight -> HandoverDue -> Committed -> Presented -> Key`):
+  `canBecomeKeyWindow` declines AppKit's click-to-key funnel while waiting; the mouse-up or the
+  end of a control's tracking loop ends the click; a run-loop observer ordered after Core
+  Animation's commit observer records the page transaction commit; and a one-shot display link
+  consumes the first post-click display tick. The three conditions are orthogonal — click ended,
+  transaction committed, frame ticked — and the later of the commit and the tick hands over, so
+  a tick that lands 44–52 µs before the commit is remembered instead of waiting a full frame for
+  the next one. A tick alone never requests the key before the commit, so it cannot advance the
+  state. When the commit observer is the second boundary, order `2_000_001` is already after
+  Core Animation's own `2_000_000` commit observer for that turn, so the key request is posted to
+  the run loop's next wakeup (`CFRunLoopPerformBlock`, no timer and no delay). That moves the key
+  transition into the next turn instead of adding it behind an already-flushed one. `Presented` —
+  the window between the commit observer asking for the key and the block acting on it — is part
+  of the pending handover, so an app switch there cancels the queued request. In the wave-3 hidden
+  trace the block ran 30–52 µs after `ho_commit` and `ho_key_begin` followed 58–86 µs after it,
+  but 2 of the 3 tick-first runs still split the switch into two 14–17 ms gaps; the remaining
+  gaps are the notch focus dispatch after `windowDidBecomeKey:`, not the commit ordering. One
+  tick-first run coalesced to a single 30 ms gap. Once `makeKeyWindow()` has keyed the panel,
+  the handover finishes the key-window redraw and its Core Animation commit in that same normal
+  run-loop turn with `displayIfNeeded()` and `CATransaction::flush()`, so a display tick cannot
+  land between the key call and the commit and split the transition across two late frames.
+  This is still not a delay, timer or retry: it only performs the flush the run loop would do at
+  `BeforeWaiting` before another tick can interleave. The wave-4 hidden runs (5, binary sha256
+  `9f052f7c…`) measured one late gap on every first switch — 33.4, 31.3, 41.7, 31.8 and 33.3 ms —
+  against wave 3's 41.7, 28.5, 33.3, 30.2 and 31.7 ms. The 1-drop ceiling was met 5/5 instead of
+  3/5, but total stall did not fall (mean 34.3 vs 33.1 ms): the two 14–17 ms gaps were merged into
+  one 30–42 ms gap, not removed. The key transition itself stayed 13.6–15.0 ms;
+  `displayIfNeeded()` took 11.1–13.1 ms and the flush 3.0–7.1 ms in the same turn, so the work was
+  serialized rather than shortened. The handover re-checks
+  `settings_may_take_keys`, the open generation, the phase and visibility; closing, resigning,
+  an app switch or a new open cancels it. There are no delays, timers or retries in the path.
 - A click into Settings therefore costs one keyboard transition after its frame. In the hidden
   trace that is one long inter-frame gap after the click's frame, not a late page change; the
   handover is reported and never moved outside the gate's measured window.

@@ -100,14 +100,33 @@ pub const fn settings_may_take_keys(
 ///
 /// `Waiting` is the shipped resting state: the panel is open but not key, and the next click
 /// may start a handover. `ClickInFlight` means the click's page change is happening and no key
-/// request may run yet. `HandoverDue` means the click has ended but its frame has not been
-/// committed. `Key` means the panel owns the keyboard; a new click is ordinary.
+/// request may run yet. `HandoverDue` means the click has ended but its Core Animation
+/// transaction has not committed. `Committed` means the transaction is committed and a
+/// post-click display tick is still owed. `Presented` is the boundary where the click has
+/// ended, the transaction has committed and a post-click tick has arrived: the one key
+/// request. `Key` means the panel owns the keyboard and a new click is ordinary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsKeyPhase {
     Waiting,
     ClickInFlight,
     HandoverDue,
+    Committed,
+    Presented,
     Key,
+}
+
+impl SettingsKeyPhase {
+    /// True while a click handover can still be completed or cancelled. Every phase from the
+    /// click's start through the emitted key request is live; `Presented` is the window between
+    /// the commit observer asking for the key and the next normal main-run-loop turn acting on
+    /// it. A workspace activation drops all of them; `Waiting` and `Key` have no pending
+    /// handover.
+    pub const fn is_pending(self) -> bool {
+        matches!(
+            self,
+            Self::ClickInFlight | Self::HandoverDue | Self::Committed | Self::Presented
+        )
+    }
 }
 
 /// The only side effect the pure handover machine can ask the adapter for.
@@ -120,15 +139,20 @@ pub enum SettingsKeyAction {
 
 /// One owner of "page first, then keyboard".
 ///
-/// The macOS adapter feeds it the click boundary and the committed-frame boundary. It never
-/// derives permission itself: the caller asks [`settings_may_take_keys`] and passes the answer
-/// to [`Self::on_click_began`]. A frame that settles before the click ends is remembered, so
-/// the handover is emitted exactly once, on the later of the two boundaries.
+/// The macOS adapter feeds it the click boundary, the Core Animation commit boundary and the
+/// display tick. It never derives permission itself: the caller asks
+/// [`settings_may_take_keys`] and passes the answer to [`Self::on_click_began`]. The three
+/// conditions are orthogonal: `click_ended`, `transaction_committed` and `frame_ticked`. A
+/// commit or a tick that settles before the other is remembered; whichever settles second
+/// emits the one `RequestKey`, and only when the click has also ended. A tick alone therefore
+/// never requests the key before the commit (the v135b race), and a tick that lands 44-52 us
+/// before the commit is not thrown away (the wave-2 split into two dropped frames).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SettingsKeyHandover {
     phase: SettingsKeyPhase,
     click_ended: bool,
-    frame_committed: bool,
+    transaction_committed: bool,
+    frame_ticked: bool,
 }
 
 impl Default for SettingsKeyHandover {
@@ -142,7 +166,8 @@ impl SettingsKeyHandover {
         Self {
             phase: SettingsKeyPhase::Waiting,
             click_ended: false,
-            frame_committed: false,
+            transaction_committed: false,
+            frame_ticked: false,
         }
     }
 
@@ -157,46 +182,83 @@ impl SettingsKeyHandover {
         if may_take_keys && self.phase == SettingsKeyPhase::Waiting {
             self.phase = SettingsKeyPhase::ClickInFlight;
             self.click_ended = false;
-            self.frame_committed = false;
+            self.transaction_committed = false;
+            self.frame_ticked = false;
         }
         SettingsKeyAction::None
     }
 
     /// The click's dispatch (including a control's tracking loop) has finished.
+    ///
+    /// If both other boundaries already settled, the handover is complete and the key is
+    /// requested now; otherwise the phase remembers which boundary is still owed.
     pub fn on_click_ended(&mut self) -> SettingsKeyAction {
         if self.phase != SettingsKeyPhase::ClickInFlight || self.click_ended {
             return SettingsKeyAction::None;
         }
         self.click_ended = true;
-        if self.frame_committed {
-            self.phase = SettingsKeyPhase::Key;
-            SettingsKeyAction::RequestKey
-        } else {
-            self.phase = SettingsKeyPhase::HandoverDue;
-            SettingsKeyAction::None
+        if self.transaction_committed && self.frame_ticked {
+            self.phase = SettingsKeyPhase::Presented;
+            return SettingsKeyAction::RequestKey;
         }
+        self.phase = if self.transaction_committed {
+            SettingsKeyPhase::Committed
+        } else {
+            SettingsKeyPhase::HandoverDue
+        };
+        SettingsKeyAction::None
     }
 
-    /// The first frame after the click has been committed.
-    pub fn on_frame_committed(&mut self) -> SettingsKeyAction {
+    /// The Core Animation transaction containing the click's page change has committed.
+    ///
+    /// A commit that arrives before the click ends is remembered. A commit after a remembered
+    /// tick completes the handover and requests the key now: Core Animation has already
+    /// flushed the page transaction, so the key transition cannot run ahead of it. Otherwise
+    /// the commit waits for the next display tick.
+    pub fn on_commit(&mut self) -> SettingsKeyAction {
         match self.phase {
             SettingsKeyPhase::ClickInFlight => {
-                self.frame_committed = true;
-                SettingsKeyAction::None
+                self.transaction_committed = true;
             }
             SettingsKeyPhase::HandoverDue => {
-                self.phase = SettingsKeyPhase::Key;
-                SettingsKeyAction::RequestKey
+                self.transaction_committed = true;
+                if self.frame_ticked {
+                    self.phase = SettingsKeyPhase::Presented;
+                    return SettingsKeyAction::RequestKey;
+                }
+                self.phase = SettingsKeyPhase::Committed;
             }
-            SettingsKeyPhase::Waiting | SettingsKeyPhase::Key => SettingsKeyAction::None,
+            SettingsKeyPhase::Committed
+            | SettingsKeyPhase::Presented
+            | SettingsKeyPhase::Waiting
+            | SettingsKeyPhase::Key => {}
         }
+        SettingsKeyAction::None
+    }
+
+    /// A display tick. A tick during the click or before the commit is remembered, never acted
+    /// on; a tick after the commit completes the handover and requests the key exactly once.
+    pub fn on_tick(&mut self) -> SettingsKeyAction {
+        match self.phase {
+            SettingsKeyPhase::ClickInFlight | SettingsKeyPhase::HandoverDue => {
+                self.frame_ticked = true;
+            }
+            SettingsKeyPhase::Committed => {
+                self.frame_ticked = true;
+                self.phase = SettingsKeyPhase::Presented;
+                return SettingsKeyAction::RequestKey;
+            }
+            SettingsKeyPhase::Waiting | SettingsKeyPhase::Presented | SettingsKeyPhase::Key => {}
+        }
+        SettingsKeyAction::None
     }
 
     /// The panel is key now (the handover succeeded, or it keyed on open / Preview re-key).
     pub fn on_keyed(&mut self) {
         self.phase = SettingsKeyPhase::Key;
         self.click_ended = false;
-        self.frame_committed = false;
+        self.transaction_committed = false;
+        self.frame_ticked = false;
     }
 
     /// The panel lost key: the next click must earn the keyboard again.
@@ -213,7 +275,8 @@ impl SettingsKeyHandover {
     pub fn cancel(&mut self) {
         self.phase = SettingsKeyPhase::Waiting;
         self.click_ended = false;
-        self.frame_committed = false;
+        self.transaction_committed = false;
+        self.frame_ticked = false;
     }
 }
 
