@@ -225,6 +225,13 @@ GLANCE_CANARY_ROOT=$HOME/dev/glance-v13 ./scripts/verify-release-gate.sh --final
 # writes the record --final verifies).
 ./scripts/verify-release-gate.sh --recalibrate --user-approved-away <token>
 
+# Prepare every hidden half while the user still works. No approval words are needed yet: the
+# rehearsal's synthetic permission only covers a running Glance so the plan can be walked.
+# Prepare compiles the quit helper but never starts it and never quits or touches the user's
+# Glance; the real away run and a standalone `glance-gate rehearse --for away` still refuse
+# approval.scope unless the user allowed quitting it.
+cargo run -p glance-gate -- prepare --for away
+
 # Build the signed app and Glance-v1.3.5-arm64.dmg installer
 ./scripts/package-dmg.sh
 ```

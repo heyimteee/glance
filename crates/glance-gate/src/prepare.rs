@@ -15,7 +15,7 @@ use crate::executor::{Executor, ExitStatus, Poll, Priority, StopMode};
 use crate::guard::Guard;
 use crate::journal::{FileJournal, Journal, ensure_parent};
 use crate::plan::{AwayApproval, Host, Plan, Request, plan};
-use crate::rehearse::{self, HostFacts, PathRequest, Scope, SystemFacts, build_path};
+use crate::rehearse::{self, Fact, HostFacts, PathRequest, Scope, SystemFacts, build_path};
 use crate::run::{RunOptions, StoredPolicy, run_with};
 use crate::schedule::ScheduleOptions;
 use crate::stage::CommandSpec;
@@ -345,6 +345,42 @@ pub fn prepare(
         return PrepareOutcome::not_ready(findings, notes);
     }
 
+    // 2b. The bundles were just rebuilt from this checkout, so the app-owned facts resolved
+    // before the build (the commit, the executable digest and the bundle id) describe the
+    // previous app. Refresh only those three from the app the build left; the ceilings and
+    // every other request fact stay exactly as the plan resolved them. The build's own
+    // findings above already refused a builder that left no app, so a success here means the
+    // bundle exists. A built bundle that has lost one of these facts is a refusal; a host that
+    // cannot answer keeps the request's value and names the fact as unchecked.
+    let mut facts = request.facts.clone();
+    refresh_app_fact(
+        "commit",
+        expected_fixed.join("Contents/Resources/GlanceCommit"),
+        host_facts.app_commit(&expected_fixed),
+        &mut facts.app_commit,
+        &mut findings,
+        &mut notes,
+    );
+    refresh_app_fact(
+        "executable digest",
+        expected_fixed.clone(),
+        host_facts.app_code_sha256(&expected_fixed),
+        &mut facts.app_code_sha256,
+        &mut findings,
+        &mut notes,
+    );
+    refresh_app_fact(
+        "bundle id",
+        expected_fixed.join("Contents/Info.plist"),
+        host_facts.app_bundle_id(&expected_fixed),
+        &mut facts.app_bundle_id,
+        &mut findings,
+        &mut notes,
+    );
+    if !findings.is_empty() {
+        return PrepareOutcome::not_ready(findings, notes);
+    }
+
     // 3. The hidden gate with the soak, fresh, with stored verdicts on. One complete run is the
     // only thing `proved` accepts.
     let journal_dir = host.root.join("target/glance-gate");
@@ -586,11 +622,18 @@ pub fn prepare(
         return PrepareOutcome::not_ready(findings, notes);
     }
 
-    // 6. The rehearsal, with the same plan the away run will use.
+    // 6. The rehearsal, with the same plan the away run will use. The user is naturally at the
+    // Mac while prepare runs, so `/Applications/Glance.app` may be running and there is no real
+    // away approval token yet. The synthetic approval lets the rehearsal cover the plan instead
+    // of failing `approval.scope`; it exists only for this walk. Prepare compiles the quit
+    // helper but never starts it, and the real away run (and a standalone `rehearse --for away`
+    // with the user's approval) still refuses to quit a running Glance unless the user allowed
+    // it. The key ignores the permission flag, so this does not invalidate the manifest.
+    let rehearsal_approval = request.approval.clone().allowing_quitting_user_glance();
     let away_request = crate::away::AwayRequest {
-        approval: request.approval.clone(),
+        approval: rehearsal_approval.clone(),
         settings: request.settings.clone(),
-        facts: request.facts.clone(),
+        facts: facts.clone(),
         run_id: request.run_id.clone(),
         require_facts: true,
         now_ms: request.now_ms,
@@ -602,9 +645,9 @@ pub fn prepare(
     let built = match build_path(&PathRequest {
         scope: Scope::Away,
         host,
-        approval: request.approval,
+        approval: &rehearsal_approval,
         settings: request.settings,
-        facts: request.facts,
+        facts: &facts,
         run_id: request.run_id.clone(),
         require_facts: true,
         now_ms: request.now_ms,
@@ -616,7 +659,7 @@ pub fn prepare(
         scope: Scope::Away,
         plan: &built.plan,
         settings: request.settings,
-        approval: request.approval,
+        approval: &rehearsal_approval,
         root: &host.root,
         token_path: Some(&request.token_path),
         now_ms: request.now_ms,
@@ -737,6 +780,30 @@ pub fn prepare(
         findings,
         notes,
         manifest: Some(manifest),
+    }
+}
+
+/// Apply one app-owned fact the bundle build just produced. `Missing` is a real answer from a
+/// built app and refuses the preparation; `Unreadable` means this host/fake cannot answer it,
+/// so the request's value is kept and the fact is named as unchecked. That keeps the old facts
+/// only when the reader cannot answer, never when the freshly built app says they are gone.
+fn refresh_app_fact(
+    label: &str,
+    path: PathBuf,
+    fact: Fact<String>,
+    target: &mut String,
+    findings: &mut Vec<String>,
+    notes: &mut Vec<String>,
+) {
+    match fact {
+        Fact::Known(value) => *target = value,
+        Fact::Missing => findings.push(format!(
+            "the built fixed app has no {label} ({}); rebuild it",
+            path.display()
+        )),
+        Fact::Unreadable(reason) => notes.push(format!(
+            "the built fixed app's {label} was not readable ({reason}); keeping the request's value"
+        )),
     }
 }
 

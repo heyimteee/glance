@@ -51,10 +51,10 @@ work.
 | Scripts | exists, is executable when run directly, has a shebang, valid `sh`/`bash`/Python syntax |
 | Variables | every uppercase variable a script reads without a default, never assigns and its sources do not assign is declared by the Stage (`set -u`) |
 | Portability | `"${ARRAY[@]}"` under `set -u` without a length check or a `${ARRAY[@]+...}` guard is a bash 3.2 failure (macOS `/bin/sh` is bash 3.2) |
-| Outputs | every `Action::Check` path, and every path argument that is not an output argument, is produced by an earlier preflight or Stage |
+| Outputs | every `Action::Check` path, and every path argument that is not an output argument, is produced by an earlier preflight or Stage; a Stage also produces the documents its command names as output arguments (`--out`, `--report-out`, a `cp` destination) and as environment values under the away out directory (`GLANCE_GATE_OUT`, `GLANCE_DATA_DIR`, ...) |
 | Versions | `Cargo.toml`, every workspace entry in `Cargo.lock`, `scripts/bundle-macos.sh`, `scripts/package-dmg.sh`, the Settings label, the `verify-release-gate.sh` banners, the changelog section, the Info.plist template, the built app's plist, and the release tag |
 | Record | the calibration record's `provenance.app_commit` matches the fixed app; a release needs a record |
-| Approval | present, not older than 12 hours, not more than one minute in the future, and allowed to quit a running production Glance |
+| Approval | present, not older than 12 hours, not more than one minute in the future, and allowed to quit a running production Glance. `prepare --for away` walks the plan with a synthetic approval that permits the quit *for the rehearsal only*: prepare never quits, reopens or touches the user's Glance, and a real away run or a standalone `rehearse --for away` still enforces `approval.scope` |
 | Session lock | `Library/Caches/glance-vsession/current` and `lock/id`: the session's pid is looked up; alive means another session, dead means a stale marker |
 | Another Gate | a live `glance-gate run`, `vsession-mac-gate.sh`, `vsession-away-bundle.sh`, `verify-release-gate.sh`, matrix, soak or calibration process, with its pid |
 | Disk | at least 2 GiB free on the data volume |

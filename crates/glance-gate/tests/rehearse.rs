@@ -499,6 +499,50 @@ fn the_user_glance_running_needs_quit_permission() {
     );
 }
 
+/// The other half of `approval.scope`: the permission is the only thing that changes the
+/// verdict. A standalone `rehearse --for away` with an approval that allows quitting the user's
+/// Glance reports a note, not a finding. Prepare's synthetic permission never weakens this.
+#[test]
+fn the_user_glance_running_is_allowed_with_quit_permission() {
+    let fixture = Fixture::mac();
+    let plan = fixture.plan();
+    let allowed = fixture.approval().clone().allowing_quitting_user_glance();
+    let mut facts = fixture::facts_with_process(ProcessFact {
+        pid: 1310,
+        command: "/Applications/Glance.app/Contents/MacOS/Glance".to_owned(),
+    });
+    facts.os = HostOs::MacOs;
+    facts.environment = fixture.facts.environment.clone();
+    facts.calibration = fixture.facts.calibration.clone();
+    let outcome = rehearse(&Request {
+        scope: Scope::Away,
+        plan: &plan,
+        settings: fixture.settings(),
+        approval: &allowed,
+        root: &fixture.root,
+        token_path: None,
+        now_ms: fixture.now_ms,
+        facts: &facts,
+        schedule: ScheduleOptions::default(),
+    });
+    assert!(
+        !outcome
+            .findings
+            .iter()
+            .any(|finding| finding.code == "approval.scope"),
+        "findings: {:#?}",
+        outcome.findings
+    );
+    assert!(
+        outcome
+            .notes
+            .iter()
+            .any(|note| { note.code == "approval.quit" && note.detail.contains("1310") }),
+        "notes: {:#?}",
+        outcome.notes
+    );
+}
+
 #[test]
 fn a_live_session_lock_names_its_pid() {
     let fixture = Fixture::mac();
@@ -709,6 +753,143 @@ fn a_check_reading_a_later_output_is_reported() {
         "findings: {:#?}",
         outcome.findings
     );
+}
+
+/// The visible Settings stage writes its log through `GLANCE_GATE_OUT`, then the compare stage
+/// reads it as a command argument. The file does not exist before the away run, so the walk must
+/// derive it from the earlier stage's declared environment instead of checking the filesystem.
+#[test]
+fn a_document_the_earlier_stage_declares_in_its_environment_is_produced() {
+    // The real away out directory is under the checkout; without consulting the producers
+    // first, the walk reads the absolute path as a missing checkout file.
+    let mut fixture = Fixture::mac();
+    fixture.settings_mut().out_dir = fixture.root.join("target/glance-gate/away/prep7");
+    let out = fixture.settings().out_dir.to_string_lossy().into_owned();
+    let log = format!("{out}/settings-visible.log");
+    let mut producer = CommandSpec::new("/bin/true");
+    producer
+        .env
+        .insert("GLANCE_GATE_OUT".to_owned(), log.clone());
+    let producer = stage(
+        "away.settings.visible",
+        1,
+        Action::Command { command: producer },
+        None,
+    );
+    let consumer = stage(
+        "away.settings.compare",
+        2,
+        Action::Command {
+            command: CommandSpec::new("/bin/true").args(["--visible".to_owned(), log.clone()]),
+        },
+        None,
+    );
+    let plan = fixture.plan_with_stages(vec![producer, consumer]);
+    let outcome = run(&fixture, Scope::Away, &plan);
+    assert!(
+        !outcome.findings.iter().any(|finding| {
+            (finding.code == "path.missing" || finding.code == "path.not-produced")
+                && finding.problem.contains("settings-visible.log")
+        }),
+        "findings: {:#?}",
+        outcome.findings
+    );
+}
+
+/// The same rule for a document the earlier stage names only as an output argument.
+#[test]
+fn a_document_the_earlier_stage_declares_as_an_output_argument_is_produced() {
+    let fixture = Fixture::mac();
+    let out = fixture.settings().out_dir.to_string_lossy().into_owned();
+    let report = format!("{out}/real-current-report.txt");
+    let producer = stage(
+        "away.real.current",
+        1,
+        Action::Command {
+            command: CommandSpec::new("/bin/true")
+                .args(["--report-out".to_owned(), report.clone()]),
+        },
+        None,
+    );
+    let consumer = stage(
+        "away.real.check",
+        2,
+        Action::Command {
+            command: CommandSpec::new("/bin/true").args(["--report".to_owned(), report.clone()]),
+        },
+        None,
+    );
+    let plan = fixture.plan_with_stages(vec![producer, consumer]);
+    let outcome = run(&fixture, Scope::Away, &plan);
+    assert!(
+        !outcome.findings.iter().any(|finding| {
+            (finding.code == "path.missing" || finding.code == "path.not-produced")
+                && finding.problem.contains("real-current-report.txt")
+        }),
+        "findings: {:#?}",
+        outcome.findings
+    );
+}
+
+/// An out-directory file that no earlier stage declares is still a real refusal.
+#[test]
+fn an_unproduced_file_under_away_out_is_still_refused() {
+    // Keep the out directory under the checkout as the real away plan does, so the walk has to
+    // report this as `path.missing` rather than hiding it behind the relative-path branch.
+    let mut fixture = Fixture::mac();
+    fixture.settings_mut().out_dir = fixture.root.join("out");
+    let out = fixture.settings().out_dir.to_string_lossy().into_owned();
+    let plan = fixture.plan_with_stages(vec![stage(
+        "away.settings.compare",
+        1,
+        Action::Command {
+            command: CommandSpec::new("/bin/true")
+                .args(["--visible".to_owned(), format!("{out}/never-produced.log")]),
+        },
+        None,
+    )]);
+    let outcome = run(&fixture, Scope::Away, &plan);
+    assert!(
+        outcome.findings.iter().any(|finding| {
+            finding.code == "path.missing" && finding.problem.contains("never-produced.log")
+        }),
+        "findings: {:#?}",
+        outcome.findings
+    );
+}
+
+/// The real away plan is the one the Mac runs. Every out-directory document a later stage reads
+/// must be produced by an earlier stage: the Settings log, the compare document, the real-cursor
+/// reports, the fidelity and calibration evidence, the hidden chain copy and the record.
+#[test]
+fn every_away_out_document_a_later_stage_reads_has_an_earlier_producer() {
+    let mut fixture = Fixture::mac();
+    fixture.settings_mut().out_dir = fixture.root.join("target/glance-gate/away/prep7");
+    let mut host = fixture::host(fixture.root.clone(), fixture.home.clone(), fixture.facts.os);
+    host.app.fixed = fixture.root.join("dist/Glance Dev.app");
+    let away = plan_away(
+        &host,
+        &AwayRequest {
+            approval: fixture.approval().clone(),
+            settings: fixture.settings().clone(),
+            facts: complete_facts(&fixture),
+            run_id: "rehearsal".to_owned(),
+            require_facts: true,
+            now_ms: fixture.now_ms,
+        },
+    )
+    .expect("away plan");
+    let outcome = run(&fixture, Scope::Away, &away.plan);
+    let out = fixture.settings().out_dir.to_string_lossy().into_owned();
+    let bad: Vec<_> = outcome
+        .findings
+        .iter()
+        .filter(|finding| {
+            (finding.code == "path.missing" || finding.code == "path.not-produced")
+                && finding.problem.contains(&out)
+        })
+        .collect();
+    assert!(bad.is_empty(), "findings under {out}: {bad:#?}");
 }
 
 #[test]

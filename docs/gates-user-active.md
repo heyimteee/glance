@@ -142,6 +142,18 @@ soak stage; it does not need a new proof field.
   cleared before each try, so a timeout cannot be classified from a stale file. **The fidelity
   hidden half** has no real cursor/front check (`check_away` only reads HIDIdleTime as a
   baseline), so a user move does not fail it.
+- **Preparation and a running user Glance.** `prepare --for away` runs while the user is at the
+  Mac, so `/Applications/Glance.app` is naturally running and there is no real away approval
+  token yet. Its rehearsal therefore uses a synthetic approval that permits quitting the user's
+  Glance *for the walk only*: the plan is covered instead of failing `approval.scope`, and the
+  token stays valid because the permission is canonicalised out of the key. Prepare compiles
+  the quit helper but never starts it; it never quits, reopens or otherwise touches the user's
+  Glance. The real `glance-gate run --mode away` and a standalone `rehearse --for away` with the
+  user's approval still require the user's explicit permission and refuse `approval.scope` when
+  a running Glance would have to be quit. Preparation also refreshes its app facts from the
+  bundle it just built (commit, executable digest and bundle id), so the away run measures and
+  records the app it actually built; the Settings ceilings and every other request fact are
+  unchanged.
 
 ## Stored verdicts
 

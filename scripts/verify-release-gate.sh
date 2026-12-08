@@ -264,7 +264,7 @@ if [[ "${MODE}" == "final" ]]; then
       PROOF_ARGS+=(--store "${GLANCE_GATE_STORE}")
     fi
     PROOF_RC=0
-    "${GLANCE_GATE_BIN}" "${PROOF_ARGS[@]}" >"${PROOF_LOG}" 2>&1 || PROOF_RC=$?
+    "${GLANCE_GATE_BIN}" ${PROOF_ARGS[@]+"${PROOF_ARGS[@]}"} >"${PROOF_LOG}" 2>&1 || PROOF_RC=$?
     if [[ "${PROOF_RC}" -ne 0 ]]; then
       cat "${PROOF_LOG}" >&2
       echo "ABORT: the hidden tier is not proved for ${FIXED_APP} (glance-gate proved exit ${PROOF_RC}); nothing visible was started" >&2
