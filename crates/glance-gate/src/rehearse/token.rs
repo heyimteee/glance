@@ -236,17 +236,65 @@ fn plan_fingerprint(plan: &Plan) -> String {
     copy.approval = None;
     let out = copy.out_dir.clone();
     copy.out_dir = Some(PathBuf::from("@out"));
+    // Canonicalise only the structured approval argument and environment slots, never a global
+    // substring replace: the default `prepare` words (or `"away"`) appear inside `prepared-away`
+    // paths and must not rewrite them into `@approvald-away`.
+    if let Some(words) = words.as_deref().filter(|words| !words.is_empty()) {
+        for planned in &mut copy.stages {
+            match &mut planned.stage.action {
+                Action::Command { command } | Action::Scenario { command, .. } => {
+                    canonicalise_approval_command(command, words);
+                }
+                Action::Check { .. } => {}
+            }
+        }
+        for check in &mut copy.preflight {
+            match &mut check.spec {
+                crate::preflight::PreflightSpec::Command { command }
+                | crate::preflight::PreflightSpec::OptionalCommand { command }
+                | crate::preflight::PreflightSpec::CommandIfMissing { command, .. } => {
+                    canonicalise_approval_command(command, words);
+                }
+                _ => {}
+            }
+        }
+    }
     let mut text =
         serde_json::to_string(&copy).unwrap_or_else(|_| "unserialisable plan".to_owned());
     if let Some(out) = out {
         text = text.replace(&out.to_string_lossy().into_owned(), "@out");
     }
-    if let Some(words) = words
-        && !words.is_empty()
-    {
-        text = text.replace(&words, "@approval");
-    }
     text
+}
+
+fn canonicalise_approval_command(command: &mut crate::stage::CommandSpec, words: &str) {
+    let prefixed = format!("--user-approved-away={words}");
+    let mut index = 0;
+    while index < command.args.len() {
+        if command.args[index] == "--user-approved-away"
+            && index + 1 < command.args.len()
+            && command.args[index + 1] == words
+        {
+            command.args[index + 1] = "@approval".to_owned();
+            index += 2;
+            continue;
+        }
+        if command.args[index] == prefixed {
+            command.args[index] = "--user-approved-away=@approval".to_owned();
+        }
+        index += 1;
+    }
+    if command
+        .env
+        .get("GLANCE_USER_APPROVED_AWAY")
+        .map(String::as_str)
+        == Some(words)
+    {
+        command.env.insert(
+            "GLANCE_USER_APPROVED_AWAY".to_owned(),
+            "@approval".to_owned(),
+        );
+    }
 }
 
 /// The away evidence directory and the run id are not verdict inputs: a rehearsal and a run

@@ -690,6 +690,9 @@ fn the_hidden_chain_starts_one_replacement_detector_in_the_watch_directory() {
         ],
     );
     let mut guard = ScriptedGuard::healthy().with_detector_exiting_on_hidden_end();
+    // Create the watch file on disk just as the real detector does, so the hidden gate calls
+    // `executor.set_user_input_watch` and this test exercises the real override path (F1).
+    guard.user_input_lines = Some("{\"ts\":1.0,\"x\":0,\"y\":0,\"type\":5,\"pid\":0}\n".to_owned());
     let outcome = prepare(
         &request,
         &mut executor,

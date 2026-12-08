@@ -440,6 +440,10 @@ impl Executor for ProcessExecutor {
         self.user_input_watch = Some(watch.to_path_buf());
     }
 
+    fn clear_user_input_watch(&mut self) {
+        self.user_input_watch = None;
+    }
+
     fn preflight(&mut self, check: &PreflightCheck) -> Result<PreflightResult, ExecutorError> {
         match &check.spec {
             PreflightSpec::EnvUnset { name } => {
