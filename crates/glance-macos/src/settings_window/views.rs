@@ -23,7 +23,7 @@ use objc2_app_kit::{
     NSLineBreakMode, NSPopUpButton, NSResponder, NSScrollView, NSSegmentStyle,
     NSSegmentSwitchTracking, NSSegmentedControl, NSSlider, NSStackView, NSStackViewDistribution,
     NSTableRowView, NSTableView, NSTextField, NSTitlePosition, NSTrackingArea,
-    NSTrackingAreaOptions, NSUserInterfaceItemIdentification, NSUserInterfaceLayoutOrientation,
+    NSTrackingAreaOptions, NSUserInterfaceLayoutOrientation,
     NSView, NSViewBoundsDidChangeNotification, NSWindowStyleMask,
 };
 use objc2_core_foundation::{
@@ -2558,13 +2558,6 @@ pub fn page_scroll_shell(mtm: MainThreadMarker) -> Retained<NSScrollView> {
     scroll
 }
 
-/// Identifiers of the responsive containers between the page stack and its rows. The geometry
-/// snapshot expands them, so the logical row roster is the same in the one-column and the
-/// two-column tree.
-pub const PAGE_BODY: &str = "page-body";
-pub const PAGE_COLUMN_LEFT: &str = "page-column-left";
-pub const PAGE_COLUMN_RIGHT: &str = "page-column-right";
-
 /// The built page document's responsive layout: the centered column, the body that either stacks
 /// its two columns or puts them side by side, and the constraints that switch between the two.
 /// It owns no frames; Auto Layout derives every one from the page stack and the detail width.
@@ -2618,9 +2611,7 @@ impl PageLayout {
             let is_body = std::ptr::eq(
                 &*view as *const NSView,
                 &*self.body as *const NSStackView as *const NSView,
-            ) || view
-                .identifier()
-                .is_some_and(|id| id.to_string() == PAGE_BODY);
+            );
             if is_body {
                 for column in [&self.left, &self.right] {
                     for row in column.arrangedSubviews().iter() {
@@ -2656,11 +2647,8 @@ impl PageScaffold {
     pub fn new(mtm: MainThreadMarker, mode: SettingsLayoutMode, single_gap: f64) -> Self {
         let page = vstack(mtm, 0.0);
         let body = vstack(mtm, single_gap);
-        set_identifier(&body, PAGE_BODY);
         let left = vstack(mtm, 0.0);
-        set_identifier(&left, PAGE_COLUMN_LEFT);
         let right = vstack(mtm, 0.0);
-        set_identifier(&right, PAGE_COLUMN_RIGHT);
         body.addArrangedSubview(&left);
         body.addArrangedSubview(&right);
         let narrow_left = left
