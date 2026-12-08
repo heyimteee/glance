@@ -218,7 +218,7 @@ mod imp {
     use glance_core::media_time::{
         COMPACT_SYNTH_BARS, CompactMediaGeometry, CompactMediaTimeStyle, CompactSynth,
         MediaTimeFrame, MediaTimeGeometry, MediaTimeStyle, MediaTimeUpdate, RgbaSrgb,
-        compact_synth_key_times, next_compact_tick,
+        compact_synth_key_times, compact_time_line_height, next_compact_tick,
     };
     use objc2::rc::{Retained, Weak};
     use objc2::runtime::{AnyObject, NSObjectProtocol};
@@ -277,6 +277,9 @@ mod imp {
         compact_glyph_box: Cell<[f64; 4]>,
         /// Last compact text laid out as glyph images, for change-only updates.
         compact_glyph_text: RefCell<String>,
+        /// Whether the compact clock is shown. False in the minimal pill: the synth bars keep
+        /// animating but no time layer is visible and no label timer is armed.
+        compact_time_visible: Cell<bool>,
         duration: Retained<CATextLayer>,
         fill: Retained<CALayer>,
         thumb: Retained<CALayer>,
@@ -388,6 +391,7 @@ mod imp {
                 compact_glyph_dash_width: Cell::new(0.0),
                 compact_glyph_box: Cell::new([0.0; 4]),
                 compact_glyph_text: RefCell::new(String::new()),
+                compact_time_visible: Cell::new(true),
                 duration,
                 fill,
                 thumb,
@@ -643,7 +647,11 @@ mod imp {
             ivars.compact_glyph_digit_width.set(digit_width);
             ivars.compact_glyph_colon_width.set(colon_width);
             ivars.compact_glyph_dash_width.set(dash_width);
-            let glyph_height = f64::from(style.font_size) * 1.4;
+            // One authoritative line height shared with `compact_time_row_layout`: the live
+            // slash/duration layers and the glyph bitmap are both this tall, so the bitmap's
+            // 2x backing pixels map 1:1 onto the layer and no glyph sits higher than the
+            // slash (#154-2).
+            let glyph_height = f64::from(compact_time_line_height(style.font_size));
             let mut images = Vec::with_capacity(COMPACT_GLYPH_IMAGES);
             for index in 0..COMPACT_GLYPH_IMAGES {
                 let text = match index {
@@ -684,6 +692,7 @@ mod imp {
             geometry: &CompactMediaGeometry,
             frame: &MediaTimeFrame,
             synth: &CompactSynth,
+            time_visible: bool,
         ) {
             let mode_changed = !self.ivars().compact.get();
             let style_changed = self.ivars().compact_style.borrow().as_ref() != Some(style);
@@ -691,10 +700,15 @@ mod imp {
                 self.ivars().compact_geometry.borrow().as_ref() != Some(geometry);
             let text_changed = self.ivars().frame.borrow().as_ref() != Some(frame);
             let synth_changed = self.ivars().synth.borrow().as_ref() != Some(synth);
+            let time_visibility_changed = self.ivars().compact_time_visible.get() != time_visible;
             // A text-only tick is one `CATextLayer.string` write: no layer is re-framed and
             // nothing animates, so it needs neither a transaction nor a layout pass.
-            let needs_transaction =
-                mode_changed || style_changed || geometry_changed || text_changed || synth_changed;
+            let needs_transaction = mode_changed
+                || style_changed
+                || geometry_changed
+                || text_changed
+                || synth_changed
+                || time_visibility_changed;
             if needs_transaction {
                 CATransaction::begin();
                 CATransaction::setDisableActions(true);
@@ -705,11 +719,16 @@ mod imp {
                 self.apply_compact_style(style);
             }
             let ivars = self.ivars();
+            ivars.compact_time_visible.set(time_visible);
             if geometry_changed {
                 ivars.fill.setHidden(true);
                 ivars.thumb.setHidden(true);
-                ivars.slash.setHidden(geometry.slash.is_none());
-                ivars.duration.setHidden(geometry.duration.is_none());
+                ivars
+                    .slash
+                    .setHidden(!time_visible || geometry.slash.is_none());
+                ivars
+                    .duration
+                    .setHidden(!time_visible || geometry.duration.is_none());
                 for bar in &ivars.bars {
                     bar.setHidden(false);
                 }
@@ -810,17 +829,31 @@ mod imp {
             } else {
                 // A re-show after `hide` keeps the last geometry; re-assert the pieces the
                 // hide path hid, without paying a frame write.
-                ivars.slash.setHidden(geometry.slash.is_none());
-                ivars.duration.setHidden(geometry.duration.is_none());
+                ivars
+                    .slash
+                    .setHidden(!time_visible || geometry.slash.is_none());
+                ivars
+                    .duration
+                    .setHidden(!time_visible || geometry.duration.is_none());
             }
 
-            if text_changed {
-                self.update_compact_glyphs(&frame.elapsed_text);
+            if !time_visible {
+                // Minimal pill: the synth bars animate, but no clock layer may paint and no
+                // label timer may run.
+                self.stop_compact_timer();
+                ivars.elapsed.setHidden(true);
+                for glyph in &ivars.compact_glyphs {
+                    glyph.setHidden(true);
+                }
+            } else if text_changed || geometry_changed || style_changed || time_visibility_changed {
+                // A pure text tick lays out from the changed string; a geometry/style change
+                // must re-frame every visible slot even when the string is byte-identical
+                // (`0:05` -> `0:00`), or the glyphs keep the previous track's frame (#154-3).
+                let force_layout = geometry_changed || style_changed;
+                self.update_compact_glyphs(&frame.elapsed_text, force_layout);
                 if geometry.duration.is_some() {
                     set_text(&ivars.duration, &frame.duration_text);
                 }
-            } else if geometry_changed {
-                self.update_compact_glyphs(&frame.elapsed_text);
             }
 
             if synth_changed {
@@ -996,6 +1029,10 @@ mod imp {
         /// Re-arms from the authoritative frame at the next displayed-second boundary. Live
         /// streams with an unknown duration still tick; only a paused or unknown position stops.
         fn schedule_compact_timer(&self) {
+            if !self.ivars().compact_time_visible.get() {
+                self.stop_compact_timer();
+                return;
+            }
             let (elapsed, known, playing, rate) = {
                 let frame = self.ivars().frame.borrow();
                 let Some(frame) = frame.as_ref() else {
@@ -1020,7 +1057,7 @@ mod imp {
         /// One clock-driven tick: advance from the frame's authoritative position and rate,
         /// write the current glyphs, then request the next whole displayed second.
         fn compact_tick(&self) {
-            if !self.ivars().compact.get() {
+            if !self.ivars().compact.get() || !self.ivars().compact_time_visible.get() {
                 self.stop_compact_timer();
                 return;
             }
@@ -1043,7 +1080,7 @@ mod imp {
             let elapsed = (base + now.saturating_duration_since(at).as_secs_f64() * rate).max(0.0);
             frame.elapsed_secs = elapsed;
             format_media_time_into(&mut frame.elapsed_text, elapsed);
-            self.update_compact_glyphs(&frame.elapsed_text);
+            self.update_compact_glyphs(&frame.elapsed_text, false);
             LAST_ELAPSED_MS.store((elapsed.max(0.0) * 1000.0) as u64, Ordering::Relaxed);
             UPDATES.fetch_add(1, Ordering::Relaxed);
             drop(frame_ref);
@@ -1052,9 +1089,20 @@ mod imp {
 
         /// Writes the compact elapsed label as pre-rendered glyph images. Every text change
         /// re-lays the slots; only changed cells get a new image. No CoreText runs here.
-        fn update_compact_glyphs(&self, text: &str) {
+        ///
+        /// `force_layout` re-frames every visible slot even when the string is unchanged. A
+        /// track change can keep the same digits (`0:05` -> `0:00`) while the elapsed box moves,
+        /// and the glyph layers must follow it (#154-3).
+        fn update_compact_glyphs(&self, text: &str, force_layout: bool) {
             let ivars = self.ivars();
-            if ivars.compact_glyph_text.borrow().as_str() == text {
+            if !ivars.compact_time_visible.get() {
+                ivars.elapsed.setHidden(true);
+                for glyph in &ivars.compact_glyphs {
+                    glyph.setHidden(true);
+                }
+                return;
+            }
+            if !force_layout && ivars.compact_glyph_text.borrow().as_str() == text {
                 return;
             }
             let images = ivars.compact_glyph_images.borrow();
@@ -1126,9 +1174,11 @@ mod imp {
                 _ => 0.0,
             };
             // The layout is recomputed on every text change; frames are written only when the
-            // computed geometry differs (a digit/colon swap moves every later slot).
-            let layout_changed = (0..COMPACT_GLYPH_CELLS)
-                .any(|cell| width_of(current[cell]) != width_of(previous[cell]));
+            // computed geometry differs (a digit/colon swap moves every later slot) or the
+            // owner forced a re-layout after a geometry/style change.
+            let layout_changed = force_layout
+                || (0..COMPACT_GLYPH_CELLS)
+                    .any(|cell| width_of(current[cell]) != width_of(previous[cell]));
             for (cell, glyph) in ivars.compact_glyphs.iter().enumerate() {
                 let Some((index, cell_width)) = cells[cell] else {
                     if previous[cell] != '\0' || !glyph.isHidden() {
@@ -1413,7 +1463,8 @@ mod imp {
                     geometry,
                     frame,
                     synth,
-                } => view.apply_compact(&style, &geometry, &frame, &synth),
+                    time_visible,
+                } => view.apply_compact(&style, &geometry, &frame, &synth, time_visible),
             }
             true
         })

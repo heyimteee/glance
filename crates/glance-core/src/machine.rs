@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::battery::{BatterySnapshot, BatteryState};
 use crate::calendar::CalendarState;
-use crate::config::AppConfig;
+use crate::config::{AppConfig, CompactPillLayout};
 use crate::diag::Level;
 use crate::display::{
     DisplayFullscreenState, DisplayGeometry, DisplaySelection, NotchDimensions, NotchGeometry,
@@ -512,8 +512,19 @@ impl NotchMachine {
             .and_then(|track| track.resolved_bundle_id())
     }
 
+    /// Whether the compact music layout may produce an automatic pill at all.
+    ///
+    /// `None` suppresses only the music pill. A battery alert is a separate live activity and
+    /// still wakes `CompactPill` normally.
+    pub fn automatic_music_pill_enabled(&self) -> bool {
+        self.app_config.compact_pill_layout != CompactPillLayout::None
+    }
+
     pub fn should_show_compact_pill(&self) -> bool {
-        self.has_live_activity() && !self.display_suspended && !self.is_fullscreen_auto_hidden()
+        let music = self.media_active && self.automatic_music_pill_enabled();
+        (music || self.battery.has_active_alert())
+            && !self.display_suspended
+            && !self.is_fullscreen_auto_hidden()
     }
 
     pub const fn dimensions(&self) -> NotchDimensions {
@@ -525,7 +536,10 @@ impl NotchMachine {
                 if self.battery.has_active_alert() {
                     NotchDimensions::compact_battery_pill(self.geometry)
                 } else {
-                    NotchDimensions::compact_pill(self.geometry)
+                    NotchDimensions::compact_pill_for_layout(
+                        self.geometry,
+                        self.app_config.compact_pill_layout,
+                    )
                 }
             }
             NotchPhase::ExpandedNotch => NotchDimensions::expanded(),
@@ -2027,6 +2041,8 @@ impl NotchMachine {
             || next.auto_switch_display != self.app_config.auto_switch_display;
         let fullscreen_policy_changed =
             next.fullscreen_auto_hide != self.app_config.fullscreen_auto_hide;
+        let compact_layout_changed =
+            next.compact_pill_layout != self.app_config.compact_pill_layout;
         let prev_alert = self.battery.has_active_alert();
         let excluded = next.exclude_from_capture;
         let visible = next.show_menu_bar_icon;
@@ -2082,6 +2098,16 @@ impl NotchMachine {
         }
         if fullscreen_policy_changed {
             effects.extend(self.reconcile_live_activity(prev_alert));
+        }
+        if compact_layout_changed {
+            effects.extend(self.reconcile_live_activity(prev_alert));
+            // Full and minimal have different visible widths, so the passive hover band and
+            // click-through boundary must follow the new pill shape immediately.
+            if self.phase == NotchPhase::CompactPill {
+                effects.push(PlatformCommand::SetPassiveEdgeFocus(
+                    self.compact_pill_focus_rect(),
+                ));
+            }
         }
         effects.push(PlatformCommand::SaveConfig(Box::new(
             self.app_config.clone(),
@@ -2295,7 +2321,14 @@ impl NotchMachine {
             .active_display
             .as_ref()
             .or_else(|| self.connected_displays.first())?;
-        Some(display.compact_pill_rect(self.geometry))
+        // The battery alert keeps the full pill's hit shape; only the music pill follows the
+        // user's compact-layout preference.
+        let layout = if self.battery.has_active_alert() {
+            CompactPillLayout::Full
+        } else {
+            self.app_config.compact_pill_layout
+        };
+        Some(display.compact_pill_rect_for_layout(self.geometry, layout))
     }
 
     fn enter_compact_pill(&mut self) -> Effects<PlatformCommand> {

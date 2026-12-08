@@ -1,3 +1,4 @@
+use glance_core::config::CompactPillLayout;
 use glance_core::display::{
     DisplayGeometry, NotchDimensions, NotchGeometry, Rect, appkit_point_to_top_down,
     appkit_rect_to_top_down,
@@ -259,4 +260,51 @@ fn compact_pill_focus_rect_covers_the_visible_pill_shape_but_not_the_canvas() {
     assert!(!pill.contains(525.0, 26.0));
     assert!(!pill.contains(986.0, 26.0));
     assert!(!pill.contains(756.0, 52.0));
+}
+
+#[test]
+fn compact_pill_layout_full_and_none_keep_the_shipped_460_pt_pill_and_minimal_is_tight() {
+    let geom = NotchGeometry {
+        width: 202.0,
+        height: 38.0,
+        has_hardware_notch: true,
+        menu_bar_height: 38.0,
+    };
+    let full = NotchDimensions::compact_pill_for_layout(geom, CompactPillLayout::Full);
+    assert_eq!(full, NotchDimensions::compact_pill(geom));
+    assert_eq!(full.total_width(), 460.0);
+    assert_eq!(
+        NotchDimensions::compact_pill_for_layout(geom, CompactPillLayout::None),
+        full,
+        "None never enters the music phase; the shared canvas math stays full-sized"
+    );
+
+    let minimal = NotchDimensions::compact_pill_for_layout(geom, CompactPillLayout::Minimal);
+    assert_eq!(
+        minimal.core_width,
+        geom.width + 2.0 * NotchDimensions::COMPACT_MINIMAL_WING_WIDTH
+    );
+    assert_eq!(
+        (minimal.core_width - geom.width) * 0.5,
+        NotchDimensions::COMPACT_MINIMAL_WING_WIDTH
+    );
+    assert_eq!(
+        minimal.total_width(),
+        geom.width + 2.0 * NotchDimensions::COMPACT_MINIMAL_WING_WIDTH + 12.0
+    );
+    assert!(minimal.total_width() < full.total_width());
+
+    // A wider hardware notch still gets 48 pt of symmetric wing, and the cap keeps the pill
+    // inside the retained canvas.
+    let wide = NotchGeometry {
+        width: 224.0,
+        height: 38.0,
+        has_hardware_notch: true,
+        menu_bar_height: 38.0,
+    };
+    let wide_minimal = NotchDimensions::compact_pill_for_layout(wide, CompactPillLayout::Minimal);
+    assert_eq!(
+        (wide_minimal.core_width - wide.width) * 0.5,
+        NotchDimensions::COMPACT_MINIMAL_WING_WIDTH
+    );
 }

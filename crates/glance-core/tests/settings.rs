@@ -1,5 +1,5 @@
 use glance_core::calendar::CalendarAuthStatus;
-use glance_core::config::{AppConfig, FullscreenAutoHide};
+use glance_core::config::{AppConfig, CompactPillLayout, FullscreenAutoHide};
 use glance_core::display::{DisplayGeometry, Rect};
 use glance_core::machine::NotchPhase;
 use glance_core::motion::MotionSpeedTier;
@@ -207,6 +207,30 @@ fn media_and_calendar_edits_and_force_deep_dormant_emit_expected_actions() {
     assert_eq!(model.calendar_auth(), CalendarAuthStatus::Disabled);
 
     assert_eq!(model.force_deep_dormant(), SettingsAction::ForceDeepDormant);
+}
+
+#[test]
+fn compact_pill_layout_edit_emits_the_persisted_config_and_is_a_no_op_when_unchanged() {
+    let mut model = SettingsModel::new(AppConfig::default());
+    assert_eq!(model.config().compact_pill_layout, CompactPillLayout::Full);
+
+    for layout in [
+        CompactPillLayout::Minimal,
+        CompactPillLayout::None,
+        CompactPillLayout::Full,
+    ] {
+        let action = model.set_compact_pill_layout(layout);
+        assert!(
+            matches!(action, Some(SettingsAction::ConfigChanged(ref cfg)) if cfg.compact_pill_layout == layout),
+            "selecting {layout:?} must persist it"
+        );
+        assert_eq!(model.config().compact_pill_layout, layout);
+        assert_eq!(
+            model.set_compact_pill_layout(layout),
+            None,
+            "the same layout is a no-op"
+        );
+    }
 }
 
 #[test]

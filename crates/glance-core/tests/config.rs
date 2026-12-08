@@ -4,7 +4,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use glance_core::config::{
-    AppConfig, ConfigLoadStatus, ConfigStore, FullscreenAutoHide, config_path_for_home,
+    AppConfig, CompactPillLayout, ConfigLoadStatus, ConfigStore, FullscreenAutoHide,
+    config_path_for_home,
 };
 use glance_core::machine::NotchConfig;
 use glance_core::motion::{MotionSpeed, MotionSpeedTier};
@@ -60,6 +61,11 @@ fn default_config_uses_safe_low_memory_defaults() {
         MotionSpeed::new(1.0),
         "motion defaults to Balanced"
     );
+    assert_eq!(
+        cfg.compact_pill_layout,
+        CompactPillLayout::Full,
+        "the shipped compact pill is the default"
+    );
 
     assert_eq!(
         cfg.notch_config(),
@@ -94,6 +100,7 @@ fn toml_round_trips_every_v1_field_and_enum_variant() {
             selected_calendar_ids: vec!["cal-work".into(), "cal-personal".into()],
             universal_media_remote: true,
             motion_speed: MotionSpeed::new(1.5),
+            compact_pill_layout: CompactPillLayout::Minimal,
         };
 
         let encoded = original.to_toml_string().expect("serialize config to TOML");
@@ -127,6 +134,32 @@ fn partial_and_forward_compatible_toml_fills_missing_fields_with_defaults() {
     assert!(decoded.selected_calendar_ids.is_empty());
     assert!(decoded.universal_media_remote);
     assert_eq!(decoded.motion_speed, MotionSpeed::default());
+    assert_eq!(
+        decoded.compact_pill_layout,
+        CompactPillLayout::Full,
+        "an older config without the key keeps the shipped full pill"
+    );
+}
+
+#[test]
+fn compact_pill_layout_persists_and_defaults_to_full() {
+    assert_eq!(
+        AppConfig::default().compact_pill_layout,
+        CompactPillLayout::Full
+    );
+    for layout in [
+        CompactPillLayout::Full,
+        CompactPillLayout::Minimal,
+        CompactPillLayout::None,
+    ] {
+        let config = AppConfig {
+            compact_pill_layout: layout,
+            ..AppConfig::default()
+        };
+        let encoded = config.to_toml_string().expect("serialize compact layout");
+        let decoded = AppConfig::from_toml_str(&encoded).expect("parse compact layout");
+        assert_eq!(decoded.compact_pill_layout, layout);
+    }
 }
 
 #[test]
@@ -225,6 +258,7 @@ fn store_saves_atomically_creates_parent_dirs_and_leaves_no_temp_files() {
         selected_calendar_ids: vec!["work".into()],
         universal_media_remote: true,
         motion_speed: MotionSpeed::new(0.75),
+        compact_pill_layout: CompactPillLayout::Full,
     };
 
     store.save(&first).expect("save first config");

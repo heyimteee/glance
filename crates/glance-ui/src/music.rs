@@ -480,7 +480,9 @@ pub fn compact_pill_view(state: &NotchShellState) -> El {
     let track = media.track();
 
     let geometry = state.machine().geometry();
-    let compact = NotchDimensions::compact_pill(geometry);
+    let layout = state.machine().app_config().compact_pill_layout;
+    let minimal = layout == glance_core::config::CompactPillLayout::Minimal;
+    let compact = NotchDimensions::compact_pill_for_layout(geometry, layout);
     let wing_width = ((compact.core_width - geometry.width) * 0.5).max(0.0);
     // Keep the whole metadata group outside the actual hardware housing, then let the
     // title/artist ellipsize inside the remaining outer padding. A fixed 80 pt column only
@@ -648,14 +650,23 @@ pub fn compact_pill_view(state: &NotchShellState) -> El {
                     .live_opacity(&visuals.compact_left_opacity),
             );
     }
-    let left_wing = row()
-        .w(left_wing_content_width)
-        .items_center()
-        .child(spectrum)
-        .child(spacer())
-        .child(time_cluster);
+    let left_wing = if minimal {
+        // Tight wing: the 3 synth bars alone, centred in the 24 pt content column.
+        row()
+            .w(left_wing_content_width)
+            .justify_center()
+            .items_center()
+            .child(spectrum)
+    } else {
+        row()
+            .w(left_wing_content_width)
+            .items_center()
+            .child(spectrum)
+            .child(spacer())
+            .child(time_cluster)
+    };
 
-    row()
+    let mut root = row()
         .key("notch-compact-inner")
         .label(
             media
@@ -670,8 +681,11 @@ pub fn compact_pill_view(state: &NotchShellState) -> El {
         .gap(7.0)
         .child(left_wing)
         .child(spacer())
-        .child(artwork)
-        .child(meta)
+        .child(artwork);
+    if !minimal {
+        root = root.child(meta);
+    }
+    root
 }
 
 /// Renders the centered expanded Home Music player wrapped in [`rune::memo`] so high-

@@ -8,7 +8,8 @@
 
 use glance_core::media_time::{
     COMPACT_TIME_MIN_FONT_SIZE, COMPACT_TIME_ROW_GAP, COMPACT_TIME_SLASH_WIDTH,
-    UNKNOWN_MEDIA_TIME_TEXT, compact_time_row_layout, media_time_text_width,
+    UNKNOWN_MEDIA_TIME_TEXT, compact_time_line_height, compact_time_row_layout,
+    media_time_text_width,
 };
 
 /// Reference 14-inch left wing: 88 pt of content, an 11.5 pt spectrum column and the 1 pt
@@ -49,10 +50,23 @@ fn compact_time_row_reads_elapsed_slash_duration_as_one_adjacent_run() {
          duration {duration:?}"
     );
 
-    // One baseline: all three pieces share the row's top and height.
-    assert_eq!([elapsed.y, slash.y, duration.y], [TOP; 3]);
-    assert_eq!([elapsed.height, slash.height, duration.height], [HEIGHT; 3]);
-    assert_eq!([row.cluster.y, row.cluster.height], [TOP, HEIGHT]);
+    // One baseline: all three pieces share the render line height, centred in the box Rune
+    // reported (the box only locates a centre; it never sets the line height, #154-2).
+    let line_height = compact_time_line_height(row.font_size);
+    let expected_top = TOP + (HEIGHT - line_height) * 0.5;
+    assert_eq!(
+        [elapsed.y, slash.y, duration.y],
+        [expected_top; 3],
+        "elapsed, slash and duration share one baseline"
+    );
+    assert_eq!(
+        [elapsed.height, slash.height, duration.height],
+        [line_height; 3]
+    );
+    assert_eq!(
+        [row.cluster.y, row.cluster.height],
+        [expected_top, line_height]
+    );
 
     // A short track keeps the 9 pt clock and its reserved label box.
     assert_eq!(row.font_size, 9.0);
@@ -153,6 +167,97 @@ fn compact_time_row_omits_the_slash_when_the_duration_is_unknown() {
         unknown_elapsed.slash.expect("slash").x
             > unknown_elapsed.elapsed.x + unknown_elapsed.elapsed.width
     );
+}
+
+// REG-T154-2: see docs/regressions.md
+#[test]
+fn compact_time_row_uses_one_render_line_height_for_elapsed_slash_and_duration() {
+    // The native glyph images are rendered at 1.4x the font size (12.6 pt at 9 pt). When the
+    // row keeps Rune's transient 12 pt box instead, `CALayer.contentsGravity = resize` squashes
+    // the elapsed glyphs and lifts them above the live slash/duration layers (#154-2).
+    let cases: [(&str, Option<&str>, f64); 4] = [
+        ("0:09", Some("3:42"), 222.0),
+        ("00:01", Some("24:31"), 1_471.0),
+        ("1:02:03", Some("2:34:56"), 9_296.0),
+        (UNKNOWN_MEDIA_TIME_TEXT, None, 0.0),
+    ];
+    for (elapsed_text, duration_text, duration_secs) in cases {
+        let row = compact_time_row_layout(
+            RIGHT,
+            TOP,
+            HEIGHT,
+            elapsed_text,
+            duration_text,
+            duration_secs,
+            AVAILABLE,
+        );
+        let line_height = compact_time_line_height(row.font_size);
+        assert_eq!(
+            row.elapsed.height, line_height,
+            "{elapsed_text:?}/{duration_text:?} must use the 1.4x render line height"
+        );
+        if let Some(slash) = row.slash {
+            assert_eq!(slash.height, line_height, "slash line height");
+            assert_eq!(slash.y, row.elapsed.y, "slash baseline");
+        }
+        if let Some(duration) = row.duration {
+            assert_eq!(duration.height, line_height, "duration line height");
+            assert_eq!(duration.y, row.elapsed.y, "duration baseline");
+        }
+        assert_eq!(row.cluster.height, line_height, "cluster line height");
+    }
+}
+
+// REG-T154-2: see docs/regressions.md
+#[test]
+fn compact_time_row_centres_on_the_requested_box_not_its_transient_height() {
+    // Rune reports the time cluster box while the track changes. Its `y`/`height` are not
+    // authoritative: the row must sit on the box's vertical centre at the render line height.
+    for (top, height) in [(13.06_f32, 11.88_f32), (400.0, 2.0), (-20.0, 40.0)] {
+        let row =
+            compact_time_row_layout(RIGHT, top, height, "0:09", Some("3:42"), 222.0, AVAILABLE);
+        let line_height = compact_time_line_height(row.font_size);
+        let centre = top + height * 0.5;
+        assert!(
+            (row.elapsed.y + row.elapsed.height * 0.5 - centre).abs() <= 0.01,
+            "row centre {} must equal box centre {centre}",
+            row.elapsed.y + row.elapsed.height * 0.5
+        );
+        assert_eq!(row.elapsed.height, line_height);
+    }
+}
+
+// REG-T154-3: see docs/regressions.md
+#[test]
+fn compact_time_row_stays_on_one_baseline_across_every_track_change() {
+    // A track change moves the duration format, the font size and the elapsed box width. The
+    // three pieces must still share a baseline and a line height so no glyph layer freezes at
+    // the previous track's frame (#154-3).
+    let cases: [(&str, Option<&str>, f64); 5] = [
+        ("0:05", Some("3:57"), 237.0),
+        ("0:00", Some("0:09"), 9.0),
+        ("0:01", Some("24:31"), 1_471.0),
+        ("1:02:03", Some("2:34:56"), 9_296.0),
+        (UNKNOWN_MEDIA_TIME_TEXT, Some("1:00:09"), 3_609.0),
+    ];
+    for (elapsed_text, duration_text, duration_secs) in cases {
+        let row = compact_time_row_layout(
+            RIGHT,
+            TOP,
+            HEIGHT,
+            elapsed_text,
+            duration_text,
+            duration_secs,
+            AVAILABLE,
+        );
+        let line = row.elapsed.y + row.elapsed.height * 0.5;
+        let slash = row.slash.expect("a known duration has a slash");
+        let duration = row.duration.expect("a known duration has a duration box");
+        assert!((slash.y + slash.height * 0.5 - line).abs() <= 0.01);
+        assert!((duration.y + duration.height * 0.5 - line).abs() <= 0.01);
+        assert_eq!(slash.height, row.elapsed.height);
+        assert_eq!(duration.height, row.elapsed.height);
+    }
 }
 
 // REG-T154-1: see docs/regressions.md

@@ -192,6 +192,28 @@ impl CompactMediaGeometry {
         }
     }
 
+    /// Geometry for the minimal pill: the synth column only, no clock pieces.
+    ///
+    /// The native layer still receives a `ShowCompact` update (so the window-server synth
+    /// animates), but `time_visible` is false and every time box has zero width. A zero-width
+    /// box cannot paint a glyph, and the native frame stays exactly the spectrum rectangle.
+    pub fn synth_only(spectrum: Rect) -> Self {
+        let edge = Rect::new(
+            spectrum.x + spectrum.width,
+            spectrum.y,
+            0.0,
+            compact_time_line_height(COMPACT_TIME_FONT_SIZE),
+        );
+        Self {
+            spectrum,
+            elapsed: edge,
+            slash: None,
+            duration: None,
+            time: edge,
+            font_size: COMPACT_TIME_FONT_SIZE,
+        }
+    }
+
     /// One native view frame covering the bars and the whole time run, with no negative extent.
     pub fn native_frame(&self) -> Rect {
         let mut min_x = self.spectrum.x.min(self.time.x);
@@ -467,6 +489,17 @@ pub fn compact_time_font_for_width(label_width: f32, duration_secs: f64) -> f32 
         .clamp(COMPACT_TIME_MIN_FONT_SIZE, COMPACT_TIME_FONT_SIZE)
 }
 
+/// Vertical line box shared by every compact clock piece.
+///
+/// The native layer renders elapsed digits into a bitmap of this height and places the live
+/// `/` and duration `CATextLayer`s at the same height. `1.4x` the font is the `CATextLayer`
+/// line box the glyph renderer already used; rounding up to a whole point keeps the `2x`
+/// backing bitmap an exact integer pixel count, so the bitmap's `kCAGravityResize` mapping is
+/// 1:1 and the elapsed glyphs cannot sit a fraction of a point above the slash (#154-2).
+pub fn compact_time_line_height(font_size: f32) -> f32 {
+    (font_size.max(0.0) * 1.4).ceil()
+}
+
 /// One compact time row, laid out by the **right-aligned adjacent run** rule.
 ///
 /// The expanded card reads `33:34 / 1:00:09` with its three pieces adjacent. The compact row
@@ -498,22 +531,29 @@ pub struct CompactTimeRowLayout {
 /// format this track can display (`m:ss` or `h:mm:ss`, plus [`UNKNOWN_MEDIA_TIME_TEXT`]) fits.
 /// At the floor the boxes keep the full measured text width, so a glyph is never clipped even
 /// when the wing is narrower than the reference 14-inch layout.
+///
+/// The caller's `top_y`/`height` only locate a vertical centre: Rune's transient time-cluster
+/// box may be taller or shorter than the rendered line, so the row always takes
+/// [`compact_time_line_height`] and sits on that box's centre. A track change can therefore
+/// never move the baseline off the synth bars (#154-2, #154-3).
 pub fn compact_time_row_layout(
     right_x: f32,
     top_y: f32,
-    height: f32,
+    box_height: f32,
     elapsed_text: &str,
     duration_text: Option<&str>,
     duration_secs: f64,
     available_width: f32,
 ) -> CompactTimeRowLayout {
     let available = available_width.max(1.0);
-    let height = height.max(0.0);
+    let box_height = box_height.max(0.0);
     let duration_text = duration_text.map(str::trim).filter(|text| !text.is_empty());
     let font_size = match duration_text {
         None => compact_time_font_and_width(available, duration_secs).0,
         Some(text) => compact_time_row_font(available, text, duration_secs),
     };
+    let height = compact_time_line_height(font_size);
+    let top_y = top_y + (box_height - height) * 0.5;
     // The reserved box must fit this tick's elapsed text too (an unknown placeholder, or a
     // provider that briefly reports elapsed longer than its duration).
     let elapsed_width = media_time_reserved_label_width(font_size, duration_secs)
@@ -664,11 +704,15 @@ pub enum MediaTimeUpdate {
         frame: MediaTimeFrame,
     },
     /// The compact left wing: native elapsed/duration labels plus the window-server synth.
+    ///
+    /// `time_visible` is false in the minimal layout: the native layer keeps animating the
+    /// three synth bars but hides every clock piece and arms no label timer.
     ShowCompact {
         style: CompactMediaTimeStyle,
         geometry: CompactMediaGeometry,
         frame: MediaTimeFrame,
         synth: CompactSynth,
+        time_visible: bool,
     },
     Hide,
 }
