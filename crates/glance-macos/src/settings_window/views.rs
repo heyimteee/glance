@@ -1683,10 +1683,12 @@ pub struct SettingsWindowIvars {
     /// A real click on a control that does not track is followed by a separate mouse-up. The
     /// handover waits for that up; a tracking loop consumes the up and ends the click itself.
     awaiting_mouse_up: Cell<bool>,
-    /// One-shot Core Animation commit observer: the handover waits until the click's page
-    /// transaction has committed, then arms the display tick.
+    /// One-shot Core Animation commit observer: records that the click's page transaction has
+    /// committed. The display tick is armed independently at the click end so a tick that lands
+    /// just before this commit is remembered rather than lost.
     commit_observer: RefCell<Option<objc2_core_foundation::CFRetained<CFRunLoopObserver>>>,
-    /// One-shot frame probe: the handover runs on the first frame after the click has committed.
+    /// One-shot frame probe: the handover consumes the first display tick after the click ends.
+    /// A tick before the commit is remembered; the commit then completes the handover.
     frame_link: RefCell<Option<Retained<CADisplayLink>>>,
     /// True while the NSWorkspace activation observer is installed.
     workspace_observer: Cell<bool>,
@@ -1770,22 +1772,14 @@ define_class!(
         fn handover_frame(&self, _link: &CADisplayLink) {
             crate::objc_guard::guarded_void("settings_handover_frame", || {
                 super::gate::trace_mark("ho_frame");
-                let action = self.ivars().key_handover.borrow_mut().on_tick();
-                if action != SettingsKeyAction::RequestKey {
-                    // A tick before the transaction commit is not a presentation boundary.
-                    // Keep the link only while the handover can still use a later tick; a
-                    // cancelled, presented or keyed panel must not leave a 120 Hz link alive.
-                    let phase = self.ivars().key_handover.borrow().phase();
-                    if !matches!(
-                        phase,
-                        SettingsKeyPhase::ClickInFlight | SettingsKeyPhase::HandoverDue
-                    ) {
-                        self.invalidate_frame_link();
-                    }
-                    return;
-                }
+                // One post-click tick is all the handover can ever use: it either completes the
+                // handover now (the commit settled first) or is remembered until the commit
+                // arrives. Invalidate before acting so no 120 Hz link survives either branch.
                 self.invalidate_frame_link();
-                self.request_key_after_click();
+                let action = self.ivars().key_handover.borrow_mut().on_tick();
+                if action == SettingsKeyAction::RequestKey {
+                    self.request_key_after_click();
+                }
             });
         }
 
@@ -1794,13 +1788,7 @@ define_class!(
         #[unsafe(method(workspaceActivated:))]
         fn workspace_activated(&self, _notification: &objc2_foundation::NSNotification) {
             crate::objc_guard::guarded_void("settings_workspace_activated", || {
-                let phase = self.ivars().key_handover.borrow().phase();
-                if matches!(
-                    phase,
-                    SettingsKeyPhase::ClickInFlight
-                        | SettingsKeyPhase::HandoverDue
-                        | SettingsKeyPhase::Committed
-                ) {
+                if self.ivars().key_handover.borrow().phase().is_pending() {
                     super::gate::trace_mark("ho_cancel_app");
                     self.cancel_key_handover();
                 }
@@ -1977,14 +1965,19 @@ impl SettingsWindow {
         if action == SettingsKeyAction::RequestKey {
             self.request_key_after_click();
         } else {
+            // Both remaining boundaries are armed together. The frame link is what catches a
+            // display tick that lands a few tens of microseconds before Core Animation's
+            // commit; without it that tick is lost and the handover waits a whole frame.
             self.arm_commit_observer();
+            self.arm_frame_link();
         }
     }
 
-    /// Wait for the Core Animation transaction containing the click's page change to commit.
+    /// Record the Core Animation transaction containing the click's page change.
     ///
-    /// A display tick can arrive before that commit (the 69c2c3a race), so the tick is only
-    /// armed from the commit observer, ordered after Core Animation's before-waiting observer.
+    /// A display tick can arrive before that commit (the 69c2c3a race); the tick link armed at
+    /// the click end remembers such a tick. This observer is ordered after Core Animation's
+    /// before-waiting commit observer, so it records the commit rather than racing it.
     fn arm_commit_observer(&self) {
         if !self.isVisible() || self.isKeyWindow() {
             self.cancel_key_handover();
@@ -2002,7 +1995,7 @@ impl SettingsWindow {
         };
         let block = block2::RcBlock::new(move |_observer: *mut CFRunLoopObserver, _activity| {
             crate::objc_guard::guarded_void("settings_handover_commit", || {
-                keep_alive.commit_and_arm_tick();
+                keep_alive.handle_commit_observer();
             });
         });
         // Core Animation commits its before-waiting transaction at order 2_000_000. Running one
@@ -2032,20 +2025,26 @@ impl SettingsWindow {
         *self.ivars().commit_observer.borrow_mut() = Some(observer);
     }
 
-    fn commit_and_arm_tick(&self) {
+    fn handle_commit_observer(&self) {
         self.invalidate_commit_observer();
         super::gate::trace_mark("ho_commit");
         if !self.isVisible() || self.isKeyWindow() {
             self.cancel_key_handover();
             return;
         }
-        self.ivars().key_handover.borrow_mut().on_commit();
         glance_core::diag::event(glance_core::diag::Level::Info, "settings.key")
             .field("stage", "commit")
             .field("generation", self.ivars().key_generation.get())
             .emit();
-        let phase = self.ivars().key_handover.borrow().phase();
-        if phase == SettingsKeyPhase::Committed || phase == SettingsKeyPhase::ClickInFlight {
+        let action = self.ivars().key_handover.borrow_mut().on_commit();
+        if action == SettingsKeyAction::RequestKey {
+            // The tick settled first and was remembered; the commit is the second boundary, so
+            // the key can go now without waiting for another display tick.
+            self.invalidate_frame_link();
+            self.request_key_after_click();
+        } else if self.ivars().key_handover.borrow().phase() == SettingsKeyPhase::Committed {
+            // The commit settled first; the one-shot display link is already armed from the
+            // click end (arm is a no-op when a link exists), and its next tick hands over.
             self.arm_frame_link();
         }
     }

@@ -30,7 +30,7 @@ fn a_click_on_a_non_key_panel_hands_over_once_after_commit_and_presentation() {
 
     // The page change has happened and its transaction has committed; the panel is still not
     // key and the next display tick is the presentation boundary.
-    gate.on_commit();
+    assert_eq!(gate.on_commit(), SettingsKeyAction::None);
     assert_eq!(gate.phase(), SettingsKeyPhase::ClickInFlight);
     assert_eq!(gate.on_click_ended(), SettingsKeyAction::None);
     assert_eq!(gate.phase(), SettingsKeyPhase::Committed);
@@ -40,7 +40,7 @@ fn a_click_on_a_non_key_panel_hands_over_once_after_commit_and_presentation() {
     gate.on_keyed();
     assert_eq!(gate.phase(), SettingsKeyPhase::Key);
     // Becoming key does not redo the handover, and a repeated commit/tick cannot ask twice.
-    gate.on_commit();
+    assert_eq!(gate.on_commit(), SettingsKeyAction::None);
     assert_eq!(gate.on_tick(), SettingsKeyAction::None);
     assert_eq!(gate.on_click_ended(), SettingsKeyAction::None);
 }
@@ -54,15 +54,52 @@ fn a_tick_before_the_commit_never_requests_the_key() {
     assert_eq!(gate.phase(), SettingsKeyPhase::HandoverDue);
 
     // The race seen on 69c2c3a: the display link fired 1 ms after arming, before Core Animation
-    // committed the click's transaction. A tick is not a commit.
+    // committed the click's transaction. A tick is not a commit, so it cannot request the key...
     assert_eq!(gate.on_tick(), SettingsKeyAction::None);
     assert_eq!(gate.phase(), SettingsKeyPhase::HandoverDue);
     assert_eq!(gate.on_tick(), SettingsKeyAction::None);
 
-    gate.on_commit();
+    // ...but it is a presentation opportunity and must be remembered. The commit is the second
+    // boundary; when it settles after the tick, the key is requested at the commit instead of
+    // waiting for a second tick (the 44-52 us frame-before-commit split in wave 2).
+    assert_eq!(gate.on_commit(), SettingsKeyAction::RequestKey);
+    assert_eq!(gate.phase(), SettingsKeyPhase::Presented);
+    assert_eq!(gate.on_tick(), SettingsKeyAction::None);
+    assert_eq!(gate.on_commit(), SettingsKeyAction::None);
+}
+
+// REG-T155-5: see docs/regressions.md
+#[test]
+fn a_commit_before_the_tick_waits_for_the_tick() {
+    let mut gate = SettingsKeyHandover::new();
+    gate.on_click_began(true);
+    gate.on_click_ended();
+    assert_eq!(gate.on_commit(), SettingsKeyAction::None);
     assert_eq!(gate.phase(), SettingsKeyPhase::Committed);
+
+    // The commit settled first. Nothing may key the panel until a post-click display tick
+    // presents the page; only then is the committed transaction visible.
     assert_eq!(gate.on_tick(), SettingsKeyAction::RequestKey);
     assert_eq!(gate.phase(), SettingsKeyPhase::Presented);
+    assert_eq!(gate.on_tick(), SettingsKeyAction::None);
+    assert_eq!(gate.on_commit(), SettingsKeyAction::None);
+}
+
+// REG-T155-5: see docs/regressions.md
+#[test]
+fn an_app_switch_after_the_tick_and_before_the_commit_never_keys_the_panel() {
+    let mut gate = SettingsKeyHandover::new();
+    gate.on_click_began(true);
+    gate.on_click_ended();
+    assert_eq!(gate.phase(), SettingsKeyPhase::HandoverDue);
+    assert_eq!(gate.on_tick(), SettingsKeyAction::None);
+
+    // An app switch drops the pending handover together with the remembered tick; the commit
+    // that lands afterwards must not revive it.
+    gate.cancel();
+    assert_eq!(gate.phase(), SettingsKeyPhase::Waiting);
+    assert_eq!(gate.on_commit(), SettingsKeyAction::None);
+    assert_eq!(gate.phase(), SettingsKeyPhase::Waiting);
 }
 
 // REG-T155-2: see docs/regressions.md
@@ -94,7 +131,7 @@ fn a_background_or_refused_click_never_hands_the_keyboard_over() {
     assert_eq!(gate.phase(), SettingsKeyPhase::Waiting);
 }
 
-// REG-T155-2: see docs/regressions.md
+// REG-T155-2, REG-T155-5: see docs/regressions.md
 #[test]
 fn an_app_switch_after_the_commit_and_before_the_tick_never_keys_the_panel() {
     let mut gate = SettingsKeyHandover::new();
