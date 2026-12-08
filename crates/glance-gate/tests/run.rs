@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use glance_gate::clock::SystemClock;
+use glance_gate::executor::ExitStatus;
 use glance_gate::guard::{DeviceUse, GuardSnapshot};
 use glance_gate::journal::{JournalEvent, VecJournal};
 use glance_gate::plan::{AwayApproval, DeferredStage, HostOs, Mode, Request, StageTable, plan};
@@ -18,7 +19,7 @@ use glance_gate::verdict::{
 
 use support::{
     FakeExecution, FakeExecutor, RecordingJournal, ScriptedGuard, VirtualClock, healthy, host,
-    host_with, scenario_stage, stage,
+    host_with, scenario_stage, stage, swift_pretty,
 };
 
 fn hidden_plan(stages: Vec<glance_gate::stage::Stage>) -> glance_gate::plan::Plan {
@@ -873,6 +874,105 @@ fn scenario_pass_output() -> String {
     .expect("fixture JSON")
 }
 
+const CANARY_TARGET: &str = "hover_opens_with_settings_behind_another_app";
+
+/// The exact two-document stdout of `vsession-scenario reg027 --expect-fail=<target>` on a
+/// mismatch: the full summary (with its typed checks) followed by the mismatch object, which
+/// has no `checks`. Rendered the way Swift's `JSONSerialization` prints it.
+fn canary_expect_fail_output(target_ok: bool, safety_attribution: &str) -> String {
+    let checks = serde_json::json!([
+        {
+            "id": CANARY_TARGET,
+            "ok": target_ok,
+            "detail": {}
+        },
+        {
+            "id": "real_cursor_unchanged",
+            "ok": false,
+            "detail": {
+                "attribution": safety_attribution,
+                "before": [10, 20],
+                "after": [11, 21],
+                "hid_idle": 1.5,
+                "real_events": 2,
+                "user_input_source": "detector"
+            }
+        }
+    ]);
+    let all_checks = checks.as_array().expect("checks array");
+    let failed: Vec<String> = all_checks
+        .iter()
+        .filter(|check| check["ok"] == false)
+        .map(|check| check["id"].as_str().expect("id").to_owned())
+        .collect();
+    let targets = vec![CANARY_TARGET.to_owned()];
+    let missing: Vec<String> = targets
+        .iter()
+        .filter(|target| !failed.contains(target))
+        .cloned()
+        .collect();
+    let unexpected: Vec<String> = failed
+        .iter()
+        .filter(|check| !targets.contains(check))
+        .cloned()
+        .collect();
+    let pass = all_checks.len() - failed.len();
+    let summary = swift_pretty(&serde_json::json!({
+        "ok": failed.is_empty(),
+        "scenario": "reg027",
+        "session": "/Users/test/Library/Caches/glance-vsession/reg027",
+        "pid": 4321,
+        "pass": pass,
+        "fail": failed.len(),
+        "checks": checks,
+        "setup_direct": []
+    }));
+    let mismatch = swift_pretty(&serde_json::json!({
+        "ok": false,
+        "error": "expect-fail mismatch",
+        "targets": targets,
+        "failed": failed,
+        "missing": missing,
+        "unexpected": unexpected,
+        "session": "/Users/test/Library/Caches/glance-vsession/reg027"
+    }));
+    format!("{summary}\n{mismatch}")
+}
+
+fn canary_mismatch_only() -> String {
+    let output = canary_expect_fail_output(false, "user");
+    output
+        .split_once("\n{\n")
+        .map(|(_summary, mismatch)| format!("{{\n{mismatch}"))
+        .expect("two documents")
+}
+
+fn canary_clean_output() -> String {
+    swift_pretty(&serde_json::json!({
+        "ok": false,
+        "scenario": "reg027",
+        "session": "/Users/test/Library/Caches/glance-vsession/reg027",
+        "pid": 4321,
+        "pass": 3,
+        "fail": 1,
+        "checks": [{
+            "id": CANARY_TARGET,
+            "ok": false,
+            "detail": {}
+        }],
+        "setup_direct": []
+    }))
+}
+
+fn canary_mismatch_execution(output: String) -> FakeExecution {
+    // `vsession-scenario` exits 2 after printing the mismatch document.
+    FakeExecution {
+        output,
+        exit: ExitStatus::success(2),
+        running_polls: 0,
+    }
+}
+
 #[test]
 fn user_caused_safety_failure_is_invalid_and_retried_to_a_valid_pass() {
     for check in ["real_cursor_unchanged", "front_app_unchanged"] {
@@ -1144,6 +1244,151 @@ fn a_canary_expected_failure_plus_user_safety_failure_is_invalid_then_valid() {
     assert!(report.verdict.is_pass(), "{:?}", report.verdict);
     assert_eq!(executor.commands.len(), 2);
     assert_eq!(report.stages[0].attempts.len(), 2);
+}
+
+#[test]
+fn a_canary_expect_fail_mismatch_keeps_its_typed_checks_and_retries_a_user_move() {
+    // The real tool prints the summary first and the mismatch document second. Parsing the
+    // last document alone dropped every typed check, so the runner saw only a scenario error
+    // and could never classify the user-disturbed attempt as invalid.
+    let mut executor = FakeExecutor::default()
+        .with_execution(canary_mismatch_execution(canary_expect_fail_output(
+            false, "user",
+        )))
+        .with_execution(FakeExecution::pass(canary_clean_output()));
+    let stage = scenario_stage(
+        "canary",
+        glance_gate::stage::AppRole::Fixed,
+        "reg027",
+        glance_gate::stage::ScenarioExpectation::Canary {
+            must_fail: vec![CANARY_TARGET.to_owned()],
+        },
+    );
+    let report = run(
+        &hidden_plan(vec![stage]),
+        &mut executor,
+        &mut VirtualClock::default(),
+        &mut ScriptedGuard::healthy(),
+        &mut RecordingJournal::default(),
+    );
+    assert!(report.verdict.is_pass(), "{:?}", report.verdict);
+    assert_eq!(
+        executor.commands.len(),
+        2,
+        "the user-disturbed canary retries"
+    );
+    assert_eq!(report.stages[0].attempts.len(), 2);
+    assert!(matches!(
+        report.stages[0].attempts[0].outcome,
+        StageOutcome::Invalid { .. }
+    ));
+    assert!(
+        report.stages[0]
+            .checks
+            .iter()
+            .any(|check| check.id == CANARY_TARGET && !check.ok),
+        "the final canary keeps its expected target failure"
+    );
+}
+
+#[test]
+fn a_canary_expect_fail_mismatch_whose_target_passed_is_not_retried() {
+    // The mismatch object says the target is missing. Turning that into the summary (or
+    // accepting the safety check alone) would excuse the mismatch because the user moved.
+    let mut executor = FakeExecutor::default()
+        .with_execution(canary_mismatch_execution(canary_expect_fail_output(
+            true, "user",
+        )))
+        .with_execution(FakeExecution::pass(canary_clean_output()));
+    let stage = scenario_stage(
+        "canary",
+        glance_gate::stage::AppRole::Fixed,
+        "reg027",
+        glance_gate::stage::ScenarioExpectation::Canary {
+            must_fail: vec![CANARY_TARGET.to_owned()],
+        },
+    );
+    let report = run(
+        &hidden_plan(vec![stage]),
+        &mut executor,
+        &mut VirtualClock::default(),
+        &mut ScriptedGuard::healthy(),
+        &mut RecordingJournal::default(),
+    );
+    assert!(!report.verdict.is_pass(), "{:?}", report.verdict);
+    assert_eq!(
+        executor.commands.len(),
+        1,
+        "a passed canary target must never be excused by a user move"
+    );
+    assert!(matches!(report.stages[0].status, StageOutcome::Fail { .. }));
+}
+
+#[test]
+fn a_canary_expect_fail_mismatch_attributed_to_the_harness_is_not_retried() {
+    let mut executor = FakeExecutor::default()
+        .with_execution(canary_mismatch_execution(canary_expect_fail_output(
+            false, "harness",
+        )))
+        .with_execution(FakeExecution::pass(canary_clean_output()));
+    let stage = scenario_stage(
+        "canary",
+        glance_gate::stage::AppRole::Fixed,
+        "reg027",
+        glance_gate::stage::ScenarioExpectation::Canary {
+            must_fail: vec![CANARY_TARGET.to_owned()],
+        },
+    );
+    let report = run(
+        &hidden_plan(vec![stage]),
+        &mut executor,
+        &mut VirtualClock::default(),
+        &mut ScriptedGuard::healthy(),
+        &mut RecordingJournal::default(),
+    );
+    assert!(!report.verdict.is_pass(), "{:?}", report.verdict);
+    assert_eq!(
+        executor.commands.len(),
+        1,
+        "a harness attribution is not proof of user input"
+    );
+    assert!(matches!(report.stages[0].status, StageOutcome::Fail { .. }));
+}
+
+#[test]
+fn a_canary_expect_fail_mismatch_without_a_summary_is_a_scenario_error() {
+    let mut executor = FakeExecutor::default()
+        .with_execution(canary_mismatch_execution(canary_mismatch_only()))
+        .with_execution(FakeExecution::pass(canary_clean_output()));
+    let stage = scenario_stage(
+        "canary",
+        glance_gate::stage::AppRole::Fixed,
+        "reg027",
+        glance_gate::stage::ScenarioExpectation::Canary {
+            must_fail: vec![CANARY_TARGET.to_owned()],
+        },
+    );
+    let report = run(
+        &hidden_plan(vec![stage]),
+        &mut executor,
+        &mut VirtualClock::default(),
+        &mut ScriptedGuard::healthy(),
+        &mut RecordingJournal::default(),
+    );
+    assert!(!report.verdict.is_pass(), "{:?}", report.verdict);
+    assert_eq!(
+        executor.commands.len(),
+        1,
+        "a mismatch without a typed summary is a scenario error"
+    );
+    assert!(
+        report.stages[0]
+            .checks
+            .iter()
+            .any(|check| check.id == "scenario_error" && !check.ok),
+        "{:?}",
+        report.stages[0].checks
+    );
 }
 
 #[test]

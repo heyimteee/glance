@@ -465,10 +465,17 @@ def user_input_safety_only(checks, expected_failed):
     """Mirror `run::unexpected_user_safety_only`.
 
     `expected_failed` is the failed-check set the final passing attempt also reports (a
-    canary's expected failures). Every other failed check must be one of the two safety
-    checks, attributed to the user by the live listen-only detector. A dylib/HIDIdleTime
-    attribution is not positive proof, and an unexpected product failure is never excused.
+    canary's expected failures). Every one of them must still be present and failing in the
+    invalid attempt: an attempt that dropped or passed a canary target did not fail it, so a
+    user move must not excuse that attempt and buy a retry.
+
+    Every other failed check must be one of the two safety checks, attributed to the user by
+    the live listen-only detector. A dylib/HIDIdleTime attribution is not positive proof, and
+    an unexpected product failure is never excused.
     """
+    failed_ids = {check["id"] for check in checks if not check["ok"]}
+    if not set(expected_failed) <= failed_ids:
+        return False
     unexpected = [
         check for check in checks if not check["ok"] and check["id"] not in expected_failed
     ]

@@ -1,6 +1,9 @@
-//! Typed scenario judgement. The scenario tool prints one pretty-printed JSON document; a
-//! Canary passes only when every named check failed and every other check passed. Log text is
-//! never read.
+//! Typed scenario judgement. The scenario tool normally prints one pretty-printed JSON
+//! document; on an `--expect-fail` mismatch it prints the full summary first and a mismatch
+//! object second. A Canary passes only when every named check failed and every other check
+//! passed. Log text is never read.
+
+use std::collections::BTreeSet;
 
 use serde::Deserialize;
 
@@ -62,9 +65,33 @@ impl ScenarioVerdict {
     }
 }
 
-/// Parse the last JSON object in the captured output. The scenario tool prints a pretty JSON
-/// document at a line start; preceding `PASS`/`FAIL` check lines are ignored as text.
+/// Parse the typed scenario output. Normally the tool prints one pretty JSON document; on an
+/// `--expect-fail` mismatch it prints the full summary first and a second mismatch object that
+/// has no `checks`. The summary is the document that carries the typed checks, so it is used
+/// only when the trailing mismatch agrees with it; a contradictory mismatch stays an error and
+/// is never turned into a pass. Preceding `PASS`/`FAIL` check lines are ignored as text.
 pub fn parse_output(output: &str) -> Result<ScenarioReport, String> {
+    let parsed: Vec<ScenarioReport> = json_documents(output)
+        .into_iter()
+        .filter_map(|document| serde_json::from_str::<ScenarioReport>(document).ok())
+        .collect();
+    let Some(last) = parsed.last() else {
+        return Err("no typed scenario JSON document in the output".to_owned());
+    };
+    if is_expect_fail_mismatch(last)
+        && let Some(summary) = parsed.len().checked_sub(2).map(|index| &parsed[index])
+        && !summary.checks.is_empty()
+        && mismatch_matches_summary(summary, last)
+    {
+        return Ok(summary.clone());
+    }
+    Ok(last.clone())
+}
+
+/// The JSON documents in the output: each object starts at the beginning of the output or at a
+/// line start, and ends where the next object starts. Splitting the ranges keeps a preceding
+/// summary parseable instead of folding both documents into one slice.
+fn json_documents(output: &str) -> Vec<&str> {
     let mut starts: Vec<usize> = Vec::new();
     if output.trim_start().starts_with('{') {
         starts.push(output.len() - output.trim_start().len());
@@ -72,13 +99,58 @@ pub fn parse_output(output: &str) -> Result<ScenarioReport, String> {
     for (index, _) in output.match_indices("\n{") {
         starts.push(index + 1);
     }
-    for start in starts.into_iter().rev() {
-        let candidate = output[start..].trim();
-        if let Ok(report) = serde_json::from_str::<ScenarioReport>(candidate) {
-            return Ok(report);
-        }
+    let mut documents = Vec::with_capacity(starts.len());
+    for (position, start) in starts.iter().enumerate() {
+        let end = starts.get(position + 1).copied().unwrap_or(output.len());
+        documents.push(output[*start..end].trim());
     }
-    Err("no typed scenario JSON document in the output".to_owned())
+    documents
+}
+
+/// The trailing document `main.swift` prints after an `--expect-fail` mismatch. It describes the
+/// mismatch and never carries the scenario's typed checks.
+fn is_expect_fail_mismatch(report: &ScenarioReport) -> bool {
+    report.error.as_deref() == Some("expect-fail mismatch") && report.checks.is_empty()
+}
+
+/// Whether the mismatch document is exactly what the preceding summary says happened. A missing
+/// target, a different failed set, or unexpected names the summary does not show is a
+/// contradiction: the mismatch must not be replaced by the summary, and cannot buy a retry.
+fn mismatch_matches_summary(summary: &ScenarioReport, mismatch: &ScenarioReport) -> bool {
+    let (Some(targets), Some(failed), Some(missing), Some(unexpected)) = (
+        mismatch.targets.as_ref(),
+        mismatch.failed.as_ref(),
+        mismatch.missing.as_ref(),
+        mismatch.unexpected.as_ref(),
+    ) else {
+        return false;
+    };
+    if !missing.is_empty() {
+        return false;
+    }
+    let summary_failed: BTreeSet<&str> = summary
+        .checks
+        .iter()
+        .filter(|check| !check.ok)
+        .map(|check| check.id.as_str())
+        .collect();
+    let targets: BTreeSet<&str> = targets.iter().map(String::as_str).collect();
+    let failed: BTreeSet<&str> = failed.iter().map(String::as_str).collect();
+    let unexpected: BTreeSet<&str> = unexpected.iter().map(String::as_str).collect();
+    if failed != summary_failed {
+        return false;
+    }
+    let computed_unexpected: BTreeSet<&str> =
+        summary_failed.difference(&targets).copied().collect();
+    if unexpected != computed_unexpected {
+        return false;
+    }
+    targets.iter().all(|target| {
+        summary
+            .checks
+            .iter()
+            .any(|check| check.id == *target && !check.ok)
+    })
 }
 
 /// Judge one typed scenario result.
@@ -210,4 +282,152 @@ fn is_harness_check(id: &str) -> bool {
         "user_activity_",
     ];
     PREFIXES.iter().any(|prefix| id.starts_with(prefix))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stage::ScenarioExpectation;
+
+    const SUMMARY: &str = r#"{
+  "checks" : [
+    {
+      "detail" : {},
+      "id" : "hover_opens_with_settings_behind_another_app",
+      "ok" : false
+    },
+    {
+      "detail" : {
+        "attribution" : "user",
+        "before" : [
+          10,
+          20
+        ],
+        "after" : [
+          11,
+          21
+        ],
+        "hid_idle" : 1.5,
+        "real_events" : 2,
+        "user_input_source" : "detector"
+      },
+      "id" : "real_cursor_unchanged",
+      "ok" : false
+    }
+  ],
+  "fail" : 2,
+  "ok" : false,
+  "pass" : 3,
+  "pid" : 4321,
+  "scenario" : "reg027",
+  "session" : "/Users/test/Library/Caches/glance-vsession/reg027",
+  "setup_direct" : []
+}"#;
+
+    const MISMATCH: &str = r#"{
+  "error" : "expect-fail mismatch",
+  "failed" : [
+    "hover_opens_with_settings_behind_another_app",
+    "real_cursor_unchanged"
+  ],
+  "missing" : [],
+  "ok" : false,
+  "session" : "/Users/test/Library/Caches/glance-vsession/reg027",
+  "targets" : [
+    "hover_opens_with_settings_behind_another_app"
+  ],
+  "unexpected" : [
+    "real_cursor_unchanged"
+  ]
+}"#;
+
+    #[test]
+    fn a_plain_summary_still_parses() {
+        let report = parse_output(SUMMARY).expect("summary");
+        assert_eq!(report.scenario.as_deref(), Some("reg027"));
+        assert_eq!(report.checks.len(), 2);
+        assert!(report.error.is_none());
+    }
+
+    #[test]
+    fn a_trailing_expect_fail_mismatch_keeps_the_summary_checks() {
+        let report = parse_output(&format!("{SUMMARY}\n{MISMATCH}")).expect("summary wins");
+        assert_eq!(report.scenario.as_deref(), Some("reg027"));
+        assert_eq!(
+            report.checks.len(),
+            2,
+            "the typed checks must survive the mismatch document"
+        );
+        assert!(report.error.is_none());
+    }
+
+    #[test]
+    fn a_lone_expect_fail_mismatch_is_a_scenario_error() {
+        let report = parse_output(MISMATCH).expect("mismatch");
+        assert_eq!(report.error.as_deref(), Some("expect-fail mismatch"));
+        assert!(report.checks.is_empty());
+    }
+
+    #[test]
+    fn a_mismatch_that_reports_a_missing_target_is_not_replaced_by_the_summary() {
+        // `missing` non-empty means a canary target passed, contradicting the summary. It must
+        // stay an error rather than become a summary the retry rule could excuse.
+        let contradictory = MISMATCH.replace(
+            r#""missing" : []"#,
+            r#""missing" : [
+    "hover_opens_with_settings_behind_another_app"
+  ]"#,
+        );
+        let report = parse_output(&format!("{SUMMARY}\n{contradictory}")).expect("mismatch");
+        assert_eq!(report.error.as_deref(), Some("expect-fail mismatch"));
+        assert!(report.checks.is_empty());
+    }
+
+    #[test]
+    fn a_mismatch_whose_unexpected_differs_from_the_summary_is_not_trusted() {
+        let contradictory = MISMATCH.replace(
+            r#""unexpected" : [
+    "real_cursor_unchanged"
+  ]"#,
+            r#""unexpected" : [
+    "some_other_check"
+  ]"#,
+        );
+        let report = parse_output(&format!("{SUMMARY}\n{contradictory}")).expect("mismatch");
+        assert_eq!(report.error.as_deref(), Some("expect-fail mismatch"));
+        assert!(report.checks.is_empty());
+    }
+
+    #[test]
+    fn a_real_scenario_error_after_a_summary_is_still_an_error() {
+        let error = r#"{
+  "error" : "unknown scenario: nope",
+  "ok" : false
+}"#;
+        let report = parse_output(&format!("{SUMMARY}\n{error}")).expect("error");
+        assert_eq!(report.error.as_deref(), Some("unknown scenario: nope"));
+    }
+
+    #[test]
+    fn the_summary_is_judged_with_its_expected_and_unexpected_failures() {
+        let report = parse_output(&format!("{SUMMARY}\n{MISMATCH}")).expect("summary");
+        let verdict = judge(
+            &report,
+            &ScenarioExpectation::Canary {
+                must_fail: vec!["hover_opens_with_settings_behind_another_app".to_owned()],
+            },
+        );
+        assert!(
+            !verdict.verdict.is_pass(),
+            "an unexpected user safety failure still needs the runner's retry rule"
+        );
+        assert!(
+            verdict
+                .checks
+                .iter()
+                .any(|check| check.id == "real_cursor_unchanged" && !check.ok),
+            "{:?}",
+            verdict.checks
+        );
+    }
 }

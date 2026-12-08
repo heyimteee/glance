@@ -693,7 +693,7 @@ fn a_hidden_run_hands_the_live_watch_to_hidden_stages_and_the_soak() {
         session_slots: 1,
     };
     let expected = root
-        .join("target/glance-gate")
+        .join("target/glance-gate/watch")
         .join("user-input-hidden-watch.jsonl");
     let mut executor = fixture_executor(host);
     let mut clock = SystemClock::new();
@@ -719,6 +719,12 @@ fn a_hidden_run_hands_the_live_watch_to_hidden_stages_and_the_soak() {
     assert!(
         expected.is_file(),
         "the detector file the run passed does not exist"
+    );
+    assert!(
+        !root
+            .join("target/glance-gate/user-input-hidden-watch.jsonl")
+            .exists(),
+        "the watch file must not sit directly in the journal directory"
     );
     for (name, path) in [("hidden stage", &hidden_out), ("soak", &soak_out)] {
         let seen = std::fs::read_to_string(path)
