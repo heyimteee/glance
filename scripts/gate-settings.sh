@@ -69,6 +69,8 @@ fi
 if [[ "$HIDDEN" -eq 1 ]]; then
     TMP=$(mktemp -d /tmp/opencode/vsession-gate-settings.XXXXXX)
     OUT="${GLANCE_GATE_OUT:-$TMP/gate-settings.log}"
+    # The app ignores a log it cannot open, and an old log would already say "GATE done".
+    mkdir -p "$(dirname "$OUT")"; rm -f "$OUT"
     LOAD="$TMP/load.log"
     STOP_LOAD="$TMP/stop-load"
     PEER_OUT="$TMP/peer.json"
