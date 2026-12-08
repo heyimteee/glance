@@ -22,6 +22,8 @@ use crate::verdict::{StageOutcome, Verdict};
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct ProvedStage {
     pub stage_id: String,
+    /// The stored-verdict key for the stage's current inputs.
+    pub key: String,
     pub run_id: String,
     /// Wall-clock milliseconds for a stored pass, or a run-relative `+Nms` for a journal stage.
     pub time: String,
@@ -30,7 +32,17 @@ pub struct ProvedStage {
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct Proof {
+    pub schema: u32,
     pub run_id: String,
+    /// The proving journal's content digest.
+    pub journal_digest: String,
+    /// The measured app's whole-bundle digest.
+    pub app_digest: Option<String>,
+    /// The runner binary's sha256, for the script's `--expect-runner`.
+    pub runner_digest: Option<String>,
+    pub lanes: u8,
+    pub slots: u8,
+    pub stage_count: usize,
     pub stages: Vec<ProvedStage>,
 }
 
@@ -43,16 +55,26 @@ impl Proof {
         )];
         for stage in &self.stages {
             lines.push(format!(
-                "  {:<46} run={} {} at={}",
+                "  {:<46} run={} {} at={} key={}",
                 stage.stage_id,
                 stage.run_id,
                 if stage.stored { "stored" } else { "journal" },
-                stage.time
+                stage.time,
+                stage.key
             ));
         }
         lines.join("\n")
     }
+
+    /// The one-line machine-readable proof the release script parses.
+    pub fn machine_line(&self) -> Result<String, String> {
+        let json = serde_json::to_string(self).map_err(|error| error.to_string())?;
+        Ok(format!("GLANCE_PROOF {json}"))
+    }
 }
+
+/// The proof schema. A parser that does not know this number must refuse the line.
+pub const PROOF_SCHEMA: u32 = 1;
 
 /// The proof or every reason it is not one.
 pub fn prove(
@@ -65,6 +87,18 @@ pub fn prove(
         Ok(plan) => plan,
         Err(error) => return Err(vec![error]),
     };
+    prove_plan(host, &hidden, store, executor, journal_dir)
+}
+
+/// The proof for an explicit plan. The hidden command calls it with the hidden gate; the tests
+/// use one stage so a real file change can be attributed to exactly one input.
+pub fn prove_plan(
+    host: &Host,
+    hidden: &Plan,
+    store: &mut dyn StoredVerdicts,
+    executor: &mut dyn Executor,
+    journal_dir: &Path,
+) -> Result<Proof, Vec<String>> {
     let mut problems = Vec::new();
     let mut keys: BTreeMap<String, StageKey> = BTreeMap::new();
     let mut passes: BTreeMap<String, (String, u64)> = BTreeMap::new();
@@ -143,10 +177,10 @@ pub fn prove(
             return Err(problems);
         }
     };
-    prove_journal(&hidden, &journal, &keys, &mut problems);
+    prove_journal(hidden, &journal, &keys, &mut problems);
 
     // A later failure with the same key cancels the proof, even when that run stored nothing.
-    cancel_on_later_failure(journal_dir, &journal_path, &hidden, &keys, &mut problems);
+    cancel_on_later_failure(journal_dir, &journal_path, hidden, &keys, &mut problems);
 
     if !problems.is_empty() {
         return Err(problems);
@@ -155,9 +189,14 @@ pub fn prove(
     let mut stages = Vec::new();
     for planned in &hidden.stages {
         let stage = &planned.stage;
+        let key = keys
+            .get(&stage.id)
+            .map(|key| key.as_str().to_owned())
+            .unwrap_or_default();
         if let Some((pass_run, recorded)) = passes.get(&stage.id) {
             stages.push(ProvedStage {
                 stage_id: stage.id.clone(),
+                key,
                 run_id: pass_run.clone(),
                 time: recorded.to_string(),
                 stored: true,
@@ -169,13 +208,24 @@ pub fn prove(
                 .unwrap_or_else(|| "journal".to_owned());
             stages.push(ProvedStage {
                 stage_id: stage.id.clone(),
+                key,
                 run_id: run_id.clone(),
                 time,
                 stored: false,
             });
         }
     }
-    Ok(Proof { run_id, stages })
+    Ok(Proof {
+        schema: PROOF_SCHEMA,
+        run_id,
+        journal_digest: crate::digest::file(&journal_path).unwrap_or_default(),
+        app_digest: crate::digest::bundle_whole(&host.app.fixed),
+        runner_digest: runner_sha256(),
+        lanes: journal.lanes,
+        slots: journal.session_slots,
+        stage_count: stages.len(),
+        stages,
+    })
 }
 
 fn hidden_plan(host: &Host) -> Result<Plan, String> {
@@ -195,8 +245,11 @@ pub(crate) struct Finished {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ParsedJournal {
+    pub run_id: Option<String>,
     pub mode: Option<String>,
     pub stage_ids: Option<Vec<String>>,
+    pub lanes: u8,
+    pub session_slots: u8,
     pub finished: BTreeMap<String, Finished>,
     pub verdict: Option<Verdict>,
 }
@@ -220,10 +273,18 @@ pub(crate) fn read_journal(path: &Path) -> Result<ParsedJournal, String> {
             .map_err(|error| format!("{}:{}: {error}", path.display(), index + 1))?;
         match event {
             JournalEvent::RunStarted {
-                mode, stage_ids, ..
+                run_id,
+                mode,
+                stage_ids,
+                lanes,
+                session_slots,
+                ..
             } => {
+                journal.run_id = Some(run_id);
                 journal.mode = Some(mode);
                 journal.stage_ids = Some(stage_ids);
+                journal.lanes = lanes;
+                journal.session_slots = session_slots;
             }
             JournalEvent::StageFinished {
                 stage_id,
@@ -259,6 +320,15 @@ pub(crate) fn read_journal(path: &Path) -> Result<ParsedJournal, String> {
             _ => {}
         }
     }
+    if let Some(run_id) = &journal.run_id {
+        let stem = path.file_stem().and_then(|stem| stem.to_str());
+        if stem != Some(run_id.as_str()) {
+            return Err(format!(
+                "{}: the RunStarted run id {run_id} does not match the file name",
+                path.display()
+            ));
+        }
+    }
     Ok(journal)
 }
 
@@ -270,6 +340,12 @@ fn prove_journal(
 ) {
     if journal.mode.as_deref() != Some("hidden") {
         problems.push("the proving run is not a hidden run".to_owned());
+    }
+    if journal.lanes != 1 || journal.session_slots != 1 {
+        problems.push(format!(
+            "the proving run used {} lanes and {} session slots; a proof needs 1/1",
+            journal.lanes, journal.session_slots
+        ));
     }
     let planned: BTreeSet<String> = plan
         .stages
@@ -363,8 +439,15 @@ fn cancel_on_later_failure(
         if path == proving || path.extension().and_then(|value| value.to_str()) != Some("jsonl") {
             continue;
         }
-        let Ok(journal) = read_journal(&path) else {
-            continue;
+        let journal = match read_journal(&path) {
+            Ok(journal) => journal,
+            Err(error) => {
+                problems.push(format!(
+                    "a later journal {} cannot be read, so it cannot be ruled out: {error}",
+                    path.display()
+                ));
+                continue;
+            }
         };
         for (stage_id, finished) in &journal.finished {
             let Some(key) = keys.get(stage_id) else {
@@ -402,6 +485,24 @@ fn cancel_on_later_failure(
             }
         }
     }
+}
+
+/// sha256 of the running binary, so the script can bind the proof to the runner that made the
+/// store. `shasum` is the same tool the Gate already uses for the app executable.
+pub fn runner_sha256() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    let output = std::process::Command::new("/usr/bin/shasum")
+        .args(["-a", "256"])
+        .arg(&exe)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .next()
+        .map(str::to_owned)
 }
 
 /// The journal directory the CLI uses, kept in one place.

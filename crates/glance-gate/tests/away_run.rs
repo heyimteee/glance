@@ -71,6 +71,7 @@ fn run_with_approval(
             estimate_ms: 0,
             now_ms: 1_766_000_000_000,
             diagnostic: false,
+            watch: None,
         },
         executor,
         clock,
@@ -524,6 +525,7 @@ fn the_clock_is_virtual_and_the_away_report_keeps_the_estimate() {
             estimate_ms: 123_000,
             now_ms: 1_766_000_000_000,
             diagnostic: false,
+            watch: None,
         },
         &mut executor,
         &mut clock,
@@ -636,8 +638,8 @@ fn a_warn_only_stage_is_reported_and_does_not_stop_the_run() {
     );
     assert_eq!(report.report.exit_code, 0);
     assert!(
-        report.certified,
-        "the old bundle continues after a peer-tie warning and writes the record"
+        !report.certified,
+        "this hand-built plan has no certification stages; the warning must still not stop it"
     );
     assert_eq!(report.report.stages.len(), 2);
     assert!(matches!(
@@ -673,7 +675,7 @@ fn an_allowed_inconclusive_exit_is_a_listed_warning_as_in_the_old_bundle() {
         &mut user,
     );
     assert_eq!(report.report.exit_code, 0);
-    assert!(report.certified);
+    assert!(!report.certified, "no certification stages in this plan");
     assert!(matches!(
         report.report.stages[0].status,
         glance_gate::verdict::StageOutcome::Warn { .. }
@@ -759,6 +761,11 @@ fn a_panic_inside_the_run_still_reopens_the_users_glance() {
     assert!(result.is_err(), "the fixture must unwind");
     assert_eq!(user.reopen_calls, 1, "the guard's Drop reopened Glance");
     assert_eq!(
+        executor.session_stop_calls.len(),
+        1,
+        "the panic path still runs vsessionctl stop"
+    );
+    assert_eq!(
         user.reopen_pids,
         vec![4242],
         "the exact inspected pid is the one restored"
@@ -818,7 +825,7 @@ fn a_failed_session_stop_does_not_prevent_the_reopen() {
 #[test]
 fn run_away_refuses_a_stale_approval_before_touching_the_user_app() {
     let plan = away_plan(vec![stage("visible", Tier::Visible, Phase::Normal, 5, 100)]);
-    let stale_now = 1_766_000_000_000 + 12 * 60 * 60 * 1_000 + 1;
+    let stale_now = 1_766_000_000_000 + 60 * 60 * 1_000 + 1;
     let mut executor = FakeExecutor::default();
     let mut user = FakeUserGlance::running(production_glance());
     let report = run_away(
@@ -830,6 +837,7 @@ fn run_away_refuses_a_stale_approval_before_touching_the_user_app() {
             estimate_ms: 0,
             now_ms: stale_now,
             diagnostic: false,
+            watch: None,
         },
         &mut executor,
         &mut VirtualClock::default(),
@@ -871,7 +879,7 @@ fn a_timing_inconclusive_check_is_a_warn_and_is_named_in_the_report() {
         &mut user,
     );
     assert_eq!(report.report.exit_code, 0);
-    assert!(report.certified);
+    assert!(!report.certified, "no certification stages in this plan");
     assert!(matches!(
         report.report.stages[0].status,
         glance_gate::verdict::StageOutcome::Warn { .. }
@@ -904,6 +912,7 @@ fn input_arriving_between_two_away_stages_stops_before_the_next_stage() {
             estimate_ms: 0,
             now_ms: 1_766_000_000_000,
             diagnostic: false,
+            watch: None,
         },
         &mut executor,
         &mut VirtualClock::default(),
@@ -940,6 +949,7 @@ fn input_after_the_final_away_stage_stops_before_the_report_can_pass() {
             estimate_ms: 0,
             now_ms: 1_766_000_000_000,
             diagnostic: false,
+            watch: None,
         },
         &mut executor,
         &mut VirtualClock::default(),

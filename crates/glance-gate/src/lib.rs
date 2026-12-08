@@ -35,6 +35,7 @@ pub mod stage;
 pub mod stored;
 pub mod user_app;
 pub mod verdict;
+pub mod watch;
 
 pub use checks::CheckFinding;
 pub use clock::{Clock, SystemClock};

@@ -13,7 +13,7 @@ fn the_hidden_gate_has_the_expected_stage_and_invocation_counts() {
     let table = hidden_gate(&host);
     let plan = plan(&table, &Request::hidden("counts"), &host).expect("hidden plan");
 
-    assert_eq!(plan.preflight.len(), 16);
+    assert_eq!(plan.preflight.len(), 17);
     assert_eq!(plan.stages.len(), 40);
     assert_eq!(plan.invocation_count(), 49);
     assert!(plan.deferred.is_empty(), "no hidden check is deferred");
@@ -136,6 +136,14 @@ fn the_preflight_keeps_todays_refusals_as_typed_checks() {
         .find(|check| check.id == "preflight.app.not-quick")
         .expect("quick refusal is a real preflight");
     assert!(matches!(quick.spec, PreflightSpec::AppNotQuick { .. }));
+    let running = checks
+        .iter()
+        .find(|check| check.id == "preflight.app.not-running")
+        .expect("a dev Glance the gate did not start is refused");
+    assert!(matches!(
+        running.spec,
+        PreflightSpec::NoRunningAppUnder { .. }
+    ));
 }
 
 #[test]

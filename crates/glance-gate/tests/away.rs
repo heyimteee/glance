@@ -412,14 +412,14 @@ fn away_stages_are_visible_guarded_but_keep_their_real_tier() {
 }
 
 #[test]
-fn an_approval_older_than_twelve_hours_is_refused_for_a_real_plan() {
+fn an_approval_older_than_sixty_minutes_is_refused_for_a_real_plan() {
     let mut req = request();
-    req.now_ms = 1_766_000_000_000 + 12 * 60 * 60 * 1_000 + 1;
+    req.now_ms = 1_766_000_000_000 + 60 * 60 * 1_000 + 1;
     assert!(matches!(
         plan_away(&host(HostOs::MacOs), &req).expect_err("stale"),
         PlanError::ApprovalStale { .. }
     ));
-    req.now_ms = 1_766_000_000_000 + 12 * 60 * 60 * 1_000;
+    req.now_ms = 1_766_000_000_000 + 60 * 60 * 1_000;
     assert!(plan_away(&host(HostOs::MacOs), &req).is_ok());
 }
 
@@ -621,4 +621,49 @@ fn the_settings_comparison_runs_against_the_prepared_hidden_evidence() {
             check: glance_gate::stage::ArtifactCheck::SettingsCompareDeferred { .. }
         }
     ));
+}
+
+#[test]
+fn no_visible_measurement_runs_with_the_settings_level_override() {
+    let away = away_plan();
+    for id in ["away.settings.visible", "away.window-order", "away.final"] {
+        let command = away
+            .plan
+            .stage(id)
+            .unwrap_or_else(|| panic!("{id}"))
+            .stage
+            .action
+            .command()
+            .expect("command");
+        assert!(
+            !command.env.contains_key("GLANCE_SETTINGS_ABOVE_DISCORD"),
+            "{id} must test the shipped window levels"
+        );
+        assert!(
+            !command.env.contains_key("GLANCE_PEER_LEVEL"),
+            "{id} must not pin the peer level"
+        );
+    }
+    // The harness-only stages keep the old bundle's environment; they test the harness
+    // placement, not the shipped Settings levels.
+    for id in [
+        "away.real.current",
+        "away.oracle",
+        "away.peer.tie",
+        "away.fidelity.visible",
+    ] {
+        let command = away
+            .plan
+            .stage(id)
+            .unwrap_or_else(|| panic!("{id}"))
+            .stage
+            .action
+            .command()
+            .expect("command");
+        assert!(
+            command.env.contains_key("GLANCE_REAL_INPUT_ABOVE_USER")
+                || command.env.contains_key("GLANCE_PEER_LEVEL"),
+            "{id} keeps the harness environment"
+        );
+    }
 }

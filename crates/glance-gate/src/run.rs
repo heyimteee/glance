@@ -90,6 +90,8 @@ pub struct Report {
     pub lanes: u8,
     pub session_slots: u8,
     pub elapsed_ms: u64,
+    /// The measured app's whole-bundle digest, when the plan names one.
+    pub bundle_digest: Option<String>,
 }
 
 /// How a run treats stored verdicts. The default is today's behaviour: every stage runs.
@@ -157,6 +159,7 @@ impl Report {
             lanes: 1,
             session_slots: 1,
             elapsed_ms: 0,
+            bundle_digest: None,
         }
     }
 }
@@ -267,6 +270,8 @@ pub fn prepare(
             .out_dir
             .as_ref()
             .map(|path| path.to_string_lossy().into_owned()),
+        lanes: plan.lanes,
+        session_slots: plan.session_slots,
         time_ms: clock.now_ms(),
     }) {
         return refuse_before_stages(
@@ -560,26 +565,6 @@ fn start_stage(
 ) -> Start {
     let stage = &planned.stage;
     let mut result = empty_result(planned);
-    if stage.certification
-        && let Some(warned) = report.stages.iter().find(|result| {
-            matches!(result.status, StageOutcome::Warn { .. })
-                && plan
-                    .stage(&result.stage_id)
-                    .map(|planned| !planned.stage.evidence_only)
-                    .unwrap_or(true)
-        })
-    {
-        result.status = StageOutcome::Skipped {
-            reason: format!(
-                "not a certification: {} warned; the record and the final verdict are not written",
-                warned.stage_id
-            ),
-        };
-        return Start::Recorded {
-            result: Box::new(result),
-            hard: false,
-        };
-    }
     // Away mode is a full visible-guard run even for a hidden-tier stage.
     let visible = plan.mode == Mode::Away || stage.requires_away_approval();
     let first_sample = if visible {
@@ -615,10 +600,12 @@ fn start_stage(
             hard: true,
         };
     }
-    let priority = if !visible && before.call_active() {
-        Priority::Background
-    } else {
+    // Hidden work always runs at the background priority: the user may be in a call, and the
+    // approved behaviour is to keep going low, not to stop.
+    let priority = if visible {
         Priority::Normal
+    } else {
+        Priority::Background
     };
 
     if let Action::Check { check } = &stage.action {
@@ -1133,6 +1120,9 @@ pub fn run_prepared_with_lanes(
     }
     report.lanes = schedule_options.lanes;
     report.session_slots = schedule_options.session_slots;
+    if !plan.host.app.fixed.as_os_str().is_empty() {
+        report.bundle_digest = crate::digest::bundle_whole(&plan.host.app.fixed);
+    }
     let scheduler = match Scheduler::new(plan, schedule_options) {
         Ok(scheduler) => scheduler,
         Err(error) => {
@@ -1339,10 +1329,11 @@ pub fn run_prepared_with_lanes(
             let any_visible = running.iter().any(|active| active.visible);
             let kind = if any_visible {
                 GuardSample::Visible
-            } else if lanes > 1 && watch_tick.is_multiple_of(5) {
-                // A call starting mid-run must reduce the lanes to one; the cheap watch sample
-                // does not read Discord or the devices. A full sample every fifth tick is what
-                // the nightly runner does.
+            } else if watch_tick.is_multiple_of(5) {
+                // A call starting mid-stage must be noticed even with one lane. The cheap watch
+                // sample only reads the watcher; every fifth tick (2.5 s at 500 ms) takes the
+                // full Discord/device sample. Hidden work then continues at the background
+                // priority, as approved.
                 GuardSample::HiddenStart
             } else {
                 GuardSample::HiddenWatch
@@ -1967,6 +1958,7 @@ fn finish_report(
         exit_code: report.exit_code,
         duration_ms: report.elapsed_ms,
         dropped_env: report.dropped_env.clone(),
+        bundle_digest: report.bundle_digest.clone(),
         time_ms: clock.now_ms(),
     }) {
         report.verdict = keep_unless_pass(&report.verdict, journal_failure(&error));

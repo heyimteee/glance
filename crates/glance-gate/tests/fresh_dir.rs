@@ -82,6 +82,28 @@ fn the_binary_rehearsal_writes_its_token_into_a_fresh_directory() {
             &now_ms,
         ])
         .env("HOME", &fixture.home)
+        .env(
+            "VSESSION_FIXED",
+            fixture.home.join("dev/glance-v13/t84/dist/Glance.app"),
+        )
+        .env(
+            "VSESSION_CANARY027",
+            fixture
+                .home
+                .join("dev/glance-v13/canary027/dist/GlanceCanary027.app"),
+        )
+        .env(
+            "VSESSION_PRE076",
+            fixture
+                .home
+                .join("dev/glance-v13/e2e-pre076/dist/GlanceE2EPre076.app"),
+        )
+        .env(
+            "VSESSION_CANARY_ACT",
+            fixture
+                .home
+                .join("dev/glance-v13/t85-canary-activation/GlanceActivationCanary.app"),
+        )
         .output()
         .expect("run glance-gate rehearse");
     assert!(

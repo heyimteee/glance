@@ -380,3 +380,114 @@ fn a_load_flagged_timing_warning_from_the_allowed_exit_is_accepted() {
     assert_eq!(proof.run_id, "hidden-load");
     drop(std::fs::remove_dir_all(&root));
 }
+
+fn rewrite_started(host: &Host, run_id: &str, mut mutate: impl FnMut(&mut serde_json::Value)) {
+    let journal_path = proved::journal_dir(host).join(format!("{run_id}.jsonl"));
+    let text = std::fs::read_to_string(&journal_path).expect("journal");
+    let mut lines = Vec::new();
+    for line in text.lines() {
+        if line.contains("\"kind\":\"run_started\"") {
+            let mut value: serde_json::Value = serde_json::from_str(line).expect("json");
+            mutate(&mut value);
+            lines.push(serde_json::to_string(&value).expect("line"));
+        } else {
+            lines.push(line.to_owned());
+        }
+    }
+    std::fs::write(&journal_path, lines.join("\n") + "\n").expect("rewrite");
+}
+
+#[test]
+fn a_run_with_two_lanes_is_not_a_proof() {
+    let root = temp_root();
+    std::fs::create_dir_all(&root).expect("root");
+    let (host, mut executor, mut store) = fixture(&root);
+    fresh_run(&host, &mut executor, &mut store, "hidden-lanes");
+    rewrite_started(&host, "hidden-lanes", |value| {
+        value["lanes"] = serde_json::json!(2);
+    });
+    let problems = prove(&host, &mut executor, &mut store).expect_err("two lanes");
+    assert!(
+        problems.iter().any(|problem| problem.contains("1/1")),
+        "{problems:?}"
+    );
+    drop(std::fs::remove_dir_all(&root));
+}
+
+#[test]
+fn a_later_journal_that_cannot_be_read_cancels_the_proof() {
+    let root = temp_root();
+    std::fs::create_dir_all(&root).expect("root");
+    let (host, mut executor, mut store) = fixture(&root);
+    fresh_run(&host, &mut executor, &mut store, "hidden-readable");
+    std::fs::write(
+        proved::journal_dir(&host).join("hidden-broken.jsonl"),
+        "not json\n",
+    )
+    .expect("broken journal");
+    let problems = prove(&host, &mut executor, &mut store).expect_err("unreadable later");
+    assert!(
+        problems
+            .iter()
+            .any(|problem| problem.contains("cannot be read")),
+        "{problems:?}"
+    );
+    drop(std::fs::remove_dir_all(&root));
+}
+
+#[test]
+fn a_journal_whose_run_id_does_not_match_its_file_is_refused() {
+    let root = temp_root();
+    std::fs::create_dir_all(&root).expect("root");
+    let (host, mut executor, mut store) = fixture(&root);
+    fresh_run(&host, &mut executor, &mut store, "hidden-name");
+    rewrite_started(&host, "hidden-name", |value| {
+        value["run_id"] = serde_json::json!("hidden-other");
+    });
+    let problems = prove(&host, &mut executor, &mut store).expect_err("name mismatch");
+    assert!(
+        problems
+            .iter()
+            .any(|problem| problem.contains("does not match the file")),
+        "{problems:?}"
+    );
+    drop(std::fs::remove_dir_all(&root));
+}
+
+#[test]
+fn the_machine_line_names_every_stage_its_key_and_the_runner() {
+    let root = temp_root();
+    std::fs::create_dir_all(&root).expect("root");
+    let (host, mut executor, mut store) = fixture(&root);
+    fresh_run(&host, &mut executor, &mut store, "hidden-machine");
+    let proof = prove(&host, &mut executor, &mut store).expect("proof");
+    let line = proof.machine_line().expect("machine line");
+    assert!(line.starts_with("GLANCE_PROOF "));
+    let value: serde_json::Value =
+        serde_json::from_str(line.trim_start_matches("GLANCE_PROOF ")).expect("json");
+    assert_eq!(value["schema"], proved::PROOF_SCHEMA);
+    assert_eq!(value["run_id"], "hidden-machine");
+    assert_eq!(value["lanes"], 1);
+    assert_eq!(value["slots"], 1);
+    assert_eq!(value["stage_count"], proof.stages.len());
+    assert!(
+        value["journal_digest"]
+            .as_str()
+            .is_some_and(|digest| !digest.is_empty())
+    );
+    assert_eq!(
+        value["runner_digest"].as_str(),
+        proved::runner_sha256().as_deref()
+    );
+    for stage in &proof.stages {
+        assert!(!stage.key.is_empty(), "{} has no key", stage.stage_id);
+    }
+    let ids: Vec<&str> = value["stages"]
+        .as_array()
+        .expect("stages")
+        .iter()
+        .filter_map(|stage| stage["stage_id"].as_str())
+        .collect();
+    assert_eq!(ids.len(), proof.stages.len());
+    drop(std::fs::remove_dir_all(&root));
+}

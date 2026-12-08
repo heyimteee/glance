@@ -579,7 +579,7 @@ fn a_call_gives_new_hidden_stages_background_priority_without_stopping_a_lane() 
     assert_eq!(
         executor.start_priority,
         vec![
-            glance_gate::executor::Priority::Normal,
+            glance_gate::executor::Priority::Background,
             glance_gate::executor::Priority::Background,
             glance_gate::executor::Priority::Background,
         ]

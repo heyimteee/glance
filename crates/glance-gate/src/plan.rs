@@ -132,6 +132,8 @@ impl Host {
             "linux" => HostOs::Linux,
             _ => HostOs::Other,
         };
+        // Paths are host inputs and may be set explicitly. They have no fallback app: a
+        // missing fixed or canary app is an empty path, which the planner refuses.
         let env_path = |name: &str, fallback: PathBuf| {
             std::env::var_os(name)
                 .map(PathBuf::from)
@@ -139,31 +141,19 @@ impl Host {
         };
         Self {
             os,
-            macos_build: std::env::var("GLANCE_GATE_MACOS_BUILD").ok(),
-            display: std::env::var("GLANCE_GATE_DISPLAY")
-                .ok()
-                .or_else(display_profile),
-            hardware: std::env::var("GLANCE_GATE_HARDWARE").ok().or_else(hw_model),
+            // Facts the Gate measures itself. They are never read from an inherited
+            // GLANCE_GATE_* variable: a stale override would make `proved` and a run disagree.
+            macos_build: sw_vers(),
+            display: display_profile(),
+            hardware: hw_model(),
             harness_protocol: HARNESS_PROTOCOL_VERSION,
             ceilings_digest: ceiling_digest(&root),
             root: root.clone(),
             app: AppPaths {
-                fixed: env_path(
-                    "VSESSION_FIXED",
-                    home.join("dev/glance-v13/t84/dist/Glance.app"),
-                ),
-                canary027: env_path(
-                    "VSESSION_CANARY027",
-                    home.join("dev/glance-v13/canary027/dist/GlanceCanary027.app"),
-                ),
-                pre076: env_path(
-                    "VSESSION_PRE076",
-                    home.join("dev/glance-v13/e2e-pre076/dist/GlanceE2EPre076.app"),
-                ),
-                canary_activation: env_path(
-                    "VSESSION_CANARY_ACT",
-                    home.join("dev/glance-v13/t85-canary-activation/GlanceActivationCanary.app"),
-                ),
+                fixed: env_path("VSESSION_FIXED", PathBuf::new()),
+                canary027: env_path("VSESSION_CANARY027", PathBuf::new()),
+                pre076: env_path("VSESSION_PRE076", PathBuf::new()),
+                canary_activation: env_path("VSESSION_CANARY_ACT", PathBuf::new()),
                 release: env_path("GLANCE_GATE_RELEASE_APP", root.join("dist/Glance.app")),
                 identity: root.join("tools/vsession/canaries/identity.json"),
             },
@@ -204,6 +194,25 @@ impl Host {
     pub fn tool(&self, tool: Tool) -> String {
         self.tools.get(tool).to_string_lossy().into_owned()
     }
+}
+
+/// The macOS build, measured here so every command sees the same fact.
+#[cfg(target_os = "macos")]
+fn sw_vers() -> Option<String> {
+    let output = std::process::Command::new("/usr/bin/sw_vers")
+        .arg("-buildVersion")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let build = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (!build.is_empty()).then_some(build)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn sw_vers() -> Option<String> {
+    None
 }
 
 /// The hardware model that, with the display profile, decides what a visible stage measures.
@@ -350,8 +359,9 @@ impl AwayApproval {
     }
 }
 
-/// A typed approval is valid for twelve hours and may be at most one minute in the future.
-pub const APPROVAL_MAX_AGE_MS: u64 = 12 * 60 * 60 * 1_000;
+/// A typed approval is valid for 60 minutes from the user's message and may be at most one
+/// minute in the future.
+pub const APPROVAL_MAX_AGE_MS: u64 = 60 * 60 * 1_000;
 pub const APPROVAL_MAX_FUTURE_MS: u64 = 60 * 1_000;
 
 /// Check the approval against an injected wall-clock time. `now_ms` is Unix milliseconds, not
@@ -446,6 +456,12 @@ pub struct Plan {
     pub preflight: Vec<PreflightCheck>,
     pub stages: Vec<PlannedStage>,
     pub deferred: Vec<DeferredStage>,
+    /// The lanes this run actually used. A proof needs one serial lane.
+    #[serde(default)]
+    pub lanes: u8,
+    /// The tools' session-slot capability this run used. A proof needs one slot.
+    #[serde(default)]
+    pub session_slots: u8,
 }
 
 impl Plan {
@@ -474,6 +490,7 @@ pub enum PlanError {
     QuietWindowTooShort { seconds: u64, minimum: u64 },
     RealCursorRoundsTooFew { rounds: u32, minimum: u32 },
     Reg154AppRequired,
+    MissingApp(String),
     MissingFact(&'static str),
     NoStagesSelected(Mode),
 }
@@ -498,7 +515,7 @@ impl fmt::Display for PlanError {
             ),
             Self::ApprovalStale { age_ms } => write!(
                 f,
-                "the away approval is {age_ms} ms old; it is valid for at most 12 hours"
+                "the away approval is {age_ms} ms old; it is valid for at most 60 minutes"
             ),
             Self::ApprovalInFuture { ahead_ms } => write!(
                 f,
@@ -515,6 +532,10 @@ impl fmt::Display for PlanError {
             Self::Reg154AppRequired => write!(
                 f,
                 "the old-build REG-154 rounds need an app: set GLANCE_453E07B_APP and its hash"
+            ),
+            Self::MissingApp(name) => write!(
+                f,
+                "the plan needs an app path for {name}; pass --app or set its VSESSION_* variable"
             ),
             Self::MissingFact(name) => write!(f, "the away plan needs {name}"),
             Self::NoStagesSelected(mode) => {
@@ -559,6 +580,13 @@ pub fn plan(table: &StageTable, request: &Request, host: &Host) -> Result<Plan, 
     for stage in &selected {
         if stage.requires_away_approval() && request.approval.is_none() {
             return Err(PlanError::AwayApprovalRequired(stage.id.clone()));
+        }
+        for input in &stage.inputs {
+            if let crate::stage::Input::App(role) = input
+                && host.app(*role).is_empty()
+            {
+                return Err(PlanError::MissingApp(role.as_str().to_owned()));
+            }
         }
     }
 
@@ -607,6 +635,8 @@ pub fn plan(table: &StageTable, request: &Request, host: &Host) -> Result<Plan, 
         preflight: table.preflight.clone(),
         stages,
         deferred,
+        lanes: 1,
+        session_slots: 1,
     })
 }
 

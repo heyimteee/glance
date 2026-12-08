@@ -21,8 +21,63 @@ import AppKit
 import CoreGraphics
 import Foundation
 
+// Marks every HID event this script posts; the listen-only detector accepts this tag as ours.
+let harnessEventTag: Int64 = 0x474C4E48
+var pendingSignal: Int32 = 0
+var restoring = false
+var didRestore = false
+var pressDown = false
+var pressDownPoint: CGPoint?
+var savedCursor: CGPoint?
+var peerPID: pid_t?
+var devPID: pid_t?
+var tempDir: URL?
+
+func restore() {
+    if didRestore { return }
+    didRestore = true
+    restoring = true
+    // A signal can arrive between down and up; release first, while the peer is still alive.
+    if pressDown, let point = pressDownPoint {
+        pressDown = false
+        pressDownPoint = nil
+        if let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp,
+                            mouseCursorPosition: point, mouseButton: .left) {
+            up.setIntegerValueField(.eventSourceUserData, value: harnessEventTag)
+            up.post(tap: .cghidEventTap)
+        }
+    }
+    for pid in [peerPID, devPID].compactMap({ $0 }) {
+        NSRunningApplication(processIdentifier: pid)?.terminate()
+    }
+    if let cursor = savedCursor { CGWarpMouseCursorPosition(cursor) }
+    if let temp = tempDir { try? FileManager.default.removeItem(at: temp) }
+    restoring = false
+}
+
+func noteSignal(_ signalNumber: Int32) {
+    if pendingSignal == 0 { pendingSignal = signalNumber }
+}
+
+func checkAbort(_ where_: String) {
+    guard pendingSignal != 0, !restoring else { return }
+    let signalNumber = pendingSignal
+    print("LEVEL_ORDER ABORT signal=\(signalNumber) where=\(where_)")
+    restore()
+    exit(128 + signalNumber)
+}
+
+func handleSignal(_ received: Int32) { noteSignal(received) }
+
+func installSignalHandlers() {
+    for signalNumber in [SIGINT, SIGTERM, SIGHUP] {
+        _ = signal(signalNumber, handleSignal)
+    }
+}
+
 func die(_ message: String, code: Int32 = 2) -> Never {
     FileHandle.standardError.write(("settings-level-order: \(message)\n").data(using: .utf8)!)
+    restore()
     exit(code)
 }
 
@@ -32,7 +87,10 @@ func arg(_ name: String) -> String? {
     return args[index + 1]
 }
 
-func sleepMs(_ ms: Int) { Thread.sleep(forTimeInterval: Double(ms) / 1000.0) }
+func sleepMs(_ ms: Int) {
+    Thread.sleep(forTimeInterval: Double(ms) / 1000.0)
+    checkAbort("sleep")
+}
 
 func run(_ executable: String, _ arguments: [String]) -> Int32 {
     let process = Process()
@@ -63,6 +121,8 @@ if !CGPreflightPostEventAccess() {
     die("refusing to start: no permission to post events for the peer click")
 }
 
+installSignalHandlers()
+savedCursor = CGEvent(source: nil)?.location
 let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
 let appPath = arg("--app")
     ?? ProcessInfo.processInfo.environment["GLANCE_LEVEL_APP"]
@@ -85,6 +145,7 @@ if !FileManager.default.isExecutableFile(atPath: peerExecutable.path) {
 let temp = URL(fileURLWithPath: NSTemporaryDirectory())
     .appendingPathComponent("glance-level-order-\(getpid())")
 try? FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
+tempDir = temp
 let peerOut = temp.appendingPathComponent("peer.json")
 let peerLog = temp.appendingPathComponent("peer.log")
 FileManager.default.createFile(atPath: peerLog.path, contents: nil)
@@ -97,6 +158,7 @@ peer.standardOutput = peerHandle
 peer.standardError = peerHandle
 do { try peer.run() } catch { die("could not launch the repo peer: \(error)") }
 let peerPid: pid_t = peer.processIdentifier
+peerPID = peerPid
 
 func jsonValue(_ path: String) -> [String: Any]? {
     guard let data = FileManager.default.contents(atPath: path),
@@ -137,6 +199,7 @@ dev.standardOutput = FileHandle.nullDevice
 dev.standardError = FileHandle.nullDevice
 do { try dev.run() } catch { die("could not launch the dev app: \(error)") }
 let devPid: pid_t = dev.processIdentifier
+devPID = devPid
 
 // Launching the dev app may take activation; put the peer back in front before Settings opens.
 let peerRunningAgain = NSRunningApplication(processIdentifier: peerPid)
@@ -229,7 +292,10 @@ guard let clickPoint = candidates.first(where: { !settingsFrame.contains($0) }) 
     peer.terminate()
     die("the peer window is fully covered by Settings; move the peer origin")
 }
-let savedCursor = CGEvent(source: nil)?.location
+guard let owner = onScreenWindows().first(where: { $0.bounds.contains(clickPoint) })?.pid,
+      owner == peerPid else {
+    die("the topmost window at the click point is not our peer; nothing was posted")
+}
 CGWarpMouseCursorPosition(clickPoint)
 sleepMs(80)
 let source = CGEventSource(stateID: .hidSystemState)
@@ -240,6 +306,14 @@ for type in [CGEventType.leftMouseDown, .leftMouseUp] {
         mouseCursorPosition: clickPoint,
         mouseButton: .left
     ) else { continue }
+    event.setIntegerValueField(.eventSourceUserData, value: harnessEventTag)
+    if type == .leftMouseDown {
+        pressDown = true
+        pressDownPoint = clickPoint
+    } else {
+        pressDown = false
+        pressDownPoint = nil
+    }
     event.post(tap: .cghidEventTap)
     sleepMs(60)
 }
@@ -261,7 +335,5 @@ print("LEVEL_ORDER settings=\(settings.number) peer=\(peerAtOpen.number) " +
       "settings_layer=\(settings.layer) peer_layer=\(peerAtOpen.layer)")
 print(pass ? "LEVEL_ORDER PASS" : "LEVEL_ORDER FAIL")
 
-dev.terminate()
-peer.terminate()
-try? FileManager.default.removeItem(at: temp)
+restore()
 exit(pass ? 0 : 1)

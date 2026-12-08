@@ -1,6 +1,10 @@
+mod support;
+
 use glance_gate::guard::DeviceUse;
 use glance_gate::guard::Guard;
 use glance_gate::mac::{parse_assertions, parse_discord_ps, parse_screen_lock};
+
+use support::mac_safe::MacSafe;
 
 #[test]
 fn pmset_assertions_detect_microphone_camera_and_failure() {
@@ -82,7 +86,11 @@ fn a_visible_sample_without_the_user_input_detector_blocks() {
             .map(|duration| duration.as_nanos())
             .unwrap_or(0)
     ));
-    let mut guard = glance_gate::mac::SystemGuard::new(root.clone());
+    let safe = MacSafe::new(&root);
+    safe.assert_complete();
+    let mut guard =
+        glance_gate::mac::SystemGuard::with_watcher_dir(root.clone(), safe.watcher_dir.clone())
+            .with_commands(&safe.ps, &safe.pmset, &safe.ioreg);
     assert!(
         guard
             .sample(glance_gate::guard::GuardSample::Visible)
@@ -136,6 +144,8 @@ fn the_hidden_watcher_stops_on_stop_and_comes_back_on_restart() {
             .unwrap_or(0)
     ));
     std::fs::create_dir_all(&dir).expect("dir");
+    let safe = MacSafe::new(&dir);
+    safe.assert_complete();
     let watcher = dir.join("hidden-watch");
     std::fs::write(
         &watcher,
@@ -161,7 +171,8 @@ fn the_hidden_watcher_stops_on_stop_and_comes_back_on_restart() {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
 
-    let mut guard = glance_gate::mac::SystemGuard::with_watcher_dir(dir.clone(), dir.clone());
+    let mut guard = glance_gate::mac::SystemGuard::with_watcher_dir(dir.clone(), dir.clone())
+        .with_commands(&safe.ps, &safe.pmset, &safe.ioreg);
     guard.stop_watcher().expect("stop");
     assert!(dir.join("STOP").exists());
     assert_ne!(
@@ -183,6 +194,65 @@ fn the_hidden_watcher_stops_on_stop_and_comes_back_on_restart() {
         std::process::Command::new("/bin/kill")
             .arg(pid.to_string())
             .status(),
+    );
+    drop(std::fs::remove_dir_all(dir));
+}
+
+#[test]
+fn a_hung_or_unknown_guard_probe_blocks_within_two_seconds() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    let dir = std::env::temp_dir().join(format!(
+        "glance-gate-probe-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).expect("dir");
+    let safe = MacSafe::new(&dir);
+    safe.assert_complete();
+    let script = |name: &str, body: &str| {
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("script");
+        let mut permissions = std::fs::metadata(&path).expect("metadata").permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&path, permissions).expect("chmod");
+        path
+    };
+    let pmset_ok = script("pmset-ok", "printf 'Assertion status system-wide:\\n'");
+    let ioreg_ok = script(
+        "ioreg-ok",
+        "echo '\"IOConsoleUsers\" = ({\"kCGSSessionOnConsoleKey\"=Yes})'",
+    );
+    let pmset_bad = script("pmset-bad", "echo garbage");
+    let ps_slow = script("ps-slow", "sleep 5");
+    let ps_ok = script("ps-ok", "exit 0");
+
+    let mut guard =
+        glance_gate::mac::SystemGuard::with_watcher_dir(dir.clone(), safe.watcher_dir.clone())
+            .with_commands(&ps_slow, &pmset_ok, &ioreg_ok);
+    let started = Instant::now();
+    assert!(
+        guard
+            .sample(glance_gate::guard::GuardSample::HiddenStart)
+            .is_err()
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "the 2 s limit did not fire: {:?}",
+        started.elapsed()
+    );
+
+    let mut guard =
+        glance_gate::mac::SystemGuard::with_watcher_dir(dir.clone(), safe.watcher_dir.clone())
+            .with_commands(&ps_ok, &pmset_bad, &ioreg_ok);
+    assert!(
+        guard
+            .sample(glance_gate::guard::GuardSample::HiddenStart)
+            .is_err()
     );
     drop(std::fs::remove_dir_all(dir));
 }

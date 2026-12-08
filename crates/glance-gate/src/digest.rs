@@ -210,3 +210,101 @@ fn walk(root: &Path, relative: &Path, hasher: &mut blake3::Hasher) -> Option<()>
     }
     Some(())
 }
+
+/// The whole-bundle digest used for the certified app. Every entry contributes its relative
+/// path, its Unix mode, its content digest (or symlink target), so a changed mode or a swapped
+/// symlink target invalidates the digest. The signature is part of this digest: it is what the
+/// certified bundle is.
+pub fn bundle_whole(root: &Path) -> Option<String> {
+    bundle_filtered(root, false)
+}
+
+/// The shipping-comparison digest: the same walk with `_CodeSignature` omitted and the
+/// Info.plist name/id keys left out, so the lead can compare the DMG's app with the certified
+/// app. Every other file, mode and symlink target is still included.
+pub fn bundle_shipping(root: &Path) -> Option<String> {
+    bundle_filtered(root, true)
+}
+
+fn bundle_filtered(root: &Path, shipping: bool) -> Option<String> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(if shipping {
+        b"glance-gate.bundle-shipping/v1\n"
+    } else {
+        b"glance-gate.bundle/v1\n"
+    });
+    walk_whole(root, Path::new(""), &mut hasher, shipping)?;
+    Some(format!("blake3:{}", hasher.finalize().to_hex()))
+}
+
+fn walk_whole(
+    root: &Path,
+    relative: &Path,
+    hasher: &mut blake3::Hasher,
+    shipping: bool,
+) -> Option<()> {
+    let mut entries = fs::read_dir(root)
+        .ok()?
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let child = relative.join(entry.file_name());
+        if shipping
+            && child
+                .components()
+                .any(|part| part.as_os_str() == "_CodeSignature")
+        {
+            continue;
+        }
+        let metadata = fs::symlink_metadata(&path).ok()?;
+        if metadata.is_dir() {
+            walk_whole(&path, &child, hasher, shipping)?;
+        } else if metadata.file_type().is_symlink() {
+            let target = fs::read_link(&path).ok()?;
+            hasher.update(child.to_string_lossy().as_bytes());
+            hasher.update(b"\0symlink\0");
+            hasher.update(target.to_string_lossy().as_bytes());
+            hasher.update(b"\n");
+        } else if metadata.is_file() {
+            let digest = if shipping && child.ends_with("Contents/Info.plist") {
+                info_plist_without_name_keys(&path)
+                    .unwrap_or_else(|| file(&path).unwrap_or_default())
+            } else {
+                file(&path)?
+            };
+            hasher.update(child.to_string_lossy().as_bytes());
+            hasher.update(b"\0file\0");
+            hasher.update(&file_mode(&metadata).to_le_bytes());
+            hasher.update(digest.as_bytes());
+            hasher.update(b"\n");
+        }
+    }
+    Some(())
+}
+
+/// The Info.plist content with the bundle name/display-name/id keys removed, as canonical JSON.
+/// The Mac's `plutil` does the binary-plist decoding; an unreadable plist falls back to the raw
+/// file, which is still deterministic.
+fn info_plist_without_name_keys(path: &Path) -> Option<String> {
+    let output = Command::new("/usr/bin/plutil")
+        .args(["-convert", "json", "-o", "-"])
+        .arg(path)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let mut value: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+    let object = value.as_object_mut()?;
+    for key in [
+        "CFBundleName",
+        "CFBundleDisplayName",
+        "CFBundleIdentifier",
+        "CFBundleExecutable",
+    ] {
+        object.remove(key);
+    }
+    serde_json::to_string(&value).ok()
+}

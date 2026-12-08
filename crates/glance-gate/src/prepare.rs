@@ -157,6 +157,26 @@ pub fn prepare(
         }
     }
 
+    // The user-input detector is an input of the hidden Settings stage. Build it before the
+    // hidden run, so the stage has a readable key instead of building it mid-stage.
+    let detector_build = host.root.join("tools/vsession/user-input/build.sh");
+    if detector_build.is_file() {
+        match run_one(
+            executor,
+            clock,
+            &CommandSpec::new(detector_build.to_string_lossy().into_owned()),
+            300_000,
+        ) {
+            Ok(()) => notes.push("built the user-input detector".to_owned()),
+            Err(error) => findings.push(format!("build the user-input detector: {error}")),
+        }
+    } else {
+        findings.push(format!(
+            "missing user-input detector build script: {}",
+            detector_build.display()
+        ));
+    }
+
     // The calibration key hashes the real-input gate in the shared build directory.
     let built_gate = prepared.join("real-input-gate");
     if built_gate.is_file() {
@@ -361,6 +381,17 @@ pub fn prepare(
     // 5. The hidden chain and the hidden fidelity half.
     let hidden_chain = prepared.join("hidden-chain.json");
     let shared_env = [
+        ("VSESSION_FIXED", host.app(crate::stage::AppRole::Fixed)),
+        ("VSESSION_CTL", host.tool(crate::stage::Tool::Ctl)),
+        ("VSESSION_DYLIB", host.tool(crate::stage::Tool::Dylib)),
+        ("VSESSION_SCENARIO", host.tool(crate::stage::Tool::Scenario)),
+        (
+            "GLANCE_PEER_APP",
+            host.root
+                .join("tools/vsession/peer/dist/GlancePeer.app")
+                .to_string_lossy()
+                .into_owned(),
+        ),
         ("GLANCE_SETTINGS_ABOVE_DISCORD", "1".to_owned()),
         ("GLANCE_PEER_LEVEL", "4".to_owned()),
         ("GLANCE_PEER_ORIGIN", "40,40".to_owned()),

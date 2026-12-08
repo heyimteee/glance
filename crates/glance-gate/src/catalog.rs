@@ -97,6 +97,12 @@ pub fn preflight(host: &Host) -> Vec<PreflightCheck> {
             },
         },
         PreflightCheck {
+            id: "preflight.app.not-running".to_owned(),
+            description: "refuse a dev Glance the gate did not start".to_owned(),
+            failure: PreflightFailure::Environment,
+            spec: PreflightSpec::NoRunningAppUnder { app: fixed.clone() },
+        },
+        PreflightCheck {
             id: "preflight.app.not-quick".to_owned(),
             description: "refuse a quick-marked bundle for a hidden or away run".to_owned(),
             failure: PreflightFailure::Environment,
@@ -427,6 +433,14 @@ pub fn stages(host: &Host) -> Vec<Stage> {
                 Input::Ceilings,
                 Input::App(AppRole::Fixed),
                 Input::Script("scripts/gate-settings.sh".to_owned()),
+                Input::Path {
+                    key: "user-input-detect".to_owned(),
+                    path: host
+                        .root
+                        .join("tools/vsession/user-input/build/user-input-detect")
+                        .to_string_lossy()
+                        .into_owned(),
+                },
                 Input::Toolchain,
             ])
             .cost(196_000)
@@ -546,6 +560,14 @@ pub fn stages(host: &Host) -> Vec<Stage> {
             Input::Tool(Tool::VsSessionLoad),
             Input::Tool(Tool::Footprint),
             Input::App(AppRole::Release),
+            Input::Path {
+                key: "user-input-detect".to_owned(),
+                path: host
+                    .root
+                    .join("tools/vsession/user-input/build/user-input-detect")
+                    .to_string_lossy()
+                    .into_owned(),
+            },
             Input::Constant("verify-release-gate:--functional --hidden --memory-only".to_owned()),
             Input::Constant(format!(
                 "GLANCE_HIDDEN_DEV_APP={}",
@@ -662,6 +684,16 @@ fn app_env_name(role: AppRole) -> &'static str {
 fn script_command(host: &Host, script: &str, args: &[&str], env: &[(&str, String)]) -> CommandSpec {
     let mut command = CommandSpec::new(host.root.join(script).to_string_lossy().into_owned());
     command = command.args(args.iter().map(|arg| (*arg).to_owned()));
+    // Every script gets the exact app and tool paths it may read. The scripts' own defaults
+    // point at an old checkout; the runner never lets one be used.
+    for (key, value) in [
+        ("VSESSION_FIXED", host.app(AppRole::Fixed)),
+        ("VSESSION_CTL", host.tool(Tool::Ctl)),
+        ("VSESSION_DYLIB", host.tool(Tool::Dylib)),
+        ("VSESSION_SCENARIO", host.tool(Tool::Scenario)),
+    ] {
+        command = command.env(key, value);
+    }
     for (key, value) in env {
         command = command.env(*key, value.clone());
     }
@@ -674,6 +706,7 @@ fn script_inputs(tool: Tool, script: &str) -> Vec<Input> {
     inputs.push(Input::Script(script.to_owned()));
     inputs.push(Input::Tool(Tool::Ctl));
     inputs.push(Input::Tool(Tool::Dylib));
+    inputs.push(Input::Tool(Tool::Scenario));
     inputs.push(Input::App(AppRole::Fixed));
     // The script may build its own app or binary and run Python helpers. The whole tree plus the
     // toolchain is one over-inclusive input; anything outside it (the fixed app, a prebuilt tool)
@@ -726,6 +759,13 @@ fn scenario_stage(
     // the parent value is never "dropped" while its effect is in the key. The app path is
     // canonicalised through the declared `Input::App`.
     command = command.env(app_env_name(app), host.app(app));
+    for (key, value) in [
+        ("VSESSION_CTL", host.tool(Tool::Ctl)),
+        ("VSESSION_DYLIB", host.tool(Tool::Dylib)),
+        ("VSESSION_SCENARIO", host.tool(Tool::Scenario)),
+    ] {
+        command = command.env(key, value);
+    }
     if activation_debug {
         command = command.args(["--activation-debug", "immediate"]);
     }

@@ -35,6 +35,9 @@ pub enum PreflightSpec {
     /// The preparation manifest must exist and be readable. The away command additionally
     /// checks its key and every recorded digest before it starts.
     PreparedAway { manifest: String },
+    /// No process may be running from this app's `Contents/MacOS/`. A dev Glance the gate did
+    /// not start would take the front or the keyboard from the test app.
+    NoRunningAppUnder { app: String },
     /// The canary app must match the named entry in the identity file (bundle id and sha256).
     CanaryIdentity {
         app: String,

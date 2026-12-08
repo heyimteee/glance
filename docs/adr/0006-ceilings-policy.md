@@ -96,6 +96,15 @@ verdicts instead of re-running it.
   replaces them.
 - A stale ceiling in README/CHANGELOG is a `check-docs.sh` failure once that script lands.
 
+## Visible Settings at the shipped level
+
+The visible Settings stage is the one that certifies. It runs `scripts/gate-settings.sh` with the
+shipped window levels, not with `GLANCE_SETTINGS_ABOVE_DISCORD`/`GLANCE_PEER_LEVEL`: the override
+would hold the panel at the harness level in every state and hide the real level change that the
+latency checks measure. `away.window-order` and `away.final` follow the same rule. The hidden
+Settings stage remains structural evidence only, and its timing half is deferred to this visible
+stage.
+
 ## Links
 
 - Audit: [13-F6](../audit/2026-12/13-project-process.md#13-f6--adrs-miss-every-load-bearing-decision-and-are-written-after-the-fact),

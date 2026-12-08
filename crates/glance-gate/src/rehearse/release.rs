@@ -74,6 +74,8 @@ pub fn release_plan(host: &Host, away: &AwayPlan, approval: &AwayApproval) -> Pl
         preflight,
         stages: planned,
         deferred,
+        lanes: 1,
+        session_slots: 1,
     }
 }
 

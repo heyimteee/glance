@@ -105,6 +105,8 @@ fn the_journal_decorator_forwards_every_event_unchanged() {
                 deferred: Vec::new(),
                 approval: None,
                 out_dir: None,
+                lanes: 1,
+                session_slots: 1,
                 time_ms: 0,
             })
             .expect("start");
@@ -167,6 +169,7 @@ fn the_final_block_names_the_numbers_warnings_and_the_time_away() {
             lanes: 1,
             session_slots: 1,
             elapsed_ms: 0,
+            bundle_digest: Some("blake3:the-measured-app".to_owned()),
         },
         approval: AwayApproval::new_at("the user said away", 1_766_000_000_000).expect("approval"),
         facts: AwayFacts {
@@ -187,6 +190,8 @@ fn the_final_block_names_the_numbers_warnings_and_the_time_away() {
         not_run: vec![
             "away.record.calibration (not a certification: away.peer.tie warned)".to_owned(),
         ],
+        not_judged: vec!["away.settings.compare: not judged (exit 75)".to_owned()],
+        certification_problems: vec!["away.record.calibration: did not run".to_owned()],
     };
     let block = render_final_block(&report);
     assert!(block.contains("FINAL: FAILED"), "{block}");
@@ -200,7 +205,23 @@ fn the_final_block_names_the_numbers_warnings_and_the_time_away() {
         "{block}"
     );
     assert!(block.contains("real cursor: runs=10"), "{block}");
+    assert!(
+        block.contains("settings level: shipped"),
+        "the record must say the visible Settings stage used the shipped levels: {block}"
+    );
+    assert!(
+        block.contains("bundle: blake3:the-measured-app"),
+        "the final block must name the measured bundle: {block}"
+    );
     assert!(block.contains("warnings: away.peer.tie"), "{block}");
+    assert!(
+        block.contains("not judged: away.settings.compare"),
+        "{block}"
+    );
+    assert!(
+        block.contains("certification problems: away.record.calibration"),
+        "{block}"
+    );
     drop(std::fs::remove_dir_all(&dir));
 }
 
@@ -221,6 +242,7 @@ fn a_diagnostic_resume_is_named_in_the_final_block() {
             lanes: 1,
             session_slots: 1,
             elapsed_ms: 0,
+            bundle_digest: None,
         },
         approval: AwayApproval::new_at("the user said away", 1_766_000_000_000).expect("approval"),
         facts: AwayFacts::default(),
@@ -233,6 +255,8 @@ fn a_diagnostic_resume_is_named_in_the_final_block() {
         diagnostic: true,
         warnings: Vec::new(),
         not_run: Vec::new(),
+        not_judged: Vec::new(),
+        certification_problems: Vec::new(),
     };
     report.report.verdict = Verdict::pass();
     let block = render_final_block(&report);
