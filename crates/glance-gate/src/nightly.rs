@@ -963,6 +963,8 @@ impl<'a> Nightly<'a> {
             preflight: self.plan.preflight.clone(),
             stages: Vec::new(),
             deferred: Vec::new(),
+            lanes: 1,
+            session_slots: 1,
         };
         let run_report = {
             let mut journal = JournalAdapter(&mut *self.journal);
@@ -1138,6 +1140,8 @@ impl<'a> Nightly<'a> {
             preflight: Vec::new(),
             stages: vec![PlannedStage { sequence: 1, stage }],
             deferred: Vec::new(),
+            lanes: 1,
+            session_slots: 1,
         };
         let mut executor_flags = AttemptFlags::default();
         let mut guard_flags = GuardFlags::default();

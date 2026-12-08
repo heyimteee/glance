@@ -153,6 +153,8 @@ impl Fixture {
             preflight: Vec::new(),
             stages,
             deferred: Vec::new(),
+            lanes: 1,
+            session_slots: 1,
         }
     }
 

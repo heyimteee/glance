@@ -2,6 +2,8 @@
 
 #![allow(dead_code)]
 
+pub mod mac_safe;
+
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;

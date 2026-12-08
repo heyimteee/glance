@@ -1089,7 +1089,9 @@ fn print_plan(plan: &QuickPlan) {
     println!(
         "Glance gate quick plan (dry run)  base={}  host={}",
         plan.request.base,
-        Host::for_repo(plan.request.root.clone()).os.as_str()
+        crate::cli::host_for(plan.request.root.clone(), None)
+            .os
+            .as_str()
     );
     println!(
         "run={}  app={}  mode={}",

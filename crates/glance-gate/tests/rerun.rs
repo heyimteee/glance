@@ -16,6 +16,7 @@ use glance_gate::stage::{Action, CommandSpec, Input, Phase, Tier};
 use glance_gate::stored::VerdictStore;
 use glance_gate::verdict::Verdict;
 
+use support::mac_safe::MacSafe;
 use support::{RecordingJournal, ScriptedGuard, host_with};
 
 fn temp_dir(label: &str) -> PathBuf {
@@ -58,7 +59,11 @@ fn plan_for(root: &Path, stage: glance_gate::stage::Stage, run_id: &str) -> Plan
 }
 
 fn run_once(plan: &Plan, store: &mut VerdictStore, parent: BTreeMap<String, String>) -> Verdict {
-    let mut executor = ProcessExecutor::with_parent_environment(plan.host.clone(), parent);
+    let safe = MacSafe::temporary("rerun");
+    safe.assert_complete();
+    let mut environment = safe.parent_env();
+    environment.extend(parent);
+    let mut executor = ProcessExecutor::with_parent_environment(plan.host.clone(), environment);
     let mut clock = SystemClock::new();
     let mut guard = ScriptedGuard::healthy();
     let mut journal = RecordingJournal::default();
@@ -83,16 +88,11 @@ fn line_count(path: &Path) -> usize {
 }
 
 fn parent_env(path: Option<&Path>) -> BTreeMap<String, String> {
-    let mut env = BTreeMap::from([(
-        "HOME".to_owned(),
-        std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_owned()),
-    )]);
-    env.insert(
+    BTreeMap::from([(
         "PATH".to_owned(),
         path.map(|path| path.to_string_lossy().into_owned())
             .unwrap_or_else(|| "/usr/bin:/bin".to_owned()),
-    );
-    env
+    )])
 }
 
 fn git_repo(label: &str) -> PathBuf {

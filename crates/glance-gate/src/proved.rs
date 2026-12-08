@@ -22,15 +22,29 @@ use crate::verdict::{StageOutcome, Verdict};
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct ProvedStage {
     pub stage_id: String,
+    /// The stored-verdict key for the stage's current inputs.
+    pub key: String,
     pub run_id: String,
     /// Wall-clock milliseconds for a stored pass, or a run-relative `+Nms` for a journal stage.
     pub time: String,
+    /// A positive Unix millisecond timestamp for the proof checker.
+    pub unix_ms: u64,
     pub stored: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct Proof {
+    pub schema: u32,
     pub run_id: String,
+    /// The proving journal's SHA-256, recomputed by the release script.
+    pub journal_sha256: String,
+    /// The measured app executable's SHA-256, the same value as the record's app_code_sha256.
+    pub app_sha256: Option<String>,
+    /// The runner binary's SHA-256, for the script's `--expect-runner`.
+    pub runner_sha256: Option<String>,
+    pub lanes: u8,
+    pub slots: u8,
+    pub count: usize,
     pub stages: Vec<ProvedStage>,
 }
 
@@ -43,16 +57,49 @@ impl Proof {
         )];
         for stage in &self.stages {
             lines.push(format!(
-                "  {:<46} run={} {} at={}",
+                "  {:<46} run={} {} at={} key={}",
                 stage.stage_id,
                 stage.run_id,
                 if stage.stored { "stored" } else { "journal" },
-                stage.time
+                stage.time,
+                stage.key
             ));
         }
         lines.join("\n")
     }
+
+    /// The one-line machine-readable proof the release script parses.
+    pub fn machine_line(&self) -> Result<String, String> {
+        let stages: Vec<serde_json::Value> = self
+            .stages
+            .iter()
+            .map(|stage| {
+                serde_json::json!({
+                    "id": stage.stage_id,
+                    "key": stage.key,
+                    "run_id": stage.run_id,
+                    "unix_ms": stage.unix_ms,
+                })
+            })
+            .collect();
+        let payload = serde_json::json!({
+            "schema": self.schema,
+            "run_id": self.run_id,
+            "journal_sha256": self.journal_sha256,
+            "app_sha256": self.app_sha256,
+            "runner_sha256": self.runner_sha256,
+            "lanes": self.lanes,
+            "slots": self.slots,
+            "count": self.count,
+            "stages": stages,
+        });
+        let json = serde_json::to_string(&payload).map_err(|error| error.to_string())?;
+        Ok(format!("GLANCE_PROOF {json}"))
+    }
 }
+
+/// The proof schema. A parser that does not know this number must refuse the line.
+pub const PROOF_SCHEMA: u32 = 1;
 
 /// The proof or every reason it is not one.
 pub fn prove(
@@ -65,6 +112,18 @@ pub fn prove(
         Ok(plan) => plan,
         Err(error) => return Err(vec![error]),
     };
+    prove_plan(host, &hidden, store, executor, journal_dir)
+}
+
+/// The proof for an explicit plan. The hidden command calls it with the hidden gate; the tests
+/// use one stage so a real file change can be attributed to exactly one input.
+pub fn prove_plan(
+    host: &Host,
+    hidden: &Plan,
+    store: &mut dyn StoredVerdicts,
+    executor: &mut dyn Executor,
+    journal_dir: &Path,
+) -> Result<Proof, Vec<String>> {
     let mut problems = Vec::new();
     let mut keys: BTreeMap<String, StageKey> = BTreeMap::new();
     let mut passes: BTreeMap<String, (String, u64)> = BTreeMap::new();
@@ -143,23 +202,41 @@ pub fn prove(
             return Err(problems);
         }
     };
-    prove_journal(&hidden, &journal, &keys, &mut problems);
+    prove_journal(hidden, &journal, &keys, &mut problems);
 
     // A later failure with the same key cancels the proof, even when that run stored nothing.
-    cancel_on_later_failure(journal_dir, &journal_path, &hidden, &keys, &mut problems);
+    cancel_on_later_failure(journal_dir, &journal_path, hidden, &keys, &mut problems);
 
     if !problems.is_empty() {
         return Err(problems);
     }
 
+    let journal_unix_ms = std::fs::metadata(&journal_path)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64)
+        .filter(|value| *value > 0)
+        .unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64)
+                .unwrap_or(1)
+        });
     let mut stages = Vec::new();
     for planned in &hidden.stages {
         let stage = &planned.stage;
+        let key = keys
+            .get(&stage.id)
+            .map(|key| key.as_str().to_owned())
+            .unwrap_or_default();
         if let Some((pass_run, recorded)) = passes.get(&stage.id) {
             stages.push(ProvedStage {
                 stage_id: stage.id.clone(),
+                key,
                 run_id: pass_run.clone(),
                 time: recorded.to_string(),
+                unix_ms: *recorded,
                 stored: true,
             });
         } else {
@@ -169,13 +246,25 @@ pub fn prove(
                 .unwrap_or_else(|| "journal".to_owned());
             stages.push(ProvedStage {
                 stage_id: stage.id.clone(),
+                key,
                 run_id: run_id.clone(),
                 time,
+                unix_ms: journal_unix_ms,
                 stored: false,
             });
         }
     }
-    Ok(Proof { run_id, stages })
+    Ok(Proof {
+        schema: PROOF_SCHEMA,
+        run_id,
+        journal_sha256: sha256_file(&journal_path).unwrap_or_default(),
+        app_sha256: app_executable_sha256(&host.app.fixed),
+        runner_sha256: runner_sha256(),
+        lanes: journal.lanes,
+        slots: journal.session_slots,
+        count: stages.len(),
+        stages,
+    })
 }
 
 fn hidden_plan(host: &Host) -> Result<Plan, String> {
@@ -195,8 +284,11 @@ pub(crate) struct Finished {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ParsedJournal {
+    pub run_id: Option<String>,
     pub mode: Option<String>,
     pub stage_ids: Option<Vec<String>>,
+    pub lanes: u8,
+    pub session_slots: u8,
     pub finished: BTreeMap<String, Finished>,
     pub verdict: Option<Verdict>,
 }
@@ -220,10 +312,18 @@ pub(crate) fn read_journal(path: &Path) -> Result<ParsedJournal, String> {
             .map_err(|error| format!("{}:{}: {error}", path.display(), index + 1))?;
         match event {
             JournalEvent::RunStarted {
-                mode, stage_ids, ..
+                run_id,
+                mode,
+                stage_ids,
+                lanes,
+                session_slots,
+                ..
             } => {
+                journal.run_id = Some(run_id);
                 journal.mode = Some(mode);
                 journal.stage_ids = Some(stage_ids);
+                journal.lanes = lanes;
+                journal.session_slots = session_slots;
             }
             JournalEvent::StageFinished {
                 stage_id,
@@ -259,6 +359,15 @@ pub(crate) fn read_journal(path: &Path) -> Result<ParsedJournal, String> {
             _ => {}
         }
     }
+    if let Some(run_id) = &journal.run_id {
+        let stem = path.file_stem().and_then(|stem| stem.to_str());
+        if stem != Some(run_id.as_str()) {
+            return Err(format!(
+                "{}: the RunStarted run id {run_id} does not match the file name",
+                path.display()
+            ));
+        }
+    }
     Ok(journal)
 }
 
@@ -270,6 +379,12 @@ fn prove_journal(
 ) {
     if journal.mode.as_deref() != Some("hidden") {
         problems.push("the proving run is not a hidden run".to_owned());
+    }
+    if journal.lanes != 1 || journal.session_slots != 1 {
+        problems.push(format!(
+            "the proving run used {} lanes and {} session slots; a proof needs 1/1",
+            journal.lanes, journal.session_slots
+        ));
     }
     let planned: BTreeSet<String> = plan
         .stages
@@ -363,8 +478,15 @@ fn cancel_on_later_failure(
         if path == proving || path.extension().and_then(|value| value.to_str()) != Some("jsonl") {
             continue;
         }
-        let Ok(journal) = read_journal(&path) else {
-            continue;
+        let journal = match read_journal(&path) {
+            Ok(journal) => journal,
+            Err(error) => {
+                problems.push(format!(
+                    "a later journal {} cannot be read, so it cannot be ruled out: {error}",
+                    path.display()
+                ));
+                continue;
+            }
         };
         for (stage_id, finished) in &journal.finished {
             let Some(key) = keys.get(stage_id) else {
@@ -402,6 +524,53 @@ fn cancel_on_later_failure(
             }
         }
     }
+}
+
+/// SHA-256 of one file, as the release scripts compute it.
+pub fn sha256_file(path: &Path) -> Option<String> {
+    let output = std::process::Command::new("/usr/bin/shasum")
+        .args(["-a", "256"])
+        .arg(path)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .next()
+        .map(str::to_owned)
+}
+
+/// SHA-256 of the app's executable, the value the calibration record calls app_code_sha256.
+pub fn app_executable_sha256(app: &Path) -> Option<String> {
+    let plist = app.join("Contents/Info.plist");
+    let executable = std::process::Command::new("/usr/bin/plutil")
+        .args(["-convert", "json", "-o", "-"])
+        .arg(&plist)
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| serde_json::from_slice::<serde_json::Value>(&output.stdout).ok())
+        .and_then(|value| {
+            value
+                .get("CFBundleExecutable")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
+        .or_else(|| {
+            ["Glance", "Glance Dev"]
+                .into_iter()
+                .find(|name| app.join("Contents/MacOS").join(name).is_file())
+                .map(str::to_owned)
+        })?;
+    sha256_file(&app.join("Contents/MacOS").join(executable))
+}
+
+/// sha256 of the running binary, so the script can bind the proof to the runner that made the
+/// store. `shasum` is the same tool the Gate already uses for the app executable.
+pub fn runner_sha256() -> Option<String> {
+    sha256_file(&std::env::current_exe().ok()?)
 }
 
 /// The journal directory the CLI uses, kept in one place.

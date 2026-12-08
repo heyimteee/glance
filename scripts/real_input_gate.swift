@@ -321,6 +321,18 @@ func quartzClick(_ point: CGPoint) {
 }
 
 func key(_ code: CGKeyCode, flags: CGEventFlags = []) {
+    // Right before Tab/Esc/arrows/Return, the front app (the key window's owner) must be ours.
+    // The cheapest reliable check is the front bundle; a foreign key window would receive the
+    // key otherwise.
+    let guardedKeys: Set<CGKeyCode> = [36, 48, 53, 76, 123, 124, 125, 126]
+    if guardedKeys.contains(code) {
+        let front = frontmostBundle()
+        guard front == devBundle || front == peerBundle else {
+            print("REAL ABORT keyboard_not_ours where=key code=\(code) front=\(front ?? "?")")
+            restore()
+            exit(6)
+        }
+    }
     let source = CGEventSource(stateID: .hidSystemState)
     if let down = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: true) {
         down.flags = flags
@@ -959,7 +971,18 @@ func restore() {
     if let dev = running(devBundle) {
         terminate(dev, label: "Glance Dev")
     }
-    if ProcessInfo.processInfo.environment["GLANCE_REAL_INPUT_ABOVE_USER"] == "1" {
+    // If the user moved the cursor after our last post, they are back. Do not warp it back
+    // over their movement; release held input and leave the pointer where the user left it.
+    let current = CGEvent(source: nil)?.location ?? .zero
+    let userReturned: Bool = {
+        guard let expected = expectedCursor else { return false }
+        let dx = current.x - expected.x
+        let dy = current.y - expected.y
+        return (dx * dx + dy * dy).squareRoot() > 3
+    }()
+    if userReturned {
+        print("REAL user_returned cursor=\(current.x),\(current.y) expected=\(expectedCursor?.x ?? 0),\(expectedCursor?.y ?? 0); releasing held input only")
+    } else if ProcessInfo.processInfo.environment["GLANCE_REAL_INPUT_ABOVE_USER"] == "1" {
         CGWarpMouseCursorPosition(cursor)
     } else {
         if let event = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved,

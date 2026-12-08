@@ -29,6 +29,19 @@ struct ChildRecord {
 pub const BACKGROUND_NICE: i32 = 19;
 
 /// Spawns the existing Gate scripts and tools unchanged.
+/// The pid of a process whose command starts with `prefix`, from `ps -axo pid=,command=`.
+pub fn running_under(prefix: &str, output: &str) -> Option<u32> {
+    output.lines().find_map(|line| {
+        let line = line.trim_start();
+        let (pid, command) = line.split_once(char::is_whitespace)?;
+        let command = command.trim();
+        command
+            .starts_with(prefix)
+            .then(|| pid.parse::<u32>().ok())
+            .flatten()
+    })
+}
+
 pub struct ProcessExecutor {
     root: PathBuf,
     host: Host,
@@ -58,6 +71,8 @@ pub struct ProcessExecutor {
     toolchains: BTreeMap<Option<String>, String>,
     /// The plist reader. A test can point it at a stub; the Mac uses `/usr/libexec/PlistBuddy`.
     plist_buddy: PathBuf,
+    /// The watch-runner stage log. Every started stage appends its pid and start time.
+    watch_stages: Option<PathBuf>,
 }
 
 impl ProcessExecutor {
@@ -88,7 +103,14 @@ impl ProcessExecutor {
             source_tree: None,
             toolchains: BTreeMap::new(),
             plist_buddy: PathBuf::from("/usr/libexec/PlistBuddy"),
+            watch_stages: None,
         }
+    }
+
+    /// Record every started stage for the detached watch-runner.
+    pub fn with_watch_stages(mut self, path: impl Into<PathBuf>) -> Self {
+        self.watch_stages = Some(path.into());
+        self
     }
 
     /// Replace the plist reader. The integration test uses a fixture stub on Linux.
@@ -222,6 +244,7 @@ impl ProcessExecutor {
             Input::Scenario(scenario) => {
                 ResolvedInput::fact(format!("scenario.{scenario}"), scenario.clone())
             }
+            Input::Path { key, path } => self.path_input(format!("path.{key}"), path.clone()),
             Input::HostOs => ResolvedInput::fact("host.os", self.host.os.as_str()),
             Input::MacosBuild => optional_fact(
                 "host.macos_build",
@@ -443,6 +466,30 @@ impl Executor for ProcessExecutor {
                     ))),
                     Err(error) => Ok(PreflightResult::failed(format!(
                         "no usable preparation at {manifest}: {error}"
+                    ))),
+                }
+            }
+            PreflightSpec::NoRunningAppUnder { app } => {
+                let spec = crate::stage::CommandSpec {
+                    program: "/bin/ps".to_owned(),
+                    args: vec!["-axo".to_owned(), "pid=,command=".to_owned()],
+                    env: BTreeMap::new(),
+                    cwd: None,
+                };
+                let result = self.run_capture_bounded(&spec, 2_000)?;
+                if !result.ok {
+                    return Ok(PreflightResult::failed(format!(
+                        "could not read the process list: {}",
+                        result.detail
+                    )));
+                }
+                let prefix = format!("{app}/Contents/MacOS/");
+                match running_under(&prefix, &result.detail) {
+                    Some(pid) => Ok(PreflightResult::failed(format!(
+                        "a dev Glance is already running from {app} (pid {pid}); quit it first"
+                    ))),
+                    None => Ok(PreflightResult::ok(format!(
+                        "no process is running from {prefix}"
                     ))),
                 }
             }

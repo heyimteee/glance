@@ -23,6 +23,7 @@ use glance_gate::schedule::ScheduleOptions;
 use glance_gate::user_app::RunningUserGlance;
 
 use fixture::Fixture;
+use support::mac_safe::MacSafe;
 use support::{FakeUserGlance, RecordingJournal, ScriptedGuard};
 
 /// The signal test raises SIGTERM for the whole process, so the e2e cases run one at a time.
@@ -61,12 +62,14 @@ struct World {
     known_fail: PathBuf,
     settings_pid: PathBuf,
     settings_sleep: PathBuf,
+    safe: MacSafe,
 }
 
 impl World {
     fn new() -> Self {
         let fixture = Fixture::mac();
         let root = fixture.root.clone();
+        let safe = MacSafe::new(&fixture.temp);
         // Git makes the source-tree input readable. target/ is ignored so the journals the run
         // writes do not change the tree digest between the hidden run and `proved`.
         std::fs::write(root.join(".gitignore"), "target/\ndist/\n").expect("gitignore");
@@ -137,7 +140,11 @@ impl World {
             ),
         );
         let pmset = temp.join("pmset");
-        write(&temp, "pmset", "#!/bin/sh\nexit 0\n");
+        write(
+            &temp,
+            "pmset",
+            "#!/bin/sh\nprintf 'Assertion status system-wide:\\n'\n",
+        );
         let ioreg = temp.join("ioreg");
         write(
             &temp,
@@ -214,7 +221,7 @@ exit 0
         write(
             &root,
             "scripts/verify-release-gate.sh",
-            "#!/bin/sh\nif [ \"$1\" = \"--final\" ]; then printf 'RELEASE GATE PASSED\\n'; fi\nexit 0\n",
+            "#!/bin/sh\nif [ \"$1\" = \"--final\" ]; then printf 'RELEASE GATE PASSED: All Glance v1.3.5 Apple M4 ceilings verified; focus/cursor/key contract unchanged.\\n'; fi\nexit 0\n",
         );
         write(
             &root,
@@ -265,7 +272,7 @@ print(json.dumps({"ok": not expect, "scenario": "stub",
         write(
             &root,
             "scripts/vsession-calibration.py",
-            "#!/usr/bin/env python3\nprint('record written')\n",
+            "#!/usr/bin/env python3\nimport os, sys, json\nargs=sys.argv[1:]\nroot=args[args.index('--root')+1]\nd=os.path.join(root,'tools/vsession/calibration')\nos.makedirs(d,exist_ok=True)\nopen(os.path.join(d,'e2e-record.json'),'w').write(json.dumps({'ok': True})+'\\n')\nprint('record written')\n",
         );
         write(
             &root,
@@ -293,6 +300,7 @@ print(json.dumps({"ok": not expect, "scenario": "stub",
         }
         let temp = fixture.temp.clone();
         let settings_pid = fixture.settings().out_dir.join("settings-app-pid");
+        safe.assert_complete();
         Self {
             fixture,
             plist,
@@ -305,6 +313,7 @@ print(json.dumps({"ok": not expect, "scenario": "stub",
             known_fail: temp.join("known-fail"),
             settings_pid,
             settings_sleep: temp.join("settings-sleep"),
+            safe,
         }
     }
 
@@ -362,7 +371,8 @@ print(json.dumps({"ok": not expect, "scenario": "stub",
                 schedule: ScheduleOptions::default(),
                 quit_helper_source: self.fixture.root.join("scripts/quit-glance.swift"),
             },
-            &mut ProcessExecutor::new(host.clone()).with_plist_buddy(&self.plist),
+            &mut ProcessExecutor::with_parent_environment(host.clone(), self.safe.parent_env())
+                .with_plist_buddy(&self.plist),
             &mut SystemClock::new(),
             &mut ScriptedGuard::healthy(),
             &mut glance_gate::journal::VecJournal::default(),
@@ -409,7 +419,9 @@ print(json.dumps({"ok": not expect, "scenario": "stub",
         }
         let host = self.host();
         let plan = self.away_plan();
-        let mut executor = ProcessExecutor::new(host.clone()).with_plist_buddy(&self.plist);
+        let mut executor =
+            ProcessExecutor::with_parent_environment(host.clone(), self.safe.parent_env())
+                .with_plist_buddy(&self.plist);
         let mut guard = glance_gate::mac::SystemGuard::with_watcher_dir(
             host.root.clone(),
             self.watcher.clone(),
@@ -430,6 +442,7 @@ print(json.dumps({"ok": not expect, "scenario": "stub",
                 estimate_ms: plan.estimate_ms,
                 now_ms: self.fixture.now_ms,
                 diagnostic: false,
+                watch: None,
             },
             &mut executor,
             &mut clock,

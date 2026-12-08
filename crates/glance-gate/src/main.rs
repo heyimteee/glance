@@ -24,7 +24,7 @@ use glance_gate::schedule::{ScheduleOptions, schedule};
 use glance_gate::stage::Storable;
 use glance_gate::stored::{StoredVerdicts, VerdictStore};
 use glance_gate::user_app::SystemUserGlance;
-use glance_gate::verdict::{EXIT_ENVIRONMENT, EXIT_PLAN, StageOutcome, Verdict};
+use glance_gate::verdict::{EXIT_ENVIRONMENT, EXIT_HARNESS, EXIT_PLAN, StageOutcome, Verdict};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -47,6 +47,12 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
         "run" => run_command(&args[1..]),
         "prepare" => prepare_command(&args[1..]),
         "proved" => proved_command(&args[1..]),
+        "bundle-digest" => bundle_digest_command(&args[1..]),
+        "check-final" => check_final_command(&args[1..]),
+        "watch-runner" => match glance_gate::watch::parse_args(&args[1..]) {
+            Ok(options) => Ok(glance_gate::watch::run_watch_runner(&options)),
+            Err(error) => Err(error),
+        },
         "rehearse" => rehearse_command(&args[1..]),
         "quick" => glance_gate::quick::command(&args[1..]),
         "nightly" => glance_gate::nightly_cli::command(&args[1..]),
@@ -72,7 +78,11 @@ fn usage() -> String {
   glance-gate run   [same options] [--journal PATH] [--detach]
                     [--stored-verdicts | --fresh] [--store DIR]
   glance-gate prepare --for away [same plan options] [--json]   (no approval words needed)
-  glance-gate proved --app APP [--store DIR] [--root DIR] [--json]
+  glance-gate proved --app APP [--store DIR] [--root DIR] [--expect-runner SHA256] [--json]
+  glance-gate bundle-digest --app APP [--shipping] [--json]
+  glance-gate check-final [--root DIR] [--app APP] [--user-approved-away TOKEN]
+      runs the away.final script with --stop-after-proof in that stage's exact environment,
+      hidden; it starts nothing visible and exits 70 when the proof is accepted
   glance-gate rehearse --for away|release [same plan options] [--token PATH] [--json]
   glance-gate quick [--base REF] [--dry-run] [--first] [--root DIR] [--app APP]
                     [--run-id ID] [--journal PATH] [--store DIR] [--fresh] [--json]
@@ -99,10 +109,12 @@ tools, checks or builds the bundles, runs the hidden gate with its ten-run soak 
 on, fresh), proves it, runs the hidden chain and the hidden fidelity half and the rehearsal, and
 ends with `ready` or a list of what is missing. The away run refuses to start without a fresh
 manifest from it.
-proved starts nothing. It prints each hidden stage with the run and time that proved it. It
-exits 0 only when every hidden stage, including the soak, has a pass from one complete fresh run
-with exactly the current inputs, and no later run failed any of those stages with the same
-inputs.
+proved starts nothing. It prints exactly one `GLANCE_PROOF {json}` line: schema, run id, the
+SHA-256 of the proving journal, the app executable and the runner, one lane, one slot, and every
+hidden stage with its key and Unix time. `--expect-runner SHA256` binds the proof to the runner
+binary. It exits 0 only when every hidden stage, including the soak, has a pass from one complete
+fresh run with exactly the current inputs, and no later run failed any of those stages with the
+same inputs.
 --detach starts the away run under nohup, detached from this terminal, and returns at once:
   nohup <this binary> run --mode away ... >> target/glance-gate/away.stdout 2>&1 &
 A dead SSH session then cannot kill or orphan the run; follow target/glance-gate/<run>.jsonl,
@@ -707,11 +719,135 @@ fn prepare_command(args: &[String]) -> Result<i32, String> {
     Ok(if outcome.ready { 0 } else { EXIT_ENVIRONMENT })
 }
 
+/// Run the `away.final` stage up to its proof step in that stage's exact environment, hidden.
+/// It starts no visible app: the script exits 70 after `vsession-proof-check.py` accepts the
+/// one-line `GLANCE_PROOF`.
+fn check_final_command(args: &[String]) -> Result<i32, String> {
+    let root = std::env::current_dir().map_err(|error| error.to_string())?;
+    let mut root = root;
+    let mut app: Option<PathBuf> = None;
+    let mut words = "check-final".to_owned();
+    let mut index = 0;
+    while index < args.len() {
+        let value = |index: usize| {
+            args.get(index + 1)
+                .cloned()
+                .ok_or_else(|| format!("{} needs a value", args[index]))
+        };
+        match args[index].as_str() {
+            "--root" => {
+                root = PathBuf::from(value(index)?);
+                index += 2;
+            }
+            "--app" => {
+                app = Some(PathBuf::from(value(index)?));
+                index += 2;
+            }
+            "--user-approved-away" => {
+                words = value(index)?;
+                index += 2;
+            }
+            "--help" | "-h" => {
+                println!("{}", usage());
+                return Ok(0);
+            }
+            other => return Err(format!("check-final: unknown argument {other}")),
+        }
+    }
+    let host = glance_gate::cli::host_for(root.clone(), app);
+    let script = host.root.join("scripts/verify-release-gate.sh");
+    if !script.is_file() {
+        return Err(format!("check-final: missing {}", script.display()));
+    }
+    let mut command = std::process::Command::new(&script);
+    command.args([
+        "--final",
+        "--visible-only",
+        "--stop-after-proof",
+        "--user-approved-away",
+        &words,
+    ]);
+    command.env_clear();
+    for (key, value) in glance_gate::away::final_stage_env(&host, &words) {
+        command.env(key, value);
+    }
+    for name in ["HOME", "PATH", "TMPDIR"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    let status = command
+        .status()
+        .map_err(|error| format!("run the final proof step: {error}"))?;
+    Ok(status.code().unwrap_or(EXIT_HARNESS))
+}
+
+fn bundle_digest_command(args: &[String]) -> Result<i32, String> {
+    let mut app: Option<PathBuf> = None;
+    let mut shipping = false;
+    let mut json = false;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--app" | "--bundle" => {
+                app = Some(PathBuf::from(
+                    args.get(index + 1)
+                        .ok_or_else(|| format!("{} needs a path", args[index]))?,
+                ));
+                index += 2;
+            }
+            "--shipping" => {
+                shipping = true;
+                index += 1;
+            }
+            "--json" => {
+                json = true;
+                index += 1;
+            }
+            "--help" | "-h" => {
+                println!("{}", usage());
+                return Ok(0);
+            }
+            other => return Err(format!("bundle-digest: unknown argument {other}")),
+        }
+    }
+    let app = app.ok_or_else(|| "bundle-digest needs --app APP".to_owned())?;
+    if !app.is_dir() {
+        return Err(format!("{} is not a bundle directory", app.display()));
+    }
+    let digest = if shipping {
+        glance_gate::digest::bundle_shipping(&app)
+    } else {
+        glance_gate::digest::bundle_whole(&app)
+    }
+    .ok_or_else(|| format!("read the bundle {}", app.display()))?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "app": app.to_string_lossy(),
+                "shipping": shipping,
+                "digest": digest,
+            }))
+            .map_err(|error| error.to_string())?
+        );
+    } else {
+        println!(
+            "bundle {}{} {}",
+            if shipping { "shipping " } else { "" },
+            app.display(),
+            digest
+        );
+    }
+    Ok(0)
+}
+
 fn proved_command(args: &[String]) -> Result<i32, String> {
     let root = std::env::current_dir().map_err(|error| error.to_string())?;
     let mut root = root;
     let mut app: Option<String> = None;
     let mut store: Option<PathBuf> = None;
+    let mut expect_runner: Option<String> = None;
     let mut json = false;
     let mut index = 0;
     while index < args.len() {
@@ -733,6 +869,10 @@ fn proved_command(args: &[String]) -> Result<i32, String> {
                 root = PathBuf::from(value(index)?);
                 index += 2;
             }
+            "--expect-runner" => {
+                expect_runner = Some(value(index)?);
+                index += 2;
+            }
             "--json" => {
                 json = true;
                 index += 1;
@@ -747,8 +887,7 @@ fn proved_command(args: &[String]) -> Result<i32, String> {
     let Some(app) = app else {
         return Err("proved needs --app APP".to_owned());
     };
-    let mut host = Host::for_repo(root.clone());
-    host.app.fixed = PathBuf::from(app);
+    let host = glance_gate::cli::host_for(root.clone(), Some(PathBuf::from(app)));
     let store_path = store.unwrap_or_else(|| root.join("target/glance-gate/verdicts"));
     let mut store = VerdictStore::new(store_path);
     let mut executor = glance_gate::process::ProcessExecutor::new(host.clone());
@@ -760,20 +899,36 @@ fn proved_command(args: &[String]) -> Result<i32, String> {
     );
     match result {
         Ok(proof) => {
+            if let Some(expected) = &expect_runner
+                && proof.runner_sha256.as_deref() != Some(expected.as_str())
+            {
+                eprintln!(
+                    "proved: the proof was made by runner {}, not the expected {expected}",
+                    proof.runner_sha256.as_deref().unwrap_or("unreadable")
+                );
+                return Ok(EXIT_HARNESS);
+            }
+            // The release script reads this file as exactly one line. Nothing else may go to
+            // stdout or stderr on success, or the proof checker sees a second line.
+            let line = proof
+                .machine_line()
+                .map_err(|error| format!("serialise proof: {error}"))?;
             if json {
+                let payload = line.trim_start_matches("GLANCE_PROOF ");
+                let value: serde_json::Value =
+                    serde_json::from_str(payload).map_err(|error| error.to_string())?;
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&proof)
-                        .map_err(|error| format!("serialise proof: {error}"))?
+                    serde_json::to_string_pretty(&value).map_err(|error| error.to_string())?
                 );
             } else {
-                println!("{}", proof.render());
+                println!("{line}");
             }
             Ok(0)
         }
         Err(problems) => {
             if json {
-                println!(
+                eprintln!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "proved": false,
@@ -782,9 +937,9 @@ fn proved_command(args: &[String]) -> Result<i32, String> {
                     .map_err(|error| format!("serialise proof: {error}"))?
                 );
             } else {
-                println!("proved: NOT PROVED");
+                eprintln!("proved: NOT PROVED");
                 for problem in problems {
-                    println!("  {problem}");
+                    eprintln!("  {problem}");
                 }
             }
             Ok(1)
@@ -904,7 +1059,10 @@ fn run_command(args: &[String]) -> Result<i32, String> {
     if options.mode == Mode::Away {
         return run_away_command(&options, &host);
     }
-    let (_, plan) = make_plan(&options)?;
+    let (_, mut plan) = make_plan(&options)?;
+    let schedule_options = options.schedule_options()?;
+    plan.lanes = schedule_options.lanes;
+    plan.session_slots = schedule_options.session_slots;
     let journal_path = journal_path(&options, &host);
     let mut journal = FileJournal::create(&journal_path)
         .map_err(|error| format!("journal {}: {error}", journal_path.display()))?;
@@ -934,7 +1092,6 @@ fn run_command(args: &[String]) -> Result<i32, String> {
         stored: Some(&mut store),
         policy,
     };
-    let schedule_options = options.schedule_options()?;
     let report = run_with_lanes(
         &plan,
         &mut executor,
@@ -1092,6 +1249,19 @@ fn run_away_command(options: &Options, host: &Host) -> Result<i32, String> {
             out_dir.display()
         )
     })?;
+    let watcher_dir = glance_gate::watch::default_watcher_dir();
+    let mut watch =
+        glance_gate::watch::Watch::create(&out_dir, std::process::id(), watcher_dir.clone())
+            .map_err(|error| {
+                format!(
+                    "create the watch-runner state in {}: {error}",
+                    out_dir.display()
+                )
+            })?;
+    let exe = std::env::current_exe().map_err(|error| format!("current exe: {error}"))?;
+    glance_gate::watch::spawn_helper(&exe, &out_dir, std::process::id(), &watcher_dir)
+        .map_err(|error| format!("start the watch-runner: {error}"))?;
+    let watch_stages = watch.stages_path().to_path_buf();
     let mut file_journal = FileJournal::create(&journal_path)
         .map_err(|error| format!("journal {}: {error}", journal_path.display()))?;
     let progress_path = out_dir.join("progress.log");
@@ -1099,7 +1269,8 @@ fn run_away_command(options: &Options, host: &Host) -> Result<i32, String> {
         .map_err(|error| format!("progress {}: {error}", progress_path.display()))?;
     let mut journal = ProgressJournal::new(&mut file_journal, progress);
 
-    let mut executor = glance_gate::process::ProcessExecutor::new(host.clone());
+    let mut executor =
+        glance_gate::process::ProcessExecutor::new(host.clone()).with_watch_stages(watch_stages);
     let mut clock = SystemClock::new();
     #[cfg(target_os = "macos")]
     let mut guard = glance_gate::mac::SystemGuard::new(host.root.clone());
@@ -1118,6 +1289,7 @@ fn run_away_command(options: &Options, host: &Host) -> Result<i32, String> {
         estimate_ms: away.estimate_ms,
         now_ms,
         diagnostic,
+        watch: Some(&mut watch),
     };
     let report = if let Some(reader) = resume.as_mut() {
         glance_gate::away::run_away_with(

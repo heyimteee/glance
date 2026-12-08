@@ -380,3 +380,187 @@ fn a_load_flagged_timing_warning_from_the_allowed_exit_is_accepted() {
     assert_eq!(proof.run_id, "hidden-load");
     drop(std::fs::remove_dir_all(&root));
 }
+
+fn rewrite_started(host: &Host, run_id: &str, mut mutate: impl FnMut(&mut serde_json::Value)) {
+    let journal_path = proved::journal_dir(host).join(format!("{run_id}.jsonl"));
+    let text = std::fs::read_to_string(&journal_path).expect("journal");
+    let mut lines = Vec::new();
+    for line in text.lines() {
+        if line.contains("\"kind\":\"run_started\"") {
+            let mut value: serde_json::Value = serde_json::from_str(line).expect("json");
+            mutate(&mut value);
+            lines.push(serde_json::to_string(&value).expect("line"));
+        } else {
+            lines.push(line.to_owned());
+        }
+    }
+    std::fs::write(&journal_path, lines.join("\n") + "\n").expect("rewrite");
+}
+
+#[test]
+fn a_run_with_two_lanes_is_not_a_proof() {
+    let root = temp_root();
+    std::fs::create_dir_all(&root).expect("root");
+    let (host, mut executor, mut store) = fixture(&root);
+    fresh_run(&host, &mut executor, &mut store, "hidden-lanes");
+    rewrite_started(&host, "hidden-lanes", |value| {
+        value["lanes"] = serde_json::json!(2);
+    });
+    let problems = prove(&host, &mut executor, &mut store).expect_err("two lanes");
+    assert!(
+        problems.iter().any(|problem| problem.contains("1/1")),
+        "{problems:?}"
+    );
+    drop(std::fs::remove_dir_all(&root));
+}
+
+#[test]
+fn a_later_journal_that_cannot_be_read_cancels_the_proof() {
+    let root = temp_root();
+    std::fs::create_dir_all(&root).expect("root");
+    let (host, mut executor, mut store) = fixture(&root);
+    fresh_run(&host, &mut executor, &mut store, "hidden-readable");
+    std::fs::write(
+        proved::journal_dir(&host).join("hidden-broken.jsonl"),
+        "not json\n",
+    )
+    .expect("broken journal");
+    let problems = prove(&host, &mut executor, &mut store).expect_err("unreadable later");
+    assert!(
+        problems
+            .iter()
+            .any(|problem| problem.contains("cannot be read")),
+        "{problems:?}"
+    );
+    drop(std::fs::remove_dir_all(&root));
+}
+
+#[test]
+fn a_journal_whose_run_id_does_not_match_its_file_is_refused() {
+    let root = temp_root();
+    std::fs::create_dir_all(&root).expect("root");
+    let (host, mut executor, mut store) = fixture(&root);
+    fresh_run(&host, &mut executor, &mut store, "hidden-name");
+    rewrite_started(&host, "hidden-name", |value| {
+        value["run_id"] = serde_json::json!("hidden-other");
+    });
+    let problems = prove(&host, &mut executor, &mut store).expect_err("name mismatch");
+    assert!(
+        problems
+            .iter()
+            .any(|problem| problem.contains("does not match the file")),
+        "{problems:?}"
+    );
+    drop(std::fs::remove_dir_all(&root));
+}
+
+#[test]
+fn the_machine_line_names_every_stage_its_key_and_the_runner() {
+    let root = temp_root();
+    std::fs::create_dir_all(&root).expect("root");
+    let (host, mut executor, mut store) = fixture(&root);
+    fresh_run(&host, &mut executor, &mut store, "hidden-machine");
+    let proof = prove(&host, &mut executor, &mut store).expect("proof");
+    let line = proof.machine_line().expect("machine line");
+    assert!(line.starts_with("GLANCE_PROOF "));
+    let value: serde_json::Value =
+        serde_json::from_str(line.trim_start_matches("GLANCE_PROOF ")).expect("json");
+    assert_eq!(value["schema"], proved::PROOF_SCHEMA);
+    assert_eq!(value["run_id"], "hidden-machine");
+    assert_eq!(value["lanes"], 1);
+    assert_eq!(value["slots"], 1);
+    assert_eq!(value["count"], proof.stages.len());
+    assert!(
+        value["journal_sha256"]
+            .as_str()
+            .is_some_and(|digest| digest.len() == 64)
+    );
+    assert_eq!(
+        value["runner_sha256"].as_str(),
+        proved::runner_sha256().as_deref()
+    );
+    for stage in &proof.stages {
+        assert!(!stage.key.is_empty(), "{} has no key", stage.stage_id);
+        assert!(stage.unix_ms > 0, "{} has no unix_ms", stage.stage_id);
+    }
+    let ids: Vec<&str> = value["stages"]
+        .as_array()
+        .expect("stages")
+        .iter()
+        .filter_map(|stage| stage["id"].as_str())
+        .collect();
+    assert_eq!(ids.len(), proof.stages.len());
+    drop(std::fs::remove_dir_all(&root));
+}
+
+#[test]
+fn the_app_hash_is_the_executable_hash_the_record_uses() {
+    let root = temp_root();
+    std::fs::create_dir_all(&root).expect("root");
+    let app = root.join("Glance.app");
+    std::fs::create_dir_all(app.join("Contents/MacOS")).expect("app");
+    let binary = app.join("Contents/MacOS/Glance");
+    std::fs::write(&binary, "the app binary").expect("binary");
+    assert_eq!(
+        proved::app_executable_sha256(&app),
+        proved::sha256_file(&binary)
+    );
+    drop(std::fs::remove_dir_all(&root));
+}
+
+#[test]
+fn the_journal_hash_is_sha256_of_the_proving_file() {
+    let root = temp_root();
+    std::fs::create_dir_all(&root).expect("root");
+    let journal = root.join("hidden.jsonl");
+    std::fs::write(&journal, "one line\n").expect("journal");
+    let digest = proved::sha256_file(&journal).expect("digest");
+    assert_eq!(digest.len(), 64);
+    assert_ne!(
+        digest,
+        proved::sha256_file(&root.join("missing.jsonl")).unwrap_or_default()
+    );
+    drop(std::fs::remove_dir_all(&root));
+}
+
+#[test]
+fn the_machine_line_is_accepted_by_the_release_proof_checker() {
+    let root = temp_root();
+    std::fs::create_dir_all(&root).expect("root");
+    let (host, mut executor, mut store) = fixture(&root);
+    std::fs::create_dir_all(host.app.fixed.join("Contents/MacOS")).expect("app");
+    std::fs::write(host.app.fixed.join("Contents/MacOS/Glance"), "app").expect("binary");
+    fresh_run(&host, &mut executor, &mut store, "hidden-checker");
+    let proof = prove(&host, &mut executor, &mut store).expect("proof");
+    let line = proof.machine_line().expect("machine line");
+    let proof_path = root.join("proof.txt");
+    std::fs::write(&proof_path, format!("{line}\n")).expect("proof file");
+    let stages_path = root.join("stages.txt");
+    let hidden = hidden_gate(&host);
+    let ids: Vec<String> = hidden.stages.iter().map(|stage| stage.id.clone()).collect();
+    std::fs::write(&stages_path, ids.join("\n") + "\n").expect("stages");
+    let script =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/vsession-proof-check.py");
+    let output = std::process::Command::new("python3")
+        .arg(script)
+        .args(["--proof", &proof_path.to_string_lossy()])
+        .args(["--stages", &stages_path.to_string_lossy()])
+        .args(["--app-sha", &proof.app_sha256.clone().expect("app sha")])
+        .args([
+            "--runner-sha",
+            &proved::runner_sha256().expect("runner sha"),
+        ])
+        .args([
+            "--journal-dir",
+            &proved::journal_dir(&host).to_string_lossy(),
+        ])
+        .output()
+        .expect("proof checker");
+    assert!(
+        output.status.success(),
+        "proof checker refused the machine line: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    drop(std::fs::remove_dir_all(&root));
+}

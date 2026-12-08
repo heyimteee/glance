@@ -13,7 +13,7 @@ fn the_hidden_gate_has_the_expected_stage_and_invocation_counts() {
     let table = hidden_gate(&host);
     let plan = plan(&table, &Request::hidden("counts"), &host).expect("hidden plan");
 
-    assert_eq!(plan.preflight.len(), 16);
+    assert_eq!(plan.preflight.len(), 17);
     assert_eq!(plan.stages.len(), 40);
     assert_eq!(plan.invocation_count(), 49);
     assert!(plan.deferred.is_empty(), "no hidden check is deferred");
@@ -136,6 +136,14 @@ fn the_preflight_keeps_todays_refusals_as_typed_checks() {
         .find(|check| check.id == "preflight.app.not-quick")
         .expect("quick refusal is a real preflight");
     assert!(matches!(quick.spec, PreflightSpec::AppNotQuick { .. }));
+    let running = checks
+        .iter()
+        .find(|check| check.id == "preflight.app.not-running")
+        .expect("a dev Glance the gate did not start is refused");
+    assert!(matches!(
+        running.spec,
+        PreflightSpec::NoRunningAppUnder { .. }
+    ));
 }
 
 #[test]
@@ -237,4 +245,28 @@ fn a_hidden_plan_is_pure_and_serialises_with_the_schema() {
     assert_eq!(json["schema"], 2);
     assert_eq!(json["mode"], "hidden");
     assert_eq!(json["deferred"], serde_json::json!([]));
+}
+
+#[test]
+fn the_committed_proof_stage_list_equals_the_hidden_catalog() {
+    let host = host(HostOs::MacOs);
+    let plan =
+        plan(&hidden_gate(&host), &Request::hidden("proof-list"), &host).expect("hidden plan");
+    let expected: std::collections::BTreeSet<&str> = plan
+        .stages
+        .iter()
+        .map(|planned| planned.stage.id.as_str())
+        .collect();
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let text = std::fs::read_to_string(root.join("scripts/glance-proof-stages.txt"))
+        .expect("proof stage list");
+    let listed: std::collections::BTreeSet<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .collect();
+    assert_eq!(
+        listed, expected,
+        "the proof stage list drifted from the catalog"
+    );
 }

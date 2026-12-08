@@ -299,6 +299,14 @@ fn preflight(host: &Host, settings: &AwaySettings) -> Vec<crate::preflight::Pref
             },
         },
         crate::preflight::PreflightCheck {
+            id: "away.preflight.not-running".to_owned(),
+            description: "refuse a dev Glance the gate did not start".to_owned(),
+            failure: PreflightFailure::Environment,
+            spec: PreflightSpec::NoRunningAppUnder {
+                app: host.app.fixed.to_string_lossy().into_owned(),
+            },
+        },
+        crate::preflight::PreflightCheck {
             id: "away.preflight.not-quick".to_owned(),
             description: "refuse a quick-marked bundle for the visible measurements".to_owned(),
             failure: PreflightFailure::Environment,
@@ -385,6 +393,14 @@ fn away_stages(host: &Host, request: &AwayRequest, facts: &AwayFacts, out: &str)
                 &exported,
             ),
         )
+        .inputs(vec![Input::Path {
+            key: "user-input-detect".to_owned(),
+            path: host
+                .root
+                .join("tools/vsession/user-input/build/user-input-detect")
+                .to_string_lossy()
+                .into_owned(),
+        }])
         .stdout(Some(format!("{out}/quiet.log")))
         .unstorable("one quiet window per attempt")
         .failure_class(FailureClass::Harness)
@@ -403,7 +419,7 @@ fn away_stages(host: &Host, request: &AwayRequest, facts: &AwayFacts, out: &str)
             4,
             SETTINGS_VISIBLE_MS,
             5,
-            "the first page switch and every Settings latency check pass on the visible display",
+            "the first page switch and every Settings latency check pass on the visible display at the shipped window levels (no harness override)",
             &[],
             false,
             command_with_env(
@@ -422,6 +438,13 @@ fn away_stages(host: &Host, request: &AwayRequest, facts: &AwayFacts, out: &str)
                 ),
             ),
         )
+        .inputs(vec![
+            Input::Script("scripts/gate-settings.sh".to_owned()),
+            Input::Path {
+                key: "user-input-detect".to_owned(),
+                path: host.root.join("tools/vsession/user-input/build/user-input-detect").to_string_lossy().into_owned(),
+            },
+        ])
         .warn_only()
         .evidence_only(true)
         .evidence(format!("{out}/settings-visible.log"))
@@ -478,6 +501,10 @@ fn away_stages(host: &Host, request: &AwayRequest, facts: &AwayFacts, out: &str)
         )
         .inputs(vec![
             Input::Script("scripts/vsession-settings-compare.py".to_owned()),
+            Input::Path {
+                key: "settings-compare.py".to_owned(),
+                path: host.root.join("scripts/vsession-settings-compare.py").to_string_lossy().into_owned(),
+            },
             Input::Constant(format!(
                 "settings.hidden={prepared}/settings-hidden/gate.log"
             )),
@@ -529,18 +556,22 @@ fn away_stages(host: &Host, request: &AwayRequest, facts: &AwayFacts, out: &str)
             8,
             WINDOW_ORDER_MS,
             4,
-            "the Settings window is above the user's windows and below Discord, as level-order.swift proves",
+            "Settings opens in front and goes behind on a click, with no app switch",
             &["REG-155"],
             false,
             command_with_env(
                 &level_order,
                 &["--user-approved-away", words, "--app", &fixed],
-                &exported,
+                &without_level_override(&exported),
             ),
         )
         .inputs(vec![
             Input::Script("scripts/settings-level-order.swift".to_owned()),
             Input::Constant(format!("tool.settings-level-order={level_order}")),
+            Input::Path {
+                key: "settings-level-order".to_owned(),
+                path: level_order.clone(),
+            },
             Input::App(AppRole::Fixed),
         ])
         .stdout(Some(format!("{out}/window-order.txt")))
@@ -588,6 +619,18 @@ fn away_stages(host: &Host, request: &AwayRequest, facts: &AwayFacts, out: &str)
             Input::Script("scripts/real_input_gate.swift".to_owned()),
             Input::Constant(format!("tool.real-input-gate={real_gate}")),
             Input::Constant(format!("away.real_cursor_rounds={rounds}")),
+            Input::Path {
+                key: "real-input-gate".to_owned(),
+                path: real_gate.clone(),
+            },
+            Input::Path {
+                key: "peer-app".to_owned(),
+                path: peer.clone(),
+            },
+            Input::Path {
+                key: "user-input-detect".to_owned(),
+                path: host.root.join("tools/vsession/user-input/build/user-input-detect").to_string_lossy().into_owned(),
+            },
             Input::Toolchain,
         ])
         .timeout(120_000 + u64::from(settings.real_cursor_rounds) * 60_000)
@@ -632,9 +675,17 @@ fn away_stages(host: &Host, request: &AwayRequest, facts: &AwayFacts, out: &str)
                 &exported,
             ),
         )
-        .inputs(vec![Input::Script(
-            "scripts/vsession-visible-oracle.py".to_owned(),
-        )])
+        .inputs(vec![
+            Input::Script("scripts/vsession-visible-oracle.py".to_owned()),
+            Input::Path {
+                key: "visible-oracle.py".to_owned(),
+                path: host
+                    .root
+                    .join("scripts/vsession-visible-oracle.py")
+                    .to_string_lossy()
+                    .into_owned(),
+            },
+        ])
         .stdout(Some(format!("{out}/oracle.txt")))
         .timeout(600_000)
         .build(),
@@ -672,9 +723,21 @@ fn away_stages(host: &Host, request: &AwayRequest, facts: &AwayFacts, out: &str)
                 ),
             ),
         )
-        .inputs(vec![Input::Script(
-            "scripts/vsession-peer-tie.py".to_owned(),
-        )])
+        .inputs(vec![
+            Input::Script("scripts/vsession-peer-tie.py".to_owned()),
+            Input::Path {
+                key: "peer-tie.py".to_owned(),
+                path: host
+                    .root
+                    .join("scripts/vsession-peer-tie.py")
+                    .to_string_lossy()
+                    .into_owned(),
+            },
+            Input::Path {
+                key: "peer-app".to_owned(),
+                path: peer.clone(),
+            },
+        ])
         .stdout(Some(format!("{out}/peer-tie.txt")))
         .warn_only()
         .failure_class(FailureClass::Harness)
@@ -712,6 +775,14 @@ fn away_stages(host: &Host, request: &AwayRequest, facts: &AwayFacts, out: &str)
         )
         .inputs(vec![
             Input::Script("scripts/vsession-fidelity.py".to_owned()),
+            Input::Path {
+                key: "fidelity.py".to_owned(),
+                path: host
+                    .root
+                    .join("scripts/vsession-fidelity.py")
+                    .to_string_lossy()
+                    .into_owned(),
+            },
             Input::Constant(format!("fidelity.hidden={hidden_fidelity}")),
         ])
         .stdout(Some(format!("{out}/fidelity.txt")))
@@ -778,9 +849,13 @@ fn away_stages(host: &Host, request: &AwayRequest, facts: &AwayFacts, out: &str)
                 &exported,
             ),
         )
-        .inputs(vec![Input::Script(
-            "scripts/vsession-calibration-evidence.py".to_owned(),
-        )])
+        .inputs(vec![
+            Input::Script("scripts/vsession-calibration-evidence.py".to_owned()),
+            Input::Path {
+                key: "calibration-evidence.py".to_owned(),
+                path: host.root.join("scripts/vsession-calibration-evidence.py").to_string_lossy().into_owned(),
+            },
+        ])
         .allowed_exit_codes(vec![75])
         .evidence(format!("{out}/calibration-evidence.json"))
         .certification()
@@ -865,9 +940,17 @@ fn away_stages(host: &Host, request: &AwayRequest, facts: &AwayFacts, out: &str)
                 &exported,
             ),
         )
-        .inputs(vec![Input::Script(
-            "scripts/vsession-calibration.py".to_owned(),
-        )])
+        .inputs(vec![
+            Input::Script("scripts/vsession-calibration.py".to_owned()),
+            Input::Path {
+                key: "calibration.py".to_owned(),
+                path: host
+                    .root
+                    .join("scripts/vsession-calibration.py")
+                    .to_string_lossy()
+                    .into_owned(),
+            },
+        ])
         .unstorable("writes the release record; always re-run")
         .certification()
         .timeout(120_000)
@@ -892,19 +975,7 @@ fn away_stages(host: &Host, request: &AwayRequest, facts: &AwayFacts, out: &str)
                     .join("scripts/verify-release-gate.sh")
                     .to_string_lossy(),
                 &["--final", "--visible-only", "--user-approved-away", words],
-                &merged(
-                    &exported,
-                    &[
-                        ("VSESSION_FIXED", fixed.clone()),
-                        ("GLANCE_HIDDEN_DEV_APP", fixed.clone()),
-                        (
-                            "GLANCE_GATE_BIN",
-                            std::env::current_exe()
-                                .map(|path| path.to_string_lossy().into_owned())
-                                .unwrap_or_else(|_| "glance-gate".to_owned()),
-                        ),
-                    ],
-                ),
+                &final_stage_env(host, words),
             ),
         )
         .inputs(vec![
@@ -915,6 +986,14 @@ fn away_stages(host: &Host, request: &AwayRequest, facts: &AwayFacts, out: &str)
             Input::Tool(Tool::Footprint),
             Input::App(AppRole::Release),
             Input::App(AppRole::Fixed),
+            Input::Path {
+                key: "verify-release-gate.sh".to_owned(),
+                path: host.root.join("scripts/verify-release-gate.sh").to_string_lossy().into_owned(),
+            },
+            Input::Path {
+                key: "user-input-detect".to_owned(),
+                path: host.root.join("tools/vsession/user-input/build/user-input-detect").to_string_lossy().into_owned(),
+            },
             Input::Constant("verify-release-gate:--final --visible-only".to_owned()),
         ])
         .stdout(Some(format!("{out}/final.log")))
@@ -963,7 +1042,42 @@ fn exported_env(host: &Host, words: &str) -> Vec<(&'static str, String)> {
                 .into_owned(),
         ),
         ("VSESSION_FIXED", host.app(AppRole::Fixed)),
+        ("VSESSION_CTL", host.tool(Tool::Ctl)),
+        ("VSESSION_DYLIB", host.tool(Tool::Dylib)),
+        ("VSESSION_SCENARIO", host.tool(Tool::Scenario)),
+        (
+            "GLANCE_PEER_APP",
+            host.root
+                .join("tools/vsession/peer/dist/GlancePeer.app")
+                .to_string_lossy()
+                .into_owned(),
+        ),
     ]
+}
+
+/// The exact environment of the `away.final` stage. `check-final` and the plan share it, so the
+/// proof step can be run without starting anything visible.
+pub fn final_stage_env(host: &Host, words: &str) -> Vec<(&'static str, String)> {
+    let exported = exported_env(host, words);
+    merged(
+        &without_level_override(&exported),
+        &[
+            ("VSESSION_FIXED", host.app(AppRole::Fixed)),
+            ("GLANCE_HIDDEN_DEV_APP", host.app(AppRole::Fixed)),
+            ("VSESSION_CANARY027", host.app(AppRole::Canary027)),
+            ("VSESSION_PRE076", host.app(AppRole::Pre076)),
+            ("VSESSION_CANARY_ACT", host.app(AppRole::CanaryActivation)),
+            ("GLANCE_GATE_RELEASE_APP", host.app(AppRole::Release)),
+            ("VSESSION_CLIPPING_CYCLES", host.clipping_cycles.to_string()),
+            ("VSESSION_CLIPPING_SEED", host.clipping_seed.to_string()),
+            (
+                "GLANCE_GATE_BIN",
+                std::env::current_exe()
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| "glance-gate".to_owned()),
+            ),
+        ],
+    )
 }
 
 fn without_level_override(exported: &[(&'static str, String)]) -> Vec<(&'static str, String)> {
@@ -1303,6 +1417,8 @@ pub struct AwayRun<'a> {
     pub now_ms: u64,
     /// A resumed run is diagnosis only: it never writes the record or the final verdict.
     pub diagnostic: bool,
+    /// The detached helper's state. The CLI creates it before Glance is quit; tests pass None.
+    pub watch: Option<&'a mut crate::watch::Watch>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1326,6 +1442,10 @@ pub struct AwayReport {
     /// Every planned stage that did not produce a verdict: a skipped certification stage, a
     /// not-finished stage, or a stage the run stopped before.
     pub not_run: Vec<String>,
+    /// The comparison could not judge timing (exit 75); it is named, not treated as a pass.
+    pub not_judged: Vec<String>,
+    /// Why the positive certification list is not complete. Empty only for a certified run.
+    pub certification_problems: Vec<String>,
 }
 
 /// A copy of the plan without the certification tail, for `--resume` diagnosis. The record and
@@ -1377,7 +1497,7 @@ pub fn run_away(
 /// Run with an explicit stored-verdict policy. A resumed run supplies the journal reader and
 /// `StoredPolicy::On`; the default path never reads the cross-run store.
 pub fn run_away_with(
-    request: AwayRun<'_>,
+    mut request: AwayRun<'_>,
     executor: &mut dyn Executor,
     clock: &mut dyn Clock,
     guard: &mut dyn Guard,
@@ -1506,6 +1626,9 @@ pub fn run_away_with(
             unreachable!("QuitAndReopen requires a running app");
         };
         let running = running.as_ref().expect("QuitAndReopen has a running app");
+        if let Some(watch) = request.watch.as_deref_mut() {
+            drop(watch.reopen(&running.executable));
+        }
         match user_guard.quit() {
             Ok(()) => notes.push(format!(
                 "quit the user's Glance from {} (pid {}) through the exact-pid helper; it will be reopened in the background",
@@ -1519,6 +1642,9 @@ pub fn run_away_with(
                 }
                 let restore = user_guard.restore();
                 user_guard.disarm();
+                if let Some(watch) = request.watch.as_deref_mut() {
+                    drop(watch.restored());
+                }
                 let restore_failure = (!restore.ok).then(|| restore.note.clone());
                 notes.push(restore.note);
                 let verdict = if restore_failure.is_some() {
@@ -1587,15 +1713,27 @@ pub fn run_away_with(
         );
     }
 
-    let mut report = crate::run::run_prepared_with(
-        request.plan,
-        prepared,
-        executor,
-        clock,
-        guard,
-        journal,
-        options,
-    );
+    // A panic in a stage must still end the virtual session. The user-app guard's Drop reopens
+    // Glance; this catch runs the same `vsessionctl stop` as every other exit path before the
+    // panic resumes.
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::run::run_prepared_with(
+            request.plan,
+            prepared,
+            executor,
+            clock,
+            guard,
+            journal,
+            options,
+        )
+    }));
+    let mut report = match outcome {
+        Ok(report) => report,
+        Err(payload) => {
+            drop(crate::run::stop_all(request.plan, executor));
+            std::panic::resume_unwind(payload);
+        }
+    };
 
     if let Err(error) = crate::run::stop_all(request.plan, executor) {
         notes.push(format!("session cleanup: {error}"));
@@ -1624,6 +1762,9 @@ pub fn run_away_with(
         let restore = user_guard.restore();
         user_guard.disarm();
         notes.push(restore.note.clone());
+        if let Some(watch) = request.watch.as_deref_mut() {
+            drop(watch.restored());
+        }
         if !restore.ok {
             restore_failure = Some(restore.note);
             if report.verdict.is_pass() {
@@ -1663,7 +1804,7 @@ fn certification_warnings(plan: &Plan, report: &Report) -> Vec<String> {
                 .stage(&result.stage_id)
                 .map(|planned| planned.stage.evidence_only)
                 .unwrap_or(false);
-            if evidence_only {
+            if evidence_only || result.stage_id == "away.settings.compare" {
                 return None;
             }
             let reason = match verdict {
@@ -1673,6 +1814,108 @@ fn certification_warnings(plan: &Plan, report: &Report) -> Vec<String> {
             Some(format!("{}: {reason}", result.stage_id))
         })
         .collect()
+}
+
+/// The positive certification list. A run is certified only when every stage that writes or
+/// verifies the record ran and passed in this run, a new record verifies with
+/// `check-release.sh`, and the final log carries the release-passed line. A skipped, warned or
+/// missing certification stage, a stale record or a missing final line is a named problem.
+fn certification_problems(
+    request: &AwayRun<'_>,
+    report: &Report,
+    started_unix: u64,
+) -> Vec<String> {
+    let planned: Vec<&crate::plan::PlannedStage> = request
+        .plan
+        .stages
+        .iter()
+        .filter(|planned| planned.stage.certification)
+        .collect();
+    if planned.is_empty() {
+        return Vec::new();
+    }
+    let mut problems = Vec::new();
+    for planned in &planned {
+        match report
+            .stages
+            .iter()
+            .find(|result| result.stage_id == planned.stage.id)
+        {
+            Some(result)
+                if matches!(result.status, StageOutcome::Pass) && result.stored.is_none() => {}
+            Some(result) => problems.push(format!(
+                "{}: {:?}{}",
+                planned.stage.id,
+                result.status,
+                if result.stored.is_some() {
+                    " (a kept pass, not this run)"
+                } else {
+                    ""
+                }
+            )),
+            None => problems.push(format!("{}: did not run", planned.stage.id)),
+        }
+    }
+
+    // The new record must exist, be written during this run and verify with the same command
+    // the release wrapper uses.
+    let calibration_dir = request.plan.host.root.join("tools/vsession/calibration");
+    let mut newest_ms = None;
+    if let Ok(entries) = std::fs::read_dir(&calibration_dir) {
+        for entry in entries.flatten() {
+            if entry.path().extension().and_then(|value| value.to_str()) != Some("json") {
+                continue;
+            }
+            if let Ok(modified) = entry.metadata().and_then(|metadata| metadata.modified())
+                && let Ok(duration) = modified.duration_since(std::time::UNIX_EPOCH)
+            {
+                let ms = duration.as_millis().min(u128::from(u64::MAX)) as u64;
+                newest_ms = Some(newest_ms.map_or(ms, |before: u64| before.max(ms)));
+            }
+        }
+    }
+    match newest_ms {
+        None => problems.push(format!(
+            "no calibration record under {}",
+            calibration_dir.display()
+        )),
+        Some(ms) if ms.saturating_add(2_000) < started_unix => problems.push(format!(
+            "the newest calibration record predates this run ({} < {})",
+            ms, started_unix
+        )),
+        Some(_) => {}
+    }
+    let check_release = request.plan.host.root.join("scripts/check-release.sh");
+    let output = std::process::Command::new(&check_release)
+        .args([
+            "--root",
+            &request.plan.host.root.to_string_lossy(),
+            "--require-live-app",
+            "--app-commit",
+            &request.facts.app_commit,
+            "--app-code-sha256",
+            &request.facts.app_code_sha256,
+        ])
+        .output();
+    match output {
+        Ok(output) if output.status.success() => {}
+        Ok(output) => problems.push(format!(
+            "check-release.sh refused the new record: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )),
+        Err(error) => problems.push(format!("run {}: {error}", check_release.display())),
+    }
+
+    let final_log = request.out_dir.join("final.log");
+    match std::fs::read_to_string(&final_log) {
+        Ok(text) if text.contains("RELEASE GATE PASSED: All Glance v1.3.5") => {}
+        Ok(_) => problems.push(format!(
+            "{} has no release-passed line",
+            final_log.display()
+        )),
+        Err(error) => problems.push(format!("read {}: {error}", final_log.display())),
+    }
+    problems
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1688,6 +1931,49 @@ fn finish_away(
 ) -> AwayReport {
     report.elapsed_ms = clock.now_ms().saturating_sub(started_at);
     let warnings = certification_warnings(request.plan, &report);
+    let not_judged: Vec<String> = report
+        .stages
+        .iter()
+        .filter_map(|stage| {
+            if stage.stage_id != "away.settings.compare" {
+                return None;
+            }
+            match &stage.status {
+                StageOutcome::Warn { verdict } => Some(format!(
+                    "away.settings.compare: not judged ({})",
+                    match verdict {
+                        Verdict::Fail { reason, .. } | Verdict::Environment { reason } => {
+                            reason.as_str()
+                        }
+                        Verdict::Pass => "inconclusive",
+                    }
+                )),
+                _ => None,
+            }
+        })
+        .collect();
+    let certification_planned = request.plan.stages.iter().any(|p| p.stage.certification);
+    let started_unix = clock.unix_ms().saturating_sub(report.elapsed_ms);
+    let certification_problems = if !request.diagnostic && certification_planned {
+        certification_problems(request, &report, started_unix)
+    } else {
+        Vec::new()
+    };
+    let certified = !request.diagnostic
+        && certification_planned
+        && certification_problems.is_empty()
+        && report.verdict.is_pass();
+    if !certified && report.verdict.is_pass() && (certification_planned || request.diagnostic) {
+        let reason = if request.diagnostic {
+            "diagnostic resume".to_owned()
+        } else if certification_problems.is_empty() {
+            "a certification stage is missing".to_owned()
+        } else {
+            certification_problems.join("; ")
+        };
+        report.verdict = Verdict::harness(format!("not certified: {reason}"));
+        report.exit_code = report.verdict.exit_code();
+    }
     let mut kept = Vec::new();
     for stage in &report.stages {
         if let Some(proof) = &stage.stored {
@@ -1767,7 +2053,6 @@ fn finish_away(
         time_ms: clock.now_ms(),
     }));
     let away_ms = clock.unix_ms().saturating_sub(away_started_unix);
-    let certified = report.verdict.is_pass() && !request.diagnostic;
     AwayReport {
         report,
         approval: request.approval.clone(),
@@ -1781,6 +2066,8 @@ fn finish_away(
         diagnostic: request.diagnostic,
         warnings,
         not_run,
+        not_judged,
+        certification_problems,
     }
 }
 
@@ -1813,6 +2100,8 @@ fn refused_report(
                 .out_dir
                 .as_ref()
                 .map(|path| path.to_string_lossy().into_owned()),
+            lanes: plan.lanes,
+            session_slots: plan.session_slots,
             time_ms,
         }),
     );
@@ -1823,6 +2112,7 @@ fn refused_report(
         exit_code: verdict.exit_code(),
         duration_ms: 0,
         dropped_env: Vec::new(),
+        bundle_digest: None,
         time_ms,
     }));
     Report {
@@ -1838,6 +2128,7 @@ fn refused_report(
         lanes: 1,
         session_slots: 1,
         elapsed_ms: 0,
+        bundle_digest: None,
     }
 }
 
@@ -1887,10 +2178,28 @@ pub fn render_final_block(report: &AwayReport) -> String {
     if let Some(runs) = real_cursor_runs(report) {
         lines.push(format!("real cursor: runs={runs}"));
     }
+    lines.push(
+        "settings level: shipped (visible Settings stage; no harness level override)".to_owned(),
+    );
+    lines.push(match &report.report.bundle_digest {
+        Some(digest) => format!("bundle: {digest}"),
+        None => "bundle: unreadable (the measured app has no whole-bundle digest)".to_owned(),
+    });
     if report.warnings.is_empty() {
         lines.push("warnings: none".to_owned());
     } else {
         lines.push(format!("warnings: {}", report.warnings.join("; ")));
+    }
+    if report.not_judged.is_empty() {
+        lines.push("not judged: none".to_owned());
+    } else {
+        lines.push(format!("not judged: {}", report.not_judged.join("; ")));
+    }
+    if !report.certification_problems.is_empty() {
+        lines.push(format!(
+            "certification problems: {}",
+            report.certification_problems.join("; ")
+        ));
     }
     lines.push(if report.not_run.is_empty() {
         "not run: none".to_owned()

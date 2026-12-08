@@ -16,6 +16,13 @@ use glance_gate::stored::{ResolvedValue, StageKey, stage_key};
 use glance_gate::verdict::FailureClass;
 
 use support::host_with;
+use support::mac_safe::MacSafe;
+
+fn fixture_executor(host: glance_gate::plan::Host) -> ProcessExecutor {
+    let safe = MacSafe::temporary("resolve");
+    safe.assert_complete();
+    ProcessExecutor::with_parent_environment(host, safe.parent_env())
+}
 
 fn temp_root(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -48,7 +55,7 @@ fn host_for(root: &Path) -> glance_gate::plan::Host {
 }
 
 fn fingerprint(host: glance_gate::plan::Host) -> (ResolvedValue, StageKey) {
-    let mut executor = ProcessExecutor::new(host.clone());
+    let mut executor = fixture_executor(host.clone());
     let resolved = executor
         .resolve(&[Input::App(AppRole::Fixed)], &BTreeMap::new())
         .expect("resolve");
@@ -63,6 +70,7 @@ fn fingerprint(host: glance_gate::plan::Host) -> (ResolvedValue, StageKey) {
     };
     stage.failure_class = FailureClass::Product;
     let key = stage_key(&stage, &resolved).expect("key");
+
     (resolved[0].value.clone(), key)
 }
 
@@ -130,7 +138,7 @@ fn an_mtime_change_does_not_change_the_key() {
 fn a_missing_input_has_no_fingerprint_and_no_key() {
     let root = temp_root("missing");
     let host = host_for(&root);
-    let mut executor = ProcessExecutor::new(host.clone());
+    let mut executor = fixture_executor(host.clone());
     let resolved = executor
         .resolve(&[Input::App(AppRole::Fixed)], &BTreeMap::new())
         .expect("resolve never fails for a missing path");
@@ -196,7 +204,7 @@ fn the_runner_binary_is_part_of_every_resolution() {
     let root = temp_root("runner");
     write_bundle(&root, "same");
     let host = host_for(&root);
-    let mut executor = ProcessExecutor::new(host);
+    let mut executor = fixture_executor(host);
     let resolved = executor
         .resolve(&[Input::App(AppRole::Fixed)], &BTreeMap::new())
         .expect("resolve");
@@ -290,7 +298,7 @@ fn an_ignored_file_does_not_change_the_source_tree_digest() {
 fn the_source_tree_digest_is_computed_once_per_run() {
     let root = git_repo("tree-cache");
     let host = host_for(&root);
-    let mut executor = ProcessExecutor::new(host.clone());
+    let mut executor = fixture_executor(host.clone());
     let first = executor
         .resolve(&[Input::SourceTree], &BTreeMap::new())
         .expect("resolve");
@@ -300,7 +308,7 @@ fn the_source_tree_digest_is_computed_once_per_run() {
         .expect("resolve");
     assert_eq!(first, second, "one run hashes the tree once");
 
-    let mut next_run = ProcessExecutor::new(host);
+    let mut next_run = fixture_executor(host);
     let third = next_run
         .resolve(&[Input::SourceTree], &BTreeMap::new())
         .expect("resolve");
@@ -354,7 +362,7 @@ fn a_script_is_hashed_by_content() {
     fs::create_dir_all(root.join("scripts")).expect("scripts");
     fs::write(root.join("scripts/gate.sh"), "echo one").expect("script");
     let host = host_for(&root);
-    let mut executor = ProcessExecutor::new(host.clone());
+    let mut executor = fixture_executor(host.clone());
     let resolved = executor
         .resolve(
             &[Input::Script("scripts/gate.sh".to_owned())],
@@ -366,7 +374,7 @@ fn a_script_is_hashed_by_content() {
     };
 
     fs::write(root.join("scripts/gate.sh"), "echo two").expect("script");
-    let mut executor = ProcessExecutor::new(host);
+    let mut executor = fixture_executor(host);
     let resolved = executor
         .resolve(
             &[Input::Script("scripts/gate.sh".to_owned())],

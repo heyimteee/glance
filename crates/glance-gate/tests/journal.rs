@@ -39,6 +39,8 @@ fn the_file_journal_is_json_lines_and_flushed_after_every_record() {
             deferred: Vec::new(),
             approval: None,
             out_dir: None,
+            lanes: 1,
+            session_slots: 1,
             time_ms: 0,
         })
         .expect("record one");

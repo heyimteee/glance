@@ -5,9 +5,26 @@ fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
+/// A CLI command with the app inputs a plan needs. The paths need not exist for a dry run; a
+/// real command still refuses on Linux before it starts anything.
+fn command() -> Command {
+    let fixture = PathBuf::from("/tmp/opencode/glance-cli-fixture");
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_glance-gate"));
+    command
+        .env("VSESSION_FIXED", fixture.join("Glance Dev.app"))
+        .env("VSESSION_CANARY027", fixture.join("GlanceCanary027.app"))
+        .env("VSESSION_PRE076", fixture.join("GlanceE2EPre076.app"))
+        .env(
+            "VSESSION_CANARY_ACT",
+            fixture.join("GlanceActivationCanary.app"),
+        )
+        .env("GLANCE_GATE_RELEASE_APP", fixture.join("Glance.app"));
+    command
+}
+
 #[test]
 fn the_dry_run_command_prints_the_hidden_plan_on_linux() {
-    let output = Command::new(env!("CARGO_BIN_EXE_glance-gate"))
+    let output = command()
         .arg("dry-run")
         .arg("--root")
         .arg(root())
@@ -32,7 +49,7 @@ fn the_dry_run_command_prints_the_hidden_plan_on_linux() {
 
 #[test]
 fn the_plan_command_exposes_the_typed_plan_as_json() {
-    let output = Command::new(env!("CARGO_BIN_EXE_glance-gate"))
+    let output = command()
         .args(["plan", "--json", "--root"])
         .arg(root())
         .output()
@@ -46,13 +63,13 @@ fn the_plan_command_exposes_the_typed_plan_as_json() {
     assert_eq!(plan["schema"], 2);
     assert_eq!(plan["mode"], "hidden");
     assert_eq!(plan["stages"].as_array().map(Vec::len), Some(40));
-    assert_eq!(plan["preflight"].as_array().map(Vec::len), Some(16));
+    assert_eq!(plan["preflight"].as_array().map(Vec::len), Some(17));
     assert_eq!(plan["deferred"].as_array().map(Vec::len), Some(0));
 }
 
 #[test]
 fn a_visible_plan_with_no_visible_stage_is_refused_on_any_os() {
-    let output = Command::new(env!("CARGO_BIN_EXE_glance-gate"))
+    let output = command()
         .args(["dry-run", "--mode", "visible", "--root"])
         .arg(root())
         .output()
@@ -64,7 +81,7 @@ fn a_visible_plan_with_no_visible_stage_is_refused_on_any_os() {
 
 #[test]
 fn the_quick_dry_run_prints_the_steps_and_names_what_is_not_run() {
-    let output = Command::new(env!("CARGO_BIN_EXE_glance-gate"))
+    let output = command()
         .args(["quick", "--dry-run", "--base", "HEAD", "--root"])
         .arg(root())
         .output()
@@ -85,7 +102,7 @@ fn the_quick_dry_run_prints_the_steps_and_names_what_is_not_run() {
 
 #[test]
 fn the_first_dry_run_prints_the_short_mode() {
-    let output = Command::new(env!("CARGO_BIN_EXE_glance-gate"))
+    let output = command()
         .args(["quick", "--dry-run", "--first", "--base", "HEAD", "--root"])
         .arg(root())
         .output()
@@ -99,7 +116,7 @@ fn the_first_dry_run_prints_the_short_mode() {
 
 #[test]
 fn the_real_quick_run_refuses_on_linux_with_the_environment_exit_code() {
-    let output = Command::new(env!("CARGO_BIN_EXE_glance-gate"))
+    let output = command()
         .args(["quick", "--base", "HEAD", "--root"])
         .arg(root())
         .output()
@@ -111,7 +128,7 @@ fn the_real_quick_run_refuses_on_linux_with_the_environment_exit_code() {
 
 #[test]
 fn the_real_run_refuses_on_linux_with_the_environment_exit_code() {
-    let output = Command::new(env!("CARGO_BIN_EXE_glance-gate"))
+    let output = command()
         .args(["run", "--root"])
         .arg(root())
         .output()
@@ -123,7 +140,7 @@ fn the_real_run_refuses_on_linux_with_the_environment_exit_code() {
 
 #[test]
 fn the_nightly_dry_run_prints_the_seeded_hidden_plan_on_linux() {
-    let output = Command::new(env!("CARGO_BIN_EXE_glance-gate"))
+    let output = command()
         .args(["nightly", "--dry-run", "--seed", "42", "--root"])
         .arg(root())
         .output()
@@ -152,7 +169,7 @@ fn the_nightly_dry_run_prints_the_seeded_hidden_plan_on_linux() {
 
 #[test]
 fn a_real_nightly_run_refuses_on_linux_with_the_environment_exit_code() {
-    let output = Command::new(env!("CARGO_BIN_EXE_glance-gate"))
+    let output = command()
         .args(["nightly", "--root"])
         .arg(root())
         .output()
@@ -164,7 +181,7 @@ fn a_real_nightly_run_refuses_on_linux_with_the_environment_exit_code() {
 
 #[test]
 fn the_away_dry_run_works_on_linux_and_shows_order_estimate_and_deferred() {
-    let output = Command::new(env!("CARGO_BIN_EXE_glance-gate"))
+    let output = command()
         .args([
             "dry-run",
             "--mode",
@@ -202,7 +219,7 @@ fn the_away_dry_run_works_on_linux_and_shows_order_estimate_and_deferred() {
 
 #[test]
 fn the_deleted_away_switches_are_refused() {
-    let output = Command::new(env!("CARGO_BIN_EXE_glance-gate"))
+    let output = command()
         .args([
             "dry-run",
             "--mode",
@@ -227,7 +244,7 @@ fn the_deleted_away_switches_are_refused() {
 
 #[test]
 fn an_away_dry_run_without_words_and_a_time_is_refused() {
-    let output = Command::new(env!("CARGO_BIN_EXE_glance-gate"))
+    let output = command()
         .args(["dry-run", "--mode", "away", "--root"])
         .arg(root())
         .output()
@@ -239,7 +256,7 @@ fn an_away_dry_run_without_words_and_a_time_is_refused() {
 
 #[test]
 fn rehearse_needs_a_scope_and_refuses_an_unknown_one() {
-    let output = Command::new(env!("CARGO_BIN_EXE_glance-gate"))
+    let output = command()
         .arg("rehearse")
         .arg("--root")
         .arg(root())
@@ -252,7 +269,7 @@ fn rehearse_needs_a_scope_and_refuses_an_unknown_one() {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    let output = Command::new(env!("CARGO_BIN_EXE_glance-gate"))
+    let output = command()
         .args(["rehearse", "--for", "nightly"])
         .output()
         .expect("run glance-gate rehearse --for nightly");
@@ -266,7 +283,7 @@ fn rehearse_needs_a_scope_and_refuses_an_unknown_one() {
 
 #[test]
 fn plan_refuses_a_resume_request() {
-    let output = Command::new(env!("CARGO_BIN_EXE_glance-gate"))
+    let output = command()
         .args([
             "plan",
             "--mode",
@@ -289,7 +306,7 @@ fn plan_refuses_a_resume_request() {
 
 #[test]
 fn the_dry_run_shows_the_lane_schedule_estimate_and_limiter() {
-    let output = Command::new(env!("CARGO_BIN_EXE_glance-gate"))
+    let output = command()
         .args(["dry-run", "--lanes", "4", "--session-slots", "4", "--root"])
         .arg(root())
         .output()
@@ -318,7 +335,7 @@ fn a_lane_count_outside_one_to_four_is_refused() {
         ("--lanes", "5", "lanes must be 1 to 4"),
         ("--session-slots", "0", "session slots must be 1 to 4"),
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_glance-gate"))
+        let output = command()
             .args(["dry-run", flag, value, "--root"])
             .arg(root())
             .output()
@@ -331,7 +348,7 @@ fn a_lane_count_outside_one_to_four_is_refused() {
 
 #[test]
 fn away_mode_refuses_lane_options() {
-    let output = Command::new(env!("CARGO_BIN_EXE_glance-gate"))
+    let output = command()
         .args([
             "dry-run",
             "--mode",
@@ -358,7 +375,7 @@ fn away_mode_refuses_lane_options() {
 #[test]
 fn the_away_run_refuses_stored_verdict_options_instead_of_ignoring_them() {
     for flag in ["--stored-verdicts", "--fresh"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_glance-gate"))
+        let output = command()
             .args([
                 "run",
                 "--mode",
@@ -380,7 +397,7 @@ fn the_away_run_refuses_stored_verdict_options_instead_of_ignoring_them() {
             "the refusal must name {flag}: {stderr}"
         );
     }
-    let output = Command::new(env!("CARGO_BIN_EXE_glance-gate"))
+    let output = command()
         .args([
             "run",
             "--mode",
@@ -403,7 +420,7 @@ fn the_away_run_refuses_stored_verdict_options_instead_of_ignoring_them() {
 
 #[test]
 fn prepare_needs_no_approval_words() {
-    let output = Command::new(env!("CARGO_BIN_EXE_glance-gate"))
+    let output = command()
         .args(["prepare", "--for", "away", "--root"])
         .arg(root())
         .output()
@@ -413,4 +430,56 @@ fn prepare_needs_no_approval_words() {
     assert!(stderr.contains("must run on the Mac"), "stderr: {stderr}");
     assert!(!stderr.contains("--away-words"), "stderr: {stderr}");
     assert!(!stderr.contains("away approval"), "stderr: {stderr}");
+}
+
+#[test]
+fn check_final_runs_the_same_script_with_stop_after_proof_and_the_final_environment() {
+    let root = std::env::temp_dir().join(format!("glance-gate-check-final-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("scripts")).expect("scripts");
+    std::fs::create_dir_all(root.join("dist/Glance.app/Contents/MacOS")).expect("app");
+    std::fs::write(root.join("dist/Glance.app/Contents/MacOS/Glance"), "app").expect("binary");
+    std::fs::write(root.join("release.toml"), "open = 28.0\n").expect("ceilings");
+    let record = root.join("check-final.env");
+    let script = root.join("scripts/verify-release-gate.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" > '{}'\nenv | grep -E '^(VSESSION_|GLANCE_)' >> '{}'\nexit 70\n",
+            record.display(),
+            record.display()
+        ),
+    )
+    .expect("script");
+    let mut permissions = std::fs::metadata(&script).expect("metadata").permissions();
+    use std::os::unix::fs::PermissionsExt;
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&script, permissions).expect("chmod");
+    let app = root.join("dist/Glance.app");
+    let output = command()
+        .args(["check-final", "--root"])
+        .arg(&root)
+        .args(["--app", &app.to_string_lossy()])
+        .args(["--user-approved-away", "the user said away"])
+        .output()
+        .expect("check-final");
+    assert_eq!(output.status.code(), Some(70));
+    let text = std::fs::read_to_string(&record).expect("record");
+    assert!(
+        text.contains(
+            "--final --visible-only --stop-after-proof --user-approved-away the user said away"
+        ),
+        "{text}"
+    );
+    for key in [
+        "VSESSION_FIXED=",
+        "GLANCE_HIDDEN_DEV_APP=",
+        "GLANCE_GATE_BIN=",
+        "VSESSION_CANARY027=",
+    ] {
+        assert!(
+            text.contains(key),
+            "the final environment misses {key}: {text}"
+        );
+    }
+    drop(std::fs::remove_dir_all(root));
 }

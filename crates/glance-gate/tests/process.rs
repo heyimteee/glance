@@ -12,7 +12,16 @@ use glance_gate::process::ProcessExecutor;
 use glance_gate::run::run;
 use glance_gate::stage::{Action, CommandSpec, Phase, Tier};
 
+use support::mac_safe::MacSafe;
 use support::{ScriptedGuard, host, stage};
+
+/// A process adapter whose parent environment and adapter paths come from the fixture, never
+/// from the developer's Mac.
+fn fixture_executor(host: glance_gate::plan::Host) -> ProcessExecutor {
+    let safe = MacSafe::temporary("process");
+    safe.assert_complete();
+    ProcessExecutor::with_parent_environment(host, safe.parent_env())
+}
 
 fn shell(script: &str) -> CommandSpec {
     CommandSpec {
@@ -25,7 +34,7 @@ fn shell(script: &str) -> CommandSpec {
 
 #[test]
 fn the_process_adapter_starts_polls_reads_output_and_cleans_up() {
-    let mut executor = ProcessExecutor::new(host(HostOs::Linux));
+    let mut executor = fixture_executor(host(HostOs::Linux));
     let handle = executor
         .start(&shell("printf hello"), Priority::Normal)
         .expect("start");
@@ -45,7 +54,7 @@ fn the_process_adapter_starts_polls_reads_output_and_cleans_up() {
 
 #[test]
 fn a_retired_stage_output_is_removed_unless_it_is_kept() {
-    let mut executor = ProcessExecutor::new(host(HostOs::Linux));
+    let mut executor = fixture_executor(host(HostOs::Linux));
     let handle = executor
         .start(&shell("printf kept"), Priority::Normal)
         .expect("start");
@@ -57,7 +66,7 @@ fn a_retired_stage_output_is_removed_unless_it_is_kept() {
     std::fs::remove_file(&path).expect("clean the kept file");
     drop(executor);
 
-    let mut executor = ProcessExecutor::new(host(HostOs::Linux));
+    let mut executor = fixture_executor(host(HostOs::Linux));
     let handle = executor
         .start(&shell("printf gone"), Priority::Normal)
         .expect("start");
@@ -73,7 +82,7 @@ fn a_retired_stage_output_is_removed_unless_it_is_kept() {
 
 #[test]
 fn a_stopped_stage_output_can_still_be_captured_before_it_is_released() {
-    let mut executor = ProcessExecutor::new(host(HostOs::Linux));
+    let mut executor = fixture_executor(host(HostOs::Linux));
     let handle = executor
         .start(&shell("printf stopped; sleep 30"), Priority::Normal)
         .expect("start");
@@ -97,7 +106,7 @@ fn a_stopped_stage_output_can_still_be_captured_before_it_is_released() {
 
 #[test]
 fn dropping_the_executor_removes_an_unretired_output() {
-    let mut executor = ProcessExecutor::new(host(HostOs::Linux));
+    let mut executor = fixture_executor(host(HostOs::Linux));
     let handle = executor
         .start(&shell("printf dropme"), Priority::Normal)
         .expect("start");
@@ -134,8 +143,10 @@ fn a_failed_stage_keeps_its_output_path_for_the_report() {
             stage: failing,
         }],
         deferred: Vec::new(),
+        lanes: 1,
+        session_slots: 1,
     };
-    let mut executor = ProcessExecutor::new(host(HostOs::Linux));
+    let mut executor = fixture_executor(host(HostOs::Linux));
     let mut clock = SystemClock::new();
     let mut guard = ScriptedGuard::healthy();
     let mut journal = VecJournal::default();
@@ -158,7 +169,7 @@ fn background_priority_requests_nice_19() {
 
 #[test]
 fn background_priority_uses_nice_19() {
-    let mut executor = ProcessExecutor::new(host(HostOs::Linux));
+    let mut executor = fixture_executor(host(HostOs::Linux));
     let handle = executor
         .start(&shell("cat /proc/self/stat"), Priority::Background)
         .expect("start");
@@ -215,7 +226,7 @@ fn a_stage_inherits_only_the_allowlist_and_its_declared_values() {
 
 #[test]
 fn poll_after_completion_returns_the_real_exit_status() {
-    let mut executor = ProcessExecutor::new(host(HostOs::Linux));
+    let mut executor = fixture_executor(host(HostOs::Linux));
     let handle = executor
         .start(&shell("exit 7"), Priority::Normal)
         .expect("start");
@@ -233,7 +244,7 @@ fn poll_after_completion_returns_the_real_exit_status() {
 
 #[test]
 fn the_process_adapter_refuses_to_stop_a_handle_it_did_not_start() {
-    let mut executor = ProcessExecutor::new(host(HostOs::Linux));
+    let mut executor = fixture_executor(host(HostOs::Linux));
     let unknown = ProcessHandle {
         token: 99_999,
         pid: 1,
@@ -244,7 +255,7 @@ fn the_process_adapter_refuses_to_stop_a_handle_it_did_not_start() {
 
 #[test]
 fn stop_lets_the_shell_trap_run_before_the_group_dies() {
-    let mut executor = ProcessExecutor::new(host(HostOs::Linux));
+    let mut executor = fixture_executor(host(HostOs::Linux));
     let marker = std::env::temp_dir().join(format!(
         "glance-gate-trap-{}-{}.txt",
         std::process::id(),
@@ -276,7 +287,7 @@ fn stop_lets_the_shell_trap_run_before_the_group_dies() {
 
 #[test]
 fn a_terr_ignoring_child_is_killed_after_the_grace_window() {
-    let mut executor = ProcessExecutor::new(host(HostOs::Linux)).with_stop_grace(100);
+    let mut executor = fixture_executor(host(HostOs::Linux)).with_stop_grace(100);
     let handle = executor
         .start(
             &CommandSpec {
@@ -305,7 +316,7 @@ fn a_terr_ignoring_child_is_killed_after_the_grace_window() {
 
 #[test]
 fn a_started_process_group_can_be_stopped_by_its_own_handle() {
-    let mut executor = ProcessExecutor::new(host(HostOs::Linux));
+    let mut executor = fixture_executor(host(HostOs::Linux));
     let handle = executor
         .start(&shell("sleep 60"), Priority::Normal)
         .expect("start");
@@ -318,7 +329,7 @@ fn a_started_process_group_can_be_stopped_by_its_own_handle() {
 
 #[test]
 fn a_stubborn_grandchild_does_not_outlive_its_stopped_parent() {
-    let mut executor = ProcessExecutor::new(host(HostOs::Linux)).with_stop_grace(200);
+    let mut executor = fixture_executor(host(HostOs::Linux)).with_stop_grace(200);
     // The leader exits on TERM at once; its background child ignores TERM.
     let script = "(trap '' TERM; while :; do sleep 0.05; done) & echo $!; wait";
     let handle = executor
@@ -352,7 +363,7 @@ fn a_hung_session_stop_is_bounded_and_ends_the_exact_child() {
     std::fs::create_dir_all(&temp).expect("temp");
     let pid_file = temp.join("pid");
     let script = format!("echo $$ > {}; trap '' TERM; sleep 30", pid_file.display());
-    let mut executor = ProcessExecutor::new(host(HostOs::Linux))
+    let mut executor = fixture_executor(host(HostOs::Linux))
         .with_session_stop_timeout(120)
         .with_stop_grace(50);
     let started = std::time::Instant::now();
@@ -401,7 +412,7 @@ fn preparing_a_stage_moves_its_old_evidence_aside_before_it_can_run_again() {
     std::fs::create_dir_all(temp.join("out/settings-hidden")).expect("temp");
     let old = temp.join("out/settings-hidden/gate.log");
     std::fs::write(&old, "GATE PASS from the previous attempt\n").expect("old evidence");
-    let mut executor = ProcessExecutor::new(host(HostOs::Linux));
+    let mut executor = fixture_executor(host(HostOs::Linux));
     let mut prepared_stage = stage("settings", Tier::Hidden, Phase::Normal, 5, 100);
     prepared_stage.evidence = vec![old.to_string_lossy().into_owned()];
     prepared_stage.stdout_path = Some(old.to_string_lossy().into_owned());
@@ -426,7 +437,7 @@ fn preparing_a_stage_moves_its_old_evidence_aside_before_it_can_run_again() {
 fn dropping_the_executor_stops_a_running_child() {
     // A panic path drops the executor without cleanup_all; the child it started must not
     // outlive it. sleep 30 gives a wide window; the drop sends TERM to the process group.
-    let mut executor = ProcessExecutor::new(host(HostOs::Linux)).with_stop_grace(100);
+    let mut executor = fixture_executor(host(HostOs::Linux)).with_stop_grace(100);
     let handle = executor
         .start(&shell("sleep 30"), Priority::Normal)
         .expect("start");
@@ -440,4 +451,25 @@ fn dropping_the_executor_stops_a_running_child() {
         .expect("kill -0")
         .success();
     assert!(!alive, "process {pid} survived the executor's drop");
+}
+
+#[test]
+fn a_dev_glance_the_gate_did_not_start_is_found_by_its_exact_app_path() {
+    let prefix = "/Users/test/dev/glance-v13/t84/dist/Glance.app/Contents/MacOS/";
+    let output = "\
+  100 /usr/libexec/something
+  4242 /Users/test/dev/glance-v13/t84/dist/Glance.app/Contents/MacOS/Glance
+  7 /Users/test/dev/glance-v13/t84/dist/Glance.app/Contents/MacOS/Glance Helper
+";
+    assert_eq!(
+        glance_gate::process::running_under(prefix, output),
+        Some(4242)
+    );
+    assert_eq!(
+        glance_gate::process::running_under(
+            "/Users/test/dev/glance-v13/other/dist/Glance.app/Contents/MacOS/",
+            output
+        ),
+        None
+    );
 }

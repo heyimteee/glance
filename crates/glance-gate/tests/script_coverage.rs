@@ -259,6 +259,24 @@ fn the_catalog_matches_the_real_hidden_gate_and_soak_scripts() {
             "GLANCE_GATE_RECORD".to_owned(),
             gate_record.to_string_lossy().into_owned(),
         ),
+        (
+            "VSESSION_CTL".to_owned(),
+            root.join("tools/vsession/build/vsessionctl")
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        (
+            "VSESSION_DYLIB".to_owned(),
+            root.join("tools/vsession/build/vpointer.dylib")
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        (
+            "VSESSION_SCENARIO".to_owned(),
+            root.join("tools/vsession/build/vsession-scenario")
+                .to_string_lossy()
+                .into_owned(),
+        ),
     ]);
     let status = Command::new("/bin/sh")
         .arg(root.join("scripts/vsession-mac-gate.sh"))

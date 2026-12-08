@@ -805,12 +805,12 @@ fn a_hidden_stage_samples_only_the_watcher_between_start_and_end() {
         guard.requested,
         vec![
             glance_gate::guard::GuardSample::HiddenStart,
+            glance_gate::guard::GuardSample::HiddenStart,
             glance_gate::guard::GuardSample::HiddenWatch,
             glance_gate::guard::GuardSample::HiddenWatch,
             glance_gate::guard::GuardSample::HiddenWatch,
             glance_gate::guard::GuardSample::HiddenWatch,
-            glance_gate::guard::GuardSample::HiddenWatch,
-            glance_gate::guard::GuardSample::HiddenWatch,
+            glance_gate::guard::GuardSample::HiddenStart,
             glance_gate::guard::GuardSample::HiddenWatch,
             glance_gate::guard::GuardSample::HiddenEnd,
         ]
@@ -1026,4 +1026,47 @@ fn a_skipped_optional_stage_has_its_own_journal_outcome() {
         })
         .expect("stage finished event");
     assert!(matches!(outcome, StageOutcome::Skipped { .. }));
+}
+
+#[test]
+fn a_call_starting_mid_hidden_stage_is_noticed_and_the_stage_continues_low() {
+    let mut executor = FakeExecutor::default().with_execution(FakeExecution {
+        output: String::new(),
+        exit: glance_gate::executor::ExitStatus::success(0),
+        running_polls: 60,
+    });
+    let mut discord = healthy();
+    discord.discord_process = Some(4_242);
+    let mut guard = ScriptedGuard::with_samples(vec![
+        healthy(), // start sample
+        healthy(), // 0.5 s full sample
+        healthy(), // 1.0 s watch
+        healthy(), // 1.5 s watch
+        healthy(), // 2.0 s watch
+        healthy(), // 2.5 s watch
+        discord,   // 3.0 s full sample: a call started
+    ]);
+    let report = run(
+        &hidden_plan(vec![stage("soak", Tier::Hidden, Phase::Normal, 1, 3_000)]),
+        &mut executor,
+        &mut VirtualClock::default(),
+        &mut guard,
+        &mut RecordingJournal::default(),
+    );
+    assert_eq!(report.verdict, Verdict::pass(), "{:?}", report.verdict);
+    assert!(
+        guard
+            .requested
+            .iter()
+            .filter(|sample| **sample == glance_gate::guard::GuardSample::HiddenStart)
+            .count()
+            >= 2,
+        "a full sample ran mid-stage: {:?}",
+        guard.requested
+    );
+    assert_eq!(
+        executor.start_priority,
+        vec![glance_gate::executor::Priority::Background],
+        "hidden work always runs at the background priority"
+    );
 }

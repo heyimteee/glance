@@ -464,6 +464,9 @@ fn fixture_input(
             ResolvedInput::content(format!("tool.{}", tool.as_str()), None, "tool-content")
         }
         Input::Scenario(name) => ResolvedInput::fact(format!("scenario.{name}"), name),
+        Input::Path { key, path } => {
+            ResolvedInput::content(format!("path.{key}"), Some(path.clone()), "path-content")
+        }
         Input::Script(name) => ResolvedInput::content(
             format!("script.{name}"),
             Some(host.root.join(name).to_string_lossy().into_owned()),

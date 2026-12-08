@@ -2,7 +2,8 @@
 //! reads their output. It fails closed.
 
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::guard::{DeviceUse, Guard, GuardError, GuardSample, GuardSnapshot, WatcherHealth};
 
@@ -51,8 +52,9 @@ pub fn parse_assertions(output: Option<&str>) -> Assertions {
     }
 }
 
-/// Find Discord in `ps -axo pid=,comm=` output: a path inside `Discord.app` or a command name
-/// ending in `Discord`/`discord`, exactly the two rules the lead's morning script uses.
+/// Find Discord in `ps -axo pid=,comm=` output: any app folder whose name starts with
+/// `Discord` (stable, PTB, Canary), any command name starting with `Discord`, or the
+/// `com.hnc.Discord` bundle id. A helper process is part of the app.
 pub fn parse_discord_ps(output: &str) -> Option<u32> {
     for line in output.lines() {
         let line = line.trim_start();
@@ -63,15 +65,47 @@ pub fn parse_discord_ps(output: &str) -> Option<u32> {
             continue;
         };
         let command = command.trim();
-        let named_discord = command == "Discord"
-            || command == "discord"
-            || command.ends_with("/Discord")
-            || command.ends_with("/discord");
-        if command.contains("/Discord.app/") || named_discord {
+        let app_folder = command
+            .split('/')
+            .any(|part| part.starts_with("Discord") && part.ends_with(".app"));
+        let name = command.rsplit('/').next().unwrap_or(command);
+        let named_discord = name.to_ascii_lowercase().starts_with("discord");
+        if app_folder || named_discord || command.contains("com.hnc.Discord") {
             return Some(pid);
         }
     }
     None
+}
+
+/// Run one guard probe with a hard 2 s limit. A hang, an error or unreadable output is an
+/// error: the caller then blocks the stage instead of guessing.
+fn bounded_output(program: &str, args: &[&str]) -> Result<Output, String> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdin(Stdio::null())
+        .spawn()
+        .map_err(|error| format!("{program}: {error}"))?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                return child
+                    .wait_with_output()
+                    .map_err(|error| format!("{program}: {error}"));
+            }
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Ok(None) => {
+                drop(child.kill());
+                drop(child.wait());
+                return Err(format!("{program} timed out after 2 s"));
+            }
+            Err(error) => return Err(format!("{program}: {error}")),
+        }
+    }
 }
 
 /// macOS omits `CGSSessionScreenIsLocked` when the screen is unlocked. If the console-users
@@ -155,36 +189,36 @@ impl SystemGuard {
     }
 
     fn discord(&self) -> Result<Option<u32>, GuardError> {
-        // `ps -axo comm=` is one process (the morning script's command) and covers both the
-        // bundle-path rule and the bare command-name rule. pgrep would be a second scan.
-        let output = Command::new(&self.ps)
-            .args(["-axo", "pid=,comm="])
-            .output()
-            .map_err(|error| GuardError::new(format!("ps: {error}")))?;
+        let output = bounded_output(&self.ps.to_string_lossy(), &["-axo", "pid=,comm="])
+            .map_err(GuardError::new)?;
         if !output.status.success() {
             return Err(GuardError::new("ps failed"));
         }
         Ok(parse_discord_ps(&String::from_utf8_lossy(&output.stdout)))
     }
 
-    fn assertions(&self) -> Assertions {
-        let output = Command::new(&self.pmset)
-            .args(["-g", "assertions"])
-            .output()
-            .ok()
-            .filter(|output| output.status.success())
-            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned());
-        parse_assertions(output.as_deref())
+    fn assertions(&self) -> Result<Assertions, GuardError> {
+        let output = bounded_output(&self.pmset.to_string_lossy(), &["-g", "assertions"])
+            .map_err(GuardError::new)?;
+        if !output.status.success() {
+            return Err(GuardError::new("pmset failed"));
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        if !text.contains("Assertion status") && !text.contains("No assertions") {
+            return Err(GuardError::new("unrecognized pmset output"));
+        }
+        Ok(parse_assertions(Some(&text)))
     }
 
-    fn screen_locked(&self) -> bool {
-        let output = Command::new(&self.ioreg)
-            .args(["-n", "Root", "-d", "1"])
-            .output()
-            .ok()
-            .filter(|output| output.status.success())
-            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned());
-        parse_screen_lock(output.as_deref())
+    fn screen_locked(&self) -> Result<bool, GuardError> {
+        let output = bounded_output(&self.ioreg.to_string_lossy(), &["-n", "Root", "-d", "1"])
+            .map_err(GuardError::new)?;
+        if !output.status.success() {
+            return Err(GuardError::new("ioreg failed"));
+        }
+        Ok(parse_screen_lock(Some(&String::from_utf8_lossy(
+            &output.stdout,
+        ))))
     }
 
     fn ensure_detector(&mut self) -> Result<(), GuardError> {
@@ -356,12 +390,12 @@ impl Guard for SystemGuard {
                 hid_idle: None,
             }),
             GuardSample::HiddenStart => {
-                let assertions = self.assertions();
+                let assertions = self.assertions()?;
                 Ok(GuardSnapshot {
                     discord_process: self.discord()?,
                     microphone: assertions.microphone,
                     camera: assertions.camera,
-                    screen_locked: self.screen_locked(),
+                    screen_locked: self.screen_locked()?,
                     video_playing: false,
                     real_input_since_last: false,
                     hidden_watcher: watcher,
@@ -379,13 +413,13 @@ impl Guard for SystemGuard {
                 hid_idle: None,
             }),
             GuardSample::AwayStart | GuardSample::VisibleStart => {
-                let assertions = self.assertions();
+                let assertions = self.assertions()?;
                 let real_input = self.real_input()?;
                 Ok(GuardSnapshot {
                     discord_process: self.discord()?,
                     microphone: assertions.microphone,
                     camera: assertions.camera,
-                    screen_locked: self.screen_locked(),
+                    screen_locked: self.screen_locked()?,
                     video_playing: assertions.video_playing,
                     real_input_since_last: real_input,
                     hidden_watcher: watcher,
@@ -395,7 +429,7 @@ impl Guard for SystemGuard {
             GuardSample::Visible => {
                 // Twice a second, exactly the morning script's in-flight pair: ps and pmset.
                 // No ioreg and no second pmset call, so the latency sample is not slowed.
-                let assertions = self.assertions();
+                let assertions = self.assertions()?;
                 let real_input = self.real_input()?;
                 Ok(GuardSnapshot {
                     discord_process: self.discord()?,

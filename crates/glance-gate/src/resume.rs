@@ -217,6 +217,8 @@ mod tests {
             deferred: Vec::<DeferredStage>::new(),
             approval: None,
             out_dir: Some("/tmp/away".to_owned()),
+            lanes: 1,
+            session_slots: 1,
             time_ms: 0,
         }
     }

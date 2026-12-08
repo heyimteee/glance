@@ -143,6 +143,12 @@ pub enum Input {
     Hardware,
     HarnessProtocol,
     Ceilings,
+    /// A named file or bundle outside the source tree: a built peer app, a matrix binary, a
+    /// Python helper. The key is stable; the value is its content digest.
+    Path {
+        key: String,
+        path: String,
+    },
     /// The whole source tree (tracked plus untracked non-ignored files) for stages that build
     /// their own app or binary from it.
     SourceTree,

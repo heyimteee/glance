@@ -75,6 +75,12 @@ pub enum JournalEvent {
         /// The shared away evidence directory, used by resume.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         out_dir: Option<String>,
+        /// The lanes this run used. A proof needs one.
+        #[serde(default)]
+        lanes: u8,
+        /// The session slots this run used. A proof needs one.
+        #[serde(default)]
+        session_slots: u8,
         time_ms: u64,
     },
     PreflightFinished {
@@ -155,6 +161,9 @@ pub enum JournalEvent {
         /// Parent `GLANCE_*`/`VSESSION_*` names denied to every stage, reported once.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         dropped_env: Vec<String>,
+        /// The measured app's whole-bundle digest at the end of the run.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bundle_digest: Option<String>,
         time_ms: u64,
     },
     /// A post-run note (user-app restore, session cleanup). It never changes a stage verdict.
