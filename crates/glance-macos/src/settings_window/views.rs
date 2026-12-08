@@ -1993,6 +1993,9 @@ impl SettingsWindow {
         if self.ivars().commit_observer.borrow().is_some() {
             return;
         }
+        // SAFETY: `self` is a live Objective-C window on the main thread. The retained +1 keeps
+        // it alive while the one-shot observer holds the block, and the retain is released when
+        // the observer and its block are released.
         let Some(keep_alive) = (unsafe { Retained::retain(self as *const Self as *mut Self) })
         else {
             return;
@@ -2107,13 +2110,13 @@ impl SettingsWindow {
     }
 
     fn invalidate_commit_observer(&self) {
-        if let Some(observer) = self.ivars().commit_observer.borrow_mut().take() {
-            if let Some(run_loop) = CFRunLoop::main() {
-                // SAFETY: the observer was added to this run loop in common modes and is removed
-                // exactly once while it is alive.
-                unsafe {
-                    run_loop.remove_observer(Some(&observer), kCFRunLoopCommonModes);
-                }
+        if let Some(observer) = self.ivars().commit_observer.borrow_mut().take()
+            && let Some(run_loop) = CFRunLoop::main()
+        {
+            // SAFETY: the observer was added to this run loop in common modes and is removed
+            // exactly once while it is alive.
+            unsafe {
+                run_loop.remove_observer(Some(&observer), kCFRunLoopCommonModes);
             }
         }
     }
