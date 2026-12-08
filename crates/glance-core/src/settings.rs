@@ -96,6 +96,161 @@ pub const fn settings_may_take_keys(
     }
 }
 
+/// Where the click-to-keyboard handover of a non-key Settings panel currently is (#155).
+///
+/// `Waiting` is the shipped resting state: the panel is open but not key, and the next click
+/// may start a handover. `ClickInFlight` means the click's page change is happening and no key
+/// request may run yet. `HandoverDue` means the click has ended but its frame has not been
+/// committed. `Key` means the panel owns the keyboard; a new click is ordinary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsKeyPhase {
+    Waiting,
+    ClickInFlight,
+    HandoverDue,
+    Key,
+}
+
+/// The only side effect the pure handover machine can ask the adapter for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsKeyAction {
+    None,
+    /// The click and its frame are both done; re-check the rule and make the panel key once.
+    RequestKey,
+}
+
+/// One owner of "page first, then keyboard".
+///
+/// The macOS adapter feeds it the click boundary and the committed-frame boundary. It never
+/// derives permission itself: the caller asks [`settings_may_take_keys`] and passes the answer
+/// to [`Self::on_click_began`]. A frame that settles before the click ends is remembered, so
+/// the handover is emitted exactly once, on the later of the two boundaries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SettingsKeyHandover {
+    phase: SettingsKeyPhase,
+    click_ended: bool,
+    frame_committed: bool,
+}
+
+impl Default for SettingsKeyHandover {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SettingsKeyHandover {
+    pub const fn new() -> Self {
+        Self {
+            phase: SettingsKeyPhase::Waiting,
+            click_ended: false,
+            frame_committed: false,
+        }
+    }
+
+    pub const fn phase(&self) -> SettingsKeyPhase {
+        self.phase
+    }
+
+    /// A left mouse-down on a non-key panel. Only a permitted click while `Waiting` starts a
+    /// handover; a refused (background) click and a second click in the same gesture are ordinary
+    /// clicks.
+    pub fn on_click_began(&mut self, may_take_keys: bool) -> SettingsKeyAction {
+        if may_take_keys && self.phase == SettingsKeyPhase::Waiting {
+            self.phase = SettingsKeyPhase::ClickInFlight;
+            self.click_ended = false;
+            self.frame_committed = false;
+        }
+        SettingsKeyAction::None
+    }
+
+    /// The click's dispatch (including a control's tracking loop) has finished.
+    pub fn on_click_ended(&mut self) -> SettingsKeyAction {
+        if self.phase != SettingsKeyPhase::ClickInFlight || self.click_ended {
+            return SettingsKeyAction::None;
+        }
+        self.click_ended = true;
+        if self.frame_committed {
+            self.phase = SettingsKeyPhase::Key;
+            SettingsKeyAction::RequestKey
+        } else {
+            self.phase = SettingsKeyPhase::HandoverDue;
+            SettingsKeyAction::None
+        }
+    }
+
+    /// The first frame after the click has been committed.
+    pub fn on_frame_committed(&mut self) -> SettingsKeyAction {
+        match self.phase {
+            SettingsKeyPhase::ClickInFlight => {
+                self.frame_committed = true;
+                SettingsKeyAction::None
+            }
+            SettingsKeyPhase::HandoverDue => {
+                self.phase = SettingsKeyPhase::Key;
+                SettingsKeyAction::RequestKey
+            }
+            SettingsKeyPhase::Waiting | SettingsKeyPhase::Key => SettingsKeyAction::None,
+        }
+    }
+
+    /// The panel is key now (the handover succeeded, or it keyed on open / Preview re-key).
+    pub fn on_keyed(&mut self) {
+        self.phase = SettingsKeyPhase::Key;
+        self.click_ended = false;
+        self.frame_committed = false;
+    }
+
+    /// The panel lost key: the next click must earn the keyboard again.
+    pub fn on_resigned(&mut self) {
+        self.cancel();
+    }
+
+    /// A new open (or reopen) starts a fresh gate.
+    pub fn reset_for_open(&mut self) {
+        self.cancel();
+    }
+
+    /// A close, app switch or cancelled click drops any pending handover.
+    pub fn cancel(&mut self) {
+        self.phase = SettingsKeyPhase::Waiting;
+        self.click_ended = false;
+        self.frame_committed = false;
+    }
+}
+
+/// The window level a Settings panel state asks for (#155).
+///
+/// A non-key panel is a normal window: it is ordered in front when it opens with
+/// `orderFrontRegardless`, and the user clicking another window (same app or another) puts it
+/// behind exactly like any normal window. Only a key panel floats. The harness calibration
+/// keeps the panel above the user's call window at every state; the shipped default never
+/// selects it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsPanelLevel {
+    Normal,
+    Floating,
+    FloatingAbove,
+}
+
+pub const fn settings_panel_level(key: bool, above_discord: bool) -> SettingsPanelLevel {
+    if above_discord {
+        SettingsPanelLevel::FloatingAbove
+    } else if key {
+        SettingsPanelLevel::Floating
+    } else {
+        SettingsPanelLevel::Normal
+    }
+}
+
+/// Whether a WindowServer panel-level change is needed (#155).
+///
+/// `setLevel:` is a real round-trip even when the requested level is the one the panel already
+/// has. The Settings panel is created at the normal level for a non-key open, so a state that
+/// asks for normal is already there; a key state asks for floating and does the one real
+/// transition. One comparison keeps a redundant WindowServer call out of the key path.
+pub const fn settings_level_change_needed(current: isize, desired: isize) -> bool {
+    current != desired
+}
+
 /// Actions emitted by [`SettingsModel`] back to the running notch host.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SettingsAction {

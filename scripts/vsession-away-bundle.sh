@@ -126,8 +126,10 @@ stamp "3/9 visible reference vs hidden fidelity"
 tail -12 "$OUT/fidelity.txt" | tee -a "$LOG"
 
 stamp "4/9 hidden chained matrix (functional reference for the real runs)"
+CHAIN_RC=0
 "$S" chain --app "$FIXED" --activation-debug immediate --id "away-hidden-chain" \
-    > "$OUT/hidden-chain.json" 2>&1 || true
+    > "$OUT/hidden-chain.json" 2>&1 || CHAIN_RC=$?
+echo "HIDDEN_CHAIN rc=$CHAIN_RC" | tee -a "$LOG"
 grep -E '"pass" :|"fail" :' "$OUT/hidden-chain.json" | tail -4 | tee -a "$LOG"
 
 stamp "5/9 real-cursor current build ($RUNS runs)"
@@ -239,16 +241,22 @@ out = Path(sys.argv[1])
 chain_text = (out / "hidden-chain.json").read_text(errors="ignore")
 at = chain_text.find("\n{\n")
 data = json.loads(chain_text[at:]) if at >= 0 else {}
+if not data.get("scenarios"):
+    # A chain that failed to start writes an error and no JSON. Without this guard the five
+    # checks below read `None` and the table reports five product failures instead of the
+    # harness failure that actually happened (#155).
+    print("COMPARE missing hidden-chain (no scenario JSON; see hidden-chain.json)")
+    raise SystemExit(1)
 checks = {}
 for scenario in data.get("scenarios", []):
     for check in scenario.get("checks", []):
         checks[check.get("id")] = check.get("ok")
 real = (out / "real-current.txt").read_text(errors="ignore")
-m = re.search(r"REAL_SUMMARY runs=(\d+) key=(\d+) click=(\d+) row2=(\d+) row0=(\d+) "
+m = re.search(r"REAL_SUMMARY runs=(\d+) keeps=(\d+) takes=(\d+) click=(\d+) row2=(\d+) row0=(\d+) "
               r".*? tab=(\d+) esc=(\d+) gear=(\d+) menu=(\d+)", real)
 if not m:
     print("COMPARE missing REAL_SUMMARY"); raise SystemExit(1)
-runs, key, click, row2, row0, tab, esc, gear, menu = map(int, m.groups())
+runs, keeps, takes, click, row2, row0, tab, esc, gear, menu = map(int, m.groups())
 rows = [
     ("hover→gear", checks.get("gear_opens_settings"), gear, runs),
     ("menu→Settings", checks.get("menu_opens_settings"), menu, runs),
@@ -262,6 +270,12 @@ for name, hidden, real_count, total in rows:
     ok = bool(hidden) and real_count == total
     fail += 0 if ok else 1
     print(f"{name:16} {str(bool(hidden)):>7} {real_count}/{total:>3} {'PASS' if ok else 'FAIL'}")
+# #155: the keyboard contract is per-run real evidence; the hidden chain has no peer key
+# sink, so these rows are deliberately real-only.
+for name, real_count in [("keeps", keeps), ("takes", takes)]:
+    ok = real_count == runs
+    fail += 0 if ok else 1
+    print(f"{name:16} {'-':>7} {real_count}/{runs:>3} {'PASS' if ok else 'FAIL'}")
 fidelity = (out / "fidelity.txt").read_text(errors="ignore")
 for line in fidelity.splitlines():
     if line.startswith(("TIMING", "rss_mb", "pacing_")):
@@ -392,11 +406,11 @@ for scenario in chain.get("scenarios", []):
     for check in scenario.get("checks", []):
         checks[check.get("id")] = bool(check.get("ok"))
 real = (out / "real-current.txt").read_text(errors="ignore")
-m = re.search(r"REAL_SUMMARY runs=(\d+) key=(\d+) click=(\d+) row2=(\d+) row0=(\d+) "
+m = re.search(r"REAL_SUMMARY runs=(\d+) keeps=(\d+) takes=(\d+) click=(\d+) row2=(\d+) row0=(\d+) "
               r".*? tab=(\d+) esc=(\d+) gear=(\d+) menu=(\d+)", real)
 if not m:
     raise SystemExit("calibration: missing REAL_SUMMARY")
-runs, key, click, row2, row0, tab, esc, gear, menu = map(int, m.groups())
+runs, keeps, takes, click, row2, row0, tab, esc, gear, menu = map(int, m.groups())
 reg = (out / "real-reg154.txt").read_text(errors="ignore")
 rm = re.search(r"REAL_SUMMARY runs=(\d+).*? click=(\d+).*? switch=(\d+)", reg)
 reg_runs, reg_click, reg_switch = (
@@ -408,6 +422,8 @@ except (OSError, ValueError):
     reg_app = {}
 flags = {
     "real_cursor": True,
+    "keeps": keeps == runs,
+    "takes": takes == runs,
     "hover_gear": checks.get("gear_opens_settings") and gear == runs,
     "menu_settings": checks.get("menu_opens_settings") and menu == runs,
     "tab_esc": checks.get("tab_moves_focus") and checks.get("esc_closes_settings") and tab == runs and esc == runs,

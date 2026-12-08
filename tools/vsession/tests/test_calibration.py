@@ -79,7 +79,7 @@ def evidence(run_dir: Path, reg154_runs: int = 6, reg154_click: int = 4):
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "settings-hidden").mkdir(exist_ok=True)
     (run_dir / "real-current.txt").write_text(
-        "REAL_SUMMARY runs=10 key=10 click=10 row2=10 row0=10 switch=10 tab=10 esc=10 "
+        "REAL_SUMMARY runs=10 keeps=10 takes=10 click=10 row2=10 row0=10 switch=10 tab=10 esc=10 "
         "gear=10 menu=10\n"
         "REAL restored cursor=1.0,2.0 cursor_now=1.0,2.0 user_windows_unchanged=true user_ok=true\n",
         encoding="utf-8",
@@ -87,7 +87,7 @@ def evidence(run_dir: Path, reg154_runs: int = 6, reg154_click: int = 4):
     # REG-154 is a confirmation: the real click may be observed dead, so click != runs is fine.
     # The record only fails when no run happened.
     (run_dir / "real-reg154.txt").write_text(
-        f"REAL_SUMMARY runs={reg154_runs} key={reg154_runs} click={reg154_click} "
+        f"REAL_SUMMARY runs={reg154_runs} keeps={reg154_runs} takes={reg154_runs} click={reg154_click} "
         f"switch={reg154_runs}\n",
         encoding="utf-8",
     )

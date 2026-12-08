@@ -514,6 +514,7 @@ let devBundle = env["GLANCE_REAL_INPUT_BUNDLE_ID"] ?? "com.heyimteee.glance.dev"
 let peerApp = env["GLANCE_REAL_INPUT_PEER_APP"] ?? "\(home)/dev/glance-v13/t85/tools/vsession/peer/dist/GlancePeer.app"
 let peerBundle = "com.heyimteee.glance.dev.peer"
 let peerOut = "/tmp/opencode/glance-real-input-peer.json"
+let peerKeyOut = "/tmp/opencode/glance-real-input-peer-keys.json"
 let expectedBuildId = env["GLANCE_REAL_INPUT_BUILD_ID"] ?? ""
 let reportPath = "/tmp/opencode/glance-real-input-report.txt"
 var approval = ""
@@ -785,6 +786,17 @@ func launchDev() -> Bool {
     }
     let status = waitFor(8.0) { read(targetsPath).contains("status ") }
     return launched && status
+}
+
+func peerKeyState() -> (keys: Int, active: Bool, key: Bool)? {
+    guard let data = FileManager.default.contents(atPath: peerKeyOut),
+          let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+          let keys = object["keys"] as? Int,
+          let active = object["active"] as? Bool,
+          let key = object["key"] as? Bool else {
+        return nil
+    }
+    return (keys, active, key)
 }
 
 func menuSettings() -> Bool {
@@ -1107,7 +1119,7 @@ func readState(from offset: UInt64) -> String {
 var lastMenuReturnMs: UInt64 = 0
 var statusRect: CGRect?
 var report: [String] = []
-var passKey = 0, passClick = 0, passRow2 = 0, passRow0 = 0, passSwitch = 0, passPopup = 0, passSpeed = 0, passPreview = 0, passRekey = 0, passTab = 0, passEsc = 0, passGear = 0, passMenu = 0, passFront = 0, passLevel = 0, passReach = 0, passBottomLeft = 0
+var passKeeps = 0, passTakes = 0, passClick = 0, passRow2 = 0, passRow0 = 0, passSwitch = 0, passPopup = 0, passSpeed = 0, passPreview = 0, passRekey = 0, passTab = 0, passEsc = 0, passGear = 0, passMenu = 0, passFront = 0, passLevel = 0, passReach = 0, passBottomLeft = 0
 var openLatencies: [UInt64] = [], clickLatencies: [UInt64] = []
 var reachSeen: [String: Bool] = [:]
 var framesSeen: Set<String> = []
@@ -1139,7 +1151,8 @@ let calibrationBase = raisedBase()
 print("REAL raised_base=\(calibrationBase)")
 let peerOpen = Process()
 peerOpen.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-var peerArgs = ["-n", peerApp, "--args", "--peer-out", peerOut]
+try? FileManager.default.removeItem(atPath: peerKeyOut)
+var peerArgs = ["-n", peerApp, "--args", "--peer-out", peerOut, "--peer-key-out", peerKeyOut]
 if let peerOrigin {
     peerArgs += ["--peer-origin", "\(peerOrigin.x),\(peerOrigin.y)"]
 }
@@ -1257,10 +1270,28 @@ for run in 0..<runs {
     let requestTime = requestLine.flatMap { logTime(String($0)) }
     let openMs = showTime.flatMap { show in requestTime.map { show > $0 ? show - $0 : 0 } } ?? 0
     openLatencies.append(openMs)
-    let keyOK = log.contains("key_window=1") && log.contains("show active=")
-    if keyOK { passKey += 1 }
-    if openMs == 0 || !keyOK {
-        print("REAL timing request=\(requestLine ?? "nil") show=\(showLine ?? "nil")")
+    // KEEPS: with the peer frontmost and key, a harmless real key must reach the peer and the
+    // Settings panel must still be non-key. Never post it unless the peer is verified frontmost
+    // and owns the key window. The peer may have lost the front to the status menu; the repo
+    // peer is the only app this harness may reactivate.
+    if let peerRunning = NSRunningApplication(processIdentifier: peerPID) {
+        peerRunning.activate(options: [.activateAllWindows])
+        sleepMs(150)
+    }
+    let frontForKey = NSWorkspace.shared.frontmostApplication?.processIdentifier
+    guard frontForKey == peerPID, let peerKeys = peerKeyState(),
+          peerKeys.active, peerKeys.key else {
+        report.append("REAL ABORT peer_not_key front_pid=\(String(describing: frontForKey)) expected_peer=\(String(describing: peerPID)) state=\(String(describing: peerKeyState()))")
+        print(report.last!)
+        break
+    }
+    key(0) // harmless 'a'
+    sleepMs(250)
+    let keysAfter = peerKeyState()?.keys ?? -1
+    let keeps = keysAfter == peerKeys.keys + 1 && !log.contains("key_window=1")
+    if keeps { passKeeps += 1 }
+    if openMs == 0 || !keeps {
+        print("REAL timing request=\(requestLine ?? "nil") show=\(showLine ?? "nil") keys_before=\(peerKeys.keys) keys_after=\(keysAfter) key_window=\(log.contains("key_window=1"))")
     }
 
     var targets = parseTargets(read(targetsPath))
@@ -1284,6 +1315,7 @@ for run in 0..<runs {
         break
     }
     var rowResults: [Int: Bool] = [:]
+    var firstClickKeyed = false
     var rowGuardOK = true
     for row in [1, 2, 0] {
         let rowLog = logOffset(logPath)
@@ -1318,6 +1350,13 @@ for run in 0..<runs {
         }
         if committed, let t = logTime(lines), t > clickStart { clickLatencies.append(t - clickStart) }
         rowResults[row] = committed
+        if committed && row == 1 {
+            // TAKES: after the first real click the page change is already committed; wait for
+            // the post-frame handover to key the panel.
+            firstClickKeyed = waitFor(1.5) {
+                readState(from: rowLog).contains("key_window=1")
+            }
+        }
         if committed {
             let paneTargets = parseTargets(read(targetsPath))
             for (id, ok) in paneTargets.reach where id.hasPrefix("p\(row)-") {
@@ -1332,7 +1371,7 @@ for run in 0..<runs {
         // Never post the click; emit a safe partial run so the expected-red build still has a
         // summary line, and let the caller's pass counts fail the run.
         let frameLine = targets.window.map { "\($0.origin.x),\($0.origin.y),\($0.size.width),\($0.size.height)" } ?? "?"
-        let partial = "REAL run=\(run) mode=\(cold ? "cold" : "warm") open=\(opened) key=\(keyOK) click=false row2=false row0=false switch=false popup=false speed=false preview=false rekey=false tab=false esc=false gear=false menu=false level=false reach=false reach_n=0/0/0 front=false bottom_left=\(bottomLeft) open_ms=\(openMs) click_ms=0 rows=\(targets.rows.count) frame=\(frameLine)"
+        let partial = "REAL run=\(run) mode=\(cold ? "cold" : "warm") open=\(opened) keeps=false takes=false click=false row2=false row0=false switch=false popup=false speed=false preview=false rekey=false tab=false esc=false gear=false menu=false level=false reach=false reach_n=0/0/0 front=false bottom_left=\(bottomLeft) open_ms=\(openMs) click_ms=0 rows=\(targets.rows.count) frame=\(frameLine)"
         report.append(partial)
         print(partial)
         continue
@@ -1505,7 +1544,9 @@ for run in 0..<runs {
         let bad = reachSeen.filter { !$0.value }.keys.sorted().joined(separator: ",")
         print("REAL reach_bad ids=\(bad) counts=\(reachN)")
     }
-    let line = "REAL run=\(run) mode=\(cold ? "cold" : "warm") open=\(opened) key=\(keyOK) click=\(clicked) row2=\(row2) row0=\(row0) switch=\(switchOK) popup=\(popupOK) speed=\(speedOK) preview=\(previewOK) rekey=\(rekeyOK) tab=\(tabOK) esc=\(escOK) gear=\(gearOK) menu=\(menuOK) level=\(levelOK) reach=\(reachOK) reach_n=\(reachN) front=\(frontOK) bottom_left=\(bottomLeft) open_ms=\(openMs) click_ms=\(clickLatencies.last ?? 0) rows=\(targets.rows.count) frame=\(frameLine)"
+    let takes = clicked && firstClickKeyed && tabOK && escOK
+    if takes { passTakes += 1 }
+    let line = "REAL run=\(run) mode=\(cold ? "cold" : "warm") open=\(opened) keeps=\(keeps) takes=\(takes) click=\(clicked) row2=\(row2) row0=\(row0) switch=\(switchOK) popup=\(popupOK) speed=\(speedOK) preview=\(previewOK) rekey=\(rekeyOK) tab=\(tabOK) esc=\(escOK) gear=\(gearOK) menu=\(menuOK) level=\(levelOK) reach=\(reachOK) reach_n=\(reachN) front=\(frontOK) bottom_left=\(bottomLeft) open_ms=\(openMs) click_ms=\(clickLatencies.last ?? 0) rows=\(targets.rows.count) frame=\(frameLine)"
     report.append(line)
     print(line)
 
@@ -1523,7 +1564,7 @@ func runTally(_ field: String) -> Int {
 }
 var selfCheckOK = true
 for (field, count) in [
-    ("key", passKey), ("click", passClick), ("row2", passRow2), ("row0", passRow0),
+    ("keeps", passKeeps), ("takes", passTakes), ("click", passClick), ("row2", passRow2), ("row0", passRow0),
     ("switch", passSwitch), ("popup", passPopup), ("speed", passSpeed),
     ("preview", passPreview), ("rekey", passRekey), ("tab", passTab), ("esc", passEsc),
     ("gear", passGear), ("menu", passMenu), ("level", passLevel), ("reach", passReach),
@@ -1537,7 +1578,7 @@ for (field, count) in [
 }
 print("REAL_SELFCHECK \(selfCheckOK ? "PASS" : "FAIL")")
 report.append("REAL_SELFCHECK \(selfCheckOK ? "PASS" : "FAIL")")
-report.append("REAL_SUMMARY runs=\(runs) key=\(passKey) click=\(passClick) row2=\(passRow2) row0=\(passRow0) switch=\(passSwitch) popup=\(passPopup) speed=\(passSpeed) preview=\(passPreview) rekey=\(passRekey) tab=\(passTab) esc=\(passEsc) gear=\(passGear) menu=\(passMenu) level=\(passLevel) reach=\(passReach) front=\(passFront) bottom_left=\(passBottomLeft) open_p50=\(percentile(openLatencies, 0.5)) open_p95=\(percentile(openLatencies, 0.95)) click_p50=\(percentile(clickLatencies, 0.5)) click_p95=\(percentile(clickLatencies, 0.95)) frames=\(framesSeen.count)")
+report.append("REAL_SUMMARY runs=\(runs) keeps=\(passKeeps) takes=\(passTakes) click=\(passClick) row2=\(passRow2) row0=\(passRow0) switch=\(passSwitch) popup=\(passPopup) speed=\(passSpeed) preview=\(passPreview) rekey=\(passRekey) tab=\(passTab) esc=\(passEsc) gear=\(passGear) menu=\(passMenu) level=\(passLevel) reach=\(passReach) front=\(passFront) bottom_left=\(passBottomLeft) open_p50=\(percentile(openLatencies, 0.5)) open_p95=\(percentile(openLatencies, 0.95)) click_p50=\(percentile(clickLatencies, 0.5)) click_p95=\(percentile(clickLatencies, 0.95)) frames=\(framesSeen.count)")
 try? report.joined(separator: "\n").write(toFile: reportPath, atomically: true, encoding: .utf8)
 print(report.last!)
 if !selfCheckOK {

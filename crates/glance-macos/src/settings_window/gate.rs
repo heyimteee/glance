@@ -325,6 +325,10 @@ pub fn install_key_monitor() {
 }
 
 /// Float-only-while-focused self-check: floating while key, normal after resign, floating again.
+pub fn current_level() -> Option<i64> {
+    Some(super::gate_current_window()?.level() as i64)
+}
+
 pub fn level_transition_check() -> Option<(i64, i64, i64)> {
     let window = super::gate_current_window()?;
     if MainThreadMarker::new().is_none()
@@ -335,6 +339,9 @@ pub fn level_transition_check() -> Option<(i64, i64, i64)> {
     let initial = window.level() as i64;
     window.resignKeyWindow();
     let normal = window.level() as i64;
+    // The #155 key gate declines an implicit key request while waiting; the level check is a
+    // test-only transition, so ask explicitly before re-keying.
+    window.allow_key_request();
     window.makeKeyWindow();
     let restored = window.level() as i64;
     Some((initial, normal, restored))

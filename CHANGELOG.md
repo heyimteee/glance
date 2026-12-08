@@ -21,9 +21,18 @@ Two fixes found in v1.3.4 user testing. No new features.
 
 - **Opening Settings no longer takes the keyboard from your app.** v1.3.4 made the Settings panel
   the key window even though Glance was not active, so typing went into a Settings window with no
-  focused field. Settings now takes the keyboard only when Glance is already active or when you
-  click inside it; the first click still lands and acts, and closing still activates nothing.
-  (#155)
+  focused field. Opening Settings now leaves the keyboard where it is. A click in Settings acts
+  first, and once its page is on screen the keyboard moves to Settings, so Tab and Esc work
+  there. Closing still activates nothing. (#155)
+- **Settings goes behind when you click another window.** It opens in front like a normal window
+  and stays above others only while it has the keyboard. (#155)
+
+### Release and testing
+
+- **The real-input gate checks your keyboard.** A real key pressed right after Settings opens must
+  reach the app in front, and Settings may take the keyboard only after a click. (#155)
+- **The mouse pointer is no longer mistaken for a user window.** The system pointer hiding by
+  itself used to abort a real-input run. (#156)
 
 ## v1.3.4 — 2026-12-07
 
