@@ -332,6 +332,15 @@ elif [[ "${MEMORY_ONLY}" -eq 1 ]]; then
   echo "==> Hidden memory only: the hidden gate and the ten-run soak are NOT run (--memory-only)"
 else
   echo "==> Hidden tier: hidden gate and 10-run chained soak"
+  # The Mac gate requires the three canary apps by name (it no longer guesses them) and verifies
+  # every canary's exact bundle id and binary hash against tools/vsession/canaries/identity.json.
+  # Resolve them once from GLANCE_CANARY_ROOT so a plain checkout can start the documented hidden
+  # tier; an explicit VSESSION_* path still wins. The identity helper refuses a canary outside
+  # that root, so an override must live under the same root (or the root must be set to cover it).
+  export GLANCE_CANARY_ROOT="${GLANCE_CANARY_ROOT:-${HOME}/dev/glance-v13}"
+  export VSESSION_CANARY027="${VSESSION_CANARY027:-${GLANCE_CANARY_ROOT}/canary027/dist/GlanceCanary027.app}"
+  export VSESSION_PRE076="${VSESSION_PRE076:-${GLANCE_CANARY_ROOT}/e2e-pre076/dist/GlanceE2EPre076.app}"
+  export VSESSION_CANARY_ACT="${VSESSION_CANARY_ACT:-${GLANCE_CANARY_ROOT}/t85-canary-activation/GlanceActivationCanary.app}"
   HIDDEN_EVIDENCE="$(evidence_new_run hidden release-gate)"
   "${ROOT_DIR}/scripts/vsession-mac-gate.sh" 2>&1 | tee "${HIDDEN_EVIDENCE}/mac-gate.log"
   VSESSION_SOAK_MODE=chained VSESSION_SOAK_OUT="${HIDDEN_EVIDENCE}/soak" \

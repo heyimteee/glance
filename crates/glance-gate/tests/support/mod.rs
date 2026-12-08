@@ -539,6 +539,15 @@ pub struct ScriptedGuard {
     pub user_input: Option<PathBuf>,
     /// False models a detector that exited (or never started). A dead detector cannot excuse.
     pub user_input_alive: bool,
+    /// False models an adapter (or a host without Accessibility) that cannot start a detector.
+    pub user_input_startable: bool,
+    /// The detector exits at the first hidden end sample, like a tap that died mid-run.
+    pub user_input_exits_on_hidden_end: bool,
+    /// Every path passed to `start_user_input`, in order.
+    pub user_input_starts: Vec<PathBuf>,
+    /// The paths that actually became the one running detector. A start beside a live detector is
+    /// a no-op, exactly like `SystemGuard::start_user_input`, so this never grows twice at once.
+    pub user_input_spawns: Vec<PathBuf>,
 }
 
 impl ScriptedGuard {
@@ -550,6 +559,10 @@ impl ScriptedGuard {
             requested: Vec::new(),
             user_input: None,
             user_input_alive: true,
+            user_input_startable: true,
+            user_input_exits_on_hidden_end: false,
+            user_input_starts: Vec::new(),
+            user_input_spawns: Vec::new(),
         }
     }
 
@@ -561,13 +574,26 @@ impl ScriptedGuard {
             requested: Vec::new(),
             user_input: None,
             user_input_alive: true,
+            user_input_startable: true,
+            user_input_exits_on_hidden_end: false,
+            user_input_starts: Vec::new(),
+            user_input_spawns: Vec::new(),
         }
     }
 
-    /// A guard whose detector is not running. Its watch file may still exist, like a detector
-    /// that died mid-run; only `user_input_alive` tells the runner the truth.
+    /// A guard whose detector is not running and cannot be started. Its watch file may still
+    /// exist, like a detector that died mid-run; only `user_input_alive` tells the truth.
     pub fn with_dead_detector(mut self) -> Self {
         self.user_input_alive = false;
+        self.user_input_startable = false;
+        self.user_input = None;
+        self
+    }
+
+    /// A detector that starts, then exits at the first hidden end sample. The next
+    /// `start_user_input` starts a fresh one, like a replacement for a dead tap.
+    pub fn with_detector_exiting_on_hidden_end(mut self) -> Self {
+        self.user_input_exits_on_hidden_end = true;
         self
     }
 }
@@ -575,6 +601,10 @@ impl ScriptedGuard {
 impl Guard for ScriptedGuard {
     fn sample(&mut self, kind: GuardSample) -> Result<GuardSnapshot, GuardError> {
         self.requested.push(kind);
+        if self.user_input_exits_on_hidden_end && kind == GuardSample::HiddenEnd {
+            self.user_input = None;
+            self.user_input_alive = false;
+        }
         if let Some(error) = &self.error {
             return Err(error.clone());
         }
@@ -589,7 +619,17 @@ impl Guard for ScriptedGuard {
     }
 
     fn start_user_input(&mut self, watch: &Path) -> Result<(), GuardError> {
+        self.user_input_starts.push(watch.to_path_buf());
+        if !self.user_input_startable {
+            return Ok(());
+        }
+        // SystemGuard keeps the one running detector and its file: a second start is a no-op.
+        if self.user_input_alive && self.user_input.is_some() {
+            return Ok(());
+        }
         self.user_input = Some(watch.to_path_buf());
+        self.user_input_alive = true;
+        self.user_input_spawns.push(watch.to_path_buf());
         Ok(())
     }
 

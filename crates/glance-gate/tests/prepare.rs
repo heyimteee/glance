@@ -487,6 +487,138 @@ fn a_hidden_chain_disturbed_only_by_the_user_is_retried() {
     assert!(document.contains("\"ok\": true"), "{document}");
 }
 
+/// SHOULD-1: `prepare --for away` is the real CLI path that runs the hidden chain, and it never
+/// started a user-input detector of its own. When the hidden gate's detector is gone (a tap that
+/// died), the documented hidden-chain retry could not fire: the chain got a dead watch and
+/// `user_input_alive` was false. The guard here starts with no watch and only models the tap
+/// exiting, so the test shows the reachable-in-production path, not a hand-wired watch.
+#[test]
+fn the_hidden_chain_starts_one_replacement_detector_in_the_watch_directory() {
+    let fixture = Fixture::mac();
+    let host = host(&fixture);
+    let facts = facts();
+    let request = request(&fixture, &host, &facts);
+    let mut executor = FakeExecutor {
+        write_to_disk: true,
+        scenario_output_from_start: true,
+        ..FakeExecutor::default()
+    }
+    .with_arg_executions(
+        "prepare-hidden-chain",
+        vec![
+            chain_failure(chain_output(true, "detector")),
+            FakeExecution::pass(chain_output(false, "detector")),
+        ],
+    );
+    let mut guard = ScriptedGuard::healthy().with_detector_exiting_on_hidden_end();
+    let outcome = prepare(
+        &request,
+        &mut executor,
+        &mut VirtualClock::default(),
+        &mut guard,
+        &mut support::RecordingJournal::default(),
+        &fixture.facts,
+    );
+    assert!(outcome.ready, "{:#?}", outcome.findings);
+    assert_eq!(
+        chain_calls(&executor),
+        2,
+        "attempt 1 must retry and attempt 2 pass"
+    );
+
+    // The replacement lives in the dedicated watch directory, never as a file directly inside
+    // target/glance-gate/ beside the journals.
+    let watch_dir = host.root.join("target/glance-gate/watch");
+    let watch = watch_dir.join("user-input-prepare-prepare-test.jsonl");
+    assert_eq!(
+        guard.user_input_starts.last(),
+        Some(&watch),
+        "{:?}",
+        guard.user_input_starts
+    );
+    assert!(
+        watch_dir.is_dir(),
+        "prepare must create {}",
+        watch_dir.display()
+    );
+
+    // The hidden gate's detector died, then exactly one replacement started: two spawns over the
+    // whole command, never two detectors running together.
+    assert_eq!(
+        guard.user_input_spawns.len(),
+        2,
+        "{:?}",
+        guard.user_input_spawns
+    );
+    assert_eq!(guard.user_input_spawns.last(), Some(&watch));
+
+    let chain = executor
+        .commands
+        .iter()
+        .find(|command| command.args.iter().any(|arg| arg == "prepare-hidden-chain"))
+        .expect("the hidden chain command");
+    assert_eq!(
+        chain.env.get("GLANCE_USER_INPUT_WATCH"),
+        Some(&watch.to_string_lossy().into_owned()),
+        "the hidden chain must read the detector's file"
+    );
+    assert!(
+        outcome
+            .notes
+            .iter()
+            .any(|note| note.contains("attempt 1 invalid")),
+        "{:#?}",
+        outcome.notes
+    );
+}
+
+/// The other half of SHOULD-1: when the hidden gate's detector is still alive, prepare reuses it.
+/// Starting a detector again silently keeps the live process's old file, so a second start would
+/// only look like a second detector; the chain must get the one live watch.
+#[test]
+fn the_hidden_chain_reuses_the_one_live_detector() {
+    let fixture = Fixture::mac();
+    let host = host(&fixture);
+    let facts = facts();
+    let request = request(&fixture, &host, &facts);
+    let mut executor = FakeExecutor {
+        write_to_disk: true,
+        scenario_output_from_start: true,
+        ..FakeExecutor::default()
+    }
+    .with_arg_executions(
+        "prepare-hidden-chain",
+        vec![
+            chain_failure(chain_output(true, "detector")),
+            FakeExecution::pass(chain_output(false, "detector")),
+        ],
+    );
+    let mut guard = ScriptedGuard::healthy();
+    let outcome = prepare(
+        &request,
+        &mut executor,
+        &mut VirtualClock::default(),
+        &mut guard,
+        &mut support::RecordingJournal::default(),
+        &fixture.facts,
+    );
+    assert!(outcome.ready, "{:#?}", outcome.findings);
+    let hidden_watch = host
+        .root
+        .join("target/glance-gate/user-input-prepare-test-hidden.jsonl");
+    assert_eq!(guard.user_input_spawns, vec![hidden_watch.clone()]);
+    assert_eq!(chain_calls(&executor), 2);
+    let chain = executor
+        .commands
+        .iter()
+        .find(|command| command.args.iter().any(|arg| arg == "prepare-hidden-chain"))
+        .expect("the hidden chain command");
+    assert_eq!(
+        chain.env.get("GLANCE_USER_INPUT_WATCH"),
+        Some(&hidden_watch.to_string_lossy().into_owned())
+    );
+}
+
 #[test]
 fn a_hidden_chain_disturbed_by_the_dylib_is_not_retried() {
     let fixture = Fixture::mac();

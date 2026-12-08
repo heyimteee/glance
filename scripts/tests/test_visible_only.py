@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Linux fixture for `verify-release-gate.sh --final --visible-only`.
+"""Linux fixture for `verify-release-gate.sh` (visible-only and plain hidden).
 
 The real script runs from a temporary root whose macOS-only commands are recording stubs. The
 fake app prints the same GATE lines the real release-gate harness prints, so the test observes
 which stages the script starts: no hidden gate and no soak may run, the visible memory stage
-must run, and a failed proof must start nothing visible.
+must run, and a failed proof must start nothing visible. The hidden fixture records the
+environment `vsession-mac-gate.sh` receives: the release gate must resolve the three canary
+apps it requires, and `--final --visible-only` must receive none of them.
 """
 import hashlib
 import json
@@ -19,6 +21,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 VERIFY = Path(os.environ.get("GLANCE_VERIFY_SCRIPT", ROOT / "scripts/verify-release-gate.sh"))
+CANARY_ENV = ("VSESSION_CANARY027", "VSESSION_PRE076", "VSESSION_CANARY_ACT")
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import journal_fixture as jf  # noqa: E402
@@ -112,6 +115,21 @@ def records(path: Path):
     return out
 
 
+def recorded_environment(path: Path):
+    """Every `ENV key=value` line, in order, as `(command, key, value)`."""
+    if not path.is_file():
+        return []
+    out = []
+    command = None
+    for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        if line.startswith("CMD\t"):
+            command = line.split("\t")[1:]
+        elif line.startswith("ENV\t") and command is not None:
+            _, key, value = line.split("\t", 2)
+            out.append((command, key, value))
+    return out
+
+
 def command_contains(record, *needles):
     return any(all(needle in arg for arg in record) for needle in needles)
 
@@ -166,7 +184,10 @@ esac
     )
     stub(scripts / "bundle-macos.sh")
     stub(scripts / "vsession-mac-gate.sh")
-    stub(scripts / "vsession-soak.sh")
+    stub(
+        scripts / "vsession-soak.sh",
+        'exit "${GLANCE_SOAK_RC:-0}"',
+    )
     write(
         scripts / "vsession-load.py",
         """#!/usr/bin/env python3
@@ -309,6 +330,9 @@ def run(temp: Path, extra_env=None, args=None, *, stages=None, proof_text=None,
     evidence = temp / "evidence"
     env = dict(os.environ)
     env.pop("GLANCE_GATE_STORE", None)
+    env.pop("GLANCE_CANARY_ROOT", None)
+    for name in CANARY_ENV:
+        env.pop(name, None)
     env.update(
         {
             "HOME": str(temp / "home"),
@@ -384,6 +408,14 @@ class VisibleOnlyTest(unittest.TestCase):
                 any("vsession-mac-gate.sh" in command[0] for command in record),
                 record,
             )
+            # The canary resolution belongs to the hidden tier only: a visible-only run that
+            # proves stored verdicts must not carry a canary app or export a canary root.
+            leaked = [
+                (key, value)
+                for _command, key, value in recorded_environment(Path(tmp) / "record.txt")
+                if key.startswith("VSESSION_CANARY") or key == "GLANCE_CANARY_ROOT"
+            ]
+            self.assertEqual(leaked, [], leaked)
             self.assertFalse(
                 any("vsession-soak.sh" in command[0] for command in record),
                 record,
@@ -514,6 +546,102 @@ class VisibleOnlyTest(unittest.TestCase):
                 any("proved" in command for command in record), record
             )
             self.assertEqual(app_runs(record), [])
+
+
+class HiddenCanaryEnvTest(unittest.TestCase):
+    """MUST-1: a plain hidden run resolves the three canaries the Mac gate requires.
+
+    `vsession-mac-gate.sh` keeps its hard `:?` requirements; `verify-release-gate.sh` is the one
+    place that turns a single `GLANCE_CANARY_ROOT` into the three paths it exports. The gate stub
+    is the recording `vsession-mac-gate.sh`, and the soak stub fails so the run stops right after
+    the hidden gate, before any Mac-only memory stage.
+    """
+
+    def run_hidden(self, temp: Path, extra_env=None):
+        root, release, fixed, prod, _fake_gate = fixture(temp)
+        record = temp / "record.txt"
+        env = dict(os.environ)
+        env.pop("GLANCE_GATE_STORE", None)
+        for name in CANARY_ENV:
+            env.pop(name, None)
+        env.update(
+            {
+                "HOME": str(temp / "home"),
+                "PATH": f"{root}/stubs:{env.get('PATH', '')}",
+                "GLANCE_APP_BIN": str(release / "Contents/MacOS/Glance"),
+                "GLANCE_HIDDEN_DEV_APP": str(fixed),
+                "GLANCE_PRODUCTION_APP": str(prod),
+                "GLANCE_GATE_RECORD": str(record),
+                "GLANCE_EVIDENCE_ROOT": str(temp / "evidence"),
+                "GLANCE_SOAK_RC": "1",
+                "GLANCE_CANARY_ROOT": str(temp / "canaries"),
+            }
+        )
+        env.update(extra_env or {})
+        result = subprocess.run(
+            ["bash", str(root / "scripts/verify-release-gate.sh"), "--hidden"],
+            capture_output=True,
+            text=True,
+            cwd=str(root),
+            env=env,
+            check=False,
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        entries = recorded_environment(record)
+        gate = next(
+            (
+                command
+                for command, _key, _value in entries
+                if "vsession-mac-gate.sh" in command[0]
+            ),
+            None,
+        )
+        self.assertIsNotNone(gate, result.stdout + result.stderr)
+        environment = {
+            key: value for command, key, value in entries if command == gate
+        }
+        return environment
+
+    def test_a_hidden_run_derives_the_three_canaries_from_one_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            environment = self.run_hidden(Path(tmp))
+            canaries = Path(tmp) / "canaries"
+            self.assertEqual(
+                environment.get("GLANCE_CANARY_ROOT"), str(canaries), environment
+            )
+            self.assertEqual(
+                environment.get("VSESSION_CANARY027"),
+                str(canaries / "canary027/dist/GlanceCanary027.app"),
+                environment,
+            )
+            self.assertEqual(
+                environment.get("VSESSION_PRE076"),
+                str(canaries / "e2e-pre076/dist/GlanceE2EPre076.app"),
+                environment,
+            )
+            self.assertEqual(
+                environment.get("VSESSION_CANARY_ACT"),
+                str(canaries / "t85-canary-activation/GlanceActivationCanary.app"),
+                environment,
+            )
+
+    def test_an_explicit_canary_override_is_passed_through(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            custom = Path(tmp) / "custom"
+            overrides = {
+                "VSESSION_CANARY027": str(custom / "027.app"),
+                "VSESSION_PRE076": str(custom / "076.app"),
+                "VSESSION_CANARY_ACT": str(custom / "act.app"),
+            }
+            environment = self.run_hidden(Path(tmp), overrides)
+            for name, value in overrides.items():
+                self.assertEqual(environment.get(name), value, environment)
+            # The root is still resolved once; explicit apps do not move it.
+            self.assertEqual(
+                environment.get("GLANCE_CANARY_ROOT"),
+                str(Path(tmp) / "canaries"),
+                environment,
+            )
 
 
 if __name__ == "__main__":
