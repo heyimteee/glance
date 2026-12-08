@@ -9,7 +9,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSEdgeInsets, NSPoint, NSRect, NSSize, NSString};
 
-use glance_core::config::FullscreenAutoHide;
+use glance_core::config::{CompactPillLayout, FullscreenAutoHide};
 use glance_core::motion::MotionSpeedTier;
 use glance_core::settings::{
     BUDGET_LEDGER_LABELS, DEEP_DORMANT_PRESETS_SECS, HOVER_DELAY_MS_MAX, MotionPresentation,
@@ -45,6 +45,7 @@ pub struct GeneralPane {
 pub struct MediaPane {
     pub helper_chip: views::Chip,
     pub media_switch: Retained<views::ToggleView>,
+    pub compact_layout: Retained<NSSegmentedControl>,
     pub calendar_switch: Retained<views::ToggleView>,
     pub auth_chip: views::Chip,
     pub calendar_cta: Retained<NSButton>,
@@ -149,7 +150,12 @@ pub const GENERAL_CONTROLS: &[&str] = &[
     "menu-bar-icon",
 ];
 
-pub const MEDIA_CONTROLS: &[&str] = &["media-remote", "calendar-enabled", "calendar-cta"];
+pub const MEDIA_CONTROLS: &[&str] = &[
+    "media-remote",
+    "compact-pill-layout",
+    "calendar-enabled",
+    "calendar-cta",
+];
 
 pub const MEMORY_CONTROLS: &[&str] = &["refresh-memory", "trim-park"];
 
@@ -656,6 +662,21 @@ pub fn build_media(
         "Show Now Playing from browsers and other players",
         &media_switch,
     ));
+    media_stack.addArrangedSubview(&views::rule(mtm, 16.0));
+    let compact_layout = views::segmented(
+        mtm,
+        &["Full", "Minimal", "None"],
+        compact_layout_index(cfg.compact_pill_layout),
+        controller,
+        objc2::sel!(compactPillLayoutChanged:),
+    );
+    views::set_identifier(&compact_layout, "compact-pill-layout");
+    media_stack.addArrangedSubview(&views::setting_row(
+        mtm,
+        "Compact Pill",
+        "Show the clock and track title, just the bars and artwork, or nothing",
+        &compact_layout,
+    ));
     views::add_full(&page, &media_card);
     page.setCustomSpacing_afterView(8.0, &media_card);
 
@@ -744,6 +765,7 @@ pub fn build_media(
         Retained::into_super(Retained::into_super(Retained::into_super(
             media_switch.clone(),
         ))),
+        Retained::into_super(Retained::into_super(compact_layout.clone())),
         Retained::into_super(Retained::into_super(Retained::into_super(
             calendar_switch.clone(),
         ))),
@@ -761,6 +783,7 @@ pub fn build_media(
         MediaPane {
             helper_chip,
             media_switch: media_switch.clone(),
+            compact_layout: compact_layout.clone(),
             calendar_switch: calendar_switch.clone(),
             auth_chip,
             calendar_cta: manage,
@@ -769,6 +792,14 @@ pub fn build_media(
             focus_chain,
         },
     )
+}
+
+fn compact_layout_index(layout: CompactPillLayout) -> isize {
+    match layout {
+        CompactPillLayout::Full => 0,
+        CompactPillLayout::Minimal => 1,
+        CompactPillLayout::None => 2,
+    }
 }
 
 fn tone_ink(tone: StatusTone) -> theme::Ink {
@@ -1135,6 +1166,8 @@ pub fn update_media(pane: &MediaPane, session: &SettingsSession) {
     let calendar = calendar_presentation(session.model().calendar_auth());
     pane.media_switch
         .set_state_value(cfg.universal_media_remote);
+    pane.compact_layout
+        .setSelectedSegment(compact_layout_index(cfg.compact_pill_layout));
     views::set_chip(&pane.helper_chip, &helper.status_label, helper.tone);
     pane.calendar_switch.set_state_value(cfg.calendar_enabled);
     views::set_chip(&pane.auth_chip, calendar.status_label, calendar.tone);

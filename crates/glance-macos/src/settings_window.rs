@@ -41,7 +41,7 @@ use objc2_foundation::{
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 
 use glance_core::calendar::CalendarAuthStatus;
-use glance_core::config::{AppConfig, FullscreenAutoHide};
+use glance_core::config::{AppConfig, CompactPillLayout, FullscreenAutoHide};
 use glance_core::diag::{self, Level};
 use glance_core::display::DisplayGeometry;
 use glance_core::machine::NotchPhase;
@@ -988,6 +988,22 @@ define_class!(
                 .session
                 .borrow_mut()
                 .set_universal_media_remote(on);
+            self.refresh_after_change();
+            });
+        }
+
+        #[unsafe(method(compactPillLayoutChanged:))]
+        fn compact_pill_layout_changed(&self, sender: &objc2_app_kit::NSSegmentedControl) {
+            crate::objc_guard::guarded_void("compact_pill_layout_changed", || {
+            let layout = match sender.selectedSegment() {
+                1 => CompactPillLayout::Minimal,
+                2 => CompactPillLayout::None,
+                _ => CompactPillLayout::Full,
+            };
+            self.ivars()
+                .session
+                .borrow_mut()
+                .set_compact_pill_layout(layout);
             self.refresh_after_change();
             });
         }

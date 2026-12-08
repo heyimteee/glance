@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use glance_core::battery::{BatteryAlertKind, BatterySnapshot};
 use glance_core::calendar::{CalendarAuthStatus, CalendarWeekSnapshot};
-use glance_core::config::AppConfig;
+use glance_core::config::{AppConfig, CompactPillLayout};
 use glance_core::display::{DisplayGeometry, NotchDimensions, NotchGeometry, Rect};
 use glance_core::drop::{DropLayout, DropTarget, DropZone};
 use glance_core::machine::{NotchConfig, NotchMachine, NotchPhase, NotchTab};
@@ -34,7 +34,8 @@ use crate::music::{
 };
 use crate::{battery, calendar_strip, icons, music, shelf, theme};
 use glance_core::media_time::{
-    COMPACT_TIME_MIN_SPACER, SEEK_TIME_FONT_SIZE, compact_time_row_layout, media_time_label_width,
+    COMPACT_TIME_MIN_SPACER, SEEK_TIME_FONT_SIZE, compact_time_line_height,
+    compact_time_row_layout, media_time_label_width,
 };
 
 pub const KEY_NOTCH_ROOT: &str = "notch-root";
@@ -298,6 +299,7 @@ impl NotchShellState {
     pub fn native_compact_media_visible(&self) -> bool {
         self.native_media_time_sink.is_some()
             && self.machine.is_compact_pill()
+            && self.machine.automatic_music_pill_enabled()
             && !self.machine.battery().has_active_alert()
             && !self.machine.is_fullscreen_auto_hidden()
             && !self.presentation.is_visible()
@@ -316,15 +318,32 @@ impl NotchShellState {
     /// child boxes are never used as a second source of truth.
     pub fn compact_media_geometry(&self, frame: &MediaTimeFrame) -> Option<CompactMediaGeometry> {
         let spectrum = self.native_compact_spectrum?;
+        if self.machine.app_config().compact_pill_layout == CompactPillLayout::Minimal {
+            return Some(CompactMediaGeometry::synth_only(spectrum));
+        }
         let time = self.native_compact_time?;
         let available_width =
             (time.x + time.width - (spectrum.x + spectrum.width) - COMPACT_TIME_MIN_SPACER)
                 .max(0.0);
         let duration_text = frame.duration_known.then_some(frame.duration_text.as_str());
+        // The row's font is derived from the available width, so probe once for it and then
+        // place the authoritative line on the spectrum's centre. Rune's `time.y`/`time.height`
+        // are transient track-change layout and are deliberately not used for the baseline.
+        let probe = compact_time_row_layout(
+            time.x + time.width,
+            0.0,
+            0.0,
+            &frame.elapsed_text,
+            duration_text,
+            frame.duration_secs,
+            available_width,
+        );
+        let line_height = compact_time_line_height(probe.font_size);
+        let centre = spectrum.y + spectrum.height * 0.5;
         let layout = compact_time_row_layout(
             time.x + time.width,
-            time.y,
-            time.height,
+            centre - line_height * 0.5,
+            line_height,
             &frame.elapsed_text,
             duration_text,
             frame.duration_secs,
@@ -508,6 +527,8 @@ impl NotchShellState {
             geometry,
             frame,
             synth,
+            time_visible: self.machine.app_config().compact_pill_layout
+                != CompactPillLayout::Minimal,
         };
         if force || self.native_media_time_last.as_ref() != Some(&update) {
             let accepted = sink(update.clone());
@@ -821,7 +842,10 @@ impl NotchShellState {
     /// with the body mounted and clipped. Used by headless pixel evidence for #31.
     pub fn set_scene_wake_priming(&mut self) {
         self.set_scene_phase(NotchPhase::ExpandedNotch);
-        let from = NotchDimensions::compact_pill(self.machine.geometry());
+        let from = NotchDimensions::compact_pill_for_layout(
+            self.machine.geometry(),
+            self.machine.app_config().compact_pill_layout,
+        );
         self.presentation
             .begin_expand(from, NotchDimensions::expanded(), 0.0);
     }
