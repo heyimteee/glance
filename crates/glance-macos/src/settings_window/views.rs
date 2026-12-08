@@ -23,8 +23,8 @@ use objc2_app_kit::{
     NSLineBreakMode, NSPopUpButton, NSResponder, NSScrollView, NSSegmentStyle,
     NSSegmentSwitchTracking, NSSegmentedControl, NSSlider, NSStackView, NSStackViewDistribution,
     NSTableRowView, NSTableView, NSTextField, NSTitlePosition, NSTrackingArea,
-    NSTrackingAreaOptions, NSUserInterfaceLayoutOrientation,
-    NSView, NSViewBoundsDidChangeNotification, NSWindowStyleMask,
+    NSTrackingAreaOptions, NSUserInterfaceLayoutOrientation, NSView,
+    NSViewBoundsDidChangeNotification, NSWindowStyleMask,
 };
 use objc2_core_foundation::{
     CFRunLoop, CFRunLoopActivity, CFRunLoopObserver, CFType, CGPoint, CGRect, CGSize,
