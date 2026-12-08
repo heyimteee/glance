@@ -139,44 +139,18 @@ fn the_real_run_refuses_on_linux_with_the_environment_exit_code() {
 }
 
 #[test]
-fn the_nightly_dry_run_prints_the_seeded_hidden_plan_on_linux() {
+fn the_nightly_command_is_refused_as_an_unknown_command() {
     let output = command()
-        .args(["nightly", "--dry-run", "--seed", "42", "--root"])
-        .arg(root())
-        .output()
-        .expect("run glance-gate nightly --dry-run");
-    assert!(
-        output.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("nightly plan"));
-    assert!(stdout.contains("seed=42"));
-    assert!(stdout.contains("round seed"));
-    assert!(stdout.contains("scenario seeds:"));
-    assert!(stdout.contains("script.settings-clipping"));
-    assert!(stdout.contains("nightly.leak-slope"));
-    assert!(stdout.contains("verify-release-gate.sh"));
-    assert!(stdout.contains("soak: excluded"));
-    assert!(
-        !stdout
-            .lines()
-            .any(|line| line.contains("  soak.chained-10")),
-        "the soak is never a nightly stage"
-    );
-}
-
-#[test]
-fn a_real_nightly_run_refuses_on_linux_with_the_environment_exit_code() {
-    let output = command()
-        .args(["nightly", "--root"])
+        .args(["nightly", "--dry-run", "--root"])
         .arg(root())
         .output()
         .expect("run glance-gate nightly");
-    assert_eq!(output.status.code(), Some(75));
+    assert_eq!(output.status.code(), Some(64), "nightly must be refused");
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("needs macOS"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("unknown command nightly"),
+        "stderr: {stderr}"
+    );
 }
 
 #[test]

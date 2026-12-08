@@ -55,7 +55,6 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
         },
         "rehearse" => rehearse_command(&args[1..]),
         "quick" => glance_gate::quick::command(&args[1..]),
-        "nightly" => glance_gate::nightly_cli::command(&args[1..]),
         "--help" | "-h" | "help" => {
             println!("{}", usage());
             Ok(0)
@@ -88,10 +87,6 @@ fn usage() -> String {
   glance-gate rehearse --for away|release [same plan options] [--token PATH] [--json]
   glance-gate quick [--base REF] [--dry-run] [--first] [--root DIR] [--app APP]
                     [--run-id ID] [--journal PATH] [--store DIR] [--fresh] [--json]
-  glance-gate nightly [--seed N] [--replay SEED] [--rounds N] [--minutes N]
-                    [--min-free-gib N] [--max-identical-failures N]
-                    [--user-idle-seconds N (accepted, no effect)] [--evidence DIR] [--journal PATH]
-                    [--root DIR] [--app APP] [--run-id ID] [--dry-run]
   glance-gate dry-run  (alias of plan)
 
 plan is pure and prints the exact stages on Linux. run needs macOS because it starts the
@@ -126,12 +121,7 @@ same inputs.
 --detach starts the away run under nohup, detached from this terminal, and returns at once:
   nohup <this binary> run --mode away ... >> target/glance-gate/away.stdout 2>&1 &
 A dead SSH session then cannot kill or orphan the run; follow target/glance-gate/<run>.jsonl,
-the progress file in the away out directory, or the final block.
-nightly runs hidden stages only, in one background lane, and never reads or records stored
-verdicts. Each round is ordered by a recorded seed; --replay repeats one round exactly. It
-pauses while Discord, the microphone or the camera is active; HIDIdleTime is not used because
-our own synthetic events reset it. The ten-run soak stays in the gate and is not part of a
-night. --dry-run prints the seeded plan on Linux."
+the progress file in the away out directory, or the final block."
         .to_owned()
 }
 
