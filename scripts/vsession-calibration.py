@@ -11,8 +11,14 @@ stale environment, a changed tool binary, a changed protocol, failed result, mis
 or tampered file. It also stores the approved ceilings from `release.toml` (ADR 0006) and
 their digest; a changed ceiling refuses the record with the changed key, so `--final`
 cannot verify evidence measured against different limits. Memory is stored as one contract:
-the visible `settings-visible.log` certifies, the hidden measurement stays
+the visible `settings-visible.log` certifies, the hidden measurement (when present) stays
 `deferred-to-visible` with its measured offset, and `check` prints which tier certified.
+
+Schema 6 (FAST-135, user approval 2026-12-08): the away run keeps at least ten real-cursor
+rounds; the old-build REG-154 confirmation and the duplicate hidden Settings gate leave the
+record. `real-reg154.txt` and `settings-hidden/*` are accepted as extra evidence when the
+fallback bundle still produces them, but they are not required. The hidden chain, the oracle
+(real-current) and the visible Settings log remain required and are parsed here.
 A legacy app-bound record is refused and must be re-recorded with
 `scripts/vsession-away-bundle.sh --user-approved-away <token>`.
 """
@@ -31,8 +37,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import release_ceilings  # noqa: E402
 import vsession_memory_tier  # noqa: E402
 
-# Bumped when the record shape changes (schema 4 records predate the memory-tier binding).
-SCHEMA = 5
+# Bumped when the record shape changes (schema 5 records predate the FAST-135 evidence set).
+SCHEMA = 6
 # Bump when the snapshot/act/wait protocol or the record's interface changes.
 PROTOCOL = 2
 TOOL_BINARIES = {
@@ -43,16 +49,24 @@ TOOL_BINARIES = {
     "peer": "tools/vsession/peer/dist/GlancePeer.app/Contents/MacOS/GlancePeer",
     "real_gate": "tools/vsession/build/real-input-gate",
 }
+# Required by schema 6. The oracle (real-current), the visible Settings log and the hidden
+# chain are what the record certifies. The hidden chain is produced before the user leaves.
 EVIDENCE = (
     "real-current.txt",
-    "real-reg154.txt",
     "settings-visible.log",
+    "hidden-chain.json",
+)
+# FAST-135 removed the old-build REG-154 confirmation and the duplicate hidden Settings gate
+# from the away run. The fallback bundle still produces these; accept and parse them when
+# present, but never require them.
+OPTIONAL_EVIDENCE = (
+    "real-reg154.txt",
     "settings-hidden/gate.log",
     "settings-hidden/load.log",
     "settings-hidden/summary.json",
     "settings-compare.json",
-    "hidden-chain.json",
 )
+REQUIRED_CURRENT_ROUNDS = 10
 REQUIRED_CHECKS = (
     "gear_opens_settings",
     "menu_opens_settings",
@@ -271,12 +285,18 @@ def parse_real_current(text: str):
         <= 1.5
     )
     windows_ok = bool(restored and restored.group(5) == "true" and restored.group(6) == "true")
-    passed = runs > 0 and all(
-        count == runs
-        for count in (keeps, takes, click, row2, row0, tab, esc, gear, menu)
-    ) and cursor_ok and windows_ok
+    passed = (
+        runs >= REQUIRED_CURRENT_ROUNDS
+        and all(
+            count == runs
+            for count in (keeps, takes, click, row2, row0, tab, esc, gear, menu)
+        )
+        and cursor_ok
+        and windows_ok
+    )
     return {
         "passed": passed,
+        "required_runs": REQUIRED_CURRENT_ROUNDS,
         "runs": runs,
         "keeps": keeps,
         "takes": takes,
@@ -351,13 +371,18 @@ def parse_settings_gate(text: str, hidden=False, ceilings=None):
         "passed": "GATE PASS" in text and not failures,
         "memory_passed": True,
         "memory_tier": "visible",
-        "memory_failures": [],
+        "memory_failures": memory_failures,
         "failures": failures,
         "open_ms": int(open_match.group(1)) if open_match else None,
         "first_frame_ms": int(open_match.group(2)) if open_match else None,
         "open_mb": float(memory.group(1)) if memory else None,
         "after_mb": float(close.group(1)) if close else None,
     }
+    # The visible Settings gate is the memory certifier. Every memory failure blocks except the
+    # known v1.3.4 target7 cycle residual, so a graphics failure cannot be stored as a pass.
+    for failure in memory_failures:
+        if not failure.startswith("target7 cycle="):
+            result["memory_passed"] = False
     if result["open_mb"] is not None and result["open_mb"] > open_ceiling:
         result["memory_passed"] = False
     if result["after_mb"] is not None and result["after_mb"] > closed_ceiling:
@@ -459,28 +484,45 @@ def parse_ab(path: Path):
     }
 
 
+def evidence_files(run_dir: Path):
+    """Required files that exist and optional files the fallback bundle still produced."""
+    missing = [name for name in EVIDENCE if not (run_dir / name).is_file()]
+    present = [name for name in EVIDENCE if (run_dir / name).is_file()]
+    present.extend(
+        name for name in OPTIONAL_EVIDENCE if (run_dir / name).is_file()
+    )
+    return present, missing
+
+
 def collect_evidence(run_dir: Path, ceilings):
-    required = list(EVIDENCE)
-    missing = [name for name in required if not (run_dir / name).is_file()]
+    required, missing = evidence_files(run_dir)
     if missing:
         return None, f"missing evidence files: {missing}"
     visible_text = _read(run_dir / "settings-visible.log")
-    hidden_text = _read(run_dir / "settings-hidden/gate.log")
+    hidden_path = run_dir / "settings-hidden/gate.log"
+    hidden_text = _read(hidden_path) if hidden_path.is_file() else ""
     results = {
         "real_current": parse_real_current(_read(run_dir / "real-current.txt")),
-        "real_reg154": parse_real_reg154(_read(run_dir / "real-reg154.txt")),
         "settings_visible": parse_settings_gate(visible_text, ceilings=ceilings),
-        "settings_hidden": parse_settings_gate(
-            hidden_text, hidden=True, ceilings=ceilings
-        ),
-        # Same-build hidden and visible logs are the paired measurement. Hidden is deferred;
-        # the visible log certifies (ADR 0006 section 5).
+        # The hidden log is optional (FAST-135); when the fallback bundle produced it, keep its
+        # measurements as deferred evidence. The visible log is always the certifier.
         "memory": vsession_memory_tier.describe_hidden_memory(hidden_text, visible_text),
-        "hidden_summary": parse_hidden_summary(run_dir / "settings-hidden/summary.json"),
-        "settings_compare": parse_compare(run_dir / "settings-compare.json"),
         "hidden_chain": parse_hidden_chain(run_dir / "hidden-chain.json"),
-        "hidden_load": parse_load(run_dir / "settings-hidden/load.log"),
     }
+    if hidden_path.is_file():
+        results["settings_hidden"] = parse_settings_gate(
+            hidden_text, hidden=True, ceilings=ceilings
+        )
+    if (run_dir / "settings-hidden/summary.json").is_file():
+        results["hidden_summary"] = parse_hidden_summary(
+            run_dir / "settings-hidden/summary.json"
+        )
+    if (run_dir / "settings-compare.json").is_file():
+        results["settings_compare"] = parse_compare(run_dir / "settings-compare.json")
+    if (run_dir / "settings-hidden/load.log").is_file():
+        results["hidden_load"] = parse_load(run_dir / "settings-hidden/load.log")
+    if (run_dir / "real-reg154.txt").is_file():
+        results["real_reg154"] = parse_real_reg154(_read(run_dir / "real-reg154.txt"))
     return results, None
 
 
@@ -506,11 +548,27 @@ def apply_ab(results, ab):
 
 
 def evidence_failures(results):
-    required = ("real_current", "real_reg154", "hidden_chain")
+    # real-reg154 and the hidden Settings gate are optional (FAST-135); when the fallback bundle
+    # produced them they stay in the record as extra evidence but do not decide the record.
+    required = ("real_current", "hidden_chain")
     failures = [name for name in required if not results.get(name, {}).get("passed")]
     visible = results.get("settings_visible") or {}
     if not visible.get("memory_passed"):
         failures.append("settings_visible_memory")
+    # The visible Settings gate is the certifier now that the away run no longer runs the
+    # duplicate hidden gate. Any contract failure stops the record, except the two known
+    # v1.3.4 exceptions (target5 pane and target7 cycle).
+    blocking = [
+        failure
+        for failure in visible.get("failures") or []
+        if not (
+            failure.startswith("target5 pane=")
+            or failure.startswith("target7 cycle=")
+            or vsession_memory_tier.is_memory_failure(failure)
+        )
+    ]
+    if blocking:
+        failures.append("settings_visible_contract")
     return failures
 
 
@@ -535,6 +593,7 @@ def main() -> int:
     # The live app is reported beside the recorded provenance; it is never a key.
     check_parser.add_argument("--app-commit", default=None)
     check_parser.add_argument("--app-code-sha256", default=None)
+    check_parser.add_argument("--require-live-app", action="store_true")
 
     write_parser = sub.add_parser("write")
     _add_key_arguments(write_parser)
@@ -582,7 +641,14 @@ def main() -> int:
             )
         return 1
     if args.command == "check":
-        return check(root, key, ceilings, args.app_commit, args.app_code_sha256)
+        return check(
+            root,
+            key,
+            ceilings,
+            args.app_commit,
+            args.app_code_sha256,
+            args.require_live_app,
+        )
     if args.command == "write":
         return write(
             root,
@@ -637,7 +703,7 @@ def _missing_record(root, key, path):
     return 1
 
 
-def check(root, key, ceilings, live_commit=None, live_code=None):
+def check(root, key, ceilings, live_commit=None, live_code=None, require_live=False):
     path = record_path(root, key)
     if not path.is_file():
         return _missing_record(root, key, path)
@@ -692,6 +758,26 @@ def check(root, key, ceilings, live_commit=None, live_code=None):
     if not provenance.get("app_commit") or not provenance.get("app_code_sha256"):
         print("calibration required: record has no app provenance", file=sys.stderr)
         return 1
+    if require_live:
+        if not live_commit or not live_code:
+            print(
+                "calibration required: --require-live-app needs --app-commit and "
+                "--app-code-sha256",
+                file=sys.stderr,
+            )
+            return 1
+        if (
+            provenance.get("app_commit") != live_commit
+            or provenance.get("app_code_sha256") != live_code
+        ):
+            print(
+                "calibration required: the recorded app is not the app being proved "
+                f"(record {str(provenance.get('app_commit'))[:12]}/"
+                f"{str(provenance.get('app_code_sha256'))[:12]}, live "
+                f"{live_commit[:12]}/{live_code[:12]})",
+                file=sys.stderr,
+            )
+            return 1
     evidence = record.get("evidence") or []
     if not evidence:
         print("calibration required: record has no evidence", file=sys.stderr)
@@ -796,7 +882,8 @@ def write(root, key, ceilings, run_dir, app_commit, code_sha, ab_path):
         shutil.rmtree(evidence_dir)
     evidence_dir.mkdir(parents=True)
     evidence = []
-    for name in EVIDENCE:
+    present, _missing = evidence_files(run_dir)
+    for name in present:
         source = run_dir / name
         destination = evidence_dir / name
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -816,12 +903,20 @@ def write(root, key, ceilings, run_dir, app_commit, code_sha, ab_path):
             file=sys.stderr,
         )
         return 1
-    load = results["hidden_load"]
-    timing_certified = (
-        not load.get("sustained_busy")
-        and (results.get("settings_hidden") or {}).get("passed", False)
-        and (results.get("settings_compare") or {}).get("passed", False)
-    )
+    load = results.get("hidden_load") or {}
+    hidden = results.get("settings_hidden") or {}
+    compare = results.get("settings_compare") or {}
+    # The visible Settings gate is the timing and memory certifier (ADR 0006). When the fallback
+    # bundle also produced the hidden comparison, keep its pair check as the old extra condition;
+    # the new path has no hidden Settings gate and does not need one.
+    timing_certified = bool(visible.get("passed"))
+    if results.get("settings_hidden") is not None or results.get("settings_compare") is not None:
+        timing_certified = (
+            timing_certified
+            and not load.get("sustained_busy")
+            and hidden.get("passed", False)
+            and compare.get("passed", False)
+        )
     if ab and ab.get("passed"):
         timing_certified = True
     app = {"app_commit": app_commit, "app_code_sha256": code_sha}
@@ -838,7 +933,7 @@ def write(root, key, ceilings, run_dir, app_commit, code_sha, ab_path):
         },
         "evidence": evidence,
         "results": results,
-        "settings": results["settings_compare"],
+        "settings": results.get("settings_compare") or {},
         "memory": {
             "certified_by": "visible",
             "hidden": memory,

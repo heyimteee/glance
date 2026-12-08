@@ -34,6 +34,7 @@ VERBOSE=0
 REBUILD=0
 HIDDEN=0
 RECALIBRATE=0
+VISIBLE_ONLY=0
 MODE=functional
 SOAK_MINUTES="${GLANCE_SOAK_MINUTES:-20}"
 APPROVAL=""
@@ -62,8 +63,9 @@ for arg in "$@"; do
     --build) REBUILD=1 ;;
     --hidden) HIDDEN=1 ;;
     --recalibrate) RECALIBRATE=1 ;;
+    --visible-only) VISIBLE_ONLY=1 ;;
     *)
-      echo "usage: $0 [--functional|--final|--soak [--soak-minutes=N]|--recalibrate] [--hidden] [--build] [--verbose]" >&2
+      echo "usage: $0 [--functional|--final|--soak [--soak-minutes=N]|--recalibrate] [--hidden] [--visible-only] [--build] [--verbose]" >&2
       exit 2
       ;;
   esac
@@ -72,6 +74,32 @@ done
 if [[ "${MODE}" == "final" && "${RECALIBRATE}" -eq 1 ]]; then
   echo "ABORT: --final and --recalibrate are mutually exclusive: --final verifies the record and never re-runs the away tier" >&2
   exit 2
+fi
+
+# --visible-only replaces the hidden tier of a final run with the stored proof that the complete
+# hidden gate (including the ten-run soak) passed for exactly this app. It is not a way to skip
+# the final checks, and it never combines with a hidden or recalibration path.
+if [[ "${VISIBLE_ONLY}" -eq 1 ]]; then
+  if [[ "${MODE}" != "final" ]]; then
+    echo "ABORT: --visible-only is only valid with --final (it replaces the hidden tier of a final run)" >&2
+    exit 2
+  fi
+  if [[ "${HIDDEN}" -eq 1 ]]; then
+    echo "ABORT: --visible-only and --hidden are mutually exclusive" >&2
+    exit 2
+  fi
+  if [[ "${RECALIBRATE}" -eq 1 ]]; then
+    echo "ABORT: --visible-only and --recalibrate are mutually exclusive" >&2
+    exit 2
+  fi
+  if [[ -z "${GLANCE_GATE_BIN:-}" ]]; then
+    echo "ABORT: --visible-only requires GLANCE_GATE_BIN (the glance-gate binary that runs proved)" >&2
+    exit 64
+  fi
+  if [[ ! -x "${GLANCE_GATE_BIN}" ]]; then
+    echo "ABORT: GLANCE_GATE_BIN is not executable: ${GLANCE_GATE_BIN}" >&2
+    exit 64
+  fi
 fi
 
 if [[ "${MODE}" == "final" && "${HIDDEN}" -eq 0 && -z "${APPROVAL}" ]]; then
@@ -105,20 +133,72 @@ echo "==> Regression ledger coverage"
 
 # A final release needs the one-time real-cursor calibration for this macOS build and tool
 # version. The record is written only by the away bundle; hidden runs cannot create it.
+PROOF_LOG=""
+PROOF_EVIDENCE=""
+FIXED_APP=""
+FIXED_COMMIT=""
+FIXED_SHA=""
 if [[ "${MODE}" == "final" ]]; then
   if [[ ! -x "${APP_BIN}" ]]; then
     GLANCE_BUNDLE_ID="com.heyimteee.glance.dev" GLANCE_APP_NAME="Glance" \
       "${ROOT_DIR}/scripts/bundle-macos.sh" >/dev/null
   fi
   APP_DIR="$(cd "$(dirname "${APP_BIN}")/../.." && pwd)"
+  if [[ "${VISIBLE_ONLY}" -eq 1 ]]; then
+    # The proved app is the fixed test app the hidden gate ran ("Glance Dev"); the measured app
+    # is dist/Glance.app. They are separate bundles, so compare their code before the proof and
+    # again against the production app below.
+    if [[ -n "${GLANCE_HIDDEN_DEV_APP:-}" ]]; then
+      export VSESSION_FIXED="${GLANCE_HIDDEN_DEV_APP}"
+    else
+      GLANCE_BUNDLE_ID="com.heyimteee.glance.dev" GLANCE_APP_NAME="Glance Dev" \
+        "${ROOT_DIR}/scripts/bundle-macos.sh" >/dev/null
+      export VSESSION_FIXED="${ROOT_DIR}/dist/Glance Dev.app"
+    fi
+    FIXED_APP="${VSESSION_FIXED}"
+    case "${FIXED_APP}" in /Applications/*)
+      echo "ABORT: the proved app must not be under /Applications" >&2; exit 66;; esac
+    if [[ ! -d "${FIXED_APP}" ]]; then
+      echo "ABORT: missing fixed test app for the hidden proof: ${FIXED_APP}" >&2
+      exit 66
+    fi
+    FIXED_BID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "${FIXED_APP}/Contents/Info.plist")
+    case "${FIXED_BID}" in com.heyimteee.glance.dev*) ;;
+      *) echo "ABORT: the proved app is not a .dev build: ${FIXED_BID}" >&2; exit 66;; esac
+    FIXED_NAME=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "${FIXED_APP}/Contents/Info.plist")
+    FIXED_BIN="${FIXED_APP}/Contents/MacOS/${FIXED_NAME}"
+    if [[ ! -x "${FIXED_BIN}" ]]; then
+      echo "ABORT: missing fixed test executable: ${FIXED_BIN}" >&2
+      exit 66
+    fi
+    FIXED_COMMIT="$(cat "${FIXED_APP}/Contents/Resources/GlanceCommit" 2>/dev/null || true)"
+    if [[ -z "${FIXED_COMMIT}" ]]; then
+      echo "ABORT: the proved app has no GlanceCommit; it cannot be the recorded app" >&2
+      exit 66
+    fi
+    FIXED_SHA="$(shasum -a 256 "${FIXED_BIN}" | awk '{print $1}')"
+    if [[ -z "${FIXED_SHA}" ]]; then
+      echo "ABORT: could not hash the proved app executable" >&2
+      exit 66
+    fi
+  fi
   echo "==> Final record verification (release.toml ceilings + bound calibration record)"
-  if ! "${ROOT_DIR}/scripts/check-release.sh" --root "${ROOT_DIR}"; then
+  if [[ "${VISIBLE_ONLY}" -eq 1 ]]; then
+    # The record's provenance must name the same app that will be proved: a stored pass for a
+    # different build is exactly the shortcut FAST-135 forbids.
+    if ! "${ROOT_DIR}/scripts/check-release.sh" --root "${ROOT_DIR}" \
+        --require-live-app --app-commit "${FIXED_COMMIT}" --app-code-sha256 "${FIXED_SHA}"; then
+      echo "ABORT: calibration required (record invalid or recorded for a different app; see the reason above)" >&2
+      exit 65
+    fi
+  elif ! "${ROOT_DIR}/scripts/check-release.sh" --root "${ROOT_DIR}"; then
     echo "ABORT: calibration required (record invalid; see the reason above)" >&2
     exit 65
   fi
   PROD_APP="${GLANCE_PRODUCTION_APP:-${ROOT_DIR}/dist/GlanceProduction.app}"
   # `strings | grep -q` under pipefail reports SIGPIPE as a missing marker on large
   # binaries; materialise the strings once and grep the file.
+  mkdir -p /tmp/opencode
   FOCUS_STRINGS=$(mktemp /tmp/opencode/glance-focus-strings.XXXXXX)
   trap 'rm -f "$FOCUS_STRINGS"' EXIT
   strings "${APP_BIN}" > "$FOCUS_STRINGS"
@@ -136,21 +216,53 @@ if [[ "${MODE}" == "final" ]]; then
     echo "ABORT: production app identity required (same code after removing signatures)" >&2
     exit 66
   fi
+  if [[ "${VISIBLE_ONLY}" -eq 1 ]]; then
+    if ! python3 "${ROOT_DIR}/scripts/vsession-app-identity.py" \
+        --dev-app "${FIXED_APP}" --prod-app "${APP_DIR}" --pair dev-dev \
+        --out "/tmp/opencode/glance-proved-app-identity.json"; then
+      echo "ABORT: the proved app and the measured app are not the same code" >&2
+      exit 66
+    fi
+    mkdir -p /tmp/opencode
+    PROOF_LOG="$(mktemp /tmp/opencode/glance-hidden-proof.XXXXXX)"
+    echo "==> Hidden tier proof: glance-gate proved --app ${FIXED_APP}"
+    PROOF_ARGS=(proved --app "${FIXED_APP}")
+    if [[ -n "${GLANCE_GATE_STORE:-}" ]]; then
+      PROOF_ARGS+=(--store "${GLANCE_GATE_STORE}")
+    fi
+    PROOF_RC=0
+    "${GLANCE_GATE_BIN}" "${PROOF_ARGS[@]}" >"${PROOF_LOG}" 2>&1 || PROOF_RC=$?
+    if [[ "${PROOF_RC}" -ne 0 ]]; then
+      cat "${PROOF_LOG}" >&2
+      echo "ABORT: the hidden tier is not proved for ${FIXED_APP} (glance-gate proved exit ${PROOF_RC}); nothing visible was started" >&2
+      exit 67
+    fi
+    if [[ ! -s "${PROOF_LOG}" ]]; then
+      echo "ABORT: glance-gate proved exited 0 without printing the proved stages; nothing visible was started" >&2
+      exit 67
+    fi
+  fi
 fi
 
 # Tier steps (enforced by regression_guards.rs):
 #   headless            check-regressions.sh (cargo regression_guards)
 #   hidden              vsession-mac-gate.sh; VSESSION_SOAK_MODE=chained vsession-soak.sh 10
+#                       --final --visible-only replaces this with `glance-gate proved`, which
+#                       requires a stored pass for every hidden stage, including the soak
 #   visible             vsession-away-bundle.sh via --recalibrate (visible oracle + fidelity)
-#   real-cursor         vsession-away-bundle.sh via --recalibrate (10 current + 6 REG-154)
+#                       --final --visible-only runs the same visible memory stages as --final
+#   real-cursor         vsession-away-bundle.sh via --recalibrate (10 current real-cursor
+#                       rounds; the old-build REG-154 rounds left the away run, FAST-135)
 #   real-display-perf   this script's /usr/bin/footprint + GATE_ memory stages
 echo "==> Dev test bundle"
-if [[ -n "${GLANCE_HIDDEN_DEV_APP:-}" ]]; then
-  export VSESSION_FIXED="${GLANCE_HIDDEN_DEV_APP}"
-else
-  GLANCE_BUNDLE_ID="com.heyimteee.glance.dev" GLANCE_APP_NAME="Glance Dev" \
-    "${ROOT_DIR}/scripts/bundle-macos.sh"
-  export VSESSION_FIXED="${ROOT_DIR}/dist/Glance Dev.app"
+if [[ -z "${VSESSION_FIXED:-}" ]]; then
+  if [[ -n "${GLANCE_HIDDEN_DEV_APP:-}" ]]; then
+    export VSESSION_FIXED="${GLANCE_HIDDEN_DEV_APP}"
+  else
+    GLANCE_BUNDLE_ID="com.heyimteee.glance.dev" GLANCE_APP_NAME="Glance Dev" \
+      "${ROOT_DIR}/scripts/bundle-macos.sh"
+    export VSESSION_FIXED="${ROOT_DIR}/dist/Glance Dev.app"
+  fi
 fi
 
 if [[ "${RECALIBRATE}" -eq 1 ]]; then
@@ -162,15 +274,21 @@ if [[ "${RECALIBRATE}" -eq 1 ]]; then
   exit "${AWAY_STATUS}"
 fi
 
-echo "==> Hidden tier: hidden gate and 10-run chained soak"
-HIDDEN_EVIDENCE="$(evidence_new_run hidden release-gate)"
-"${ROOT_DIR}/scripts/vsession-mac-gate.sh" 2>&1 | tee "${HIDDEN_EVIDENCE}/mac-gate.log"
-VSESSION_SOAK_MODE=chained VSESSION_SOAK_OUT="${HIDDEN_EVIDENCE}/soak" \
-  "${ROOT_DIR}/scripts/vsession-soak.sh" 10 2>&1 | tee "${HIDDEN_EVIDENCE}/soak.log"
-if [[ "${MODE}" == "final" ]]; then
+if [[ "${VISIBLE_ONLY}" -eq 1 ]]; then
+  echo "==> Hidden tier: proved from stored verdicts (glance-gate proved); not re-run"
   echo "RECORD VERIFIED: the away tier is not re-run; --recalibrate writes a new record"
-elif [[ "${MODE}" == "functional" ]]; then
-  echo "AWAY PENDING: a valid calibration record is mandatory before a --final release certification"
+  echo "HIDDEN TIER PROVED: every hidden stage, including the ten-run soak, has a stored pass for this app"
+else
+  echo "==> Hidden tier: hidden gate and 10-run chained soak"
+  HIDDEN_EVIDENCE="$(evidence_new_run hidden release-gate)"
+  "${ROOT_DIR}/scripts/vsession-mac-gate.sh" 2>&1 | tee "${HIDDEN_EVIDENCE}/mac-gate.log"
+  VSESSION_SOAK_MODE=chained VSESSION_SOAK_OUT="${HIDDEN_EVIDENCE}/soak" \
+    "${ROOT_DIR}/scripts/vsession-soak.sh" 10 2>&1 | tee "${HIDDEN_EVIDENCE}/soak.log"
+  if [[ "${MODE}" == "final" ]]; then
+    echo "RECORD VERIFIED: the away tier is not re-run; --recalibrate writes a new record"
+  elif [[ "${MODE}" == "functional" ]]; then
+    echo "AWAY PENDING: a valid calibration record is mandatory before a --final release certification"
+  fi
 fi
 
 if [[ "${MODE}" == "soak" ]]; then
@@ -312,6 +430,10 @@ EVIDENCE_RUN="$(evidence_new_run real-display-perf "${MODE}")"
 LOG_FILE="${EVIDENCE_RUN}/gate.log"
 FP_DIR="${EVIDENCE_RUN}/footprint"
 mkdir -p "${FP_DIR}"
+if [[ -n "${PROOF_LOG:-}" && -f "${PROOF_LOG}" ]]; then
+  cp "${PROOF_LOG}" "${EVIDENCE_RUN}/hidden-proof.txt" 2>/dev/null || true
+  PROOF_EVIDENCE="${EVIDENCE_RUN}/hidden-proof.txt"
+fi
 collect_gate_evidence() {
   if [[ "${HIDDEN_SESSION:-0}" -eq 1 && -f "${LOG_FILE}" ]]; then
     cp "${LOG_FILE}" "${EVIDENCE_RUN}/gate.log" 2>/dev/null || true
@@ -910,6 +1032,13 @@ if [[ "${MODE}" == "final" ]]; then
   echo ""
   echo "RELEASE GATE PASSED: All Glance v1.3.5 Apple M4 ceilings verified; focus/cursor/key contract unchanged."
   echo "CERTIFIED RECORD: the bound calibration record was verified, not re-run."
+  if [[ "${VISIBLE_ONLY}" -eq 1 ]]; then
+    echo "HIDDEN TIER PROVED: glance-gate proved --app ${FIXED_APP} (each stage, run and time below)"
+    sed 's/^/    /' "${PROOF_LOG}"
+    if [[ -n "${PROOF_EVIDENCE}" ]]; then
+      echo "PROVED EVIDENCE: ${PROOF_EVIDENCE}"
+    fi
+  fi
 else
   echo ""
   echo "FUNCTIONAL GATE PASSED: all stages and memory evidence reported; focus/cursor/key contract unchanged."
