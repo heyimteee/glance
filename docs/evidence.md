@@ -46,11 +46,13 @@ decisive record) and `gate-settings.sh` (hidden artifacts / visible log). An
 explicit `VSESSION_SOAK_OUT`, `GLANCE_AWAY_OUT`, `GLANCE_GATE_OUT` or `GLANCE_GATE_ARTIFACTS`
 still wins for a deliberate local run.
 
-A `--final --visible-only` run does not start the hidden tier. `glance-gate proved` prints each
-proved stage, its run and time; the script copies that output to
+A `--final --visible-only` run does not start the hidden tier. `glance-gate proved` must print
+exactly one `GLANCE_PROOF {json}` line; `scripts/vsession-proof-check.py` checks its schema, one
+run id, lanes and slots 1, the app and runner hashes, the proving journal hash and exactly the
+hidden stages in `scripts/glance-proof-stages.txt`. The script copies the checked output to
 `real-display-perf/<run>/hidden-proof.txt` beside the visible memory log, and the final verdict
-repeats it. The proof itself lives in the runner's verdict store (`target/glance-gate/verdicts`
-by default, or `--store DIR`), not in the evidence archive.
+repeats it. The proof itself lives in the runner's verdict store
+(`target/glance-gate/verdicts` by default, or `--store DIR`), not in the evidence archive.
 
 ## What stays in the repository
 

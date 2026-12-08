@@ -8,7 +8,7 @@
 # steered; only the repo test build and repo peer are activated.
 #
 # Env overrides:
-#   VSESSION_FIXED       fixed test app (default ~/dev/glance-v13/t84/dist/Glance.app)
+#   VSESSION_FIXED       fixed test app (required; no default app is guessed)
 #   GLANCE_453E07B_APP   prebuilt pre-fix app; otherwise the script clones/builds 453e07b
 #   GLANCE_453E07B_BID   its bundle id (default com.heyimteee.glance.dev)
 #   GLANCE_REPO          clone URL for the 453e07b build (default SSH origin)
@@ -50,7 +50,8 @@ DETECT="$ROOT/tools/vsession/user-input/build/user-input-detect"
 export GLANCE_REAL_INPUT_DYLIB="$ROOT/tools/vsession/build/vpointer.dylib"
 V=${VSESSION_CTL:-"$ROOT/tools/vsession/build/vsessionctl"}
 S=${VSESSION_SCENARIO:-"$ROOT/tools/vsession/build/vsession-scenario"}
-FIXED=${VSESSION_FIXED:-"$HOME/dev/glance-v13/t84/dist/Glance.app"}
+FIXED=${VSESSION_FIXED:?VSESSION_FIXED is required (the fixed .dev test app path)}
+export VSESSION_FIXED="$FIXED"
 PEER=${GLANCE_PEER_APP:-"$ROOT/tools/vsession/peer/dist/GlancePeer.app"}
 RUNS=${GLANCE_AWAY_RUNS:-10}
 REG154_RUNS=${GLANCE_AWAY_REG154_RUNS:-6}

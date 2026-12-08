@@ -25,6 +25,7 @@ A legacy app-bound record is refused and must be re-recorded with
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -367,27 +368,98 @@ def parse_settings_gate(text: str, hidden=False, ceilings=None):
     closed_ceiling = ceilings.get("settings.memory.closed_mb")
     if open_ceiling is None or closed_ceiling is None:
         raise CalibrationError("the committed Settings memory ceilings are missing")
+
+    def number(pattern):
+        match = re.search(pattern, text, re.M)
+        if not match:
+            return None
+        try:
+            value = float(match.group(1))
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(value) or value < 0:
+            return None
+        return value
+
+    switches = {}
+    for tab, visible, dropped in re.findall(
+        r"^GATE switch tab=(\d+) .*? visible_ms=(\d+) dropped_frames=(\d+)", text, re.M
+    ):
+        switches[int(tab)] = {
+            "visible_ms": float(visible),
+            "dropped_frames": float(dropped),
+        }
+    preview = re.search(
+        r"^GATE toggle .*? visible_ms=(\d+) .*? frame_gaps=(\d+)", text, re.M
+    )
+    idle = {}
+    for pane, pct in re.findall(r"^GATE idle pane=(\d+) cpu_pct=([\d.]+)", text, re.M):
+        try:
+            value = float(pct)
+        except ValueError:
+            continue
+        if math.isfinite(value) and value >= 0:
+            idle[int(pane)] = value
+    numbers = {
+        "open_ms": number(r"^GATE open_ms=(\d+) first_frame_ms="),
+        "first_frame_ms": number(r"^GATE open_ms=\d+ first_frame_ms=(\d+)"),
+        "first_switch_ms": switches.get(1, {}).get("visible_ms"),
+        "first_switch_dropped": switches.get(1, {}).get("dropped_frames"),
+        "tab2_visible_ms": switches.get(2, {}).get("visible_ms"),
+        "tab2_dropped": switches.get(2, {}).get("dropped_frames"),
+        "tab0_visible_ms": switches.get(0, {}).get("visible_ms"),
+        "tab0_dropped": switches.get(0, {}).get("dropped_frames"),
+        "preview_ms": float(preview.group(1)) if preview else None,
+        "preview_dropped": float(preview.group(2)) if preview else None,
+        "idle_cpu_max": max(idle.values()) if idle else None,
+        "memory_open_mb": number(r"^GATE memory_open_mb=([\d.]+)"),
+        "close10_mb": number(r"^GATE close10_mb=([\d.]+)"),
+    }
+    done = bool(re.search(r"^GATE done$", text, re.M))
+    level = re.search(r"^GATE level_open level=Some\((\d+)\) expected=(\d+)", text, re.M)
+    shipped_level = bool(
+        level and int(level.group(1)) == 0 and int(level.group(2)) == 0
+    )
+    idle_ok = set(idle) == {0, 1, 2}
+    numbers_ok = done and idle_ok and all(
+        value is not None for value in numbers.values()
+    )
+    memory_ok = (
+        numbers["memory_open_mb"] is not None
+        and numbers["close10_mb"] is not None
+        and numbers["memory_open_mb"] <= open_ceiling
+        and numbers["close10_mb"] <= closed_ceiling
+    )
+    # The visible Settings gate is the memory and timing certifier. Every measurement failure
+    # blocks except the known v1.3.4 target7 cycle residual, so a graphics failure cannot be
+    # stored as a pass either.
+    for failure in memory_failures:
+        if not failure.startswith("target7 cycle="):
+            memory_ok = False
     result = {
-        "passed": "GATE PASS" in text and not failures,
-        "memory_passed": True,
+        # Start from not passed. Every field below needs evidence: GATE PASS, no contract
+        # failure, GATE done, every certified number present and valid, memory under ceilings.
+        "passed": (
+            "GATE PASS" in text
+            and not failures
+            and numbers_ok
+            and memory_ok
+            and shipped_level
+        ),
+        "gate_pass": "GATE PASS" in text,
+        "shipped_level": shipped_level,
+        "memory_passed": memory_ok,
         "memory_tier": "visible",
         "memory_failures": memory_failures,
         "failures": failures,
-        "open_ms": int(open_match.group(1)) if open_match else None,
-        "first_frame_ms": int(open_match.group(2)) if open_match else None,
-        "open_mb": float(memory.group(1)) if memory else None,
-        "after_mb": float(close.group(1)) if close else None,
+        "done": done,
+        "numbers_ok": numbers_ok,
+        "numbers": numbers,
+        "open_ms": numbers["open_ms"],
+        "first_frame_ms": numbers["first_frame_ms"],
+        "open_mb": numbers["memory_open_mb"],
+        "after_mb": numbers["close10_mb"],
     }
-    # The visible Settings gate is the memory certifier. Every memory failure blocks except the
-    # known v1.3.4 target7 cycle residual, so a graphics failure cannot be stored as a pass.
-    for failure in memory_failures:
-        if not failure.startswith("target7 cycle="):
-            result["memory_passed"] = False
-    if result["open_mb"] is not None and result["open_mb"] > open_ceiling:
-        result["memory_passed"] = False
-    if result["after_mb"] is not None and result["after_mb"] > closed_ceiling:
-        result["memory_passed"] = False
-    result["passed"] = result["passed"] and result["memory_passed"]
     return result
 
 
@@ -459,7 +531,7 @@ def parse_load(path: Path):
     busy = int(values.get("busy_samples", 0))
     sustained = samples > 0 and busy / samples >= 0.5
     values["sustained_busy"] = sustained
-    values["passed"] = not sustained
+    values["passed"] = samples > 0 and not sustained
     return values
 
 
@@ -553,8 +625,22 @@ def evidence_failures(results):
     required = ("real_current", "hidden_chain")
     failures = [name for name in required if not results.get(name, {}).get("passed")]
     visible = results.get("settings_visible") or {}
+    if not visible.get("done"):
+        failures.append("settings_visible_done")
+    if not visible.get("numbers_ok"):
+        failures.append("settings_visible_numbers")
     if not visible.get("memory_passed"):
         failures.append("settings_visible_memory")
+    known_only = bool(visible.get("failures")) and all(
+        failure.startswith("target5 pane=")
+        or failure.startswith("target7 cycle=")
+        or vsession_memory_tier.is_memory_failure(failure)
+        for failure in visible.get("failures") or []
+    )
+    if not visible.get("gate_pass") and not known_only:
+        failures.append("settings_visible_pass")
+    if not visible.get("shipped_level"):
+        failures.append("settings_visible_level")
     # The visible Settings gate is the certifier now that the away run no longer runs the
     # duplicate hidden gate. Any contract failure stops the record, except the two known
     # v1.3.4 exceptions (target5 pane and target7 cycle).
@@ -819,6 +905,22 @@ def check(root, key, ceilings, live_commit=None, live_code=None, require_live=Fa
     if not visible_memory.get("passed"):
         print("calibration required: visible memory did not pass", file=sys.stderr)
         return 1
+    visible_evidence = parsed.get("settings_visible") or {}
+    if visible_memory.get("timing") != visible_evidence.get("numbers"):
+        print(
+            "calibration required: visible Settings numbers changed or are missing",
+            file=sys.stderr,
+        )
+        return 1
+    if visible_memory.get("gate_done") is not True:
+        print("calibration required: visible Settings log has no GATE done", file=sys.stderr)
+        return 1
+    if visible_memory.get("window_level") != "shipped":
+        print(
+            "calibration required: visible Settings stage did not run at the shipped window level",
+            file=sys.stderr,
+        )
+        return 1
     memory = parsed.get("memory") or {}
     if memory.get("tier") != "deferred-to-visible" or memory.get("certified") is not False:
         print(
@@ -946,6 +1048,13 @@ def write(root, key, ceilings, run_dir, app_commit, code_sha, ab_path):
             "app": app,
             "open_mb": visible.get("open_mb"),
             "after_mb": visible.get("after_mb"),
+            "first_switch_ms": (visible.get("numbers") or {}).get("first_switch_ms"),
+            "preview_ms": (visible.get("numbers") or {}).get("preview_ms"),
+            "idle_cpu_max": (visible.get("numbers") or {}).get("idle_cpu_max"),
+            "timing": visible.get("numbers") or {},
+            "gate_done": bool(visible.get("done")),
+            "numbers_ok": bool(visible.get("numbers_ok")),
+            "window_level": "shipped" if visible.get("shipped_level") else "override",
             "source": "settings-visible.log",
         },
         "ab_evidence": ab,

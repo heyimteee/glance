@@ -41,7 +41,8 @@ def require_approval():
 
 ROOT = Path(__file__).resolve().parent.parent
 V = Path(os.environ.get("VSESSION_CTL", ROOT / "tools/vsession/build/vsessionctl"))
-APP = Path(os.environ.get("VSESSION_FIXED", Path.home() / "dev/glance-v13/t84/dist/Glance.app"))
+_APP_ENV = os.environ.get("VSESSION_FIXED", "")
+APP = Path(_APP_ENV) if _APP_ENV else None
 CURRENT = Path.home() / "Library/Caches/glance-vsession/current"
 MIN_ENV = [
     "GLANCE_VSTATUS=0", "GLANCE_VCAPTURE=0", "GLANCE_VLOG=0", "GLANCE_VROUTE=0",
@@ -704,6 +705,9 @@ def run_visible_only(mode):
 def main():
     mode = parse_mode()
     if mode is None:
+        return 64
+    if APP is None:
+        print("ABORT: VSESSION_FIXED is required (the fixed .dev test app path)", file=sys.stderr)
         return 64
     if mode.kind == "hidden":
         return run_hidden_only(mode)

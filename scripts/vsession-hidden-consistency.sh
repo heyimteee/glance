@@ -24,7 +24,7 @@
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 V=${VSESSION_CTL:-"$ROOT/tools/vsession/build/vsessionctl"}
-APP=${VSESSION_FIXED:-"$HOME/dev/glance-v13/t84/dist/Glance.app"}
+APP=${VSESSION_FIXED:?VSESSION_FIXED is required (the fixed .dev test app path)}
 SETTLE=${VSESSION_SETTLE_DEADLINE:-10}
 case "$APP" in /Applications/*) echo "refusing production app path" >&2; exit 64;; esac
 BID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist")

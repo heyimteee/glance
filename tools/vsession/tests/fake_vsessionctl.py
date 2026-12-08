@@ -204,7 +204,8 @@ def handle(command, rest, run, batch=False):
         return route_for(run, control, x, y), 0
     if command == "move":
         x, y = int(float(rest[0])), int(float(rest[1]))
-        log_call("MOVE", x, y, rest[2] if len(rest) > 2 else 4)
+        log_call("MOVE", x, y, rest[2] if len(rest) > 2 else 4,
+                 f"{time.monotonic():.6f}")
         control = read_control(run)
         control["moves"] = control.get("moves", 0) + 1
         control["cursor"] = (x, y)

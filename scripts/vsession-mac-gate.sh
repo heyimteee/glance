@@ -32,7 +32,7 @@ for name in ["scenarioHiddenFlow", "scenarioReg027", "scenarioReg076", "scenario
         raise SystemExit(f"{name} uses a direct action for a declared user path")
 PY
 
-FIXED=${VSESSION_FIXED:-"$HOME/dev/glance-v13/t84/dist/Glance.app"}
+FIXED=${VSESSION_FIXED:?VSESSION_FIXED is required (the fixed .dev test app path)}
 CANARY027=${VSESSION_CANARY027:-"$HOME/dev/glance-v13/canary027/dist/GlanceCanary027.app"}
 PRE076=${VSESSION_PRE076:-"$HOME/dev/glance-v13/e2e-pre076/dist/GlanceE2EPre076.app"}
 CANARY_ACT=${VSESSION_CANARY_ACT:-"$HOME/dev/glance-v13/t85-canary-activation/GlanceActivationCanary.app"}

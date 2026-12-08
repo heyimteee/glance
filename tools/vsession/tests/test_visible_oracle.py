@@ -7,17 +7,20 @@ script's source. The old script comparison is opt-in (`VSESSION_OLD_ORACLE=<path
 committed suite never needs git history and stays fast.
 """
 
+import importlib.util
 import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
-ORACLE = ROOT / "scripts/vsession-visible-oracle.py"
+ORACLE = Path(os.environ.get("GLANCE_ORACLE_SCRIPT",
+                             ROOT / "scripts/vsession-visible-oracle.py"))
 FAKE = Path(__file__).resolve().parent / "fake_vsessionctl.py"
 
 XS = [0, 300, 500, 560, 680, 900, 1146, 1244, 1400, 1799]
@@ -189,6 +192,59 @@ class VisibleOracleTest(unittest.TestCase):
         self.assertIn("ORACLE atomic checks=225", new_output)
         self.assertIn("ORACLE PASS", old_output)
         self.assertIn("ORACLE PASS", new_output)
+
+    def test_hover_grid_waits_for_the_final_frame_and_075s_stable(self):
+        # FAST-135 item 20: the old sweep waited the full 2.5 s before the hover grid. The
+        # approved equivalent is the final 220 pt frame, unchanged for 0.75 s. The fake ctl
+        # reports the expanded frame immediately, so the gap is the stability window.
+        result = run_oracle(self.home, self.ctl, self.log)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        moves_with_time = []
+        for line in self.log.read_text().splitlines():
+            fields = line.split()
+            if len(fields) >= 5 and fields[0] == "MOVE":
+                moves_with_time.append(((int(fields[1]), int(fields[2])), float(fields[4])))
+        reveal = next(
+            index for index, (point, _stamp) in enumerate(moves_with_time)
+            if point == (900, 8)
+        )
+        hover = next(
+            index for index in range(reveal + 1, len(moves_with_time))
+            if moves_with_time[index][0] == (0, 0)
+        )
+        gap = moves_with_time[hover][1] - moves_with_time[reveal][1]
+        self.assertGreaterEqual(
+            gap, 0.70, f"hover grid started {gap:.3f}s after the reveal move"
+        )
+
+    def test_the_two_oracle_samples_are_at_least_100ms_apart(self):
+        # FAST-135 item 20: the old sweep's two samples were 100 ms apart; 20 ms could miss a
+        # late routing change between them.
+        spec = importlib.util.spec_from_file_location("vsession_visible_oracle_test", str(ORACLE))
+        self.assertIsNotNone(spec)
+        oracle = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(oracle)
+        sleeps = []
+        original_sample = oracle.atomic_sample
+        original_sleep = oracle.time.sleep
+
+        def sample(_batch, _x, _y):
+            return (("same",), {"pid": 1, "wid": 1, "layer": 0,
+                                "model": {"target": 1}})
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+
+        oracle.atomic_sample = sample
+        oracle.time.sleep = sleep
+        try:
+            kind, _route = oracle.atomic_mismatch(object(), 1, 1, 1)
+        finally:
+            oracle.atomic_sample = original_sample
+            oracle.time.sleep = original_sleep
+        self.assertEqual(kind, "ok")
+        self.assertTrue(sleeps)
+        self.assertGreaterEqual(max(sleeps), 0.10)
 
 
 if __name__ == "__main__":

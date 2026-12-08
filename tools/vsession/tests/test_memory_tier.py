@@ -33,6 +33,15 @@ GATE done
 """
 VISIBLE = """GATE start pid=2
 GATE baseline_mb=15.66 baseline_resident_mb=90.61
+GATE open_ms=20 first_frame_ms=30
+GATE switch tab=1 changed_ms=Some(12) visible_ms=12 dropped_frames=1 max_drop_ms=3
+GATE switch tab=2 changed_ms=Some(10) visible_ms=10 dropped_frames=0 max_drop_ms=0
+GATE switch tab=0 changed_ms=Some(9) visible_ms=9 dropped_frames=0 max_drop_ms=0
+GATE toggle preview=true enabled=true visible_ms=15 send_ms=1 commit_ms=1 frame_gaps=2
+GATE idle pane=0 cpu_pct=0.100 seconds=10 pointer_inside=false threads=[]
+GATE idle pane=1 cpu_pct=0.050 seconds=10 pointer_inside=false threads=[]
+GATE idle pane=2 cpu_pct=0.070 seconds=10 pointer_inside=false threads=[]
+GATE level_open level=Some(0) expected=0
 GATE memory_open_mb=26.22 memory_open_resident_mb=121.62 open_graphics_mb=0.00 memory_pane_graphics_mb=0.00
 GATE close10_mb=23.72 graphics_mb=0.00
 GATE memory_close closed=true close_ms=63000 after_mb=22.70 cpu_total_s=1.96

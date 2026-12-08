@@ -36,6 +36,7 @@ HIDDEN=0
 RECALIBRATE=0
 VISIBLE_ONLY=0
 MEMORY_ONLY=0
+STOP_AFTER_PROOF=0
 MODE=functional
 SOAK_MINUTES="${GLANCE_SOAK_MINUTES:-20}"
 APPROVAL=""
@@ -66,8 +67,9 @@ for arg in "$@"; do
     --recalibrate) RECALIBRATE=1 ;;
     --visible-only) VISIBLE_ONLY=1 ;;
     --memory-only) MEMORY_ONLY=1 ;;
+    --stop-after-proof) STOP_AFTER_PROOF=1 ;;
     *)
-      echo "usage: $0 [--functional|--final|--soak [--soak-minutes=N]|--recalibrate] [--hidden] [--visible-only] [--memory-only] [--build] [--verbose]" >&2
+      echo "usage: $0 [--functional|--final|--soak [--soak-minutes=N]|--recalibrate] [--hidden] [--visible-only [--stop-after-proof]] [--memory-only] [--build] [--verbose]" >&2
       exit 2
       ;;
   esac
@@ -114,6 +116,13 @@ if [[ "${VISIBLE_ONLY}" -eq 1 ]]; then
   fi
 fi
 
+if [[ "${STOP_AFTER_PROOF}" -eq 1 ]]; then
+  if [[ "${MODE}" != "final" || "${VISIBLE_ONLY}" -ne 1 ]]; then
+    echo "ABORT: --stop-after-proof is only valid with --final --visible-only" >&2
+    exit 2
+  fi
+fi
+
 if [[ "${MODE}" == "final" && "${HIDDEN}" -eq 0 && -z "${APPROVAL}" ]]; then
   echo "ABORT: visible --final requires --user-approved-away <token> (manual away tier)" >&2
   exit 64
@@ -147,6 +156,7 @@ echo "==> Regression ledger coverage"
 # version. The record is written only by the away bundle; hidden runs cannot create it.
 PROOF_LOG=""
 PROOF_EVIDENCE=""
+PROOF_SUMMARY=""
 FIXED_APP=""
 FIXED_COMMIT=""
 FIXED_SHA=""
@@ -237,8 +247,13 @@ if [[ "${MODE}" == "final" ]]; then
     fi
     mkdir -p /tmp/opencode
     PROOF_LOG="$(mktemp /tmp/opencode/glance-hidden-proof.XXXXXX)"
-    echo "==> Hidden tier proof: glance-gate proved --app ${FIXED_APP}"
-    PROOF_ARGS=(proved --app "${FIXED_APP}")
+    RUNNER_SHA="$(shasum -a 256 "${GLANCE_GATE_BIN}" | awk '{print $1}')"
+    if [[ -z "${RUNNER_SHA}" ]]; then
+      echo "ABORT: could not hash GLANCE_GATE_BIN" >&2
+      exit 67
+    fi
+    echo "==> Hidden tier proof: glance-gate proved --root ${ROOT_DIR} --app ${FIXED_APP}"
+    PROOF_ARGS=(proved --root "${ROOT_DIR}" --app "${FIXED_APP}" --expect-runner "${RUNNER_SHA}")
     if [[ -n "${GLANCE_GATE_STORE:-}" ]]; then
       PROOF_ARGS+=(--store "${GLANCE_GATE_STORE}")
     fi
@@ -249,9 +264,24 @@ if [[ "${MODE}" == "final" ]]; then
       echo "ABORT: the hidden tier is not proved for ${FIXED_APP} (glance-gate proved exit ${PROOF_RC}); nothing visible was started" >&2
       exit 67
     fi
-    if [[ ! -s "${PROOF_LOG}" ]]; then
-      echo "ABORT: glance-gate proved exited 0 without printing the proved stages; nothing visible was started" >&2
+    # `/bin/echo` exits 0 and prints arguments. Only one exact GLANCE_PROOF line, bound to this
+    # app, this runner, one serial lane and the committed stage list is a proof.
+    PROOF_SUMMARY=""
+    if ! PROOF_SUMMARY="$(python3 "${ROOT_DIR}/scripts/vsession-proof-check.py" \
+        --proof "${PROOF_LOG}" \
+        --stages "${ROOT_DIR}/scripts/glance-proof-stages.txt" \
+        --app-sha "${FIXED_SHA}" \
+        --runner-sha "${RUNNER_SHA}" \
+        --journal-dir "${ROOT_DIR}/target/glance-gate")"; then
+      echo "ABORT: glance-gate proved did not print a complete proof for ${FIXED_APP}; nothing visible was started" >&2
       exit 67
+    fi
+    echo "${PROOF_SUMMARY}"
+    if [[ "${STOP_AFTER_PROOF}" -eq 1 ]]; then
+      echo "STOPPED AFTER PROOF: hidden tier proved for ${FIXED_APP}; no visible stage was started"
+      sed 's/^/    /' "${PROOF_LOG}"
+      glance_data_root_cleanup
+      exit 70
     fi
   fi
 fi
@@ -1051,7 +1081,8 @@ if [[ "${MODE}" == "final" ]]; then
   echo "RELEASE GATE PASSED: All Glance v1.3.5 Apple M4 ceilings verified; focus/cursor/key contract unchanged."
   echo "CERTIFIED RECORD: the bound calibration record was verified, not re-run."
   if [[ "${VISIBLE_ONLY}" -eq 1 ]]; then
-    echo "HIDDEN TIER PROVED: glance-gate proved --app ${FIXED_APP} (each stage, run and time below)"
+    echo "HIDDEN TIER PROVED: ${PROOF_SUMMARY}"
+    echo "  proof (one GLANCE_PROOF line, checked against the committed stage list):"
     sed 's/^/    /' "${PROOF_LOG}"
     if [[ -n "${PROOF_EVIDENCE}" ]]; then
       echo "PROVED EVIDENCE: ${PROOF_EVIDENCE}"

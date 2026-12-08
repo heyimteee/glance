@@ -584,7 +584,7 @@ fn reg_158_gate_tier_steps_are_executable_not_comments() {
     ));
     let gate = read("scripts/verify-release-gate.sh");
     assert!(active_line(&gate, "--visible-only"));
-    assert!(active_line(&gate, "PROOF_ARGS=(proved --app"));
+    assert!(active_line(&gate, "PROOF_ARGS=(proved --root"));
     assert!(active_line(&gate, "--require-live-app"));
 }
 
@@ -1808,7 +1808,7 @@ fn reg_000_every_ledger_entry_has_a_resolvable_tagged_test() {
         "the final visible-only path must be an executable gate step"
     );
     assert!(
-        active_line(&gate, "PROOF_ARGS=(proved --app"),
+        active_line(&gate, "PROOF_ARGS=(proved --root"),
         "the final visible-only path must run glance-gate proved, not only say so in a comment"
     );
     assert!(
@@ -2041,6 +2041,12 @@ fn reg_182_final_requires_matching_calibration() {
         gate.contains("--visible-only") && gate.contains("--require-live-app"),
         "final visible-only must prove the hidden tier and bind the record to the proved app"
     );
+    assert!(
+        gate.contains("--expect-runner")
+            && gate.contains("--stop-after-proof")
+            && gate.contains("vsession-proof-check.py"),
+        "final visible-only must check the strict proof line and offer --stop-after-proof"
+    );
     let calibration = read("scripts/vsession-calibration.py");
     assert!(
         calibration.contains("macos_build")
@@ -2056,6 +2062,21 @@ fn reg_182_final_requires_matching_calibration() {
             && calibration.contains("REQUIRED_CURRENT_ROUNDS = 10")
             && calibration.contains("OPTIONAL_EVIDENCE"),
         "schema 6 keeps ten real-cursor rounds and makes REG-154/hidden Settings optional"
+    );
+    assert!(
+        calibration.contains("numbers_ok")
+            && calibration.contains("GATE done")
+            && calibration.contains("shipped_level"),
+        "the record needs GATE done, every certified number and the shipped window level"
+    );
+    assert!(
+        workspace_root()
+            .join("scripts/vsession-proof-check.py")
+            .is_file()
+            && workspace_root()
+                .join("scripts/glance-proof-stages.txt")
+                .is_file(),
+        "the strict proof checker and the committed hidden-stage list must exist"
     );
     assert!(
         workspace_root()
