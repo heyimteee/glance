@@ -605,7 +605,7 @@ fn the_hidden_chain_reuses_the_one_live_detector() {
     assert!(outcome.ready, "{:#?}", outcome.findings);
     let hidden_watch = host
         .root
-        .join("target/glance-gate/user-input-prepare-test-hidden.jsonl");
+        .join("target/glance-gate/watch/user-input-prepare-test-hidden.jsonl");
     assert_eq!(guard.user_input_spawns, vec![hidden_watch.clone()]);
     assert_eq!(chain_calls(&executor), 2);
     let chain = executor
