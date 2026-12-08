@@ -87,6 +87,7 @@ pub fn paths(check: &ArtifactCheck) -> Vec<&str> {
         ArtifactCheck::HiddenSettingsSummary { summary, gate_log } => vec![summary, gate_log],
         ArtifactCheck::VisibleSettingsOutcome { log, .. }
         | ArtifactCheck::SettingsVerdict { log } => vec![log],
+        ArtifactCheck::SettingsCompareDeferred { path } => vec![path],
     }
 }
 
@@ -111,6 +112,9 @@ pub fn evaluate(check: &ArtifactCheck, documents: &BTreeMap<String, String>) -> 
             closed_ceiling_mb,
         } => visible_settings(read(documents, log), open_ceiling_mb, closed_ceiling_mb),
         ArtifactCheck::SettingsVerdict { log } => settings_verdict(read(documents, log)),
+        ArtifactCheck::SettingsCompareDeferred { path } => {
+            settings_compare_deferred(read(documents, path))
+        }
         ArtifactCheck::Contains { path, needles } => contains(read(documents, path), needles),
     }
 }
@@ -334,6 +338,22 @@ fn settings_verdict(text: &str) -> Vec<CheckFinding> {
         }
     }
     findings
+}
+
+fn settings_compare_deferred(text: &str) -> Vec<CheckFinding> {
+    let value = serde_json::from_str::<Value>(text).ok();
+    let memory = value.as_ref().and_then(|value| value.get("memory"));
+    let tier = memory
+        .and_then(|memory| memory.get("tier"))
+        .and_then(Value::as_str);
+    let certified = memory
+        .and_then(|memory| memory.get("certified"))
+        .and_then(Value::as_bool);
+    vec![finding(
+        "settings_compare_memory_deferred",
+        tier == Some("deferred-to-visible") && certified == Some(false),
+        format!("tier={tier:?} certified={certified:?}"),
+    )]
 }
 
 fn anchored_value(text: &str, marker: &str) -> Option<String> {

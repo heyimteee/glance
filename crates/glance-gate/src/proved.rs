@@ -12,7 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use crate::executor::Executor;
+use crate::executor::{Executor, ExitStatus};
 use crate::journal::JournalEvent;
 use crate::plan::{Host, Plan, Request, plan};
 use crate::stored::{StageKey, StoredVerdicts, stage_key};
@@ -189,6 +189,7 @@ pub(crate) struct Finished {
     pub repeats: u32,
     pub stored: bool,
     pub key: Option<String>,
+    pub exit: Option<ExitStatus>,
     pub time_ms: u64,
 }
 
@@ -230,6 +231,7 @@ pub(crate) fn read_journal(path: &Path) -> Result<ParsedJournal, String> {
                 repeats,
                 stored,
                 key,
+                exit,
                 time_ms,
                 ..
             } => {
@@ -246,6 +248,7 @@ pub(crate) fn read_journal(path: &Path) -> Result<ParsedJournal, String> {
                         repeats,
                         stored: stored.is_some(),
                         key,
+                        exit,
                         time_ms,
                     },
                 );
@@ -304,7 +307,15 @@ fn prove_journal(
         }
         let acceptable = match &finished.outcome {
             StageOutcome::Pass => true,
-            StageOutcome::Warn { .. } => stage.evidence_only,
+            // Only a load-flagged, allowed inconclusive exit may be a warning. A structural
+            // failure (exit 1) is never an accepted warning.
+            StageOutcome::Warn { .. } => {
+                stage.evidence_only
+                    && finished
+                        .exit
+                        .and_then(|exit| exit.code)
+                        .is_some_and(|code| stage.allowed_exit_codes.contains(&code))
+            }
             _ => false,
         };
         if !acceptable {
@@ -364,7 +375,20 @@ fn cancel_on_later_failure(
             }
             let acceptable = match &finished.outcome {
                 StageOutcome::Pass => true,
-                StageOutcome::Warn { .. } => evidence_only.contains(stage_id.as_str()),
+                StageOutcome::Warn { .. } => {
+                    evidence_only.contains(stage_id.as_str())
+                        && finished
+                            .exit
+                            .and_then(|exit| exit.code)
+                            .is_some_and(|code| {
+                                plan.stages
+                                    .iter()
+                                    .find(|planned| planned.stage.id == *stage_id)
+                                    .is_some_and(|planned| {
+                                        planned.stage.allowed_exit_codes.contains(&code)
+                                    })
+                            })
+                }
                 _ => false,
             };
             if !acceptable {
@@ -383,6 +407,25 @@ fn cancel_on_later_failure(
 /// The journal directory the CLI uses, kept in one place.
 pub fn journal_dir(host: &Host) -> PathBuf {
     host.root.join("target/glance-gate")
+}
+
+/// A hidden run must leave its journal at the name `proved` looks up. A custom `--journal`
+/// outside the directory is copied there, so a later failure cannot hide from the proof.
+pub fn keep_journal(host: &Host, run_id: &str, journal: &Path) -> Result<Option<PathBuf>, String> {
+    let wanted = journal_dir(host).join(format!("{run_id}.jsonl"));
+    if journal == wanted {
+        return Ok(None);
+    }
+    crate::journal::ensure_parent(&wanted)
+        .map_err(|error| format!("create {}: {error}", wanted.display()))?;
+    std::fs::copy(journal, &wanted).map_err(|error| {
+        format!(
+            "copy the hidden journal {} to {}: {error}",
+            journal.display(),
+            wanted.display()
+        )
+    })?;
+    Ok(Some(wanted))
 }
 
 #[cfg(test)]

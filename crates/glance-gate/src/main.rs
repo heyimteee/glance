@@ -71,7 +71,7 @@ fn usage() -> String {
                     [--root DIR] [--app APP] [--run-id ID] [--json]
   glance-gate run   [same options] [--journal PATH] [--detach]
                     [--stored-verdicts | --fresh] [--store DIR]
-  glance-gate prepare --for away [same plan options] [--json]
+  glance-gate prepare --for away [same plan options] [--json]   (no approval words needed)
   glance-gate proved --app APP [--store DIR] [--root DIR] [--json]
   glance-gate rehearse --for away|release [same plan options] [--token PATH] [--json]
   glance-gate quick [--base REF] [--dry-run] [--first] [--root DIR] [--app APP]
@@ -388,6 +388,26 @@ impl Options {
         }
     }
 
+    /// A preparation plan does not need the user's approval words: it starts no visible work.
+    /// The approval is canonicalised out of the rehearsal key, so the away run's real words
+    /// still match the prepared token.
+    fn away_request_for_prepare(&self) -> Result<AwayRequest, String> {
+        let approval = match (&self.away_words, self.away_at_ms) {
+            (Some(words), Some(at_ms)) => {
+                AwayApproval::new_at(words.clone(), at_ms).map_err(|error| error.to_string())?
+            }
+            _ => AwayApproval::new_at("prepare", self.now_ms).map_err(|error| error.to_string())?,
+        };
+        Ok(AwayRequest {
+            approval,
+            settings: self.away_settings(),
+            facts: self.away_facts(),
+            run_id: self.run_id.clone(),
+            require_facts: true,
+            now_ms: self.now_ms,
+        })
+    }
+
     fn away_request(&self, require_facts: bool) -> Result<AwayRequest, String> {
         Ok(AwayRequest {
             approval: self.approval()?,
@@ -626,7 +646,7 @@ fn prepare_command(args: &[String]) -> Result<i32, String> {
         eprintln!("environment: prepare must run on the Mac; the hidden gate needs macOS");
         return Ok(EXIT_ENVIRONMENT);
     }
-    let mut request = options.away_request(true)?;
+    let mut request = options.away_request_for_prepare()?;
     resolve_facts(&host, &mut request, true)?;
     let away = plan_away(&host, &request).map_err(|error| error.to_string())?;
     let token_path = options
@@ -925,6 +945,13 @@ fn run_command(args: &[String]) -> Result<i32, String> {
         schedule_options,
     );
     print_report(&report, &journal_path);
+    if options.mode == Mode::Hidden
+        && options.journal.is_some()
+        && let Err(error) = proved::keep_journal(&host, &plan.run_id, &journal_path)
+    {
+        eprintln!("harness: {error}");
+        return Ok(glance_gate::verdict::EXIT_HARNESS);
+    }
     Ok(report.exit_code)
 }
 

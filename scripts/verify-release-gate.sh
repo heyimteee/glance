@@ -35,6 +35,7 @@ REBUILD=0
 HIDDEN=0
 RECALIBRATE=0
 VISIBLE_ONLY=0
+MEMORY_ONLY=0
 MODE=functional
 SOAK_MINUTES="${GLANCE_SOAK_MINUTES:-20}"
 APPROVAL=""
@@ -64,12 +65,23 @@ for arg in "$@"; do
     --hidden) HIDDEN=1 ;;
     --recalibrate) RECALIBRATE=1 ;;
     --visible-only) VISIBLE_ONLY=1 ;;
+    --memory-only) MEMORY_ONLY=1 ;;
     *)
-      echo "usage: $0 [--functional|--final|--soak [--soak-minutes=N]|--recalibrate] [--hidden] [--visible-only] [--build] [--verbose]" >&2
+      echo "usage: $0 [--functional|--final|--soak [--soak-minutes=N]|--recalibrate] [--hidden] [--visible-only] [--memory-only] [--build] [--verbose]" >&2
       exit 2
       ;;
   esac
 done
+
+# --memory-only runs exactly the hidden memory stages of a functional hidden run and skips the
+# mac-gate and the ten-run soak. It is the preparation's memory evidence, never a release
+# certification and never a visible run.
+if [[ "${MEMORY_ONLY}" -eq 1 ]]; then
+  if [[ "${MODE}" != "functional" || "${HIDDEN}" -ne 1 || "${VISIBLE_ONLY}" -ne 0 || "${RECALIBRATE}" -ne 0 ]]; then
+    echo "ABORT: --memory-only is only valid as --functional --hidden --memory-only" >&2
+    exit 2
+  fi
+fi
 
 if [[ "${MODE}" == "final" && "${RECALIBRATE}" -eq 1 ]]; then
   echo "ABORT: --final and --recalibrate are mutually exclusive: --final verifies the record and never re-runs the away tier" >&2
@@ -278,6 +290,8 @@ if [[ "${VISIBLE_ONLY}" -eq 1 ]]; then
   echo "==> Hidden tier: proved from stored verdicts (glance-gate proved); not re-run"
   echo "RECORD VERIFIED: the away tier is not re-run; --recalibrate writes a new record"
   echo "HIDDEN TIER PROVED: every hidden stage, including the ten-run soak, has a stored pass for this app"
+elif [[ "${MEMORY_ONLY}" -eq 1 ]]; then
+  echo "==> Hidden memory only: the hidden gate and the ten-run soak are NOT run (--memory-only)"
 else
   echo "==> Hidden tier: hidden gate and 10-run chained soak"
   HIDDEN_EVIDENCE="$(evidence_new_run hidden release-gate)"
@@ -296,6 +310,8 @@ if [[ "${MODE}" == "soak" ]]; then
 else
   if [[ "${MODE}" == "final" ]]; then
     echo "==> FINAL mode: quiet-host release acceptance with every v1 ceiling."
+  elif [[ "${MEMORY_ONLY}" -eq 1 ]]; then
+    echo "==> FUNCTIONAL memory-only mode: hidden memory evidence only; the hidden tier was not run."
   else
     echo "==> FUNCTIONAL mode: all stages, memory evidence only (not release certification)."
   fi

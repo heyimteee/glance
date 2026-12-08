@@ -301,14 +301,15 @@ is no automatic retry and no stored verdict.
 
 `cargo test -p glance-gate --test lanes -- --nocapture the_reported` prints and asserts this
 table. "Slots" is the tools' pool; "pointers" also applies the script change. The one-lane column
-is today.
+is today. The hidden plan now includes the hidden Settings and hidden memory stages before the
+user leaves; that is why the hidden gate's serial cost grew.
 
-| gate | stages | serial | 1 | 2 | 4 | 2 + slots | 4 + slots | 2 + slots + pointers | 4 + slots + pointers | limit |
+| gate | stages | serial | 1 | 2 | 4 | 1 + slots | 2 + slots | 4 + slots | 1 + slots + pointers | 2 + pointers | 4 + pointers | limit |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| hidden gate | 37 | 669000 | 669000 | 669000 | 669000 | 594000 | 553000 | 381000 | 309000 | the 288 s soak |
-| hidden gate without soak | 36 | 381000 | 381000 | 381000 | 381000 | 306000 | 265000 | 231000 | 231000 | cargo build: 210 s |
-| quick Settings edit | 16 | 267000 | 267000 | 267000 | 267000 | 237000 | 224000 | 211000 | 211000 | cargo build: 210 s |
-| quick Notch edit | 19 | 104000 | 104000 | 104000 | 104000 | 66000 | 66000 | 66000 | 66000 | pasteboard: 45 s |
+| hidden gate | 40 | 1625100 | 1625100 | 1625000 | 1625000 | 1550000 | 1509000 | 1069000 | 1625100 | 1265000 | 1069000 | the 288 s soak |
+| hidden gate without soak | 39 | 1337100 | 1337100 | 1337000 | 1337000 | 1262000 | 1221000 | 991000 | 1337100 | 1111000 | 991000 | cargo build: 210 s |
+| quick Settings edit | 16 | 267000 | 267000 | 267000 | 267000 | 237000 | 224000 | 211000 | 267000 | 211000 | 211000 | cargo build: 210 s |
+| quick Notch edit | 19 | 104000 | 104000 | 104000 | 104000 | 66000 | 66000 | 66000 | 104000 | 66000 | 66000 | pasteboard: 45 s |
 
 With one slot every lane count is the serial cost: the tools still take one session at a time.
 With slots but today's scripts, the four

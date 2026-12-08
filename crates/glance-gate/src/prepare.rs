@@ -166,27 +166,73 @@ pub fn prepare(
         }
     }
 
-    // 2. The app bundles and the peer.
-    if !host.app.fixed.exists() {
+    // 2. The three app bundles from the same cargo output, then their identity. They are built
+    // before the hidden run and are not touched afterwards, so the proved app is the app the
+    // away run measures. The fixed app must be under this checkout's dist/ for the bundle
+    // script to write it.
+    let expected_fixed = host.root.join("dist/Glance Dev.app");
+    if host.app.fixed != expected_fixed {
         findings.push(format!(
-            "missing fixed test app: {}",
-            host.app.fixed.display()
+            "the fixed app must be {} so preparation builds the app it will measure (set VSESSION_FIXED)",
+            expected_fixed.display()
         ));
     }
-    if !host.app.release.exists() {
-        notes.push(format!(
-            "release app missing at {}; building it",
-            host.app.release.display()
-        ));
-        let command = CommandSpec::new(
-            host.root
-                .join("scripts/bundle-macos.sh")
-                .to_string_lossy()
-                .into_owned(),
-        );
-        if let Err(error) = run_one(executor, clock, &command, 900_000) {
-            findings.push(format!("build the release app: {error}"));
+    for (label, app_name, bundle_id, path) in [
+        (
+            "test app",
+            "Glance Dev",
+            "com.heyimteee.glance.dev",
+            host.root.join("dist/Glance Dev.app"),
+        ),
+        (
+            "release app",
+            "Glance",
+            "com.heyimteee.glance",
+            host.root.join("dist/Glance.app"),
+        ),
+        (
+            "production app",
+            "GlanceProduction",
+            "com.heyimteee.glance",
+            host.root.join("dist/GlanceProduction.app"),
+        ),
+    ] {
+        let bundle = host.root.join("scripts/bundle-macos.sh");
+        if !bundle.is_file() {
+            findings.push(format!("missing {}", bundle.display()));
+            continue;
         }
+        let command = CommandSpec::new(bundle.to_string_lossy().into_owned())
+            .env("GLANCE_APP_NAME", app_name)
+            .env("GLANCE_BUNDLE_ID", bundle_id);
+        match run_one(executor, clock, &command, 1_800_000) {
+            Ok(()) if path.exists() => notes.push(format!("built {label}: {}", path.display())),
+            Ok(()) => findings.push(format!("the {label} build left no {}", path.display())),
+            Err(error) => findings.push(format!("build the {label}: {error}")),
+        }
+    }
+    let identity_out = prepared.join("app-identity.json");
+    let identity = CommandSpec::new("python3").args([
+        host.root
+            .join("scripts/vsession-app-identity.py")
+            .to_string_lossy()
+            .into_owned(),
+        "--dev-app".to_owned(),
+        host.root
+            .join("dist/Glance Dev.app")
+            .to_string_lossy()
+            .into_owned(),
+        "--prod-app".to_owned(),
+        host.root
+            .join("dist/GlanceProduction.app")
+            .to_string_lossy()
+            .into_owned(),
+        "--out".to_owned(),
+        identity_out.to_string_lossy().into_owned(),
+    ]);
+    match run_one(executor, clock, &identity, 120_000) {
+        Ok(()) => notes.push(format!("app identity: {}", identity_out.display())),
+        Err(error) => findings.push(format!("check the app identity: {error}")),
     }
     let peer_build = host.root.join("tools/vsession/peer/build.sh");
     if peer_build.is_file()
@@ -264,11 +310,18 @@ pub fn prepare(
 
     // 4. Prove the one complete run. `proved` is the same check the release script calls.
     match crate::proved::prove(host, &mut store, executor, &journal_dir) {
-        Ok(proof) => notes.push(format!(
+        Ok(proof) if proof.run_id == hidden_run_id => notes.push(format!(
             "proved: {} hidden stages in run {}",
             proof.stages.len(),
             proof.run_id
         )),
+        Ok(proof) => {
+            findings.push(format!(
+                "the proof is from run {}, not the prepared run {}",
+                proof.run_id, hidden_run_id
+            ));
+            return PrepareOutcome::not_ready(findings, notes);
+        }
         Err(problems) => {
             findings.push("the hidden run is not a proof".to_owned());
             findings.extend(problems);
@@ -276,9 +329,43 @@ pub fn prepare(
         }
     }
 
+    // 4b. Keep the proving run's hidden Settings evidence next to the tools, so the away
+    // comparison reads the same app's run even if a later hidden run overwrites the live path.
+    let hidden_settings_src = host.root.join("target/glance-gate/hidden-settings");
+    let hidden_settings_dst = prepared.join("settings-hidden");
+    if let Err(error) = std::fs::create_dir_all(&hidden_settings_dst) {
+        findings.push(format!("create {}: {error}", hidden_settings_dst.display()));
+        return PrepareOutcome::not_ready(findings, notes);
+    }
+    for name in ["gate.log", "load.log", "summary.json"] {
+        let source = hidden_settings_src.join(name);
+        if let Err(error) = std::fs::copy(&source, hidden_settings_dst.join(name)) {
+            findings.push(format!(
+                "copy the proving run's hidden Settings {name} from {}: {error}",
+                source.display()
+            ));
+        }
+    }
+    if !findings.is_empty() {
+        return PrepareOutcome::not_ready(findings, notes);
+    }
+
     // 5. The hidden chain and the hidden fidelity half.
     let hidden_chain = prepared.join("hidden-chain.json");
-    let chain = crate::stage::CommandSpec::new(host.tool(crate::stage::Tool::Scenario)).args([
+    let shared_env = [
+        ("GLANCE_SETTINGS_ABOVE_DISCORD", "1".to_owned()),
+        ("GLANCE_PEER_LEVEL", "4".to_owned()),
+        ("GLANCE_PEER_ORIGIN", "40,40".to_owned()),
+        ("GLANCE_REAL_INPUT_ABOVE_USER", "1".to_owned()),
+        (
+            "GLANCE_REAL_INPUT_DYLIB",
+            host.root
+                .join("tools/vsession/build/vpointer.dylib")
+                .to_string_lossy()
+                .into_owned(),
+        ),
+    ];
+    let mut chain = crate::stage::CommandSpec::new(host.tool(crate::stage::Tool::Scenario)).args([
         "chain".to_owned(),
         "--app".to_owned(),
         host.app(crate::stage::AppRole::Fixed),
@@ -287,6 +374,9 @@ pub fn prepare(
         "--id".to_owned(),
         "prepare-hidden-chain".to_owned(),
     ]);
+    for (key, value) in &shared_env {
+        chain = chain.env(*key, value.clone());
+    }
     match run_one_capture(executor, clock, &chain, 300_000, &hidden_chain) {
         Ok(()) => {}
         Err(error) => {
@@ -295,7 +385,7 @@ pub fn prepare(
         }
     }
     let hidden_fidelity = prepared.join("fidelity-hidden.json");
-    let fidelity = CommandSpec::new("python3").args([
+    let mut fidelity = CommandSpec::new("python3").args([
         host.root
             .join("scripts/vsession-fidelity.py")
             .to_string_lossy()
@@ -304,6 +394,9 @@ pub fn prepare(
         "--out".to_owned(),
         hidden_fidelity.to_string_lossy().into_owned(),
     ]);
+    for (key, value) in &shared_env {
+        fidelity = fidelity.env(*key, value.clone());
+    }
     if let Err(error) = run_one(executor, clock, &fidelity, 600_000) {
         findings.push(format!("hidden fidelity half: {error}"));
         return PrepareOutcome::not_ready(findings, notes);
@@ -404,6 +497,19 @@ pub fn prepare(
     for (name, path) in [
         ("hidden-chain", hidden_chain.clone()),
         ("fidelity-hidden", hidden_fidelity.clone()),
+        ("app-identity", identity_out.clone()),
+        (
+            "settings-hidden-gate",
+            prepared.join("settings-hidden/gate.log"),
+        ),
+        (
+            "settings-hidden-load",
+            prepared.join("settings-hidden/load.log"),
+        ),
+        (
+            "settings-hidden-summary",
+            prepared.join("settings-hidden/summary.json"),
+        ),
     ] {
         match digest(&path) {
             Some(digest) => {

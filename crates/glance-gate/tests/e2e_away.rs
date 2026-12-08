@@ -309,11 +309,13 @@ print(json.dumps({"ok": not expect, "scenario": "stub",
     }
 
     fn host(&self) -> glance_gate::plan::Host {
-        fixture::host(
+        let mut host = fixture::host(
             self.fixture.root.clone(),
             self.fixture.home.clone(),
             self.fixture.facts.os,
-        )
+        );
+        host.app.fixed = self.fixture.root.join("dist/Glance Dev.app");
+        host
     }
 
     fn facts(&self) -> AwayFacts {
