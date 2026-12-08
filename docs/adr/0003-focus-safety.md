@@ -3,7 +3,9 @@
 - Status: Accepted for Glance v1.2; amended for Glance v1.3 (#60, clipboard shape);
   amended 2026-12-06 (#97, non-activating Settings with no focus restore; spec #88 decision 11);
   amended 2026-12-07 (#155, Settings keys on open only while Glance is already active);
-  amended 2026-12-08 (#155, page first then keyboard: the click handover runs after its frame)
+  amended 2026-12-08 (#155, page first then keyboard: the click handover runs after its frame);
+  amended 2026-12-08 (FAST-135, final visible-only verifies the proved hidden tier and runs the
+  same visible memory stages)
 - Date: 2026-11-27 (Settings contract amended 2026-12-06 and 2026-12-07)
 - Tickets: #45, #48 (completion #47); #60 hover-scoped paste; #97 Settings focus restore;
   #155 inactive Settings must not take the keyboard; v1.3 review clipboard note
@@ -109,6 +111,12 @@ keyboard input (Space, Cmd+C/V), but only when the user has deliberately selecte
 - `--functional` runs every stage on a busy host and reports memory evidence without
   certifying ceilings. `--final` is the quiet-host certification; both require the focus,
   cursor, key, Settings timer/host-release and FD invariants.
+- `--final --visible-only` (FAST-135, user approval 2026-12-08) verifies the same bound
+  calibration record, focus strings and production identity, proves that the proved app,
+  the measured `dist/Glance.app` and the production app are the same code, then requires
+  `glance-gate proved --app` for exactly that app before starting anything visible. It then
+  runs the same visible memory stages and prints the same final verdict plus the proving run.
+  Plain `--final` keeps its hidden tier.
 
 ## Consequences
 

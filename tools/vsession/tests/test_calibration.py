@@ -8,6 +8,7 @@ record measured against different limits.
 REG-194, REG-197: see docs/regressions.md
 """
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -75,12 +76,13 @@ def fixture(root: Path):
             path.write_text(content, encoding="utf-8")
 
 
-def evidence(run_dir: Path, reg154_runs: int = 6, reg154_click: int = 4):
+def evidence(run_dir: Path, reg154_runs: int = 6, reg154_click: int = 4, current_runs: int = 10):
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "settings-hidden").mkdir(exist_ok=True)
     (run_dir / "real-current.txt").write_text(
-        "REAL_SUMMARY runs=10 keeps=10 takes=10 click=10 row2=10 row0=10 switch=10 tab=10 esc=10 "
-        "gear=10 menu=10\n"
+        f"REAL_SUMMARY runs={current_runs} keeps={current_runs} takes={current_runs} "
+        f"click={current_runs} row2={current_runs} row0={current_runs} switch={current_runs} "
+        f"tab={current_runs} esc={current_runs} gear={current_runs} menu={current_runs}\n"
         "REAL restored cursor=1.0,2.0 cursor_now=1.0,2.0 user_windows_unchanged=true user_ok=true\n",
         encoding="utf-8",
     )
@@ -161,6 +163,22 @@ class CalibrationRecordTest(unittest.TestCase):
             )
             self.assertNotIn("app", json.dumps(key))
             self.assertNotIn("provenance", json.dumps(key))
+
+    def test_key_does_not_read_the_app_build(self):
+        # The key is the environment and the compiled tools; the app build is provenance only.
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture(Path(tmp))
+            first = run("key", "--root", tmp, *env_args())
+            self.assertEqual(first.returncode, 0, first.stderr)
+            app = Path(tmp) / "dist/Glance.app/Contents/MacOS/Glance"
+            app.parent.mkdir(parents=True)
+            app.write_bytes(b"a rebuilt app\n")
+            second = run("key", "--root", tmp, *env_args())
+            self.assertEqual(second.returncode, 0, second.stderr)
+            self.assertEqual(
+                json.loads(first.stdout)["key_id"],
+                json.loads(second.stdout)["key_id"],
+            )
 
     def test_comment_only_tool_edit_does_not_invalidate(self):
         # REG-194
@@ -360,10 +378,166 @@ class CalibrationRecordTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             fixture(Path(tmp))
             run_dir = Path(tmp) / "run"
-            evidence(run_dir, reg154_runs=0)
+            evidence(run_dir, current_runs=9)
             refused = write_record(tmp, run_dir)
             self.assertNotEqual(refused.returncode, 0)
             self.assertIn("failed evidence", refused.stderr)
+
+    def test_ten_real_cursor_rounds_are_required(self):
+        # FAST-135: the user withdrew 3 rounds; a 10 % failure needs ten rounds to be caught
+        # with the same chance as the slow path.
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture(Path(tmp))
+            run_dir = Path(tmp) / "run"
+            evidence(run_dir, current_runs=9)
+            refused = write_record(tmp, run_dir)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("real_current", refused.stderr)
+
+    def test_every_real_cursor_round_must_pass(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture(Path(tmp))
+            run_dir = Path(tmp) / "run"
+            evidence(run_dir)
+            current = run_dir / "real-current.txt"
+            current.write_text(
+                current.read_text(encoding="utf-8").replace(
+                    "runs=10 keeps=10 takes=10", "runs=10 keeps=9 takes=10"
+                ),
+                encoding="utf-8",
+            )
+            refused = write_record(tmp, run_dir)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("real_current", refused.stderr)
+
+    def test_schema6_needs_no_reg154_or_hidden_settings(self):
+        # FAST-135: the old-build REG-154 confirmation and the duplicate hidden Settings gate
+        # left the away run. The record still needs the visible Settings log, the real-cursor
+        # oracle and the hidden chain.
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture(Path(tmp))
+            run_dir = Path(tmp) / "run"
+            evidence(run_dir)
+            (run_dir / "real-reg154.txt").unlink()
+            (run_dir / "settings-compare.json").unlink()
+            shutil.rmtree(run_dir / "settings-hidden")
+            written = write_record(tmp, run_dir)
+            self.assertEqual(written.returncode, 0, written.stderr)
+            checked = run("check", "--root", tmp, *env_args())
+            self.assertEqual(checked.returncode, 0, checked.stderr)
+            self.assertIn("calibration OK", checked.stdout)
+            record = json.loads(record_files(tmp)[0].read_text(encoding="utf-8"))
+            names = {entry["name"] for entry in record["evidence"]}
+            self.assertEqual(
+                names,
+                {"real-current.txt", "settings-visible.log", "hidden-chain.json"},
+            )
+            self.assertEqual(record["schema"], 6)
+            self.assertNotIn("real_reg154", record["results"])
+            self.assertNotIn("settings_hidden", record["results"])
+
+    def test_schema6_accepts_the_fallback_bundles_extra_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture(Path(tmp))
+            run_dir = Path(tmp) / "run"
+            evidence(run_dir)
+            written = write_record(tmp, run_dir)
+            self.assertEqual(written.returncode, 0, written.stderr)
+            record = json.loads(record_files(tmp)[0].read_text(encoding="utf-8"))
+            names = {entry["name"] for entry in record["evidence"]}
+            self.assertIn("real-reg154.txt", names)
+            self.assertIn("settings-hidden/gate.log", names)
+            self.assertIn("settings-compare.json", names)
+            self.assertEqual(record["results"]["real_reg154"]["runs"], 6)
+            self.assertEqual(
+                record["memory"]["hidden"]["tier"], "deferred-to-visible"
+            )
+            checked = run("check", "--root", tmp, *env_args())
+            self.assertEqual(checked.returncode, 0, checked.stderr)
+
+    def test_visible_settings_contract_failure_is_refused(self):
+        # The hidden Settings gate left the away run (FAST-135). The visible Settings log must
+        # still fail on every contract target it could fail on, not only on memory.
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture(Path(tmp))
+            run_dir = Path(tmp) / "run"
+            evidence(run_dir)
+            (run_dir / "settings-visible.log").write_text(
+                "GATE open_ms=20 first_frame_ms=30\nGATE memory_open_mb=27.00\n"
+                "GATE close10_mb=24.00\nGATE fail=target4 level_open=Some(3) expected=0\n",
+                encoding="utf-8",
+            )
+            refused = write_record(tmp, run_dir)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("settings_visible_contract", refused.stderr)
+
+    def test_visible_memory_failure_including_graphics_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture(Path(tmp))
+            run_dir = Path(tmp) / "run"
+            evidence(run_dir)
+            (run_dir / "settings-visible.log").write_text(
+                "GATE open_ms=20 first_frame_ms=30\nGATE memory_open_mb=27.00\n"
+                "GATE close10_mb=24.00\n"
+                "GATE fail=target7 graphics tag=open mb=1.00 ceiling=0.00\n",
+                encoding="utf-8",
+            )
+            refused = write_record(tmp, run_dir)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("settings_visible_memory", refused.stderr)
+
+    def test_known_visible_settings_exceptions_do_not_block(self):
+        # The lead's morning rule (FAST-135): fail=target5 pane= and fail=target7 cycle= are
+        # known v1.3.4 residuals and do not stop the run.
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture(Path(tmp))
+            run_dir = Path(tmp) / "run"
+            evidence(run_dir)
+            (run_dir / "settings-visible.log").write_text(
+                "GATE open_ms=20 first_frame_ms=30\nGATE memory_open_mb=27.00\n"
+                "GATE close10_mb=24.00\nGATE fail=target5 pane=media cpu_pct=0.4\n"
+                "GATE fail=target7 cycle=2 closed_mb=25.50 first_close=24.00\n",
+                encoding="utf-8",
+            )
+            written = write_record(tmp, run_dir)
+            self.assertEqual(written.returncode, 0, written.stderr)
+
+    def test_schema5_record_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture(Path(tmp))
+            run_dir = Path(tmp) / "run"
+            evidence(run_dir)
+            written = write_record(tmp, run_dir)
+            self.assertEqual(written.returncode, 0, written.stderr)
+            record_file = record_files(tmp)[0]
+            record = json.loads(record_file.read_text(encoding="utf-8"))
+            record["schema"] = 5
+            record_file.write_text(
+                json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+            )
+            refused = run("check", "--root", tmp, *env_args())
+            self.assertEqual(refused.returncode, 1)
+            self.assertIn("schema", refused.stderr)
+            self.assertIn("need 6", refused.stderr)
+            self.assertIn("re-record", refused.stderr)
+
+    def test_check_refuses_a_different_live_app(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture(Path(tmp))
+            run_dir = Path(tmp) / "run"
+            evidence(run_dir)
+            written = write_record(tmp, run_dir)
+            self.assertEqual(written.returncode, 0, written.stderr)
+            refused = run(
+                "check",
+                "--root", tmp,
+                "--require-live-app",
+                "--app-commit", "c" * 40,
+                "--app-code-sha256", CODE,
+                *env_args(),
+            )
+            self.assertEqual(refused.returncode, 1)
+            self.assertIn("recorded app is not the app being proved", refused.stderr)
 
 
 if __name__ == "__main__":

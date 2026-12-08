@@ -23,5 +23,14 @@ reason. Re-recording is a separate, explicitly approved action:
 `scripts/verify-release-gate.sh --recalibrate --user-approved-away <token>` (which runs
 `scripts/vsession-away-bundle.sh`) during an away window. Records are local evidence for the
 machine that produced them and are not committed. A record written before the environment-bound
-key (schema 2), before the ceilings binding (schema 3) or before the memory-tier binding
-(schema 4) is refused; re-record it once during an approved away window.
+key (schema 2), before the ceilings binding (schema 3), before the memory-tier binding
+(schema 4) or before the FAST-135 evidence set (schema 5) is refused; re-record it once during
+an approved away window.
+
+Schema 6 (FAST-135, user approval 2026-12-08) keeps the visible Settings log, the real-cursor
+oracle and the hidden chain as required evidence. It needs **at least ten** real-cursor rounds,
+all passing. The old-build REG-154 confirmation and the hidden Settings gate are optional: the
+fallback bundle still writes them and the record keeps them as extra evidence, but the new path
+does not require them. The record key is unchanged and still does not include the app build;
+`--final --visible-only` additionally requires the record's provenance to match the app being
+proved.
