@@ -1379,11 +1379,15 @@ func scenarioRegT155(_ runner: VSRunner) {
     let selectIndex = afterClick.lastIndex {
         $0.contains("code=settings.sidebar_select") && $0.contains("row=1")
     }
+    let commitIndex = afterClick.firstIndex {
+        $0.contains("code=settings.key") && $0.contains("stage=commit")
+    }
     let handoverIndex = afterClick.firstIndex {
         $0.contains("code=settings.key") && $0.contains("stage=handover")
     }
-    let pageFirst = selectIndex != nil && handoverIndex != nil
-        && selectIndex! < handoverIndex!
+    let pageFirst = selectIndex != nil && commitIndex != nil && handoverIndex != nil
+        && selectIndex! < commitIndex!
+        && commitIndex! < handoverIndex!
         && afterClick[selectIndex!].contains("key=false")
     runner.check("first_click_changes_page_before_key",
                  clicked && pageFirst,

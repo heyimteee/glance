@@ -6782,6 +6782,7 @@ fn spawn_gate_settings_harness(
                     .map(|(gap, us)| format!("{gap}ms@{us}"))
                     .collect();
                 log(format!("GATE ticks {tag} {}", gaps.join(",")));
+                marks
             };
             if glance_macos::settings_window::ca_trace::enabled() {
                 log(format!("GATE ca_open {}", ca_report("open")));
@@ -7126,11 +7127,30 @@ fn spawn_gate_settings_harness(
                     select_ms.saturating_sub(send_start),
                     frame_at.saturating_sub(send_end)
                 ));
-                trace_dump(match tab {
+                let switch_marks = trace_dump(match tab {
                     1 => "switch1",
                     2 => "switch2",
                     _ => "switch0",
                 });
+                if tab == 1 {
+                    // Load-independent order: the transaction commit must precede the key
+                    // handover. A display tick before the commit is not a presentation boundary.
+                    let commit = switch_marks
+                        .iter()
+                        .position(|(name, _)| *name == "ho_commit");
+                    let key = switch_marks
+                        .iter()
+                        .position(|(name, _)| *name == "ho_key_begin");
+                    let ordered = commit.is_some() && key.is_some() && commit < key;
+                    log(format!(
+                        "GATE handover_order commit={commit:?} key={key:?} ok={ordered}"
+                    ));
+                    if !ordered {
+                        failures.push(format!(
+                            "target2 handover_order commit={commit:?} key={key:?}"
+                        ));
+                    }
+                }
                 notch_stats(match tab {
                     1 => "switch1",
                     2 => "switch2",
