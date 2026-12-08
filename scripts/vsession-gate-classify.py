@@ -23,6 +23,8 @@ TIMING_PREFIXES = (
     "target5 ",
 )
 STRUCTURAL_PREFIXES = (
+    "target2 handover_order",
+    "target2 notch_presents",
     "target4 ",
     "target6 ",
     "target7 controllers",
@@ -54,8 +56,10 @@ def main() -> int:
         return _fail("load evidence missing", failures, None, args.out)
 
     sustained = bool(summary and summary.get("sustained_busy"))
-    timing = [f for f in failures if f.startswith(TIMING_PREFIXES)]
     structural = [f for f in failures if f.startswith(STRUCTURAL_PREFIXES)]
+    timing = [
+        f for f in failures if f not in structural and f.startswith(TIMING_PREFIXES)
+    ]
     deferred, memory = [], []
     for failure in failures:
         if failure in timing or failure in structural:

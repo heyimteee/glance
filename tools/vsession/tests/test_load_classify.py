@@ -105,6 +105,33 @@ class LoadClassifyTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("ab_certified=true", result.stdout)
 
+    def test_handover_order_and_notch_presents_are_structural_even_under_load(self):
+        # Load-independent target2 invariants (commit-before-key ordering and zero notch presents
+        # on first click) must never be classified as timing or excused by sustained load / A/B.
+        with tempfile.TemporaryDirectory() as tmp:
+            ab = Path(tmp) / "ab.json"
+            ab.write_text(
+                json.dumps(
+                    {
+                        "method": "relative-ab",
+                        "passed": True,
+                        "interleaved": ["a", "b", "c"],
+                        "ci": [0.98, 1.02],
+                        "winner": "b",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            for failure in (
+                "target2 handover_order commit=Some(20) key=Some(10)",
+                "target2 notch_presents before=1 after=2",
+            ):
+                gate = f"GATE fail={failure}\nGATE done\n"
+                result, out = run(gate, load(), "--ab-evidence", str(ab))
+                self.assertEqual(result.returncode, 1, failure)
+                self.assertIn(failure, out["structural_failures"], failure)
+                self.assertEqual(out["timing_failures"], [], failure)
+
 
 if __name__ == "__main__":
     unittest.main()
