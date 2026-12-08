@@ -554,9 +554,9 @@ pub fn stages(host: &Host) -> Vec<Stage> {
                 host.app(AppRole::Fixed)
             )),
         ])
-        .cost(760_000)
+        .cost(176_000)
         .likelihood(1)
-        .timeout(1_800_000)
+        .timeout(900_000)
         .proves(
             "hidden memory is evidence only; it certifies nothing and is deferred to the visible \
              tier (ADR 0006, REG-187, REG-T152-1)",

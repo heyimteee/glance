@@ -306,8 +306,8 @@ user leaves; that is why the hidden gate's serial cost grew.
 
 | gate | stages | serial | 1 | 2 | 4 | 1 + slots | 2 + slots | 4 + slots | 1 + slots + pointers | 2 + pointers | 4 + pointers | limit |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| hidden gate | 40 | 1625100 | 1625100 | 1625000 | 1625000 | 1550000 | 1509000 | 1069000 | 1625100 | 1265000 | 1069000 | the 288 s soak |
-| hidden gate without soak | 39 | 1337100 | 1337100 | 1337000 | 1337000 | 1262000 | 1221000 | 991000 | 1337100 | 1111000 | 991000 | cargo build: 210 s |
+| hidden gate | 40 | 1041100 | 1041100 | 1041000 | 1041000 | 966000 | 925000 | 485000 | 1041100 | 681000 | 485000 | the 288 s soak |
+| hidden gate without soak | 39 | 753100 | 753100 | 753000 | 753000 | 678000 | 637000 | 407000 | 753100 | 527000 | 407000 | cargo build: 210 s |
 | quick Settings edit | 16 | 267000 | 267000 | 267000 | 267000 | 237000 | 224000 | 211000 | 267000 | 211000 | 211000 | cargo build: 210 s |
 | quick Notch edit | 19 | 104000 | 104000 | 104000 | 104000 | 66000 | 66000 | 66000 | 104000 | 66000 | 66000 | pasteboard: 45 s |
 
