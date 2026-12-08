@@ -48,7 +48,9 @@ if ! python3 "${SCRIPT_ROOT}/scripts/release_ceilings.py" --root "${DATA_ROOT}" 
 fi
 for key in \
     settings.memory.open_mb \
+    settings.memory.open_floor_mb \
     settings.memory.closed_mb \
+    settings.memory.closed_floor_mb \
     settings.memory.graphics_mb \
     settings.latency.first_switch_ms \
     settings.latency.first_switch_drops \

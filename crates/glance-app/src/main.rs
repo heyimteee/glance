@@ -6215,6 +6215,9 @@ fn spawn_release_gate(
                 .settings_displayed_mb
                 .map_or_else(|| String::from("measuring"), |mb| format!("{mb:.2}"));
             println!("\n{}", result.to_markdown_table_for(gate_mode));
+            for line in result.range_lines() {
+                println!("{line}");
+            }
             println!(
                 "GATE_SUMMARY passed={passed} certified={certified} mode={} deep_mb={:.2} deep_init_mb={:.2} deep_final_mb={:.2} warm_mb={:.2} compact_mb={:.2} expanded_mb={:.2} settings_open_mb={:.2} settings_displayed_mb={} settings_open_warm_mb={:.2} settings_pending_timer={} settings_host_released={} settings_close_count={} settings_generation={} settings_cpu={:.4} deep_cpu={:.4} warm_cpu={:.4} churn_delta_mb={:+.2} settings_first_delta_mb={:+.2} settings_delta_mb={:+.2} fd_delta={:+} art_peak_b={} shelf_peak_b={} focus_unchanged={} key_requests_ok={}",
                 gate_mode.label(),
@@ -6280,6 +6283,17 @@ fn spawn_release_gate(
                     .map_or_else(|| String::from("n/a"), |spread| format!("{spread:.2}")),
                 metrics.expanded_settlement.presented_frames,
             );
+            // Final range block: every row above its floor is listed with its number. Above the
+            // floor is reported, not failed; below the floor is the development goal.
+            let above_floor = result.above_floor_rows();
+            println!(
+                "GATE_RANGE_SUMMARY rows={} above_floor={}",
+                result.ranges.len(),
+                above_floor.len()
+            );
+            for evidence in above_floor {
+                println!("{}", evidence.gate_line());
+            }
 
             if !passed {
                 RELEASE_GATE_FAILED.store(true, Ordering::Relaxed);
@@ -7619,21 +7633,47 @@ fn spawn_gate_settings_harness(
             if rechecks == 0 {
                 failures.push(String::from("target6 calendar_rechecks=0"));
             }
-            // Memory ceilings. The first native window permanently warms ~11 MB of AppKit /
+            // Memory ranges. The first native window permanently warms ~11 MB of AppKit /
             // SwiftUI / CoreUI caches in any app on macOS 27 (measured with an empty window
             // and a plain Swift probe); that is the platform floor, not Glance state. The
-            // settled open ceiling covers the retained panes; the graphics ceiling is the
+            // settled open range covers the retained panes; the graphics limit is the
             // residual Core Animation pool (a Rune device would be ~50 MB). Both come from
-            // release.toml; a final run refuses to read them from the environment.
-            let (ceiling, close_ceiling) = match &memory_ceilings {
-                Ok(memory) => (memory.open_mb, memory.closed_mb),
+            // release.toml; a final run refuses to read them from the environment. The floor
+            // is the development goal; only a reading above the maximum fails.
+            let (open_range, close_range) = match &memory_ceilings {
+                Ok(memory) => (memory.open_range(), memory.closed_range()),
                 Err(error) => {
                     failures.push(format!("target7 {error}"));
-                    (ceilings.settings_open_mb, ceilings.settings_closed_mb)
+                    (
+                        glance_core::ceilings::MemoryRange::new(
+                            ceilings.settings_open_floor_mb,
+                            ceilings.settings_open_mb,
+                        ),
+                        glance_core::ceilings::MemoryRange::new(
+                            ceilings.settings_closed_floor_mb,
+                            ceilings.settings_closed_mb,
+                        ),
+                    )
                 }
             };
-            if open_mb > ceiling {
-                failures.push(format!("target7 open_mb={open_mb:.2} ceiling={ceiling:.2}"));
+            let mut range_lines = Vec::new();
+            let mut above_floor_lines = Vec::new();
+            for (name, range, measured) in [
+                ("settings_open_mb", open_range, open_mb),
+                ("settings_closed_mb", close_range, after_mb),
+            ] {
+                let verdict = range.classify(measured);
+                let line = range.gate_line(name, measured);
+                if verdict == glance_core::ceilings::MemoryVerdict::AboveFloor {
+                    above_floor_lines.push(line.clone());
+                }
+                range_lines.push(line);
+            }
+            if !open_range.classify(open_mb).passed() {
+                failures.push(format!(
+                    "target7 open_mb={open_mb:.2} ceiling={:.2}",
+                    open_range.max_mb
+                ));
             }
             if open_graphics_mb > ceilings.settings_graphics_mb {
                 failures.push(format!(
@@ -7641,10 +7681,14 @@ fn spawn_gate_settings_harness(
                     ceilings.settings_graphics_mb
                 ));
             }
-            if after_mb > close_ceiling {
+            if !close_range.classify(after_mb).passed() {
                 failures.push(format!(
-                    "target7 after_mb={after_mb:.2} ceiling={close_ceiling:.2} baseline={baseline:.2}"
+                    "target7 after_mb={after_mb:.2} ceiling={:.2} baseline={baseline:.2}",
+                    close_range.max_mb
                 ));
+            }
+            for line in &range_lines {
+                log(line.clone());
             }
             if controllers_after != 0 {
                 failures.push(format!("target7 controllers_after_close={controllers_after}"));
@@ -7677,6 +7721,16 @@ fn spawn_gate_settings_harness(
                 log(String::from("GATE PASS"));
             } else {
                 log(format!("GATE FAIL count={}", failures.len()));
+            }
+            // Final range block: every row above its floor is listed with its number. Above the
+            // floor is reported, not failed; below the floor is the development goal.
+            log(format!(
+                "GATE_RANGE_SUMMARY rows={} above_floor={}",
+                range_lines.len(),
+                above_floor_lines.len()
+            ));
+            for line in &above_floor_lines {
+                log(line.clone());
             }
             log(String::from("GATE done"));
             app.quit();
