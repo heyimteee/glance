@@ -217,6 +217,25 @@ fn changing_the_app_bundle_refuses_the_old_proof() {
 }
 
 #[test]
+fn changing_a_symlink_inside_the_app_refuses_the_old_proof() {
+    // Finding 3: a staged app's symlink target is part of its identity. A stored pass must not
+    // survive a retarget, even when every regular file is byte-identical.
+    let fixture = Fixture::new();
+    let link = fixture.host.app.fixed.join("Contents/Resources/link");
+    std::fs::create_dir_all(link.parent().expect("parent")).expect("resources");
+    std::os::unix::fs::symlink("target-a", &link).expect("link");
+    let plan = fixture.plan(Input::App(glance_gate::stage::AppRole::Fixed));
+    let mut store = fixture.record_pass(&plan);
+    std::fs::remove_file(&link).expect("remove");
+    std::os::unix::fs::symlink("target-b", &link).expect("link");
+    fixture.assert_refused(
+        &plan,
+        &mut store,
+        "a retargeted symlink must not keep a pass",
+    );
+}
+
+#[test]
 fn changing_a_tool_binary_refuses_the_old_proof() {
     let fixture = Fixture::new();
     let plan = fixture.plan(Input::Tool(glance_gate::stage::Tool::Ctl));

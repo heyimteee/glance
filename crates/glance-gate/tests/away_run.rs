@@ -88,6 +88,59 @@ fn production_glance() -> RunningUserGlance {
     }
 }
 
+fn temp_dir(label: &str) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!(
+        "glance-gate-{label}-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    dir
+}
+
+#[test]
+fn the_watch_state_names_the_app_bundle_for_an_away_run() {
+    // Finding 2: the helper's liveness prefix and `open -g -a` take a bundle. The away runner
+    // must write the bundle it quit, not the executable inside it.
+    let out = temp_dir("watch-reopen");
+    let mut watch = glance_gate::watch::Watch::create(&out, std::process::id(), out.join("watch"))
+        .expect("watch state");
+    let plan = away_plan(vec![stage("visible", Tier::Visible, Phase::Normal, 5, 100)]);
+    let mut executor = FakeExecutor::default().with_execution(FakeExecution::pass(""));
+    let mut user = FakeUserGlance::running(production_glance());
+    let approval = approval().allowing_quitting_user_glance();
+    let report = run_away(
+        AwayRun {
+            plan: &plan,
+            approval: &approval,
+            facts: AwayFacts::default(),
+            out_dir: out.clone(),
+            estimate_ms: 0,
+            now_ms: 1_766_000_000_000,
+            diagnostic: false,
+            watch: Some(&mut watch),
+        },
+        &mut executor,
+        &mut VirtualClock::default(),
+        &mut ScriptedGuard::healthy(),
+        &mut RecordingJournal::default(),
+        &mut user,
+    );
+    assert_eq!(report.report.verdict, Verdict::pass());
+    let state: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(out.join("watch-state.json")).expect("state"),
+    )
+    .expect("json");
+    assert_eq!(
+        state["app"], "/Applications/Glance.app",
+        "the watch state must name the bundle, not .../Contents/MacOS/Glance"
+    );
+    drop(std::fs::remove_dir_all(&out));
+}
+
 #[test]
 fn the_user_glance_policy_refuses_a_production_app_without_explicit_permission() {
     let state = UserGlanceState::Running(production_glance());

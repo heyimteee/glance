@@ -1,18 +1,24 @@
 mod support;
 
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use glance_gate::clock::SystemClock;
 use glance_gate::guard::{DeviceUse, GuardSnapshot};
 use glance_gate::journal::{JournalEvent, VecJournal};
 use glance_gate::plan::{AwayApproval, DeferredStage, HostOs, Mode, Request, StageTable, plan};
 use glance_gate::preflight::{PreflightFailure, PreflightSpec};
+use glance_gate::process::ProcessExecutor;
 use glance_gate::run::run;
-use glance_gate::stage::{Phase, Tier};
+use glance_gate::stage::{Action, CommandSpec, Phase, Tier};
 use glance_gate::verdict::{
     EXIT_ENVIRONMENT, EXIT_HARNESS, EXIT_PRODUCT, FailureClass, StageOutcome, Verdict,
 };
 
 use support::{
     FakeExecution, FakeExecutor, RecordingJournal, ScriptedGuard, VirtualClock, healthy, host,
-    scenario_stage, stage,
+    host_with, scenario_stage, stage,
 };
 
 fn hidden_plan(stages: Vec<glance_gate::stage::Stage>) -> glance_gate::plan::Plan {
@@ -1069,4 +1075,133 @@ fn a_call_starting_mid_hidden_stage_is_noticed_and_the_stage_continues_low() {
         vec![glance_gate::executor::Priority::Background],
         "hidden work always runs at the background priority"
     );
+}
+
+fn temp_app(label: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let root = std::env::temp_dir().join(format!(
+        "glance-gate-run-{label}-{}-{nanos}",
+        std::process::id()
+    ));
+    let app = root.join("Glance.app");
+    std::fs::create_dir_all(app.join("Contents/MacOS")).expect("app");
+    std::fs::write(app.join("Contents/MacOS/Glance"), "binary").expect("binary");
+    std::fs::write(app.join("Contents/Info.plist"), "plist").expect("plist");
+    app
+}
+
+fn host_with_app(root: &Path, app: &Path) -> glance_gate::plan::Host {
+    let mut host = host_with(root.to_path_buf(), root.join("home"), HostOs::Linux);
+    host.app.fixed = app.to_path_buf();
+    host
+}
+
+fn run_finished_digest(journal: &RecordingJournal) -> Option<Option<String>> {
+    journal.events.iter().find_map(|event| match event {
+        JournalEvent::RunFinished { bundle_digest, .. } => Some(bundle_digest.clone()),
+        _ => None,
+    })
+}
+
+#[test]
+fn a_passing_run_records_the_whole_bundle_digest() {
+    // Finding 8: the final digest is computed and carried into RunFinished, not just assumed.
+    let app = temp_app("digest");
+    let root = app.parent().expect("root").to_path_buf();
+    let host = host_with_app(&root, &app);
+    let plan = plan(
+        &StageTable {
+            preflight: Vec::new(),
+            stages: vec![stage("only", Tier::Hidden, Phase::Normal, 5, 100)],
+            deferred: Vec::new(),
+        },
+        &Request::hidden("bundle-digest"),
+        &host,
+    )
+    .expect("plan");
+    let mut journal = RecordingJournal::default();
+    let report = run(
+        &plan,
+        &mut FakeExecutor::default().with_execution(FakeExecution::pass("")),
+        &mut VirtualClock::default(),
+        &mut ScriptedGuard::healthy(),
+        &mut journal,
+    );
+
+    let expected = glance_gate::digest::bundle_whole(&app).expect("bundle digest");
+    assert_eq!(report.bundle_digest.as_deref(), Some(expected.as_str()));
+    assert_eq!(run_finished_digest(&journal), Some(Some(expected)));
+    drop(std::fs::remove_dir_all(root));
+}
+
+#[test]
+fn a_stage_that_changes_the_app_bundle_fails_the_run() {
+    // Finding 8: a bundle modified during the run does not certify the build that started it.
+    let app = temp_app("changed");
+    let root = app.parent().expect("root").to_path_buf();
+    let host = host_with_app(&root, &app);
+    let mut mutate = stage("mutate", Tier::Hidden, Phase::Normal, 5, 100);
+    mutate.action = Action::Command {
+        command: CommandSpec {
+            program: "/bin/sh".to_owned(),
+            args: vec![
+                "-c".to_owned(),
+                format!(
+                    "printf changed > '{}'",
+                    app.join("Contents/MacOS/Glance").display()
+                ),
+            ],
+            env: BTreeMap::new(),
+            cwd: None,
+        },
+    };
+    let plan = plan(
+        &StageTable {
+            preflight: Vec::new(),
+            stages: vec![mutate],
+            deferred: Vec::new(),
+        },
+        &Request::hidden("bundle-changed"),
+        &host,
+    )
+    .expect("plan");
+    let safe = support::mac_safe::MacSafe::temporary("run-bundle-change");
+    safe.assert_complete();
+    let mut journal = RecordingJournal::default();
+    let report = run(
+        &plan,
+        &mut ProcessExecutor::with_parent_environment(host.clone(), safe.parent_env()),
+        &mut SystemClock::new(),
+        &mut ScriptedGuard::healthy(),
+        &mut journal,
+    );
+
+    assert!(
+        !report.verdict.is_pass(),
+        "a bundle changed mid-run must not pass: {:?}",
+        report.verdict
+    );
+    assert_eq!(
+        report.verdict.class_name(),
+        "harness",
+        "{:?}",
+        report.verdict
+    );
+    let reason = match &report.verdict {
+        Verdict::Fail { reason, .. } | Verdict::Environment { reason } => reason.clone(),
+        Verdict::Pass => String::new(),
+    };
+    assert!(reason.contains("app bundle changed"), "{reason}");
+    assert_eq!(report.exit_code, EXIT_HARNESS);
+    let end = glance_gate::digest::bundle_whole(&app).expect("end digest");
+    assert_eq!(
+        report.bundle_digest.as_deref(),
+        Some(end.as_str()),
+        "the digest at the end of the run is recorded"
+    );
+    assert_eq!(run_finished_digest(&journal), Some(Some(end)));
+    drop(std::fs::remove_dir_all(root));
 }

@@ -252,7 +252,9 @@ pub fn plan_away(host: &Host, request: &AwayRequest) -> Result<AwayPlan, PlanErr
 
 fn missing_facts(facts: &AwayFacts) -> Vec<&'static str> {
     let mut missing = Vec::new();
-    if facts.app_commit.is_empty() {
+    // "unknown" is a placeholder script output, not a commit: refuse it before the run starts.
+    let commit = facts.app_commit.trim();
+    if commit.is_empty() || commit.eq_ignore_ascii_case("unknown") {
         missing.push("app commit");
     }
     if facts.app_code_sha256.is_empty() {
@@ -1627,7 +1629,12 @@ pub fn run_away_with(
         };
         let running = running.as_ref().expect("QuitAndReopen has a running app");
         if let Some(watch) = request.watch.as_deref_mut() {
-            drop(watch.reopen(&running.executable));
+            // The helper's liveness prefix and `open -g -a` take the `.app` bundle. The fallback
+            // is only for a path that is not inside `Contents/MacOS`.
+            let app = running
+                .app_bundle()
+                .unwrap_or_else(|| running.executable.clone());
+            drop(watch.reopen(&app));
         }
         match user_guard.quit() {
             Ok(()) => notes.push(format!(

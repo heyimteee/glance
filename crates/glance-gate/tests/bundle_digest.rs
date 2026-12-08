@@ -50,6 +50,22 @@ fn a_changed_symlink_target_changes_the_whole_bundle_digest() {
 }
 
 #[test]
+fn a_changed_symlink_target_changes_the_staged_bundle_digest() {
+    // Finding 3: digest::path keys a staged bundle. A retargeted symlink inside it must change
+    // the key, or a stored pass survives a different bundle.
+    let root = temp_bundle();
+    let before = glance_gate::digest::path(&root).expect("digest");
+    std::fs::remove_file(root.join("Contents/GlanceLink")).expect("remove");
+    std::os::unix::fs::symlink("MacOS/Other", root.join("Contents/GlanceLink")).expect("link");
+    let after = glance_gate::digest::path(&root).expect("digest");
+    assert_ne!(
+        before, after,
+        "digest::path must hash the symlink target inside a bundle"
+    );
+    drop(std::fs::remove_dir_all(root));
+}
+
+#[test]
 fn the_shipping_digest_ignores_the_signature_but_not_the_files() {
     let root = temp_bundle();
     let before = bundle_shipping(&root).expect("digest");

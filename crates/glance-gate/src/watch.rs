@@ -71,9 +71,12 @@ impl Watch {
     }
 
     /// The runner is about to quit this exact app; a helper must reopen it if the runner dies.
+    /// The helper's liveness check and `open -g -a` take a bundle, so an executable path is
+    /// normalized to its `.app` root rather than written to the state as given.
     pub fn reopen(&mut self, app: &Path) -> std::io::Result<()> {
+        let bundle = app_bundle_of(app);
         self.state.reopen = true;
-        self.state.app = Some(app.to_string_lossy().into_owned());
+        self.state.app = Some(bundle.to_string_lossy().into_owned());
         self.write_state()
     }
 
@@ -82,6 +85,23 @@ impl Watch {
         self.state.restored = true;
         self.write_state()
     }
+}
+
+/// The `.app` bundle root of a path inside `Contents/MacOS`, or the path unchanged when it is not
+/// an executable inside a bundle. `Watch::reopen` stores only a bundle so the helper's
+/// `"{app}/Contents/MacOS/"` liveness prefix and `open -g -a {app}` are always correct.
+fn app_bundle_of(app: &Path) -> PathBuf {
+    let text = app.to_string_lossy();
+    let marker = "/Contents/MacOS";
+    if let Some(index) = text.find(marker)
+        && index > 0
+    {
+        let rest = &text[index + marker.len()..];
+        if rest.is_empty() || rest.starts_with('/') {
+            return PathBuf::from(&text[..index]);
+        }
+    }
+    app.to_path_buf()
 }
 
 pub fn now_unix_ms() -> u64 {
