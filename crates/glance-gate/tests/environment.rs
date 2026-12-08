@@ -91,6 +91,24 @@ fn a_declared_host_override_is_not_reported_as_dropped() {
 }
 
 #[test]
+fn the_per_run_user_input_watch_is_never_a_stage_input() {
+    // The runner injects GLANCE_USER_INPUT_WATCH straight into the spawned command, after the
+    // stage environment is built. It is not allowlisted from the parent and not keyed: a per-run
+    // temp path must never enter a stage definition or its key, or no away verdict could be
+    // reused between runs.
+    assert!(!glance_gate::environment::is_allowlisted(
+        "GLANCE_USER_INPUT_WATCH"
+    ));
+    assert!(!glance_gate::environment::is_keyed(
+        "GLANCE_USER_INPUT_WATCH"
+    ));
+    let parent = map(&[("GLANCE_USER_INPUT_WATCH", "/tmp/run-1/user-input.jsonl")]);
+    let environment = stage_environment(&parent, &BTreeMap::new());
+    assert_eq!(environment.values.get("GLANCE_USER_INPUT_WATCH"), None);
+    assert!(environment.dropped.contains("GLANCE_USER_INPUT_WATCH"));
+}
+
+#[test]
 fn only_the_allowlist_and_declared_values_are_passed() {
     let parent = map(&[
         ("PATH", "/bin"),

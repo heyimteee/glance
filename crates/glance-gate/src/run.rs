@@ -1228,6 +1228,16 @@ pub fn run_prepared_with_lanes(
         {
             executor.set_user_input_watch(&watch);
         }
+    } else if plan.mode == Mode::Away
+        && let Some(watch) = guard.user_input_watch()
+        && watch.is_file()
+    {
+        // The away guard's listen-only detector is started by the pre-start `AwayStart` sample,
+        // not by a stage: there is no second detector and no `start_user_input` here. Every away
+        // stage gets that one file, so `away.window-order` may leave the user's cursor alone when
+        // the detector saw hardware input. The file is a per-run temp path and stays out of the
+        // stage definition, so it changes no stage key, retry or verdict.
+        executor.set_user_input_watch(watch);
     }
     if !plan.host.app.fixed.as_os_str().is_empty() {
         report.bundle_digest = crate::digest::bundle_whole(&plan.host.app.fixed);
