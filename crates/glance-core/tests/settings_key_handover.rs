@@ -17,7 +17,7 @@ use glance_core::settings::{
     SettingsPanelLevel, settings_level_change_needed, settings_may_take_keys, settings_panel_level,
 };
 
-// REG-T155-2: see docs/regressions.md
+// REG-T155-2, REG-T155-5: see docs/regressions.md
 #[test]
 fn a_click_on_a_non_key_panel_hands_over_once_after_commit_and_presentation() {
     let mut gate = SettingsKeyHandover::new();
@@ -91,6 +91,23 @@ fn a_background_or_refused_click_never_hands_the_keyboard_over() {
     gate.on_commit();
     assert_eq!(gate.on_tick(), SettingsKeyAction::None);
     assert_eq!(gate.on_click_ended(), SettingsKeyAction::None);
+    assert_eq!(gate.phase(), SettingsKeyPhase::Waiting);
+}
+
+// REG-T155-2: see docs/regressions.md
+#[test]
+fn an_app_switch_after_the_commit_and_before_the_tick_never_keys_the_panel() {
+    let mut gate = SettingsKeyHandover::new();
+    gate.on_click_began(true);
+    gate.on_click_ended();
+    gate.on_commit();
+    assert_eq!(gate.phase(), SettingsKeyPhase::Committed);
+
+    // The app switch lands between the commit and the display tick. The pending handover must
+    // be dropped, not merely delayed: the next tick may not ask for the key.
+    gate.cancel();
+    assert_eq!(gate.phase(), SettingsKeyPhase::Waiting);
+    assert_eq!(gate.on_tick(), SettingsKeyAction::None);
     assert_eq!(gate.phase(), SettingsKeyPhase::Waiting);
 }
 

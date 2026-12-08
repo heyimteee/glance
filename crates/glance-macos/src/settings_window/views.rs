@@ -1772,8 +1772,16 @@ define_class!(
                 super::gate::trace_mark("ho_frame");
                 let action = self.ivars().key_handover.borrow_mut().on_tick();
                 if action != SettingsKeyAction::RequestKey {
-                    // A tick before the transaction commit is not a presentation boundary;
-                    // keep the link for the next tick.
+                    // A tick before the transaction commit is not a presentation boundary.
+                    // Keep the link only while the handover can still use a later tick; a
+                    // cancelled, presented or keyed panel must not leave a 120 Hz link alive.
+                    let phase = self.ivars().key_handover.borrow().phase();
+                    if !matches!(
+                        phase,
+                        SettingsKeyPhase::ClickInFlight | SettingsKeyPhase::HandoverDue
+                    ) {
+                        self.invalidate_frame_link();
+                    }
                     return;
                 }
                 self.invalidate_frame_link();
@@ -1787,8 +1795,12 @@ define_class!(
         fn workspace_activated(&self, _notification: &objc2_foundation::NSNotification) {
             crate::objc_guard::guarded_void("settings_workspace_activated", || {
                 let phase = self.ivars().key_handover.borrow().phase();
-                if phase == SettingsKeyPhase::ClickInFlight || phase == SettingsKeyPhase::HandoverDue
-                {
+                if matches!(
+                    phase,
+                    SettingsKeyPhase::ClickInFlight
+                        | SettingsKeyPhase::HandoverDue
+                        | SettingsKeyPhase::Committed
+                ) {
                     super::gate::trace_mark("ho_cancel_app");
                     self.cancel_key_handover();
                 }
@@ -1903,6 +1915,7 @@ impl SettingsWindow {
             self.setBecomesKeyOnlyIfNeeded(true);
         }
         self.ivars().awaiting_mouse_up.set(false);
+        self.invalidate_commit_observer();
         self.invalidate_frame_link();
         self.install_workspace_observer();
     }
@@ -1985,7 +1998,9 @@ impl SettingsWindow {
             return;
         };
         let block = block2::RcBlock::new(move |_observer: *mut CFRunLoopObserver, _activity| {
-            keep_alive.commit_and_arm_tick();
+            crate::objc_guard::guarded_void("settings_handover_commit", || {
+                keep_alive.commit_and_arm_tick();
+            });
         });
         // Core Animation commits its before-waiting transaction at order 2_000_000. Running one
         // step later makes this observer see the commit, not race it.
