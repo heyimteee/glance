@@ -10,7 +10,8 @@ use glance_gate::catalog::hidden_gate;
 use glance_gate::journal::{FileJournal, JOURNAL_SCHEMA_VERSION};
 use glance_gate::plan::{Host, HostOs, Request, plan};
 use glance_gate::proved;
-use glance_gate::run::{RunOptions, StoredPolicy, run_with};
+use glance_gate::run::{RunOptions, StoredPolicy, run_with, run_with_lanes};
+use glance_gate::schedule::ScheduleOptions;
 use glance_gate::stored::{ResolvedInput, VerdictStore};
 
 use support::{FakeExecution, FakeExecutor, ScriptedGuard, host_with};
@@ -122,6 +123,44 @@ fn fresh_run(host: &Host, executor: &mut FakeExecutor, store: &mut VerdictStore,
     assert_eq!(report.verdict.class_name(), "pass", "{:?}", report.verdict);
 }
 
+/// The same fresh hidden run through the lane loop, so the hidden-mode watch file is started
+/// exactly as the real runner starts it.
+fn fresh_run_with_lanes(
+    host: &Host,
+    executor: &mut FakeExecutor,
+    store: &mut VerdictStore,
+    guard: &mut ScriptedGuard,
+    run_id: &str,
+) {
+    let journal_path = proved::journal_dir(host).join(format!("{run_id}.jsonl"));
+    let mut journal = FileJournal::create(&journal_path).expect("journal");
+    let plan = plan(
+        &hidden_gate(host),
+        &Request::hidden(run_id.to_owned()),
+        host,
+    )
+    .expect("hidden plan");
+    executor.executions = executions(&plan);
+    executor.next_token = 1;
+    executor.next_pid = 100;
+    executor.started.clear();
+    executor.started_at.clear();
+    executor.finished_at.clear();
+    let report = run_with_lanes(
+        &plan,
+        executor,
+        &mut support::VirtualClock::default(),
+        guard,
+        &mut journal,
+        RunOptions {
+            stored: Some(store),
+            policy: StoredPolicy::Fresh,
+        },
+        ScheduleOptions::default(),
+    );
+    assert_eq!(report.verdict.class_name(), "pass", "{:?}", report.verdict);
+}
+
 fn prove(
     host: &Host,
     executor: &mut FakeExecutor,
@@ -156,6 +195,50 @@ fn one_complete_fresh_run_proves_every_hidden_stage() {
             .iter()
             .any(|stage| stage.stage_id == "probe.focus.end" && !stage.stored),
         "the focus probe is journal-only in the same run"
+    );
+    drop(std::fs::remove_dir_all(&root));
+}
+
+#[test]
+fn a_watch_file_in_its_own_subdirectory_does_not_cancel_the_proof() {
+    // A hidden run writes the listen-only detector's JSONL beside the journal unless it is put
+    // in its own directory. `proved` and the release checker read every `*.jsonl` in the journal
+    // directory as a journal, so that file used to cancel every hidden proof with
+    // "missing field `kind`".
+    let root = temp_root();
+    std::fs::create_dir_all(&root).expect("root");
+    let (host, mut executor, mut store) = fixture(&root);
+    std::fs::create_dir_all(host.app.fixed.join("Contents/MacOS")).expect("app");
+    std::fs::write(host.app.fixed.join("Contents/MacOS/Glance"), "app").expect("binary");
+    // The real detector's line shape: one JSON object per line, no journal `kind`.
+    let watch_lines = "{\"ts\":1.0,\"x\":1,\"y\":2,\"type\":5,\"pid\":0}\n\
+                       {\"ts\":1.5,\"x\":3,\"y\":4,\"type\":5,\"pid\":0}\n";
+    let mut guard = ScriptedGuard::healthy().with_user_input_lines(watch_lines);
+    fresh_run_with_lanes(&host, &mut executor, &mut store, &mut guard, "hidden-watch");
+    let proof = prove(&host, &mut executor, &mut store)
+        .expect("the watch file is not a journal and must not cancel the proof");
+    let watch = guard
+        .user_input
+        .clone()
+        .expect("start_user_input was called");
+    assert_eq!(
+        watch,
+        proved::journal_dir(&host).join("watch/user-input-hidden-watch.jsonl"),
+        "the watch file needs its own directory"
+    );
+    assert!(watch.is_file(), "the detector wrote its watch file");
+    assert!(
+        !proved::journal_dir(&host)
+            .join("user-input-hidden-watch.jsonl")
+            .exists(),
+        "a detector JSONL in the journal root is read as a journal"
+    );
+    let output = run_proof_checker(&host, &proof, &root);
+    assert!(
+        output.status.success(),
+        "proof checker refused a run with a watch file: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
     );
     drop(std::fs::remove_dir_all(&root));
 }
@@ -584,6 +667,53 @@ fn insert_attempt(host: &Host, run_id: &str, stage_id: &str, reason: &str) {
     insert_attempts(host, run_id, stage_id, reason, 1, "detector");
 }
 
+/// Insert one real canary retry before the final pass. The attempt keeps the canary's expected
+/// failure and adds the detector-proven user safety failure; a real run has exactly this shape.
+fn insert_canary_attempt(host: &Host, run_id: &str, target_ok: bool) {
+    let path = proved::journal_dir(host).join(format!("{run_id}.jsonl"));
+    let text = std::fs::read_to_string(&path).expect("journal");
+    let mut lines = Vec::new();
+    for line in text.lines() {
+        if line.contains("\"stage_id\":\"scenario.reg027.canary\"")
+            && line.contains("\"kind\":\"stage_finished\"")
+        {
+            let finished: serde_json::Value =
+                serde_json::from_str(line).expect("the finish line is JSON");
+            let sequence = finished
+                .get("sequence")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(1);
+            let attempt = serde_json::json!({
+                "kind": "stage_attempt",
+                "schema": JOURNAL_SCHEMA_VERSION,
+                "run_id": run_id,
+                "stage_id": "scenario.reg027.canary",
+                "sequence": sequence,
+                "attempt": 1,
+                "outcome": {"outcome": "invalid", "reason": glance_gate::run::USER_INPUT_INVALID},
+                "checks": [
+                    {
+                        "id": "hover_opens_with_settings_behind_another_app",
+                        "ok": target_ok,
+                        "detail": {}
+                    },
+                    {
+                        "id": "real_cursor_unchanged",
+                        "ok": false,
+                        "detail": {"attribution": "user", "real_events": 2,
+                                   "user_input_source": "detector"}
+                    }
+                ],
+                "duration_ms": 1,
+                "time_ms": 1
+            });
+            lines.push(serde_json::to_string(&attempt).expect("attempt"));
+        }
+        lines.push(line.to_owned());
+    }
+    std::fs::write(&path, lines.join("\n") + "\n").expect("rewrite");
+}
+
 fn insert_attempts(
     host: &Host,
     run_id: &str,
@@ -672,6 +802,55 @@ fn a_real_retried_journal_is_accepted_by_the_release_proof_checker() {
         "proof checker refused a real retried journal: {}{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
+    );
+    drop(std::fs::remove_dir_all(&root));
+}
+
+#[test]
+fn a_real_retried_canary_is_accepted_by_proved_and_the_release_checker() {
+    // Canaries can now retry when a user move disturbs them. The retried attempt keeps the
+    // canary's expected target failure and adds the detector-proven safety failure; both
+    // checkers must accept it.
+    let root = temp_root();
+    std::fs::create_dir_all(&root).expect("root");
+    let (host, mut executor, mut store) = fixture(&root);
+    std::fs::create_dir_all(host.app.fixed.join("Contents/MacOS")).expect("app");
+    std::fs::write(host.app.fixed.join("Contents/MacOS/Glance"), "app").expect("binary");
+    fresh_run(&host, &mut executor, &mut store, "hidden-canary-retried");
+    insert_canary_attempt(&host, "hidden-canary-retried", false);
+    let proof = prove(&host, &mut executor, &mut store)
+        .expect("a retried canary that keeps its target failure is a proof");
+    let output = run_proof_checker(&host, &proof, &root);
+    assert!(
+        output.status.success(),
+        "proof checker refused a real retried canary: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    drop(std::fs::remove_dir_all(&root));
+}
+
+#[test]
+fn a_canary_attempt_whose_target_passed_cancels_the_proof() {
+    // The attempt reports the safety failure but not the canary's expected failure: the target
+    // passed, so a user move must never excuse it.
+    let root = temp_root();
+    std::fs::create_dir_all(&root).expect("root");
+    let (host, mut executor, mut store) = fixture(&root);
+    fresh_run(
+        &host,
+        &mut executor,
+        &mut store,
+        "hidden-canary-target-passed",
+    );
+    insert_canary_attempt(&host, "hidden-canary-target-passed", true);
+    let problems = prove(&host, &mut executor, &mut store)
+        .expect_err("a canary attempt whose target passed is not user input");
+    assert!(
+        problems
+            .iter()
+            .any(|problem| problem.contains("reason other than real user input")),
+        "{problems:?}"
     );
     drop(std::fs::remove_dir_all(&root));
 }

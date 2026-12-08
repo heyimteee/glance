@@ -1217,10 +1217,13 @@ pub fn run_prepared_with_lanes(
     // every stage gets its JSONL path. If it cannot start, no stage gets a path and attribution
     // stays exactly as strict as today.
     if plan.mode == Mode::Hidden {
+        // The listen-only detector writes JSON, not journal records. It must never sit directly
+        // in the journal directory: `proved` and the release checker read every `*.jsonl` there
+        // as a run journal and refuse an unreadable one rather than skip it.
         let watch = plan
             .host
             .root
-            .join("target/glance-gate")
+            .join("target/glance-gate/watch")
             .join(format!("user-input-{}.jsonl", plan.run_id));
         if crate::journal::ensure_parent(&watch).is_ok()
             && guard.start_user_input(&watch).is_ok()
@@ -1947,7 +1950,14 @@ pub(crate) fn unexpected_user_safety_only(stage: &Stage, checks: &[CheckObservat
         .iter()
         .filter(|check| !check.ok && !expected.contains(check.id.as_str()))
         .collect();
-    !unexpected.is_empty()
+    // Every expected canary failure must still be present and failing in this attempt. An
+    // attempt that silently drops a target did not fail that target, so a user move must not
+    // excuse it and buy a retry.
+    let expected_failed = expected
+        .iter()
+        .all(|id| checks.iter().any(|check| check.id == *id && !check.ok));
+    expected_failed
+        && !unexpected.is_empty()
         && unexpected.iter().all(|check| {
             matches!(
                 check.id.as_str(),

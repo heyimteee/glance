@@ -371,6 +371,11 @@ impl Guard for SystemGuard {
         if self.detector.is_some() {
             return Ok(());
         }
+        // The detector creates the watch file itself. Keep the caller's path but make its
+        // directory first: a watch file must never force a caller to know the detector's
+        // directory layout, and it must never fail with NotFound after the parent was missed.
+        crate::journal::ensure_parent(watch)
+            .map_err(|error| GuardError::new(format!("user-input file: {error}")))?;
         self.detector_file = watch.to_path_buf();
         self.detector_offset = 0;
         self.ensure_detector()

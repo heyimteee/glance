@@ -539,6 +539,10 @@ pub struct ScriptedGuard {
     pub user_input: Option<PathBuf>,
     /// False models a detector that exited (or never started). A dead detector cannot excuse.
     pub user_input_alive: bool,
+    /// When set, `start_user_input` creates the watch file with these exact detector lines,
+    /// exactly as the real listen-only detector does. The runner only passes the path to stages
+    /// when the file exists.
+    pub user_input_lines: Option<String>,
 }
 
 impl ScriptedGuard {
@@ -550,6 +554,7 @@ impl ScriptedGuard {
             requested: Vec::new(),
             user_input: None,
             user_input_alive: true,
+            user_input_lines: None,
         }
     }
 
@@ -561,6 +566,7 @@ impl ScriptedGuard {
             requested: Vec::new(),
             user_input: None,
             user_input_alive: true,
+            user_input_lines: None,
         }
     }
 
@@ -568,6 +574,12 @@ impl ScriptedGuard {
     /// that died mid-run; only `user_input_alive` tells the runner the truth.
     pub fn with_dead_detector(mut self) -> Self {
         self.user_input_alive = false;
+        self
+    }
+
+    /// Make `start_user_input` write the real detector's JSONL lines to the path it is given.
+    pub fn with_user_input_lines(mut self, lines: impl Into<String>) -> Self {
+        self.user_input_lines = Some(lines.into());
         self
     }
 }
@@ -589,6 +601,15 @@ impl Guard for ScriptedGuard {
     }
 
     fn start_user_input(&mut self, watch: &Path) -> Result<(), GuardError> {
+        if let Some(lines) = &self.user_input_lines {
+            if let Some(parent) = watch.parent() {
+                std::fs::create_dir_all(parent).map_err(|error| {
+                    GuardError::new(format!("create {}: {error}", parent.display()))
+                })?;
+            }
+            std::fs::write(watch, lines)
+                .map_err(|error| GuardError::new(format!("write {}: {error}", watch.display())))?;
+        }
         self.user_input = Some(watch.to_path_buf());
         Ok(())
     }
@@ -654,6 +675,58 @@ pub fn write_scenario_output(checks: &[(&str, bool)], ok: bool) -> String {
         "setup_direct": [],
     }))
     .expect("fixture JSON")
+}
+
+/// Render a value exactly the way the Swift scenario tool prints it: `JSONSerialization` with
+/// `.prettyPrinted` and `.sortedKeys`. Keys are sorted at every level and the separator is
+/// `" : "`, so fixtures exercise the same bytes the Mac writes, not serde's pretty format.
+pub fn swift_pretty(value: &serde_json::Value) -> String {
+    fn write(value: &serde_json::Value, indent: usize, out: &mut String) {
+        match value {
+            serde_json::Value::Object(fields) => {
+                if fields.is_empty() {
+                    out.push_str("{}");
+                    return;
+                }
+                let mut keys: Vec<&String> = fields.keys().collect();
+                keys.sort();
+                out.push_str("{\n");
+                for (index, key) in keys.iter().enumerate() {
+                    out.push_str(&"  ".repeat(indent + 1));
+                    out.push_str(&serde_json::to_string(key).expect("key"));
+                    out.push_str(" : ");
+                    write(&fields[*key], indent + 1, out);
+                    if index + 1 != keys.len() {
+                        out.push(',');
+                    }
+                    out.push('\n');
+                }
+                out.push_str(&"  ".repeat(indent));
+                out.push('}');
+            }
+            serde_json::Value::Array(items) => {
+                if items.is_empty() {
+                    out.push_str("[]");
+                    return;
+                }
+                out.push_str("[\n");
+                for (index, item) in items.iter().enumerate() {
+                    out.push_str(&"  ".repeat(indent + 1));
+                    write(item, indent + 1, out);
+                    if index + 1 != items.len() {
+                        out.push(',');
+                    }
+                    out.push('\n');
+                }
+                out.push_str(&"  ".repeat(indent));
+                out.push(']');
+            }
+            other => out.push_str(&serde_json::to_string(other).expect("scalar")),
+        }
+    }
+    let mut out = String::new();
+    write(value, 0, &mut out);
+    out
 }
 
 pub fn scenario_stage(

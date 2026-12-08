@@ -105,7 +105,9 @@ class ProofCheckBase:
                 if name == f"{run_id}.jsonl":
                     continue
                 data = content if isinstance(content, bytes) else content.encode()
-                (journal_dir / name).write_bytes(data)
+                target = journal_dir / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(data)
             args = [
                 sys.executable, str(SCRIPT),
                 "--proof", str(proof),
@@ -510,6 +512,27 @@ class ProofCheckTest(ProofCheckBase, unittest.TestCase):
         self.assertIn("later", result.stderr)
         self.assertIn("cannot be read", result.stderr)
 
+    def test_a_watch_jsonl_in_a_subdirectory_is_not_a_journal(self):
+        # The runner writes the user-input detector to `<journal-dir>/watch/`; the scan is
+        # deliberately non-recursive, so the detector's JSONL cannot be read as a journal.
+        watch = b'{"ts":1.0,"x":1,"y":2,"type":5,"pid":0}\n'
+        result = self.run_check(
+            self.good(), ["gate.a"],
+            other_journals={"watch/user-input-run-1.jsonl": watch},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_a_watch_jsonl_in_the_journal_root_is_still_refused(self):
+        # Keep the scan strict: a stray detector file in the journal root is still an
+        # unreadable journal and must never be skipped.
+        watch = b'{"ts":1.0,"x":1,"y":2,"type":5,"pid":0}\n'
+        result = self.run_check(
+            self.good(), ["gate.a"],
+            other_journals={"user-input-run-1.jsonl": watch},
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cannot be read", result.stderr)
+
     def test_a_passing_later_journal_with_the_same_key_is_accepted(self):
         later = jf.render([
             jf.stage_finished("run-2", "gate.a", key="k1"),
@@ -725,6 +748,54 @@ class StageAttemptProofTest(ProofCheckBase, unittest.TestCase):
             finish_checks=[expected],
         )
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_a_canary_attempt_whose_target_passed_is_refused(self):
+        # A user move must never buy a retry for an attempt whose canary target passed. The
+        # expected failure set the final pass reports is the minimum every invalid attempt must
+        # also report; a passed target is not a failure, so the attempt is not user-only.
+        expected = {
+            "id": "hover_opens_with_settings_behind_another_app",
+            "ok": False,
+            "detail": {"attribution": "none", "real_events": 0},
+        }
+        passed_target = {
+            "id": "hover_opens_with_settings_behind_another_app",
+            "ok": True,
+            "detail": {"attribution": "none", "real_events": 0},
+        }
+        result = self.check_attempts(
+            [
+                self.attempt(
+                    1,
+                    stage_id="scenario.reg027.canary",
+                    checks=[passed_target, jf.user_input_check("real_cursor_unchanged")],
+                )
+            ],
+            stage_id="scenario.reg027.canary",
+            finish_checks=[expected],
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("real user input", result.stderr)
+
+    def test_a_canary_attempt_that_omits_its_target_is_refused(self):
+        expected = {
+            "id": "hover_opens_with_settings_behind_another_app",
+            "ok": False,
+            "detail": {"attribution": "none", "real_events": 0},
+        }
+        result = self.check_attempts(
+            [
+                self.attempt(
+                    1,
+                    stage_id="scenario.reg027.canary",
+                    checks=[jf.user_input_check("real_cursor_unchanged")],
+                )
+            ],
+            stage_id="scenario.reg027.canary",
+            finish_checks=[expected],
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("real user input", result.stderr)
 
     def test_an_attempt_for_an_unlisted_stage_is_refused(self):
         journal = jf.render(
