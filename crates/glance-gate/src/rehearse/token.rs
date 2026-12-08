@@ -249,9 +249,9 @@ fn plan_fingerprint(plan: &Plan) -> String {
     text
 }
 
-/// The evidence directory and the run id are not verdict inputs: a rehearsal and a run use
-/// different ones by design. Every other setting (quiet window, rounds, switches, AB evidence)
-/// is part of the key.
+/// The away evidence directory and the run id are not verdict inputs: a rehearsal and a run
+/// use different ones by design. The prepared directory is: the compiled tools and hidden
+/// halves the away run will use are part of what the rehearsal covered.
 fn canonical_settings(settings: &AwaySettings) -> String {
     let mut copy = settings.clone();
     copy.out_dir = PathBuf::from("@out");
@@ -330,9 +330,6 @@ fn plan_inputs(
             }
         }
     }
-    if let Some(old) = old_app(plan) {
-        apps.push(("old".to_owned(), old));
-    }
     (scripts, tools, apps)
 }
 
@@ -343,23 +340,12 @@ fn is_script(path: &Path) -> bool {
     )
 }
 
-fn old_app(plan: &Plan) -> Option<PathBuf> {
-    plan.stages.iter().find_map(|planned| {
-        if planned.stage.id != "away.reg154.rounds" {
-            return None;
-        }
-        let Action::Command { command } = &planned.stage.action else {
-            return None;
-        };
-        command.env.get("GLANCE_REAL_INPUT_APP").map(PathBuf::from)
-    })
-}
-
 pub fn write(path: &Path, token: &Token) {
-    if let Some(parent) = path.parent()
-        && let Err(error) = std::fs::create_dir_all(parent)
-    {
-        let _ = error;
+    if let Err(error) = crate::journal::ensure_parent(path) {
+        eprintln!(
+            "could not create the rehearsal token directory for {}: {error}",
+            path.display()
+        );
         return;
     }
     let Ok(text) = serde_json::to_string_pretty(token) else {

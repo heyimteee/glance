@@ -522,9 +522,9 @@ fn one_guard_sample_covers_all_lanes() {
             )
         })
         .count();
-    // Two start samples and one watch sample per second that both lanes were running; not one
-    // set per lane (which would be twice this).
-    assert_eq!(watches, 4, "{:?}", guard.requested);
+    // Two start samples and one watch sample per half second that both lanes were running; not
+    // one set per lane. HIDIdleTime never reduces the lanes.
+    assert_eq!(watches, 6, "{:?}", guard.requested);
     assert_eq!(
         guard
             .requested
@@ -536,7 +536,7 @@ fn one_guard_sample_covers_all_lanes() {
 }
 
 #[test]
-fn a_call_reduces_to_one_lane_and_new_stages_get_background_priority() {
+fn a_call_gives_new_hidden_stages_background_priority_without_stopping_a_lane() {
     let mut in_call = healthy();
     in_call.discord_process = Some(4_321);
     let plan = hidden_plan(vec![
@@ -553,8 +553,9 @@ fn a_call_reduces_to_one_lane_and_new_stages_get_background_priority() {
             running_polls: polls,
         });
     }
-    // long starts on lane 0 with no call; short starts with the call already active; next waits
-    // for long to finish, so the lanes never exceed one during the call.
+    // long starts on lane 0 with no call; short and next start with the call already active.
+    // The call changes the priority, never the lane count: HIDIdleTime cannot tell the user
+    // from our own synthetic events.
     let mut guard = ScriptedGuard::with_samples(vec![
         healthy(),
         in_call.clone(),
@@ -586,13 +587,13 @@ fn a_call_reduces_to_one_lane_and_new_stages_get_background_priority() {
     let intervals = executor.intervals();
     assert_eq!(intervals.len(), 3);
     assert!(
-        intervals[2].1 >= intervals[0].2.unwrap_or(0),
-        "the third stage waited for the long one during the call: {intervals:?}"
+        intervals[2].1 < intervals[0].2.unwrap_or(u64::MAX),
+        "the third stage still starts on the free lane during the call: {intervals:?}"
     );
 }
 
 #[test]
-fn real_input_reduces_new_starts_to_one_lane() {
+fn a_reset_idle_time_from_our_own_events_does_not_reduce_the_lanes() {
     fn idle(ns: u64) -> glance_gate::guard::GuardSnapshot {
         glance_gate::guard::GuardSnapshot {
             hid_idle: Some(ns),
@@ -613,8 +614,8 @@ fn real_input_reduces_new_starts_to_one_lane() {
             running_polls: polls,
         });
     }
-    // Two start samples with a 5 s idle; the first watch sample sees 1 s, so the user touched the
-    // Mac. The third stage must wait for one of the two running stages to finish.
+    // Two start samples with a 5 s idle; the watch samples see 1 s because our own session
+    // reset it. That is not the user, so the third stage still starts on the free lane.
     let mut guard = ScriptedGuard::with_samples(vec![
         idle(5_000_000_000),
         idle(5_000_000_000),
@@ -636,8 +637,8 @@ fn real_input_reduces_new_starts_to_one_lane() {
     let intervals = executor.intervals();
     assert_eq!(intervals.len(), 3);
     assert!(
-        intervals[2].1 >= intervals[1].2.unwrap_or(0),
-        "the third stage waited for the long sibling after the input: {intervals:?}"
+        intervals[2].1 < intervals[1].2.unwrap_or(u64::MAX),
+        "a reset idle clock did not reduce the lanes: {intervals:?}"
     );
 }
 

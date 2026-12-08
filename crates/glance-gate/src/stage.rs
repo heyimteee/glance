@@ -38,6 +38,7 @@ impl Tier {
 pub enum StageGroup {
     Preflight,
     HiddenGate,
+    HiddenSettings,
     Soak,
     HiddenMemory,
     Probe,
@@ -264,6 +265,9 @@ pub enum ArtifactCheck {
         open_ceiling_mb: String,
         closed_ceiling_mb: String,
     },
+    /// `GATE done` is present and every `GATE fail=` is one of the two known from v1.3.4.
+    /// Anything else stops the run after this stage.
+    SettingsVerdict { log: String },
     /// Every needle is present in the document (the bundle's `grep -q` checks).
     Contains { path: String, needles: Vec<String> },
 }
@@ -416,6 +420,10 @@ pub struct Stage {
     /// A finding is reported but does not stop the run. Used where today's script warns.
     #[serde(default)]
     pub warn_only: bool,
+    /// A stage that writes or verifies the release certification. It is skipped, never passed,
+    /// once an earlier stage warned: a warning never ends in a certified pass.
+    #[serde(default)]
+    pub certification: bool,
     /// Non-zero exits that still count as a completed stage (the comparison's 75 is
     /// "inconclusive", not a failure).
     #[serde(default)]

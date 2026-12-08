@@ -205,6 +205,7 @@ fn stage(
         },
         evidence: Vec::new(),
         warn_only: false,
+        certification: false,
         allowed_exit_codes: Vec::new(),
         stdout_path: None,
         action: Action::Command { command },

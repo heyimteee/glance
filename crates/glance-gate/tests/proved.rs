@@ -1,0 +1,333 @@
+//! `proved` tests: one complete fresh hidden run, no assembled passes, no later failure, and
+//! the non-storable focus probe taken from the same run's journal.
+
+mod support;
+
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use glance_gate::catalog::hidden_gate;
+use glance_gate::journal::FileJournal;
+use glance_gate::plan::{Host, HostOs, Request, plan};
+use glance_gate::proved;
+use glance_gate::run::{RunOptions, StoredPolicy, run_with};
+use glance_gate::stored::{ResolvedInput, VerdictStore};
+
+use support::{FakeExecution, FakeExecutor, ScriptedGuard, host_with};
+
+fn temp_root() -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    std::env::temp_dir().join(format!("glance-gate-proved-{}-{nanos}", std::process::id()))
+}
+
+fn fixture(root: &Path) -> (Host, FakeExecutor, VerdictStore) {
+    let host = host_with(root.to_path_buf(), root.join("home"), HostOs::MacOs);
+    let store = VerdictStore::new(proved::journal_dir(&host).join("verdicts"));
+    (
+        host,
+        FakeExecutor {
+            scenario_output_from_start: true,
+            ..FakeExecutor::default()
+        },
+        store,
+    )
+}
+
+fn scenario_output(expectation: &glance_gate::stage::ScenarioExpectation) -> String {
+    use glance_gate::stage::ScenarioExpectation;
+    let checks: Vec<serde_json::Value> = match expectation {
+        ScenarioExpectation::Pass => vec![serde_json::json!({
+            "id": "fixture",
+            "ok": true,
+            "detail": {"attribution": "none", "real_events": 0}
+        })],
+        ScenarioExpectation::Canary { must_fail } => must_fail
+            .iter()
+            .map(|id| {
+                serde_json::json!({
+                    "id": id,
+                    "ok": false,
+                    "detail": {"attribution": "none", "real_events": 0}
+                })
+            })
+            .collect(),
+    };
+    let fail = checks.iter().filter(|check| check["ok"] == false).count();
+    serde_json::to_string_pretty(&serde_json::json!({
+        "ok": fail == 0,
+        "scenario": "fixture",
+        "pass": checks.len() - fail,
+        "fail": fail,
+        "checks": checks
+    }))
+    .expect("fixture JSON")
+}
+
+/// One passing execution per started process, in the plan's serial order. A check starts none.
+fn executions(plan: &glance_gate::plan::Plan) -> Vec<FakeExecution> {
+    plan.stages
+        .iter()
+        .filter_map(|planned| match &planned.stage.action {
+            glance_gate::stage::Action::Scenario { expectation, .. } => {
+                Some(FakeExecution::pass(scenario_output(expectation)))
+            }
+            glance_gate::stage::Action::Command { .. } => Some(FakeExecution::pass("")),
+            glance_gate::stage::Action::Check { .. } => None,
+        })
+        .collect()
+}
+
+/// Run the whole hidden gate once, fresh, recording stored verdicts. This is the one run
+/// `proved` may accept.
+fn fresh_run(host: &Host, executor: &mut FakeExecutor, store: &mut VerdictStore, run_id: &str) {
+    let journal_path = proved::journal_dir(host).join(format!("{run_id}.jsonl"));
+    let mut journal = FileJournal::create(&journal_path).expect("journal");
+    let plan = plan(
+        &hidden_gate(host),
+        &Request::hidden(run_id.to_owned()),
+        host,
+    )
+    .expect("hidden plan");
+    executor.executions = executions(&plan);
+    executor.next_token = 1;
+    executor.next_pid = 100;
+    executor.started.clear();
+    executor.started_at.clear();
+    executor.finished_at.clear();
+    let report = run_with(
+        &plan,
+        executor,
+        &mut support::VirtualClock::default(),
+        &mut ScriptedGuard::healthy(),
+        &mut journal,
+        RunOptions {
+            stored: Some(store),
+            policy: StoredPolicy::Fresh,
+        },
+    );
+    assert_eq!(report.verdict.class_name(), "pass", "{:?}", report.verdict);
+}
+
+fn prove(
+    host: &Host,
+    executor: &mut FakeExecutor,
+    store: &mut VerdictStore,
+) -> Result<proved::Proof, Vec<String>> {
+    proved::prove(host, store, executor, &proved::journal_dir(host))
+}
+
+#[test]
+fn one_complete_fresh_run_proves_every_hidden_stage() {
+    let root = temp_root();
+    std::fs::create_dir_all(&root).expect("root");
+    let (host, mut executor, mut store) = fixture(&root);
+    fresh_run(&host, &mut executor, &mut store, "hidden-complete");
+    let proof = prove(&host, &mut executor, &mut store).expect("one complete run proves");
+    assert_eq!(proof.run_id, "hidden-complete");
+    assert_eq!(
+        proof.stages.len(),
+        hidden_gate(&host).stages.len(),
+        "every stage is printed"
+    );
+    assert!(
+        proof
+            .stages
+            .iter()
+            .any(|stage| stage.stage_id == "soak.chained-10" && stage.stored),
+        "the ten-run soak is part of the proof"
+    );
+    assert!(
+        proof
+            .stages
+            .iter()
+            .any(|stage| stage.stage_id == "probe.focus.end" && !stage.stored),
+        "the focus probe is journal-only in the same run"
+    );
+    drop(std::fs::remove_dir_all(&root));
+}
+
+#[test]
+fn a_pass_assembled_from_two_runs_is_not_a_proof() {
+    let root = temp_root();
+    std::fs::create_dir_all(&root).expect("root");
+    let (host, mut executor, mut store) = fixture(&root);
+    fresh_run(&host, &mut executor, &mut store, "hidden-a");
+    // Keep one pass from A, then run B fresh. Replacing B's file with A's assembles two runs.
+    let store_dir = store.dir().to_path_buf();
+    let saved = root.join("saved-a");
+    std::fs::create_dir_all(&saved).expect("saved");
+    let mut kept: Option<(String, PathBuf)> = None;
+    for entry in std::fs::read_dir(&store_dir).expect("store").flatten() {
+        let path = entry.path();
+        let text = std::fs::read_to_string(&path).expect("pass");
+        let value: serde_json::Value = serde_json::from_str(&text).expect("json");
+        if value["stage_id"] == "settings.hidden.check" {
+            continue;
+        }
+        if kept.is_none() {
+            let name = path.file_name().expect("name").to_owned();
+            kept = Some((name.to_string_lossy().into_owned(), path.clone()));
+        }
+    }
+    let (name, path) = kept.expect("at least one pass");
+    std::fs::copy(&path, saved.join(&name)).expect("save a");
+    fresh_run(&host, &mut executor, &mut store, "hidden-b");
+    std::fs::copy(saved.join(&name), store_dir.join(&name)).expect("restore a");
+    let problems = prove(&host, &mut executor, &mut store).expect_err("mixed runs");
+    assert!(
+        problems.iter().any(|problem| problem.contains("runs")),
+        "{problems:?}"
+    );
+    drop(std::fs::remove_dir_all(&root));
+}
+
+#[test]
+fn a_later_failure_with_the_same_key_cancels_the_proof() {
+    let root = temp_root();
+    std::fs::create_dir_all(&root).expect("root");
+    let (host, mut executor, mut store) = fixture(&root);
+    fresh_run(&host, &mut executor, &mut store, "hidden-good");
+    // The last run's journal gets a failed record for a stage with the same key.
+    let store_dir = store.dir().to_path_buf();
+    let mut victim: Option<(String, String)> = None;
+    for entry in std::fs::read_dir(&store_dir).expect("store").flatten() {
+        let text = std::fs::read_to_string(entry.path()).expect("pass");
+        let value: serde_json::Value = serde_json::from_str(&text).expect("json");
+        if value["stage_id"] == "scenario.preflight.fixed" {
+            victim = Some((
+                value["stage_id"].as_str().unwrap_or_default().to_owned(),
+                value["key"].as_str().unwrap_or_default().to_owned(),
+            ));
+        }
+    }
+    let (stage_id, key) = victim.expect("preflight pass");
+    let later = proved::journal_dir(&host).join("hidden-later.jsonl");
+    let line = serde_json::json!({
+        "kind": "stage_finished",
+        "schema": 5,
+        "run_id": "hidden-later",
+        "stage_id": stage_id,
+        "sequence": 1,
+        "tier": "hidden",
+        "repeats": 1,
+        "inputs": [],
+        "key": key,
+        "recorded": false,
+        "keepable": false,
+        "evidence": [],
+        "outcome": {"outcome": "fail", "verdict": {"verdict": "fail", "class": "product", "reason": "later failure"}},
+        "duration_ms": 1,
+        "checks": [],
+        "real_input": false,
+        "time_ms": 1
+    });
+    std::fs::write(&later, format!("{line}\n")).expect("later journal");
+    let problems = prove(&host, &mut executor, &mut store).expect_err("cancelled");
+    assert!(
+        problems.iter().any(|problem| problem.contains("later run")),
+        "{problems:?}"
+    );
+    drop(std::fs::remove_dir_all(&root));
+}
+
+#[test]
+fn the_focus_probe_must_have_passed_in_the_proving_run() {
+    let root = temp_root();
+    std::fs::create_dir_all(&root).expect("root");
+    let (host, mut executor, mut store) = fixture(&root);
+    fresh_run(&host, &mut executor, &mut store, "hidden-probe");
+    let journal_path = proved::journal_dir(&host).join("hidden-probe.jsonl");
+    let text = std::fs::read_to_string(&journal_path).expect("journal");
+    let kept: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.contains("\"stage_id\":\"probe.focus.end\""))
+        .collect();
+    std::fs::write(&journal_path, kept.join("\n") + "\n").expect("rewrite");
+    let problems = prove(&host, &mut executor, &mut store).expect_err("no probe");
+    assert!(
+        problems
+            .iter()
+            .any(|problem| problem.contains("probe.focus.end")),
+        "{problems:?}"
+    );
+    drop(std::fs::remove_dir_all(&root));
+}
+
+#[test]
+fn a_changed_input_is_not_proved_by_an_old_pass() {
+    let root = temp_root();
+    std::fs::create_dir_all(&root).expect("root");
+    let (host, mut executor, mut store) = fixture(&root);
+    fresh_run(&host, &mut executor, &mut store, "hidden-old");
+    executor.resolved = vec![ResolvedInput::fact("test", "a different input")];
+    let problems = prove(&host, &mut executor, &mut store).expect_err("changed inputs");
+    assert!(
+        problems
+            .iter()
+            .any(|problem| problem.contains("no stored pass")),
+        "{problems:?}"
+    );
+    drop(std::fs::remove_dir_all(&root));
+}
+
+#[test]
+fn an_unreadable_store_entry_is_reported_not_trusted() {
+    let root = temp_root();
+    std::fs::create_dir_all(&root).expect("root");
+    let (host, mut executor, mut store) = fixture(&root);
+    fresh_run(&host, &mut executor, &mut store, "hidden-corrupt");
+    let store_dir = store.dir().to_path_buf();
+    let first = std::fs::read_dir(&store_dir)
+        .expect("store")
+        .flatten()
+        .map(|entry| entry.path())
+        .next()
+        .expect("one entry");
+    std::fs::write(&first, "not json").expect("corrupt");
+    let problems = prove(&host, &mut executor, &mut store).expect_err("corrupt");
+    assert!(
+        problems
+            .iter()
+            .any(|problem| problem.contains("unreadable") || problem.contains("no stored pass")),
+        "{problems:?}"
+    );
+    drop(std::fs::remove_dir_all(&root));
+}
+
+#[test]
+fn an_empty_dir_has_no_proof() {
+    let root = temp_root();
+    std::fs::create_dir_all(&root).expect("root");
+    let (host, mut executor, mut store) = fixture(&root);
+    let problems = prove(&host, &mut executor, &mut store).expect_err("nothing stored");
+    assert!(
+        problems
+            .iter()
+            .any(|problem| problem.contains("no stored pass")),
+        "{problems:?}"
+    );
+    drop(std::fs::remove_dir_all(&root));
+}
+
+#[test]
+fn the_proof_prints_one_line_per_stage_with_its_run_and_time() {
+    let root = temp_root();
+    std::fs::create_dir_all(&root).expect("root");
+    let (host, mut executor, mut store) = fixture(&root);
+    fresh_run(&host, &mut executor, &mut store, "hidden-print");
+    let proof = prove(&host, &mut executor, &mut store).expect("proof");
+    let rendered = proof.render();
+    assert!(rendered.contains("run=hidden-print"));
+    assert!(rendered.contains("soak.chained-10"));
+    assert!(rendered.contains("probe.focus.end"));
+    for stage in &proof.stages {
+        assert!(
+            rendered.contains(&stage.stage_id),
+            "{} missing from the proof",
+            stage.stage_id
+        );
+    }
+}

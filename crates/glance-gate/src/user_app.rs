@@ -105,16 +105,24 @@ pub fn plan_user_glance(
     Ok(UserGlancePlan::QuitAndReopen)
 }
 
-/// The exact command the macOS adapter sends. It is an Apple event to the app path that was
-/// inspected, never a kill.
+/// The compiled `NSRunningApplication` helper. It asks the exact pid to terminate and never
+/// uses a signal or a pattern. The lead's morning script uses the same method instead of an
+/// Apple event, because `osascript` can raise an Automation prompt.
+pub fn quit_helper_path() -> PathBuf {
+    std::env::var_os("GLANCE_GATE_QUIT_HELPER")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join("dev/glance-v13/hidden-watch/quit-glance")
+        })
+}
+
+/// The exact command the macOS adapter sends: the helper and the inspected pid, nothing else.
+/// There is deliberately no fallback to `osascript` or a signal.
 pub fn quit_command(running: &RunningUserGlance) -> CommandSpec {
-    let app = running
-        .app_bundle()
-        .unwrap_or_else(|| PathBuf::from("/Applications/Glance.app"));
-    let escaped = app.to_string_lossy().replace('"', "\\\"");
-    CommandSpec::new("/usr/bin/osascript")
-        .arg("-e")
-        .arg(format!("tell application \"{escaped}\" to quit"))
+    CommandSpec::new(quit_helper_path().to_string_lossy().into_owned()).arg(running.pid.to_string())
 }
 
 /// Reopen the exact app bundle in the background (`-g`), without taking focus.
@@ -141,6 +149,7 @@ pub trait UserGlance {
 /// background. It never calls `kill` with a terminating signal.
 pub struct SystemUserGlance {
     app_path: PathBuf,
+    helper: PathBuf,
     quit_timeout_ms: u64,
     quit_settle_ms: u64,
     command_timeout_ms: u64,
@@ -153,9 +162,18 @@ impl SystemUserGlance {
             .unwrap_or_else(|| PathBuf::from("/Applications/Glance.app"));
         Self {
             app_path,
+            helper: quit_helper_path(),
             quit_timeout_ms: 15_000,
             quit_settle_ms: 5_000,
             command_timeout_ms: 5_000,
+        }
+    }
+
+    /// Use the quit helper the preparation step compiled, instead of the default path.
+    pub fn with_helper(helper: impl Into<PathBuf>) -> Self {
+        Self {
+            helper: helper.into(),
+            ..Self::new()
         }
     }
 
@@ -187,7 +205,8 @@ impl UserGlance for SystemUserGlance {
     }
 
     fn quit(&mut self, running: &RunningUserGlance) -> Result<(), UserGlanceError> {
-        let command = quit_command(running);
+        let mut command = quit_command(running);
+        command.program = self.helper.to_string_lossy().into_owned();
         let request = bounded_output(&command.program, &command.args, self.command_timeout_ms);
         // Wait for the exact pid even when osascript returned non-zero: the quit request can
         // still have been delivered, and a slow quit must not lose the user's app.
@@ -467,6 +486,19 @@ mod tests {
                 executable: PathBuf::from("/Applications/Glance.app/Contents/MacOS/Glance"),
             })
         );
+    }
+
+    #[test]
+    fn the_quit_helper_is_given_the_exact_pid_and_never_a_script() {
+        let running = RunningUserGlance {
+            pid: 4242,
+            executable: PathBuf::from("/Applications/Glance.app/Contents/MacOS/Glance"),
+        };
+        let quit = quit_command(&running);
+        assert!(!quit.program.contains("osascript"));
+        assert!(!quit.args.iter().any(|arg| arg.contains("tell application")));
+        assert_eq!(quit.args, vec!["4242"]);
+        assert!(quit.program.ends_with("quit-glance"));
     }
 
     #[test]

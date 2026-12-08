@@ -38,10 +38,9 @@ the rule that prevents the next one.
 | `nightly::parse_battery` | `pmset -g batt` | `tests/nightly.rs` uses the recorded `Now drawing from 'Battery Power' ... 42%` shape |
 | `nightly::parse_df_free_bytes`, `rehearse::facts::free_disk_bytes` | `df -Pk` (last row, column 4) | `tests/nightly.rs`, `tests/rehearse.rs` copy a real `df` row |
 | `user_app::parse_running_glance`, `rehearse::facts::processes` | `ps -axo pid=,command=` | `src/user_app.rs` unit test; `tests/rehearse.rs` |
-| `mac::parse_pgrep` | `pgrep -f Discord.app/Contents/` | `tests/mac_parsers.rs` |
-| `mac::parse_pmset` | `pmset -g assertions` (`audio-in`, `cameracaptured-idle`) | `tests/mac_parsers.rs` |
+| `mac::parse_discord_ps` | `ps -axo pid=,comm=` (`Discord.app/`, `Discord`/`discord` name) | `tests/mac_parsers.rs` |
+| `mac::parse_assertions` | `pmset -g assertions` (`audio-in`, `cameracaptured-idle`, display assertions) | `tests/mac_parsers.rs` |
 | `mac::parse_screen_lock` | `ioreg -n Root -d 1` (`IOConsoleUsers`, `CGSSessionScreenIsLocked`) | `tests/mac_parsers.rs` |
-| `mac::parse_hid_idle` | `ioreg -c IOHIDSystem` (`HIDIdleTime`) | `tests/mac_parsers.rs` |
 | `rehearse::facts` (versions, tags) | `sw_vers`, `sysctl`, `system_profiler`, `git tag` | `tests/rehearse.rs` runs the real commands where Linux has them |
 
 ## Repository files (not tool output)

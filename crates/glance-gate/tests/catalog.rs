@@ -13,17 +13,10 @@ fn the_hidden_gate_has_the_expected_stage_and_invocation_counts() {
     let table = hidden_gate(&host);
     let plan = plan(&table, &Request::hidden("counts"), &host).expect("hidden plan");
 
-    assert_eq!(plan.preflight.len(), 15);
-    assert_eq!(plan.stages.len(), 37);
-    assert_eq!(plan.invocation_count(), 46);
-    assert_eq!(plan.deferred.len(), 2);
-    assert_eq!(plan.deferred[0].stage.id, "release-gate.hidden-memory");
-    assert_eq!(plan.deferred[1].stage.id, "script.quick-build-refusal");
-    assert!(
-        plan.deferred[1]
-            .change
-            .contains("GlanceBuildKind is absent or not `quick`")
-    );
+    assert_eq!(plan.preflight.len(), 16);
+    assert_eq!(plan.stages.len(), 40);
+    assert_eq!(plan.invocation_count(), 49);
+    assert!(plan.deferred.is_empty(), "no hidden check is deferred");
     assert!(
         plan.stages
             .iter()
@@ -64,24 +57,27 @@ fn every_repeat_in_todays_gate_is_present() {
 }
 
 #[test]
-fn the_deferred_memory_stage_is_typed_and_never_in_the_default_plan() {
+fn the_hidden_memory_stage_is_typed_and_runs_before_the_user_leaves() {
     let host = host(HostOs::MacOs);
     let plan = plan(&hidden_gate(&host), &Request::hidden("memory"), &host).expect("hidden plan");
-    assert!(plan.stage("release-gate.hidden-memory").is_none());
-    let deferred = plan
-        .deferred
-        .iter()
-        .find(|entry| entry.stage.id == "release-gate.hidden-memory")
-        .expect("memory is deferred, not dropped");
-    assert!(deferred.stage.evidence_only);
-    assert!(deferred.reason.contains("no memory-only entry point"));
-    let Action::Command { command } = &deferred.stage.action else {
+    let memory = plan
+        .stage("release-gate.hidden-memory")
+        .expect("hidden memory is a hidden stage");
+    assert!(memory.stage.evidence_only);
+    assert!(!memory.stage.storable.is_storable());
+    let Action::Command { command } = &memory.stage.action else {
         panic!("memory is a script stage");
     };
     assert_eq!(
         command.args,
         vec!["--functional".to_owned(), "--hidden".to_owned()]
     );
+    let settings = plan
+        .stage("settings.hidden")
+        .expect("hidden Settings is a hidden stage");
+    assert!(settings.stage.evidence_only);
+    assert!(settings.stage.warn_only);
+    assert!(plan.stage("settings.hidden.check").is_some());
 }
 
 #[test]
@@ -130,6 +126,11 @@ fn the_preflight_keeps_todays_refusals_as_typed_checks() {
         current.spec,
         PreflightSpec::CurrentSessionAbsent { .. }
     ));
+    let quick = checks
+        .iter()
+        .find(|check| check.id == "preflight.app.not-quick")
+        .expect("quick refusal is a real preflight");
+    assert!(matches!(quick.spec, PreflightSpec::AppNotQuick { .. }));
 }
 
 #[test]
@@ -170,7 +171,16 @@ fn scripts_that_build_from_the_tree_are_storable_and_the_live_probe_is_not() {
         Storable::Storable => panic!("the live focus probe must not be storable"),
     }
     for stage in &table.stages {
-        if stage.id == "probe.focus.end" {
+        if stage.id == "probe.focus.end"
+            || stage.id == "settings.hidden"
+            || stage.id == "settings.hidden.check"
+            || stage.id == "release-gate.hidden-memory"
+        {
+            assert!(
+                !stage.storable.is_storable(),
+                "{} stays unstorable",
+                stage.id
+            );
             continue;
         }
         assert!(stage.storable.is_storable(), "{} is storable now", stage.id);
@@ -179,8 +189,6 @@ fn scripts_that_build_from_the_tree_are_storable_and_the_live_probe_is_not() {
                 || stage.inputs.contains(&Input::SourceTree)
         );
     }
-    let memory = &table.deferred[0].stage;
-    assert!(matches!(memory.storable, Storable::Unstorable { .. }));
 
     // Canary-only stages never keep the product app in the key; controls that run the product
     // app do.
@@ -223,8 +231,5 @@ fn a_hidden_plan_is_pure_and_serialises_with_the_schema() {
     let json = serde_json::to_value(&first).expect("plan serialises");
     assert_eq!(json["schema"], 2);
     assert_eq!(json["mode"], "hidden");
-    assert_eq!(
-        json["deferred"][0]["stage"]["id"],
-        "release-gate.hidden-memory"
-    );
+    assert_eq!(json["deferred"], serde_json::json!([]));
 }

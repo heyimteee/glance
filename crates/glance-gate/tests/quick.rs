@@ -309,7 +309,7 @@ fn an_unknown_change_runs_every_hidden_stage() {
         .filter(|stage| !release_only(stage) && !glance_gate::quick::soak(stage))
         .count();
     assert_eq!(hidden.stages.len(), runnable);
-    assert_eq!(hidden.deferred.len(), 2);
+    assert!(hidden.deferred.is_empty());
     assert!(
         quick
             .not_run
@@ -343,7 +343,7 @@ fn a_docs_only_change_plans_the_docs_check_and_no_hidden_step() {
         "a step is not also named as not run: {:?}",
         quick.notes
     );
-    assert_eq!(quick.not_run.len(), table.stages.len() + 2);
+    assert_eq!(quick.not_run.len(), table.stages.len());
 }
 
 #[test]
@@ -659,8 +659,14 @@ fn a_release_only_stage_is_typed_from_tier_group_and_inputs() {
     assert!(release_only(&stage));
     stage.inputs = vec![Input::App(glance_gate::stage::AppRole::Release)];
     assert!(release_only(&stage));
+    stage.evidence_only = false;
     stage.inputs = vec![Input::App(glance_gate::stage::AppRole::Fixed)];
     assert!(!release_only(&stage));
+    stage.evidence_only = true;
+    assert!(
+        release_only(&stage),
+        "an evidence-only hidden stage is release-only"
+    );
 }
 
 fn one_stage_table(host: &Host, id: &str) -> StageTable {
@@ -725,6 +731,8 @@ fn hidden_stage(host: &Host, id: &str, cost_ms: u64, likelihood: u8) -> Stage {
         storable: Storable::Storable,
         evidence: Vec::new(),
         warn_only: false,
+
+        certification: false,
         allowed_exit_codes: Vec::new(),
         stdout_path: None,
         action: Action::Command {

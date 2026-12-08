@@ -206,6 +206,16 @@ pub trait Journal {
     fn record(&mut self, event: JournalEvent) -> Result<(), JournalError>;
 }
 
+/// Create the directory a writer needs before it can create its file. Every writer the runner
+/// owns (journal, token, store, progress, prepared manifest) goes through this one function, so a
+/// fresh checkout never fails on a missing `target/glance-gate` parent.
+pub fn ensure_parent(path: &Path) -> std::io::Result<()> {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => std::fs::create_dir_all(parent),
+        _ => Ok(()),
+    }
+}
+
 /// Append-only JSON Lines. Every record is flushed before the runner starts the next stage.
 pub struct FileJournal {
     writer: BufWriter<File>,
@@ -213,6 +223,12 @@ pub struct FileJournal {
 
 impl FileJournal {
     pub fn create(path: &Path) -> Result<Self, JournalError> {
+        ensure_parent(path).map_err(|error| {
+            JournalError::new(format!(
+                "create journal directory for {}: {error}",
+                path.display()
+            ))
+        })?;
         let file = File::create(path).map_err(|error| {
             JournalError::new(format!("create journal {}: {error}", path.display()))
         })?;

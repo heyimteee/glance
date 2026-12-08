@@ -1,0 +1,309 @@
+//! `prepare --for away` tests: the manifest is bound to the plan, settings and every compiled
+//! tool; a missing or stale preparation is a named refusal, never a silent away run.
+
+mod fixture;
+mod support;
+
+use glance_gate::away::{AwayFacts, AwayRequest, plan_away};
+use glance_gate::prepare::{PrepareRequest, prepare, require_prepared, write_manifest};
+use glance_gate::schedule::ScheduleOptions;
+
+use fixture::Fixture;
+use support::{FakeExecutor, ScriptedGuard, VirtualClock};
+
+fn facts() -> AwayFacts {
+    AwayFacts {
+        app_commit: fixture::APP_COMMIT.to_owned(),
+        app_code_sha256: "fixed-sha".to_owned(),
+        app_bundle_id: "com.heyimteee.glance.dev".to_owned(),
+        settings_open_mb: "28.0".to_owned(),
+        settings_closed_mb: "24.4".to_owned(),
+    }
+}
+
+fn host(fixture: &Fixture) -> glance_gate::plan::Host {
+    fixture::host(fixture.root.clone(), fixture.home.clone(), fixture.facts.os)
+}
+
+fn request<'a>(
+    fixture: &'a Fixture,
+    host: &'a glance_gate::plan::Host,
+    facts: &'a AwayFacts,
+) -> PrepareRequest<'a> {
+    PrepareRequest {
+        host,
+        settings: fixture.settings(),
+        approval: fixture.approval(),
+        facts,
+        run_id: "prepare-test".to_owned(),
+        now_ms: fixture.now_ms,
+        token_path: fixture.temp.join("rehearsal-away.json"),
+        schedule: ScheduleOptions::default(),
+        quit_helper_source: fixture.root.join("scripts/quit-glance.swift"),
+    }
+}
+
+fn plan(
+    fixture: &Fixture,
+    host: &glance_gate::plan::Host,
+    facts: &AwayFacts,
+) -> glance_gate::away::AwayPlan {
+    plan_away(
+        host,
+        &AwayRequest {
+            approval: fixture.approval().clone(),
+            settings: fixture.settings().clone(),
+            facts: facts.clone(),
+            run_id: "prepare-test".to_owned(),
+            require_facts: true,
+            now_ms: fixture.now_ms,
+        },
+    )
+    .expect("away plan")
+}
+
+#[test]
+fn prepare_writes_a_manifest_that_unlocks_the_away_run() {
+    let fixture = Fixture::mac();
+    let host = host(&fixture);
+    let facts = facts();
+    let request = request(&fixture, &host, &facts);
+    let mut executor = FakeExecutor {
+        write_to_disk: true,
+        scenario_output_from_start: true,
+        ..FakeExecutor::default()
+    };
+    let outcome = prepare(
+        &request,
+        &mut executor,
+        &mut VirtualClock::default(),
+        &mut ScriptedGuard::healthy(),
+        &mut support::RecordingJournal::default(),
+        &fixture.facts,
+    );
+    assert!(outcome.ready, "{:#?}", outcome.findings);
+    let manifest = outcome.manifest.expect("manifest");
+    assert!(
+        fixture
+            .settings()
+            .prepared_dir
+            .join("prepared-away.json")
+            .exists()
+    );
+    assert!(manifest.key.starts_with("blake3:"));
+    assert!(manifest.tools.contains_key("real-input-gate"));
+    assert!(manifest.tools.contains_key("settings-level-order"));
+
+    let away = plan(&fixture, &host, &facts);
+    let checked = require_prepared(
+        request.host,
+        &away.plan,
+        request.settings,
+        ScheduleOptions::default(),
+    )
+    .expect("the fresh preparation unlocks the plan");
+    assert_eq!(checked.key, manifest.key);
+}
+
+#[test]
+fn a_changed_compiled_tool_invalidates_the_preparation() {
+    let fixture = Fixture::mac();
+    let host = host(&fixture);
+    let facts = facts();
+    let request = request(&fixture, &host, &facts);
+    let mut executor = FakeExecutor {
+        write_to_disk: true,
+        scenario_output_from_start: true,
+        ..FakeExecutor::default()
+    };
+    let outcome = prepare(
+        &request,
+        &mut executor,
+        &mut VirtualClock::default(),
+        &mut ScriptedGuard::healthy(),
+        &mut support::RecordingJournal::default(),
+        &fixture.facts,
+    );
+    assert!(outcome.ready, "{:#?}", outcome.findings);
+    std::fs::write(
+        fixture.settings().prepared_dir.join("settings-level-order"),
+        "#!/bin/sh\necho changed\n",
+    )
+    .expect("change the tool");
+    let away = plan(&fixture, &host, &facts);
+    let problems = require_prepared(
+        request.host,
+        &away.plan,
+        request.settings,
+        ScheduleOptions::default(),
+    )
+    .expect_err("changed tool");
+    assert!(
+        problems.iter().any(|problem| problem.contains("changed")),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn a_changed_setting_invalidates_the_preparation() {
+    let fixture = Fixture::mac();
+    let host = host(&fixture);
+    let facts = facts();
+    let request = request(&fixture, &host, &facts);
+    let mut executor = FakeExecutor {
+        write_to_disk: true,
+        scenario_output_from_start: true,
+        ..FakeExecutor::default()
+    };
+    let outcome = prepare(
+        &request,
+        &mut executor,
+        &mut VirtualClock::default(),
+        &mut ScriptedGuard::healthy(),
+        &mut support::RecordingJournal::default(),
+        &fixture.facts,
+    );
+    assert!(outcome.ready, "{:#?}", outcome.findings);
+    let mut changed = fixture.settings().clone();
+    changed.quiet_seconds = 60;
+    let changed_request = PrepareRequest {
+        host: request.host,
+        settings: &changed,
+        approval: request.approval,
+        facts: request.facts,
+        run_id: request.run_id.clone(),
+        now_ms: request.now_ms,
+        token_path: request.token_path.clone(),
+        schedule: request.schedule,
+        quit_helper_source: request.quit_helper_source.clone(),
+    };
+    let away = plan(&fixture, changed_request.host, changed_request.facts);
+    let problems = require_prepared(
+        request.host,
+        &away.plan,
+        &changed,
+        ScheduleOptions::default(),
+    )
+    .expect_err("changed setting");
+    assert!(
+        problems
+            .iter()
+            .any(|problem| problem.contains("does not cover these inputs")),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn a_missing_tool_source_is_named_before_anything_starts() {
+    let fixture = Fixture::mac();
+    std::fs::remove_file(fixture.root.join("scripts/real_input_gate.swift"))
+        .expect("remove source");
+    let host = host(&fixture);
+    let facts = facts();
+    let request = request(&fixture, &host, &facts);
+    let mut executor = FakeExecutor {
+        write_to_disk: true,
+        scenario_output_from_start: true,
+        ..FakeExecutor::default()
+    };
+    let outcome = prepare(
+        &request,
+        &mut executor,
+        &mut VirtualClock::default(),
+        &mut ScriptedGuard::healthy(),
+        &mut support::RecordingJournal::default(),
+        &fixture.facts,
+    );
+    assert!(!outcome.ready);
+    assert!(
+        outcome
+            .findings
+            .iter()
+            .any(|finding| finding.contains("real_input_gate.swift")),
+        "{:#?}",
+        outcome.findings
+    );
+}
+
+#[test]
+fn a_failed_hidden_stage_makes_the_preparation_not_ready() {
+    let fixture = Fixture::mac();
+    let host = host(&fixture);
+    let facts = facts();
+    let request = request(&fixture, &host, &facts);
+    let mut executor = FakeExecutor {
+        fail_program: Some("vsession-scenario".to_owned()),
+        scenario_output_from_start: true,
+        ..FakeExecutor::default()
+    };
+    let outcome = prepare(
+        &request,
+        &mut executor,
+        &mut VirtualClock::default(),
+        &mut ScriptedGuard::healthy(),
+        &mut support::RecordingJournal::default(),
+        &fixture.facts,
+    );
+    assert!(!outcome.ready);
+    assert!(
+        outcome
+            .findings
+            .iter()
+            .any(|finding| finding.contains("hidden gate")),
+        "{:#?}",
+        outcome.findings
+    );
+    assert!(outcome.manifest.is_none());
+}
+
+#[test]
+fn a_manifest_without_its_key_is_not_a_preparation() {
+    let root = std::env::temp_dir().join(format!(
+        "glance-gate-prepare-empty-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&root).expect("root");
+    let fixture = Fixture::mac();
+    let host = host(&fixture);
+    let facts = facts();
+    let request = request(&fixture, &host, &facts);
+    let away = plan(&fixture, &host, &facts);
+    let path = request.settings.prepared_dir.join("prepared-away.json");
+    write_manifest(
+        &path,
+        &glance_gate::prepare::PreparedManifest {
+            schema: 1,
+            key: String::new(),
+            created_ms: 0,
+            run_id: "x".to_owned(),
+            hidden_run_id: "x-hidden".to_owned(),
+            prepared_dir: request.settings.prepared_dir.to_string_lossy().into_owned(),
+            out_dir: request.settings.out_dir.to_string_lossy().into_owned(),
+            quit_helper: String::new(),
+            hidden_chain: String::new(),
+            hidden_fidelity: String::new(),
+            tools: Default::default(),
+            evidence: Default::default(),
+            rehearsal_token: String::new(),
+        },
+    )
+    .expect("write");
+    let problems = require_prepared(
+        request.host,
+        &away.plan,
+        request.settings,
+        ScheduleOptions::default(),
+    )
+    .expect_err("empty key");
+    assert!(
+        problems
+            .iter()
+            .any(|problem| problem.contains("does not cover these inputs")),
+        "{problems:?}"
+    );
+    drop(std::fs::remove_dir_all(&root));
+}

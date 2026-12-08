@@ -240,7 +240,9 @@ impl Walk<'_> {
                 "pass the typed approval words to the stage".to_owned(),
             );
         }
-        if is_output_argument(command.args.as_slice(), index) {
+        if is_output_argument(command.args.as_slice(), index)
+            || (command.program.ends_with("/cp") && index + 1 == command.args.len())
+        {
             return;
         }
         if let Some(path) = self.repo_program(arg) {
@@ -440,16 +442,19 @@ impl Walk<'_> {
     fn register_stage_specials(&mut self, stage: &Stage) {
         let producer = format!("stage {}", stage.id);
         match stage.id.as_str() {
-            "away.peer.build" => {
-                self.produced.insert(
-                    normalize(
-                        &self
-                            .request
-                            .root
-                            .join("tools/vsession/peer/dist/GlancePeer.app"),
-                    ),
-                    producer.clone(),
-                );
+            "away.window-order" | "away.real.current" => {
+                if let Some(Action::Command { command }) = Some(&stage.action) {
+                    self.produced
+                        .insert(normalize(Path::new(&command.program)), producer.clone());
+                }
+            }
+            "away.hidden.copy" => {
+                if let Action::Command { command } = &stage.action
+                    && let Some(source) = command.args.first()
+                {
+                    self.produced
+                        .insert(normalize(Path::new(source)), producer.clone());
+                }
             }
             "away.record.calibration" => {
                 // The writer names its record by a hash; the whole directory is its output.

@@ -773,6 +773,10 @@ fn a_visible_stage_samples_the_guard_once_per_second_not_every_poll() {
     assert_eq!(
         guard.requested,
         vec![
+            glance_gate::guard::GuardSample::VisibleStart,
+            glance_gate::guard::GuardSample::Visible,
+            glance_gate::guard::GuardSample::Visible,
+            glance_gate::guard::GuardSample::Visible,
             glance_gate::guard::GuardSample::Visible,
             glance_gate::guard::GuardSample::Visible,
             glance_gate::guard::GuardSample::Visible,
@@ -804,6 +808,10 @@ fn a_hidden_stage_samples_only_the_watcher_between_start_and_end() {
             glance_gate::guard::GuardSample::HiddenWatch,
             glance_gate::guard::GuardSample::HiddenWatch,
             glance_gate::guard::GuardSample::HiddenWatch,
+            glance_gate::guard::GuardSample::HiddenWatch,
+            glance_gate::guard::GuardSample::HiddenWatch,
+            glance_gate::guard::GuardSample::HiddenWatch,
+            glance_gate::guard::GuardSample::HiddenWatch,
             glance_gate::guard::GuardSample::HiddenEnd,
         ]
     );
@@ -817,9 +825,20 @@ fn hid_snapshot(idle: u64) -> GuardSnapshot {
 }
 
 #[test]
-fn safety_only_failures_with_hidden_input_are_environment_not_a_pass() {
+fn safety_only_failures_attributed_to_the_user_are_environment_not_a_pass() {
     for check in ["real_cursor_unchanged", "front_app_unchanged"] {
-        let output = support::write_scenario_output(&[(check, false)], false);
+        let output = serde_json::to_string_pretty(&serde_json::json!({
+            "ok": false,
+            "scenario": "fixture",
+            "pass": 0,
+            "fail": 1,
+            "checks": [{
+                "id": check,
+                "ok": false,
+                "detail": {"attribution": "user", "real_events": 2, "hid_idle": 1.5}
+            }]
+        }))
+        .expect("fixture JSON");
         let mut executor = FakeExecutor::default().with_execution(FakeExecution {
             output,
             exit: glance_gate::executor::ExitStatus::success(0),
@@ -853,8 +872,19 @@ fn safety_only_failures_with_hidden_input_are_environment_not_a_pass() {
 }
 
 #[test]
-fn safety_only_failures_without_hidden_input_are_harness() {
-    let output = support::write_scenario_output(&[("real_cursor_unchanged", false)], false);
+fn safety_only_failures_without_attributed_input_are_harness() {
+    let output = serde_json::to_string_pretty(&serde_json::json!({
+        "ok": false,
+        "scenario": "fixture",
+        "pass": 0,
+        "fail": 1,
+        "checks": [{
+            "id": "real_cursor_unchanged",
+            "ok": false,
+            "detail": {"attribution": "none", "real_events": 0, "hid_idle": 1.7}
+        }]
+    }))
+    .expect("fixture JSON");
     let mut executor = FakeExecutor::default().with_execution(FakeExecution {
         output,
         exit: glance_gate::executor::ExitStatus::success(0),

@@ -7,6 +7,15 @@ use std::fmt;
 /// full start/end sample for call state and HID input; visible stages get the full sample.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GuardSample {
+    /// The one full sample before an away run starts. It refuses a playing video, a locked
+    /// screen, Discord and the devices. A healthy hidden watcher is expected here; the runner
+    /// stops it after quitting Glance.
+    AwayStart,
+    /// The one full sample before a non-away visible stage starts. A healthy hidden watcher is
+    /// refused: that run has no stop step.
+    VisibleStart,
+    /// The twice-a-second sample while a visible run is in flight: Discord, microphone, camera
+    /// and real input only, exactly the commands the morning script runs in its own loop.
     Visible,
     HiddenStart,
     HiddenWatch,
@@ -44,6 +53,9 @@ pub struct GuardSnapshot {
     pub microphone: DeviceUse,
     pub camera: DeviceUse,
     pub screen_locked: bool,
+    /// Another process holds a display-sleep assertion (a playing video). Only the pre-start
+    /// sample checks this; caffeinate's own assertion is ignored.
+    pub video_playing: bool,
     /// A real HID event arrived since the previous visible sample.
     pub real_input_since_last: bool,
     pub hidden_watcher: WatcherHealth,
@@ -85,4 +97,16 @@ impl std::error::Error for GuardError {}
 /// The safety seam.
 pub trait Guard {
     fn sample(&mut self, sample: GuardSample) -> Result<GuardSnapshot, GuardError>;
+
+    /// Stop the hidden watcher the way the morning script does: create the `STOP` file and wait
+    /// for the recorded pid to exit. Adapters without a watcher do nothing.
+    fn stop_hidden_watcher(&mut self) -> Result<(), GuardError> {
+        Ok(())
+    }
+
+    /// Remove `STOP` and start the watcher again if it is not running. Called on every exit path,
+    /// including a guard stop, a signal and a panic.
+    fn restart_hidden_watcher(&mut self) -> Result<(), GuardError> {
+        Ok(())
+    }
 }

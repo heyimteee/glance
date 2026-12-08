@@ -71,18 +71,11 @@ fn note(outcome: &Outcome, code: &str) -> bool {
     outcome.notes.iter().any(|note| note.code == code)
 }
 
-fn complete_facts(fixture: &Fixture) -> AwayFacts {
+fn complete_facts(_fixture: &Fixture) -> AwayFacts {
     AwayFacts {
         app_commit: fixture::APP_COMMIT.to_owned(),
         app_code_sha256: "fixed-sha".to_owned(),
         app_bundle_id: "com.heyimteee.glance.dev".to_owned(),
-        old_app: Some(
-            fixture
-                .home
-                .join("dev/glance-v13/e2e-pre/dist/GlanceE2EPre.app"),
-        ),
-        old_app_bundle_id: "com.heyimteee.glance.dev.e2epre".to_owned(),
-        old_app_code_sha256: Some("old-sha".to_owned()),
         settings_open_mb: "28.0".to_owned(),
         settings_closed_mb: "24.4".to_owned(),
     }
@@ -143,7 +136,7 @@ fn release(fixture: &Fixture) -> glance_gate::plan::Plan {
         plan: fixture.plan(),
         approval: fixture.approval().clone(),
         settings: fixture.settings().clone(),
-        switches: Vec::new(),
+        facts: complete_facts(fixture),
         estimate_ms: 0,
         deferred_ms: 0,
     };
@@ -593,33 +586,6 @@ fn a_stale_lock_without_a_current_marker_is_reported() {
 }
 
 #[test]
-fn a_missing_old_app_placeholder_is_reported() {
-    let fixture = Fixture::mac();
-    let mut command = CommandSpec::new("/bin/true");
-    command
-        .env
-        .insert("GLANCE_REAL_INPUT_APP".to_owned(), "<unset>".to_owned());
-    let plan = fixture.plan_with_stages(vec![stage(
-        "away.reg154.rounds",
-        1,
-        Action::Command { command },
-        None,
-    )]);
-    let outcome = run(&fixture, Scope::Away, &plan);
-    assert!(
-        outcome.findings.iter().any(|finding| {
-            finding.code == "app.unset"
-                && finding
-                    .incident
-                    .as_deref()
-                    .is_some_and(|incident| incident.contains("17:25"))
-        }),
-        "findings: {:#?}",
-        outcome.findings
-    );
-}
-
-#[test]
 fn a_stale_tool_is_older_than_its_source() {
     let fixture = Fixture::mac();
     let ctl = fixture.root.join("tools/vsession/build/vsessionctl");
@@ -795,7 +761,7 @@ fn a_release_rehearsal_does_require_the_release_app() {
         plan: fixture.plan(),
         approval: fixture.approval().clone(),
         settings: fixture.settings().clone(),
-        switches: Vec::new(),
+        facts: complete_facts(&fixture),
         estimate_ms: 0,
         deferred_ms: 0,
     };
@@ -1261,13 +1227,6 @@ fn a_rehearsal_plan_and_a_run_plan_with_the_same_facts_key_the_same() {
         app_commit: fixture::APP_COMMIT.to_owned(),
         app_code_sha256: "fixed-sha".to_owned(),
         app_bundle_id: "com.heyimteee.glance.dev".to_owned(),
-        old_app: Some(
-            fixture
-                .home
-                .join("dev/glance-v13/e2e-pre/dist/GlanceE2EPre.app"),
-        ),
-        old_app_bundle_id: "com.heyimteee.glance.dev.e2epre".to_owned(),
-        old_app_code_sha256: Some("old-sha".to_owned()),
         settings_open_mb: "28.0".to_owned(),
         settings_closed_mb: "24.4".to_owned(),
     };
@@ -1330,7 +1289,7 @@ fn the_release_scope_walks_the_release_path_and_has_its_own_token() {
         plan: fixture.plan(),
         approval: fixture.approval().clone(),
         settings: fixture.settings().clone(),
-        switches: Vec::new(),
+        facts: complete_facts(&fixture),
         estimate_ms: 0,
         deferred_ms: 0,
     };
@@ -1442,7 +1401,7 @@ fn a_release_without_a_calibration_record_is_refused() {
         plan: fixture.plan(),
         approval: fixture.approval().clone(),
         settings: fixture.settings().clone(),
-        switches: Vec::new(),
+        facts: complete_facts(&fixture),
         estimate_ms: 0,
         deferred_ms: 0,
     };

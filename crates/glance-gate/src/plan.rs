@@ -472,7 +472,7 @@ pub enum PlanError {
     ApprovalStale { age_ms: u64 },
     ApprovalInFuture { ahead_ms: u64 },
     QuietWindowTooShort { seconds: u64, minimum: u64 },
-    RealCursorRoundsZero,
+    RealCursorRoundsTooFew { rounds: u32, minimum: u32 },
     Reg154AppRequired,
     MissingFact(&'static str),
     NoStagesSelected(Mode),
@@ -508,7 +508,10 @@ impl fmt::Display for PlanError {
                 f,
                 "the quiet window is {seconds} s; the approved floor is {minimum} s"
             ),
-            Self::RealCursorRoundsZero => write!(f, "real-cursor rounds must be at least 1"),
+            Self::RealCursorRoundsTooFew { rounds, minimum } => write!(
+                f,
+                "the away run has {rounds} real-cursor rounds; the record needs at least {minimum}"
+            ),
             Self::Reg154AppRequired => write!(
                 f,
                 "the old-build REG-154 rounds need an app: set GLANCE_453E07B_APP and its hash"
