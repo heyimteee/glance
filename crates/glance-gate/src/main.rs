@@ -767,15 +767,15 @@ fn check_final_command(args: &[String]) -> Result<i32, String> {
         "--user-approved-away",
         &words,
     ]);
-    command.env_clear();
-    for (key, value) in glance_gate::away::final_stage_env(&host, &words) {
-        command.env(key, value);
-    }
-    for name in ["HOME", "PATH", "TMPDIR"] {
-        if let Some(value) = std::env::var_os(name) {
-            command.env(name, value);
-        }
-    }
+    // The same function the runner uses for every stage, so this is the final stage's
+    // environment and not a copy that can drift.
+    let declared = glance_gate::away::final_stage_env(&host, &words)
+        .into_iter()
+        .map(|(key, value)| (key.to_string(), value))
+        .collect();
+    let environment =
+        glance_gate::environment::stage_environment(&std::env::vars().collect(), &declared);
+    command.env_clear().envs(environment.values);
     let status = command
         .status()
         .map_err(|error| format!("run the final proof step: {error}"))?;
@@ -1383,8 +1383,8 @@ impl DisplaySleeper {
 #[cfg(target_os = "macos")]
 impl Drop for DisplaySleeper {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        drop(self.0.kill());
+        drop(self.0.wait());
     }
 }
 
@@ -1406,7 +1406,7 @@ impl WatcherRestarter {
 impl Drop for WatcherRestarter {
     fn drop(&mut self) {
         let mut guard = glance_gate::mac::SystemGuard::new(self.root.clone());
-        let _ = guard.restart_watcher();
+        drop(guard.restart_watcher());
     }
 }
 
