@@ -105,11 +105,15 @@ func logLines(_ path: String, from offset: UInt64) -> (lines: [[String: Any]], n
     return (lines, size)
 }
 
-func waitUntil(timeout: Double, _ condition: () -> Bool) -> Bool {
+/// How often `sendCommand` looks for the app's answer. Only `batch` lowers it; single commands
+/// and the hidden scenarios keep their pace. Reading the log doesn't touch the app.
+var answerPollSeconds = 0.05
+
+func waitUntil(timeout: Double, poll: Double = 0.05, _ condition: () -> Bool) -> Bool {
     let deadline = Date().addingTimeInterval(timeout)
     while Date() < deadline {
         if condition() { return true }
-        Thread.sleep(forTimeInterval: 0.05)
+        Thread.sleep(forTimeInterval: poll)
     }
     return condition()
 }
