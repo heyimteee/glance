@@ -56,7 +56,9 @@ Amendment 2026-12-08 (FAST-135, user approval "go with everything"): the hidden 
 leaves the gate; it never certified a ceiling anyway. The memory and latency rules, sample
 windows, ceilings and what counts as a failure are unchanged, and the visible record still
 certifies. `--final --visible-only` verifies that record and proves the hidden tier from stored
-verdicts instead of re-running it.
+verdicts instead of re-running it. The visible Settings stage runs at the **shipped window
+level**: no `GLANCE_SETTINGS_ABOVE_DISCORD` and no peer-level override. The record stores
+`visible_memory.window_level = shipped`, and `check` refuses a record from an override run.
 
 ## Consequences
 
@@ -87,6 +89,9 @@ verdicts instead of re-running it.
   stored proof before anything visible.
 - `scripts/tests/test_visible_only.py` proves on Linux that the visible-only path starts the
   visible memory stage and no hidden gate/soak, and that a failed proof starts nothing.
+- `tools/vsession/tests/test_calibration.py` proves the visible log needs `GATE done`, every
+  certified number (first switch, preview, idle) and the shipped window level; a missing or
+  `None` number is refused on write and on check.
 - `tools/vsession/tests/test_memory_tier.sh` proves a hidden memory failure stays in the
   evidence as deferred, is never reported as `memory_passed`, and that a >10 MB hidden delta
   does not pass or fail the comparison; `scripts/vsession-memory-overhead.py` records the

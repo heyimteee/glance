@@ -43,7 +43,8 @@ def require_approval():
 
 ROOT = Path(__file__).resolve().parent.parent
 CTL = Path(os.environ.get("VSESSION_CTL", ROOT / "tools/vsession/build/vsessionctl"))
-APP = Path(os.environ.get("VSESSION_FIXED", Path.home() / "dev/glance-v13/t84/dist/Glance.app"))
+_APP_ENV = os.environ.get("VSESSION_FIXED", "")
+APP = Path(_APP_ENV) if _APP_ENV else None
 PEER = Path(os.environ.get("GLANCE_PEER_APP",
                            ROOT / "tools/vsession/peer/dist/GlancePeer.app"))
 OUT = Path("/tmp/opencode/glance-peer-tie.json")
@@ -291,6 +292,9 @@ def launch_peer(batch, peer_state):
 def main():
     approval = require_approval()
     if not approval:
+        return 64
+    if APP is None:
+        print("ABORT: VSESSION_FIXED is required (the fixed .dev test app path)", file=sys.stderr)
         return 64
     hidden = os.environ.get("PEER_TIE_HIDDEN") == "1"
     start_idle = hid_idle()

@@ -498,16 +498,23 @@ func sameFrame(_ first: CGRect?, _ second: CGRect?) -> Bool {
     return first == second
 }
 
-/// Poll until two consecutive reads return the same frame, or the cap elapses. The cap is
-/// always the old fixed wait, so a slow animation keeps exactly its old window.
-func waitForStableFrame(_ seconds: Double, _ probe: () -> CGRect?) -> CGRect? {
+/// Poll until two consecutive reads return the same frame, unchanged for `stable` seconds, or
+/// the cap elapses. The cap is always the old fixed wait, so a slow animation keeps exactly its
+/// old window. FAST-135 item 20: the gear needs the final frame unchanged for 0.5 s.
+func waitForStableFrame(_ seconds: Double, stable: Double = 0.5,
+                        _ probe: () -> CGRect?) -> CGRect? {
     let deadline = Date().addingTimeInterval(seconds)
     var previous = probe()
+    var unchangedSince = Date()
     while Date() < deadline {
         sleepMs(60)
         let current = probe()
-        if sameFrame(previous, current) { return current }
-        previous = current
+        if sameFrame(previous, current) {
+            if Date().timeIntervalSince(unchangedSince) >= stable { return current }
+        } else {
+            previous = current
+            unchangedSince = Date()
+        }
     }
     return nil
 }
@@ -709,6 +716,15 @@ func runFixtures() -> Int32 {
     check("same_frame_rejects_missing",
           !sameFrame(nil, CGRect(x: 560, y: 0, width: 680, height: 220)))
 
+    // FAST-135 item 20: the gear's final frame must stay unchanged for 0.5 s, not two 60 ms
+    // reads. A probe that returns one frame measures the stability window.
+    let stableFrame = CGRect(x: 0, y: 0, width: 680, height: 220)
+    let stableStart = Date()
+    let settled = waitForStableFrame(2.5, stable: 0.5, { stableFrame })
+    let stableElapsed = Date().timeIntervalSince(stableStart)
+    check("stable_frame_needs_half_a_second",
+          (settled.map { $0 == stableFrame } ?? false) && stableElapsed >= 0.45)
+
     // A TERM between down and up must find the press tracked, and an ended press released.
     var pressState = PressState()
     let idlePress = pressState.isDown
@@ -752,9 +768,21 @@ print("REAL data_root=\(dataRootEnv) production=\(productionDataDir) isolated=tr
 let logPath = "\(dataRootEnv)/Logs/Glance.log"
 let targetsPath = "\(dataRootEnv)/Logs/GlanceDev-targets.log"
 let env = ProcessInfo.processInfo.environment
-let devApp = env["GLANCE_REAL_INPUT_APP"] ?? "\(home)/Applications/Glance Dev.app"
+let devApp: String
+if let value = env["GLANCE_REAL_INPUT_APP"], !value.isEmpty {
+    devApp = value
+} else {
+    print("PREFLIGHT_FAILED GLANCE_REAL_INPUT_APP=missing; the fixed .dev app path is required")
+    exit(64)
+}
 let devBundle = env["GLANCE_REAL_INPUT_BUNDLE_ID"] ?? "com.heyimteee.glance.dev"
-let peerApp = env["GLANCE_REAL_INPUT_PEER_APP"] ?? "\(home)/dev/glance-v13/t85/tools/vsession/peer/dist/GlancePeer.app"
+let peerApp: String
+if let value = env["GLANCE_REAL_INPUT_PEER_APP"], !value.isEmpty {
+    peerApp = value
+} else {
+    print("PREFLIGHT_FAILED GLANCE_REAL_INPUT_PEER_APP=missing; the repo peer path is required")
+    exit(64)
+}
 let peerBundle = "com.heyimteee.glance.dev.peer"
 let peerOut = "/tmp/opencode/glance-real-input-peer.json"
 let peerKeyOut = "/tmp/opencode/glance-real-input-peer-keys.json"
@@ -1059,9 +1087,9 @@ func menuSettings() -> Bool {
     guard let raw = statusRect else { return false }
     let point = CGPoint(x: raw.midX, y: raw.midY)
     click(point)
-    // The Up keys need the status menu open, not 350 ms of wall time. The panel it opens is
-    // still verified by the `window ` line; a menu that closes early fails that check.
-    _ = waitFor(0.35) { devMenuWindowPresent() }
+    // FAST-135 item 20: the Up keys need the status menu open; keep the old fixed 350 ms so a
+    // menu that opens late or closes early has exactly the old window before the first key.
+    sleepMs(350)
     // Select from the fixed bottom of the menu: Up -> Quit, Up -> Memory Monitor, Up ->
     // Settings…, Return. A top-down Down count drifted once the first-run items changed.
     for _ in 0..<3 {
@@ -1093,23 +1121,6 @@ func lastHash(in text: String) -> String {
     let line = text.split(separator: "\n").last { $0.contains("hash=") }.map(String.init) ?? ""
     guard let range = line.range(of: "hash=") else { return "" }
     return String(line[range.upperBound...].prefix(while: { $0.isNumber }))
-}
-
-/// The app rewrites the real-input targets file after a pane attach and after a scroll edge.
-/// A modification newer than the action that should cause it is that action's completion
-/// signal; the cap at the call site stays the old fixed wait.
-func targetsModified(after date: Date) -> Bool {
-    guard let attrs = try? FileManager.default.attributesOfItem(atPath: targetsPath),
-          let modified = attrs[.modificationDate] as? Date else { return false }
-    return modified > date
-}
-
-/// A fresh targets file that names this pane's controls: the pane attach has finished, which
-/// is what the old 300 + 200 ms after a row click was waiting for.
-func freshTargets(forRow row: Int, after date: Date) -> Bool {
-    guard targetsModified(after: date) else { return false }
-    let fresh = parseTargets(read(targetsPath))
-    return fresh.controls.keys.contains { $0.hasPrefix("p\(row)-") }
 }
 
 func lastLevel(in text: String) -> Int? {
@@ -1357,9 +1368,9 @@ func fixedGearClick() -> Bool {
         }
         quartzMove(CGPoint(x: x, y: 8))
         // The grow spring (0.36 s at Balanced, 0.72 s at Calm) has already run while the sweep
-        // moved through the band; two equal panel frames prove it stopped. The 2.5 s cap is the
-        // old fixed wait, so a slow wake keeps its whole window.
-        guard let panel = waitForStableFrame(2.5, { notchPanel() }) else {
+        // moved through the band; the final frame unchanged for 0.5 s proves it stopped. The
+        // 2.5 s cap is the old fixed wait, so a slow wake keeps its whole window (FAST-135).
+        guard let panel = waitForStableFrame(2.5, stable: 0.5, { notchPanel() }) else {
             print("REAL gear_panel=missing attempt=\(attempt)")
             _ = waitFor(0.5) { notchPanel() != nil }
             continue
@@ -1387,16 +1398,15 @@ func scrollSettingsPage(targets: Targets) {
     guard let window = targets.window else { return }
     let point = CGPoint(x: window.midX + 120, y: window.midY)
     abortIfUserWindow(quartz(point), "scroll", click: false)
-    let scrollStart = Date()
     let source = CGEventSource(stateID: .hidSystemState)
     if let event = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 1, wheel1: -800, wheel2: 0, wheel3: 0) {
         event.location = quartz(point)
         event.setIntegerValueField(.eventSourceUserData, value: harnessEventTag)
         event.post(tap: .cghidEventTap)
     }
-    // The app rewrites the targets file from its deferred scroll-edge pass; wait for that write
-    // so the caller's re-read cannot see the pre-scroll rects. Cap stays the old 300 ms.
-    _ = waitFor(0.3) { targetsModified(after: scrollStart) }
+    // The app rewrites the targets file from its deferred scroll-edge pass. Keep the old fixed
+    // 300 ms so a late second write can still land before the caller re-reads (FAST-135 item 20).
+    sleepMs(300)
 }
 
 func readState(from offset: UInt64) -> String {
@@ -1523,9 +1533,9 @@ for run in 0..<runs {
         break
     }
     peerRunning.activate(options: [.activateAllWindows])
-    // Activation is setup, not a check: wait for the peer to be front instead of a fixed
-    // 350 ms. The guard below still aborts when it never becomes front.
-    _ = waitFor(0.35) { NSWorkspace.shared.frontmostApplication?.processIdentifier == peerPID }
+    // FAST-135 item 20: keep the old fixed 350 ms. A peer that loses the front after a quick
+    // condition became true must have the same chance to show before the read below.
+    sleepMs(350)
     if NSWorkspace.shared.frontmostApplication?.processIdentifier != peerPID {
         report.append("REAL ABORT peer_not_frontmost front_pid=\(NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0) expected=\(peerPID)")
         print(report.last!)
@@ -1539,7 +1549,8 @@ for run in 0..<runs {
     // the peer as front so the otherFront/key-window assertions still hold.
     if !cold, let dev = running(devBundle) {
         dev.activate(options: [.activateAllWindows])
-        _ = waitFor(0.3) { NSWorkspace.shared.frontmostApplication?.processIdentifier == dev.processIdentifier }
+        // FAST-135 item 20: keep the old fixed 300 ms before the status-menu click.
+        sleepMs(300)
     }
     watch.lap("dev_front")
 
@@ -1547,8 +1558,9 @@ for run in 0..<runs {
     var opened = menuSettings()
     if !opened {
         key(53)
-        // The retry needs the old menu gone before it clicks the status item again.
-        _ = waitFor(0.4) { !devMenuWindowPresent() }
+        // The retry needs the old menu gone before it clicks the status item again. Keep the old
+        // fixed 400 ms: a menu that reopens late must have the same chance to show.
+        sleepMs(400)
         opened = menuSettings()
     }
     guard opened else {
@@ -1573,7 +1585,8 @@ for run in 0..<runs {
     watch.lap("ready")
     if !cold, peerPID > 0, let peerRunning = NSRunningApplication(processIdentifier: peerPID) {
         peerRunning.activate(options: [.activateAllWindows])
-        _ = waitFor(0.25) { NSWorkspace.shared.frontmostApplication?.processIdentifier == peerPID }
+        // FAST-135 item 20: keep the old fixed 250 ms before the keeps read.
+        sleepMs(250)
     }
     watch.lap("peer_front")
     let log = readState(from: before)
@@ -1652,7 +1665,6 @@ for run in 0..<runs {
     var rowGuardOK = true
     for row in [1, 2, 0] {
         let rowLog = logOffset(logPath)
-        let attachStart = Date()
         var rowPoint: CGPoint?
         if let rect = targets.rows[row] {
             rowPoint = CGPoint(x: rect.midX, y: rect.midY)
@@ -1678,9 +1690,9 @@ for run in 0..<runs {
             click(point)
         }
         // The select line is written before the pane attaches; the attach rewrites the targets
-        // file. Wait for that fresh write (the old 300 + 200 ms), so the reach read below cannot
-        // race the attach. A late or failed attach still spends the full old window.
-        _ = waitFor(0.5) { freshTargets(forRow: row, after: attachStart) }
+        // file. Keep the old 300 + 200 ms fixed window (FAST-135 item 20), so a late second
+        // attach can still show before the reach read.
+        sleepMs(500)
         let lines = readState(from: rowLog)
         let committed = rowCommitted(lines, row: row)
         if committed, let t = logTime(lines), t > clickStart { clickLatencies.append(t - clickStart) }
@@ -1753,9 +1765,10 @@ for run in 0..<runs {
 
     let popupLog = logOffset(logPath)
     _ = clickControl("display", targets: targets)
-    // The Down/Return need the popup menu open. The popup check still requires a new hash, so a
-    // menu that closes early fails it exactly as before.
-    _ = waitFor(0.3) { devMenuWindowPresent() }
+    // The Down/Return need the popup menu open. Keep the old fixed 300 ms: a menu that closes
+    // early must still be closed when the keys arrive, not merely when the first condition was
+    // observed (FAST-135 item 20).
+    sleepMs(300)
     key(125)
     key(36)
     // Wait for the selection's fingerprint; a selection that never lands still fails.

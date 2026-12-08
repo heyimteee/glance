@@ -44,8 +44,16 @@ def require_approval():
 
 ROOT = Path(__file__).resolve().parent.parent
 V = Path(os.environ.get("VSESSION_CTL", ROOT / "tools/vsession/build/vsessionctl"))
-APP = Path(os.environ.get("VSESSION_FIXED", Path.home() / "dev/glance-v13/t84/dist/Glance.app"))
+_APP_ENV = os.environ.get("VSESSION_FIXED", "")
+APP = Path(_APP_ENV) if _APP_ENV else None
 IDLE_MIN = 0.0
+
+
+def require_app():
+    if APP is None:
+        print("ABORT: VSESSION_FIXED is required (the fixed .dev test app path)", file=sys.stderr)
+        return False
+    return True
 
 
 def idle():
@@ -219,7 +227,9 @@ def atomic_sample(batch, x, y):
 
 def atomic_mismatch(batch, x, y, app_pid):
     first, route = atomic_sample(batch, x, y)
-    time.sleep(0.02)
+    # FAST-135 item 20: the old sweep's two samples were 100 ms apart. Two samples 20 ms apart
+    # could both sit before a late routing change; keep the old spacing.
+    time.sleep(0.10)
     second, route2 = atomic_sample(batch, x, y)
     if first != second:
         target = (route.get("model", {}) or {}).get("target", 0)
@@ -266,21 +276,21 @@ def wait_panel(batch, wanted, deadline, stable=0.4):
     return False
 
 
-def expanded(key):
-    frame = frame_size(key[0])
-    return bool(key[1]) and frame is not None and frame[3] > 100.0
-
-
 def collapsed(key):
     frame = frame_size(key[0])
     return not key[1] or (frame is not None and frame[3] <= 100.0)
 
 
-def wait_expanded(batch, deadline=2.5, stable=0.4):
+def wait_expanded(batch, deadline=2.5, stable=0.4, min_height=100.0):
     # The old sweep slept a flat 2.5 s for the grow spring. The condition is readable: the
     # panel's frame, onscreen flag and click-through state stop changing. The 2.5 s cap stays so
-    # a panel that never settles behaves exactly like today.
-    return wait_panel(batch, expanded, deadline, stable=stable)
+    # a panel that never settles behaves exactly like today. The hover grid uses the approved
+    # alternative: the final 220 pt frame, unchanged for 0.75 s.
+    def wanted(key):
+        frame = frame_size(key[0])
+        return bool(key[1]) and frame is not None and frame[3] >= min_height
+
+    return wait_panel(batch, wanted, deadline, stable=stable)
 
 
 def wait_collapsed(batch, deadline=1.5, stable=0.2):
@@ -310,6 +320,8 @@ def inside_expanded(trace, screen_height, x, y):
 def main():
     approval = require_approval()
     if not approval:
+        return 64
+    if not require_app():
         return 64
     start_idle = idle()
     start_events = real_input_events()
@@ -409,9 +421,10 @@ def main():
             check(x, 600)
         phase("dormant", before, 5)
         move(batch, 900, 8, 20)
-        # Wait for the grow spring only while the panel is still changing; the 2.5 s cap keeps
-        # today's behaviour for a panel that never settles.
-        if not wait_expanded(batch, deadline=2.5):
+        # Wait for the grow spring only while the panel is still changing. FAST-135 item 20:
+        # the old sweep waited the full 2.5 s before the hover grid; the approved equivalent is
+        # the final 220 pt frame, unchanged for 0.75 s, with the same 2.5 s cap.
+        if not wait_expanded(batch, deadline=2.5, stable=0.75, min_height=220.0):
             print("ORACLE WARN: grow spring did not settle before the hover grid",
                   file=sys.stderr)
         screen_height = None
