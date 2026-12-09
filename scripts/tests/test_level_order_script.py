@@ -104,6 +104,20 @@ class LevelOrderCursorTest(unittest.TestCase):
             "the post-click path bypasses the guard",
         )
 
+    def test_system_chrome_overlays_do_not_shadow_the_peer_click_check(self):
+        # macOS keeps resident full-screen system chrome windows at/above dock level (e.g.
+        # Screenshot / screencaptureui at layer 24). The topmost-owner guard before posting
+        # the peer click must skip only those named system chrome overlays at/above dock
+        # level, while continuing to refuse any user window at any layer.
+        text = source()
+        chrome = function_body(text, "isSystemChromeOverlay")
+        self.assertIn("CGWindowLevelForKey(.dockWindow)", chrome)
+        self.assertIn('"Screenshot"', chrome)
+        self.assertIn('"Window Server"', chrome)
+        self.assertIn("window.layer >= dock", chrome)
+        click_guard = text[text.index("let candidates = ["): text.index("CGWarpMouseCursorPosition(clickPoint)")]
+        self.assertIn("!isSystemChromeOverlay($0)", click_guard)
+
 
 if __name__ == "__main__":
     unittest.main()

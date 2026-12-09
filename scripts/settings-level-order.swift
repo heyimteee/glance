@@ -280,6 +280,7 @@ struct Window {
     let number: CGWindowID
     let layer: Int
     let bounds: CGRect
+    let ownerName: String
     let name: String
 }
 func onScreenWindows() -> [Window] {
@@ -299,9 +300,22 @@ func onScreenWindows() -> [Window] {
             number: number,
             layer: layer,
             bounds: bounds,
+            ownerName: entry[kCGWindowOwnerName as String] as? String ?? "",
             name: entry[kCGWindowName as String] as? String ?? ""
         )
     }
+}
+
+/// Non-interactive macOS system chrome windows at or above dock level (such as the resident
+/// full-screen `Screenshot` / `screencaptureui` overlay at layer 24) do not intercept clicks
+/// on our normal-level peer window; user windows at any layer still block the click.
+func isSystemChromeOverlay(_ window: Window) -> Bool {
+    let dock = Int(CGWindowLevelForKey(.dockWindow))
+    guard window.layer >= dock else { return false }
+    return [
+        "Window Server", "Dock", "SystemUIServer", "ControlCenter",
+        "Notification Center", "Siri", "Screenshot",
+    ].contains(window.ownerName)
 }
 
 func findSettings(_ windows: [Window]) -> Window? {
@@ -359,9 +373,14 @@ guard let clickPoint = candidates.first(where: { !settingsFrame.contains($0) }) 
     peer.terminate()
     die("the peer window is fully covered by Settings; move the peer origin")
 }
-guard let owner = onScreenWindows().first(where: { $0.bounds.contains(clickPoint) })?.pid,
-      owner == peerPid else {
-    die("the topmost window at the click point is not our peer; nothing was posted")
+let topmost = onScreenWindows().first(where: {
+    !isSystemChromeOverlay($0) && $0.bounds.contains(clickPoint)
+})
+guard let owner = topmost?.pid, owner == peerPid else {
+    let detail = topmost.map {
+        "owner=\($0.ownerName)(\($0.pid)) layer=\($0.layer) bounds=\($0.bounds)"
+    } ?? "none"
+    die("the topmost window at the click point is not our peer (\(detail)); nothing was posted")
 }
 CGWarpMouseCursorPosition(clickPoint)
 placedCursor = clickPoint
