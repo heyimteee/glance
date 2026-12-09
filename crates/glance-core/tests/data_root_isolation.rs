@@ -221,7 +221,7 @@ fn a_dev_build_writing_config_never_touches_the_production_file() {
     assert_eq!(first_launch.config, AppConfig::default());
     assert_eq!(first_launch.status, ConfigLoadStatus::Missing);
     let dev_config = AppConfig {
-        hover_delay_ms: 999,
+        hover_delay_ms: 555,
         calendar_enabled: true,
         ..AppConfig::default()
     };
@@ -234,7 +234,7 @@ fn a_dev_build_writing_config_never_touches_the_production_file() {
     );
     assert_eq!(
         dev_store.load().expect("read dev config").hover_delay_ms,
-        999
+        555
     );
     assert_ne!(dev_store.path(), production_path.as_path());
 }

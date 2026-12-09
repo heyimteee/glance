@@ -39,7 +39,7 @@ use glance_core::calendar::{
     CalendarAuthStatus, CalendarColor, CalendarDayBounds, CalendarItem, CalendarItemKind,
     CalendarWeekSnapshot, DAYS_PER_WEEK, MAX_ITEMS_PER_DAY,
 };
-use glance_core::config::{AppConfig, ConfigLoadStatus, ConfigStore};
+use glance_core::config::{AppConfig, ConfigLoadStatus, ConfigSaver, ConfigStore};
 use glance_core::diag::{self, Level};
 use glance_core::display::{
     DisplayFullscreenState, DisplayGeometry, NotchDimensions, NotchGeometry, Rect,
@@ -114,6 +114,9 @@ static SETTINGS_WINDOW_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 /// Monotonic count of Calendar authorization re-reads requested by the app (gate evidence).
 static CALENDAR_RECHECKS: AtomicU64 = AtomicU64::new(0);
+
+/// Coalesced off-main-thread config writer drained synchronously in `on_quit`.
+static CONFIG_SAVER: Mutex<Option<Arc<ConfigSaver>>> = Mutex::new(None);
 
 /// Unix ms when the Settings open request was built (gate evidence).
 static SETTINGS_REQUEST_MS: AtomicU64 = AtomicU64::new(0);
@@ -1072,17 +1075,42 @@ const fn decode_phase(code: u8) -> NotchPhase {
     }
 }
 
-fn load_runtime_config() -> (Option<Arc<ConfigStore>>, AppConfig) {
+fn load_runtime_config() -> (Option<Arc<ConfigSaver>>, AppConfig) {
     match ConfigStore::default_location() {
         Ok(store) => {
             let loaded = store.load_or_default();
-            if let ConfigLoadStatus::RecoveredFromCorrupt { reason } = loaded.status {
-                diag::event(Level::Warn, "config.recovered_default")
-                    .error(&reason)
-                    .private("path", store.path().display().to_string())
-                    .emit();
+            match loaded.status {
+                ConfigLoadStatus::Loaded | ConfigLoadStatus::Missing => {}
+                ConfigLoadStatus::RecoveredFromBackup { reason } => {
+                    let mut event = diag::event(Level::Warn, "config.recovered_backup")
+                        .private("path", store.path().display().to_string());
+                    if let Some(reason) = reason {
+                        event = event.error(&reason);
+                    }
+                    event.emit();
+                }
+                ConfigLoadStatus::RecoveredFromCorrupt { reason } => {
+                    diag::event(Level::Warn, "config.recovered_default")
+                        .error(&reason)
+                        .private("path", store.path().display().to_string())
+                        .emit();
+                }
             }
-            (Some(Arc::new(store)), loaded.config)
+            match store.saver() {
+                Ok(saver) => {
+                    let saver = Arc::new(saver);
+                    if let Ok(mut slot) = CONFIG_SAVER.lock() {
+                        *slot = Some(Arc::clone(&saver));
+                    }
+                    (Some(saver), loaded.config)
+                }
+                Err(err) => {
+                    diag::event(Level::Error, "config.saver_spawn_failed")
+                        .error(&err)
+                        .emit();
+                    (None, loaded.config)
+                }
+            }
         }
         Err(err) => {
             diag::event(Level::Error, "config.persistence_disabled")
@@ -1558,7 +1586,7 @@ fn spawn_startup_shelf_loader(
 }
 
 struct StartupEnvironment {
-    config_store: Option<Arc<ConfigStore>>,
+    config_saver: Option<Arc<ConfigSaver>>,
     shelf_store: Option<Arc<ShelfStore>>,
     initial_displays: Vec<DisplayGeometry>,
     initial_active_display_uuid: Option<String>,
@@ -1573,7 +1601,7 @@ fn wire_overlay_command_sink(
     startup: StartupEnvironment,
 ) {
     let StartupEnvironment {
-        config_store,
+        config_saver,
         shelf_store,
         initial_displays,
         initial_active_display_uuid,
@@ -2025,12 +2053,8 @@ fn wire_overlay_command_sink(
             let _ = visible;
         }
         PlatformCommand::SaveConfig(cfg) => {
-            if let Some(store) = &config_store
-                && let Err(err) = store.save(&cfg)
-            {
-                diag::event(Level::Error, "config.save_failed")
-                    .error(&err)
-                    .emit();
+            if let Some(saver) = &config_saver {
+                saver.enqueue(*cfg);
             }
             sync_open_settings_from_overlay(&cmd_overlay, &cmd_settings);
         }
@@ -2326,6 +2350,12 @@ fn on_quit(_state: &mut (), _tx: &mut Tx) {
             }
         });
     }
+    let saver = CONFIG_SAVER.lock().ok().and_then(|mut slot| slot.take());
+    if let Some(saver) = saver
+        && !saver.flush(Duration::from_secs(2))
+    {
+        diag::event(Level::Warn, "config.flush_timeout").emit();
+    }
     // The last event of the session; give the writer a bounded chance to reach the file.
     diag::event(Level::Info, "app.exit").emit();
     diag::flush(Duration::from_secs(1));
@@ -2356,7 +2386,7 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
     }
     let live_phase = Arc::new(AtomicU8::new(encode_phase(NotchPhase::WarmDormant)));
     let settings_slot: SettingsWindowSlot = Arc::new(Mutex::new(None));
-    let (config_store, initial_config) = load_runtime_config();
+    let (config_saver, initial_config) = load_runtime_config();
     let (shelf_store, startup_shelf) = load_runtime_shelf_store();
 
     #[cfg(target_os = "macos")]
@@ -3507,7 +3537,7 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
         Arc::clone(&settings_slot),
         Arc::clone(&live_phase),
         StartupEnvironment {
-            config_store,
+            config_saver,
             shelf_store: shelf_store.clone(),
             initial_displays,
             initial_active_display_uuid,
