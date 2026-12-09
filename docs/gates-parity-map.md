@@ -7,7 +7,10 @@ scripts in full (`scripts/vsession-mac-gate.sh`, `scripts/vsession-away-bundle.s
 Every old check below is either mapped to an exact stage/preflight ID, to a prepare
 step, to a plan-level guard, to the script that a stage still invokes, explicitly
 removed with its approval reference, or marked UNMAPPED. Nothing was mapped by
-guesswork: a name that no stage carries is recorded as unmapped.
+guesswork: a name that no stage carries is recorded as unmapped. Rows for C8, V2, V23, C1 and
+decision 6 were updated by #165 for the work that landed after the Wave 1 audit (#168 data
+scenarios, #170 work budgets, #172 paired harness, #174 release engine); rows not listed there
+are unchanged, and unmapped rows stay unmapped unless a stage was verified in code.
 
 Status codes used in the tables:
 
@@ -37,12 +40,12 @@ Counts are over the rows of the four audit tables plus the canary table below
 
 | Class | Rows |
 |---|---|
-| stage | 65 |
+| stage | 66 |
 | prepare | 4 |
 | plan | 6 |
 | script | 32 |
 | removed | 2 |
-| unmapped | 6 |
+| unmapped | 5 |
 | total | 115 |
 
 <!-- COUNTS:END -->
@@ -125,7 +128,7 @@ that live only inside the script are therefore preserved by invocation, marked
 | ID | Old check | New home | Status |
 |---|---|---|---|
 | V1 | Mode combinations: `--memory-only`, `--visible-only`, `--stop-after-proof`, `--final` XOR `--recalibrate`, approval-required modes | Mode guards stay inside the script invoked by `away.final` / `release-gate.hidden-memory` | script |
-| V2 | `GLANCE_GATE_OPEN_MB`/`CLOSE_MB` refused in `--final` (ADR 0006) | `check-release.sh` (invoked by the script's final path; also the release engine's step list) | script |
+| V2 | `GLANCE_GATE_OPEN_MB`/`CLOSE_MB` refused in `--final` (ADR 0006) | `check-release.sh` (invoked by the script's final path; the #174 release engine, `release.rs` + `scripts/glance-release.sh`, consumes the certified numbers from `evidence.env` and refuses to publish on any guard failure, but the env-override refusal itself stays in the scripts) | script |
 | V3 | macOS-only script | Plan `HostOs` (planner refuses non-macOS hosts for away/final) | plan |
 | V4 | Regression-ledger coverage (`check-regressions.sh`) runs first | Inside the invoked script (both `away.final` and `release-gate.hidden-memory` paths) | script |
 | V5 | Visible-only fixed-app guards (not /Applications, exists, `.dev` bundle, executable, `GlanceCommit`, hash) | Script-internal under `away.final`; the same app is also `away.preflight.fixed-app` | script |
@@ -146,7 +149,7 @@ that live only inside the script are therefore preserved by invocation, marked
 | V20 | Settled-category diagnostics and host-baseline reporting | Script-internal diagnostics | script |
 | V21 | Peak and fast-churn Malloc Small reports (advisory, no ceiling) | Script-internal advisory output; never enforced old or new | script |
 | V22 | Settled-sample contract: `settled=true` at ≥14 s for compact/expanded/settings stages (`--final`) | Script-internal under `away.final`; the product gate still emits `GATE_SETTLE` | script |
-| V23 | Compact-playing contract: 0 presents, wakes ≤ seconds+3, wing attached, `ok`, idle CPU <0.05%, timer armed (`--final`) | Script-internal under `away.final`. Per-interaction work budgets (#170) are not in this base; until they land this stays script-level | script |
+| V23 | Compact-playing contract: 0 presents, wakes ≤ seconds+3, wing attached, `ok`, idle CPU <0.05%, timer armed (`--final`) | Script-internal under `away.final`. Per-interaction work budgets (#170: `work_budget.rs` + `scripts/vsession-work-budgets.py`) now type the presents/wakeups counters from the same `GATE_COMPACT_PLAYING` lines (`idle_open_notch`: presents 0, wakeups 0), but no catalog stage invokes them at this base and this compact-playing contract stays script-level | script |
 | V24 | App exit status and `GATE_MODE` match the requested mode | Script-internal | script |
 | V25 | Focus/cursor contract: start evidence present, summary unchanged, nothing changed, Glance never active | Script-internal; front-app recording also `away.focus.start`/`away.focus.end` | script |
 | V26 | `GATE_KEYS forwarded=0 suppressed≥1 unchanged=true` | Script-internal (product-gate evidence parsed by the script) | script |
@@ -186,14 +189,14 @@ was verified in the named source, not assumed from the name.
 
 | ID | Control | Exists as | Status |
 |---|---|---|---|
-| C1 | pre-#155 `914edea` (non-key open takes keyboard) | Mock mutation only: `data_scenario.rs` ("914edea-like") and its tests. There is no canary app and no catalog stage for it; the runnable #155-family canary is the activation canary (C4) and the positive check is `scenario.reg-t155.fixed` | unmapped |
+| C1 | pre-#155 `914edea` (non-key open takes keyboard) | Mock mutation only: `data_scenario.rs` ("914edea-like") and its tests. #168 added the Notch data scenarios (`tools/vsession/scenarios/notch/*.json`) beside the Settings ones, decoded by the same Rust/Swift schema; that does not change this row. There is no canary app and no catalog stage for it; the runnable #155-family canary is the activation canary (C4) and the positive check is `scenario.reg-t155.fixed` | unmapped |
 | C2 | `Canary027` (REG-027) | `VSESSION_CANARY027` app role; `scenario.reg027.canary`, `preflight.canary.reg027` | stage |
 | C3 | `Pre076` (REG-076) | `VSESSION_PRE076` app role; `scenario.reg076.canary`, `scenario.settings-scroll.canary.{n}`, `preflight.canary.reg076` | stage |
 | C4 | `CanaryActivation` (REG-155 selector patch) | `VSESSION_CANARY_ACT` app role; `scenario.activation.canary`, `preflight.canary.activation` | stage |
 | C5 | `GLANCE_VOCCLUSION=0` (REG-157 override off) | Env on `scenario.reg157.negative.{n}`; read by the dylib | stage |
 | C6 | `GLANCE_VHOTKEY=0` (hotkey not registered) | Env on `scenario.shelf-hotkey.off-canary.{n}` | stage |
 | C7 | `GLANCE_VHOTKEYLEAK=1` (hotkey leak) | Env on `scenario.shelf-hotkey.leak-canary.{n}` | stage |
-| C8 | `GLANCE_VCAPTUREBLANK=1` (blank opaque capture) | Env var exists in `tools/vsession/dylib/src/vp_capture.m` (`getenv`) with a red proof in the regression ledger, but no catalog stage sets it; verified absent from catalog.rs at this base. Needs a stage (or an explicit accept-as-red-proof-only decision) before it can guard a switch | unmapped |
+| C8 | `GLANCE_VCAPTUREBLANK=1` (blank opaque capture) | Env on `scenario.hidden-flow.blank.canary` (catalog.rs) and the matching run in `vsession-mac-gate.sh`. The dylib (`vp_capture.m`) substitutes coverage 1.0 / luminance 255 / stddev 0 for every capture, so `hidden_settings_captured` must fail and nothing else (`--expect-fail=hidden_settings_captured`, REG-T104-1); `script_coverage.rs` proves the shell and catalog argv/env identical | stage |
 
 ## The #157 user decisions
 
@@ -209,7 +212,7 @@ scope, at this base.
 | 3 | Dead REG-154 runs and duplicate hidden Settings gate leave the away run | Approved; see A17 (removed) and A20 (duplicate removed, check kept in prepare) |
 | 4 | "Away" + 30 quiet seconds (later a 5-second countdown) instead of 10 quiet minutes | Approved at 30 s (`away.quiet`); the 5-second countdown is later work, not in this base |
 | 5 | Real mouse only after macOS/display/pointer-tool changes; 3 rounds instead of 10 | Approved in part, withdrawn in part: the real cursor keeps 10 rounds (a 3-round record verifies only via the explicit `--real-cursor-rounds` switch, floor 3); env/tool-keyed reuse stands |
-| 6 | Settings memory at 6 s and idle CPU over 10 s/page, after paired proof | Approved only after the paired proof and an ADR 0006 amendment; explicitly NOT used for v1.3.5. No measurement window changes in this base |
+| 6 | Settings memory at 6 s and idle CPU over 10 s/page, after paired proof | Approved only after the paired proof and an ADR 0006 amendment; explicitly NOT used for v1.3.5. The #172 paired harness (`paired_measure.rs`) landed to judge exactly that proof (`EligibleForProposal` vs `KeepCurrent`) without activating shorter windows; no measurement window changes in this base |
 
 ## What is still required before switching or deleting the old scripts
 
@@ -223,7 +226,9 @@ mode is switched by default, the lead still owes, on the Mac:
    measured there), including side-by-side lanes if they disturb each other.
 3. The three canary apps built/present on the Mac and the negative controls C5–C7
    observed failing on their named checks; a decision on C1 (real 914edea canary vs
-   mock-only) and C8 (a `GLANCE_VCAPTUREBLANK` stage vs red-proof-only).
+   mock-only). C8 now has its stage (`scenario.hidden-flow.blank.canary`) in both the
+   shell gate and the catalog; observing it fail `hidden_settings_captured` on the Mac
+   is still owed here.
 4. A decision on the `script`-class checks (V1–V35, G8–G10): keep the scripts as
    stage commands indefinitely, or break them into stage IDs. Until then their
    internal checks are preserved by invocation only, and V13/G5/G12/G13 remain

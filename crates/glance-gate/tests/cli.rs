@@ -38,8 +38,8 @@ fn the_dry_run_command_prints_the_hidden_plan_on_linux() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("Glance gate plan"));
     assert!(stdout.contains("mode=hidden"));
-    assert!(stdout.contains("stages=40"));
-    assert!(stdout.contains("invocations=49"));
+    assert!(stdout.contains("stages=41"));
+    assert!(stdout.contains("invocations=50"));
     assert!(stdout.contains("deferred"));
     assert!(stdout.contains("release-gate.hidden-memory"));
     assert!(stdout.contains("scenario.reg027.canary"));
@@ -62,7 +62,7 @@ fn the_plan_command_exposes_the_typed_plan_as_json() {
     let plan: serde_json::Value = serde_json::from_slice(&output.stdout).expect("typed plan JSON");
     assert_eq!(plan["schema"], 2);
     assert_eq!(plan["mode"], "hidden");
-    assert_eq!(plan["stages"].as_array().map(Vec::len), Some(40));
+    assert_eq!(plan["stages"].as_array().map(Vec::len), Some(41));
     assert_eq!(plan["preflight"].as_array().map(Vec::len), Some(17));
     assert_eq!(plan["deferred"].as_array().map(Vec::len), Some(0));
 }

@@ -17,7 +17,8 @@ use glance_gate::quick::{
     quick_build_refusal, release_only, run,
 };
 use glance_gate::stage::{
-    Action, CommandSpec, Exclusivity, Input, Phase, Resources, Stage, StageGroup, Storable, Tier,
+    Action, CommandSpec, Exclusivity, Input, Phase, Resources, ScenarioExpectation, Stage,
+    StageGroup, Storable, Tier,
 };
 use glance_gate::stored::{Lookup, StageKey, StoreError, StoredPass, StoredVerdicts};
 use glance_gate::verdict::{FailureClass, StageOutcome, Verdict};
@@ -76,6 +77,14 @@ fn hidden_executions(quick: &glance_gate::quick::QuickPlan) -> Vec<FakeExecution
                 .stages
                 .iter()
                 .map(|planned| match &planned.stage.action {
+                    Action::Scenario {
+                        expectation: ScenarioExpectation::Canary { must_fail },
+                        ..
+                    } => {
+                        let checks: Vec<(&str, bool)> =
+                            must_fail.iter().map(|id| (id.as_str(), false)).collect();
+                        FakeExecution::pass(write_scenario_output(&checks, false))
+                    }
                     Action::Scenario { .. } => FakeExecution::pass(output.clone()),
                     _ => FakeExecution::pass(""),
                 })
