@@ -115,6 +115,7 @@ fn the_first_dry_run_prints_the_short_mode() {
     assert!(stdout.contains("not in quick mode"), "{stdout}");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn the_real_quick_run_refuses_on_linux_with_the_environment_exit_code() {
     let output = command()
@@ -127,6 +128,7 @@ fn the_real_quick_run_refuses_on_linux_with_the_environment_exit_code() {
     assert!(stderr.contains("Mac app"), "stderr: {stderr}");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn the_real_run_refuses_on_linux_with_the_environment_exit_code() {
     let output = command()
@@ -468,6 +470,8 @@ fn the_away_run_refuses_stored_verdict_options_instead_of_ignoring_them() {
     assert!(stderr.contains("--store"), "{stderr}");
 }
 
+// The exit-75 refusal only happens off-Mac; on macOS this command proceeds past it.
+#[cfg(target_os = "linux")]
 #[test]
 fn prepare_needs_no_approval_words() {
     let output = command()
