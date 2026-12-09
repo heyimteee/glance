@@ -57,7 +57,25 @@ use glance_core::settings_page_build::{PageBuild, PageBuildPhase, PageBuildTurn}
 use glance_core::telemetry::phase_label;
 
 use crate::focus;
+use crate::scheduler::{self, ScheduleKey, ScheduleScope};
 use theme::RgbColor;
+
+const KEY_TELEMETRY: ScheduleKey = ScheduleKey::new("settings.telemetry");
+const KEY_PREVIEW_FINISHED: ScheduleKey = ScheduleKey::new("settings.preview_finished");
+const KEY_PREVIEW_REKEY: ScheduleKey = ScheduleKey::new("settings.preview_rekey");
+const KEY_MEMORY_REFRESH: ScheduleKey = ScheduleKey::new("settings.memory_refresh");
+const KEY_GEOMETRY_RESIZE: ScheduleKey = ScheduleKey::new("settings.geometry_resize");
+const KEY_SCROLL_EDGE: ScheduleKey = ScheduleKey::new("settings.scroll_edge");
+const KEY_ADVANCE_BUILD: ScheduleKey = ScheduleKey::new("settings.advance_build");
+const KEY_PAGE_BUILD_TURN: ScheduleKey = ScheduleKey::new("settings.page_build_turn");
+const KEY_PREBUILD_NEXT_PANE: ScheduleKey = ScheduleKey::new("settings.prebuild_next_pane");
+const KEY_MAKE_KEY_DEFERRED: ScheduleKey = ScheduleKey::new("settings.make_key_deferred");
+const KEY_ACTIVATE_AFTER_MENU: ScheduleKey = ScheduleKey::new("settings.activate_after_menu");
+const KEY_ACTIVATE_RETRY: ScheduleKey = ScheduleKey::new("settings.activate_retry");
+const KEY_QA_MENU_CAPTURE: ScheduleKey = ScheduleKey::new("settings.qa_menu_capture");
+const KEY_OPEN_CONFIGURE: ScheduleKey = ScheduleKey::new("settings.open_configure");
+const KEY_REOPEN: ScheduleKey = ScheduleKey::new("settings.reopen");
+const KEY_PREWARM: ScheduleKey = ScheduleKey::new("settings.prewarm");
 
 const SIDEBAR_WIDTH: f64 = 222.0;
 const WINDOW_MIN_W: f64 = 720.0;
@@ -627,6 +645,7 @@ pub fn live_controllers() -> u64 {
 
 struct ControllerIvars {
     id: u64,
+    schedule_scope: ScheduleScope,
     qa_force_active: Cell<bool>,
     /// Focus policy of the current open: a user open may key the panel, a background/gate
     /// open is show-only. Click handling asks [`settings_may_take_keys`] with this mode.
@@ -639,8 +658,6 @@ struct ControllerIvars {
     on_close: RefCell<Option<CloseHandler>>,
     on_focus_change: Option<Arc<dyn Fn(bool) + Send + Sync>>,
     on_recheck_calendar: RefCell<Option<Arc<dyn Fn() + Send + Sync>>>,
-    timer: RefCell<Option<Retained<NSTimer>>>,
-    preview_timer: RefCell<Option<Retained<NSTimer>>>,
     clock: Instant,
     reduced_motion: Cell<bool>,
     suppress_selection: Cell<bool>,
@@ -666,10 +683,7 @@ struct ControllerIvars {
     preview_started: Cell<Option<Instant>>,
     preview_duration: Cell<f64>,
     preview_restore_key: Cell<bool>,
-    preview_rekey_timer: RefCell<Option<Retained<NSTimer>>>,
     skip_memory_update_once: Cell<bool>,
-    memory_refresh_timer: RefCell<Option<Retained<NSTimer>>>,
-    geometry_resize_timer: RefCell<Option<Retained<NSTimer>>>,
     last_geometry: RefCell<Option<String>>,
     observer_count: Cell<usize>,
     stress: RefCell<Option<QaStressState>>,
@@ -1075,63 +1089,9 @@ define_class!(
             });
         }
 
-        #[unsafe(method(pageBuildTurn:))]
-        fn page_build_turn(&self, _sender: Option<&AnyObject>) {
-            crate::objc_guard::guarded_void("page_build_turn", || {
-                self.advance_page_build();
-            });
-        }
-
-        #[unsafe(method(prebuildNextPane:))]
-        fn prebuild_next_pane(&self, _sender: Option<&AnyObject>) {
-            crate::objc_guard::guarded_void("prebuild_next_pane", || {
-                if !self.ivars().status.is_open() {
-                    return;
-                }
-                // A page build owns the single build slot until its commit; it schedules the
-                // next prebuild itself. A second selector must never start a competing build.
-                if self.ivars().page_build.borrow().is_some() {
-                    return;
-                }
-                gate::trace_mark("prebuild_begin");
-                let initial = self.ivars().initial_pane.get();
-                let order = [initial, (initial + 1) % 3, (initial + 2) % 3];
-                let mut index = None;
-                for candidate in order {
-                    let exists = self
-                        .ivars()
-                        .ui
-                        .borrow()
-                        .as_ref()
-                        .is_some_and(|ui| ui.pages[candidate].is_some());
-                    if !exists {
-                        index = Some(candidate);
-                        break;
-                    }
-                }
-                if let Some(index) = index {
-                    let build_start = Instant::now();
-                    if self.start_page_build(index) {
-                        let us = build_start.elapsed().as_micros() as u64;
-                        gate::note_build_stage("pane_build", us);
-                        diag::event(Level::Debug, "settings.build")
-                            .field("stage", "pane")
-                            .field("index", index)
-                            .field("us", us)
-                            .emit();
-                    }
-                } else {
-                    diag::event(Level::Debug, "settings.build")
-                        .field("stage", "prebuild_done")
-                        .emit();
-                }
-                gate::trace_mark("prebuild_end");
-            });
-        }
-
         #[unsafe(method(advanceBuild:))]
         fn advance_build_timer(&self, _sender: Option<&AnyObject>) {
-            // Runs from an AppKit performSelector timer: a panic here must never unwind across
+            // Runs from the main-thread scheduler: a panic here must never unwind across
             // the Objective-C frame. A contained panic still fails the build and tears the
             // half-built window down through the same close path as an ordinary error.
             let completed = crate::objc_guard::guarded("advance_build", false, || {
@@ -1202,136 +1162,6 @@ define_class!(
             });
         }
 
-        #[unsafe(method(timerFired:))]
-        fn timer_fired(&self, _timer: &NSTimer) {
-            crate::objc_guard::guarded_void("timer_fired", || {
-            *self.ivars().timer.borrow_mut() = None;
-            let now = self.now();
-            let active = self.window_is_active();
-            let plan = self
-                .ivars()
-                .session
-                .borrow_mut()
-                .telemetry_due(now, active);
-            if let Some(plan) = plan {
-                gate::trace_mark("telemetry_timer");
-                self.request_telemetry(plan);
-            }
-            self.restore_park_feedback_if_due(now);
-            // The telemetry response applies values and updates only the Memory pane, and only
-            // when its formatted presentation changed. This timer must not re-apply the whole
-            // window: an unchanged sample has to cost nothing on the main thread.
-            self.schedule_timer();
-            });
-        }
-
-        #[unsafe(method(qaMenuCaptureTimer:))]
-        fn qa_menu_capture_timer(&self, _timer: &NSTimer) {
-            crate::objc_guard::guarded_void("qa_menu_capture_timer", || {
-            self.finish_menu_capture();
-            });
-        }
-
-        #[unsafe(method(previewFinished:))]
-        fn preview_finished(&self, _timer: &NSTimer) {
-            crate::objc_guard::guarded_void("preview_finished", || {
-                self.ivars().preview_started.set(None);
-                *self.ivars().preview_timer.borrow_mut() = None;
-                if let Some(ui) = self.ivars().ui.borrow().as_ref()
-                    && let Some(general) = ui.general.as_ref()
-                {
-                    general.motion_preview.stop();
-                }
-            });
-        }
-
-        #[unsafe(method(geometryResizeDue:))]
-        fn geometry_resize_due(&self, _timer: &NSTimer) {
-            crate::objc_guard::guarded_void("geometry_resize_due", || {
-                *self.ivars().geometry_resize_timer.borrow_mut() = None;
-                if self.ivars().status.is_open() {
-                    self.log_geometry("resize");
-                }
-            });
-        }
-
-        #[unsafe(method(memoryRefresh:))]
-        fn memory_refresh(&self, _timer: &NSTimer) {
-            crate::objc_guard::guarded_void("memory_refresh", || {
-                *self.ivars().memory_refresh_timer.borrow_mut() = None;
-                if !self.ivars().status.is_open() {
-                    return;
-                }
-                let pane = self
-                    .ivars()
-                    .ui
-                    .borrow()
-                    .as_ref()
-                    .map(|ui| ui.pane)
-                    .unwrap_or(0);
-                if pane != 2 {
-                    return;
-                }
-                let session = self.ivars().session.borrow();
-                let narrow = self
-                    .ivars()
-                    .ui
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|ui| ui.window.frame().size.width < 900.0);
-                gate::trace_mark("memory_update_begin");
-                let started = Instant::now();
-                if let Some(ui) = self.ivars().ui.borrow().as_ref()
-                    && let Some(memory) = ui.memory.as_ref()
-                {
-                    pages::update_memory(memory, &session, narrow);
-                }
-                gate::note_build_stage("memory_update", started.elapsed().as_micros() as u64);
-                gate::trace_mark("memory_update_end");
-            });
-        }
-
-        #[unsafe(method(previewRekey:))]
-        fn preview_rekey(&self, _timer: &NSTimer) {
-            crate::objc_guard::guarded_void("preview_rekey", || {
-                *self.ivars().preview_rekey_timer.borrow_mut() = None;
-                if !self.ivars().preview_restore_key.replace(false) {
-                    return;
-                }
-                let Some(window) = self.ivars().ui.borrow().as_ref().map(|ui| ui.window.clone())
-                else {
-                    return;
-                };
-                // Re-key only after the notch has collapsed (this timer) and only while the
-                // pointer is still over the panel; a click elsewhere means the user moved on.
-                let pointer = objc2_app_kit::NSEvent::mouseLocation();
-                let frame = window.frame();
-                let over_panel = pointer.x >= frame.origin.x
-                    && pointer.x <= frame.origin.x + frame.size.width
-                    && pointer.y >= frame.origin.y
-                    && pointer.y <= frame.origin.y + frame.size.height;
-                if window.isVisible()
-                    && !window.isKeyWindow()
-                    && over_panel
-                    && settings_may_take_keys(
-                        self.ivars().open_mode.get(),
-                        SettingsKeyTrigger::Click,
-                        app_is_active(),
-                    )
-                {
-                    window.allow_key_request();
-                    window.makeKeyWindow();
-                    if !window.isKeyWindow() {
-                        window.deny_key_request();
-                        return;
-                    }
-                    diag::event(Level::Info, "settings.preview")
-                        .field("action", "rekey")
-                        .emit();
-                }
-            });
-        }
-
         #[unsafe(method(reduceMotionChanged:))]
         fn reduce_motion_changed(&self, _notification: &NSNotification) {
             crate::objc_guard::guarded_void("reduce_motion_changed", || {
@@ -1347,28 +1177,16 @@ define_class!(
                 // This notification is posted synchronously from inside `setDocumentView:` and
                 // from scroll/layout. Never read or mutate Settings state on this stack: coalesce
                 // and let the next run-loop turn apply the scroll edge.
-                if !self.ivars().scroll_edge_pending.replace(true) {
-                    // SAFETY: `self` is a live main-thread object and the selector is declared
-                    // below; AppKit runs it on the next run-loop turn.
-                    unsafe {
-                        let _: () = msg_send![
-                            self,
-                            performSelector: sel!(deferredScrollEdge:),
-                            withObject: std::ptr::null_mut::<objc2::runtime::AnyObject>(),
-                            afterDelay: 0.0
-                        ];
-                    }
-                }
-            });
-        }
-
-        #[unsafe(method(deferredScrollEdge:))]
-        fn deferred_scroll_edge(&self, _sender: Option<&objc2::runtime::AnyObject>) {
-            crate::objc_guard::guarded_void("deferred_scroll_edge", || {
-                self.ivars().scroll_edge_pending.set(false);
-                self.update_scroll_edge();
-                if real_input() {
-                    let _ = write_real_input_targets();
+                if !self.ivars().scroll_edge_pending.replace(true)
+                    && let Some(controller) = self.retain_self()
+                {
+                    scheduler::schedule_keyed_next_turn(
+                        self.schedule_scope(),
+                        KEY_SCROLL_EDGE,
+                        move || {
+                            controller.run_deferred_scroll_edge();
+                        },
+                    );
                 }
             });
         }
@@ -1397,6 +1215,7 @@ impl SettingsWindowController {
         LIVE_CONTROLLERS.fetch_add(1, Ordering::Relaxed);
         let this = mtm.alloc().set_ivars(ControllerIvars {
             id,
+            schedule_scope: scheduler::alloc_scope(),
             qa_force_active: Cell::new(false),
             open_mode: Cell::new(SettingsOpenMode::Background),
             qa_menu: RefCell::new(None),
@@ -1407,8 +1226,6 @@ impl SettingsWindowController {
             on_close: RefCell::new(Some(request.on_close.clone())),
             on_focus_change: Some(request.on_focus_change.clone()),
             on_recheck_calendar: RefCell::new(Some(request.on_recheck_calendar.clone())),
-            timer: RefCell::new(None),
-            preview_timer: RefCell::new(None),
             clock: Instant::now(),
             reduced_motion: Cell::new(views::reduce_motion_enabled()),
             suppress_selection: Cell::new(false),
@@ -1431,10 +1248,7 @@ impl SettingsWindowController {
             preview_started: Cell::new(None),
             preview_duration: Cell::new(0.0),
             preview_restore_key: Cell::new(false),
-            preview_rekey_timer: RefCell::new(None),
             skip_memory_update_once: Cell::new(false),
-            memory_refresh_timer: RefCell::new(None),
-            geometry_resize_timer: RefCell::new(None),
             last_geometry: RefCell::new(None),
             observer_count: Cell::new(0),
             stress: RefCell::new(None),
@@ -1443,6 +1257,193 @@ impl SettingsWindowController {
         // SAFETY: Initializing the allocated NSObject subclass.
         let controller: Retained<Self> = unsafe { msg_send![super(this), init] };
         Ok(controller)
+    }
+
+    fn schedule_scope(&self) -> ScheduleScope {
+        self.ivars().schedule_scope
+    }
+
+    fn retain_self(&self) -> Option<Retained<Self>> {
+        // SAFETY: `self` is a live main-thread controller; the retained +1 is owned by one
+        // main-thread scheduler task and dropped immediately on fire, cancel or scope
+        // invalidation (close/reopen).
+        unsafe { Retained::retain(self as *const Self as *mut Self) }
+    }
+
+    /// Bumps the controller's scheduler scope and build generation so every stale deferred
+    /// step, timer or in-flight page build from a prior open/reopen is dropped immediately.
+    fn invalidate_scheduled_work(&self, reason: &'static str) {
+        let _ = scheduler::invalidate_scope(self.schedule_scope());
+        self.ivars().scroll_edge_pending.set(false);
+        if self.ivars().preview_started.take().is_some()
+            && let Some(ui) = self.ivars().ui.borrow().as_ref()
+            && let Some(general) = ui.general.as_ref()
+        {
+            general.motion_preview.stop();
+        }
+        self.ivars().preview_restore_key.set(false);
+        self.ivars()
+            .build_generation
+            .set(self.ivars().build_generation.get().wrapping_add(1));
+        if let Some(job) = self.ivars().page_build.borrow_mut().take() {
+            self.discard_page_build(job, reason);
+        }
+    }
+
+    fn run_prebuild_next_pane(&self) {
+        if !self.ivars().status.is_open() {
+            return;
+        }
+        // A page build owns the single build slot until its commit; it schedules the next
+        // prebuild itself. A second turn must never start a competing build.
+        if self.ivars().page_build.borrow().is_some() {
+            return;
+        }
+        gate::trace_mark("prebuild_begin");
+        let initial = self.ivars().initial_pane.get();
+        let order = [initial, (initial + 1) % 3, (initial + 2) % 3];
+        let mut index = None;
+        for candidate in order {
+            let exists = self
+                .ivars()
+                .ui
+                .borrow()
+                .as_ref()
+                .is_some_and(|ui| ui.pages[candidate].is_some());
+            if !exists {
+                index = Some(candidate);
+                break;
+            }
+        }
+        if let Some(index) = index {
+            let build_start = Instant::now();
+            if self.start_page_build(index) {
+                let us = build_start.elapsed().as_micros() as u64;
+                gate::note_build_stage("pane_build", us);
+                diag::event(Level::Debug, "settings.build")
+                    .field("stage", "pane")
+                    .field("index", index)
+                    .field("us", us)
+                    .emit();
+            }
+        } else {
+            diag::event(Level::Debug, "settings.build")
+                .field("stage", "prebuild_done")
+                .emit();
+        }
+        gate::trace_mark("prebuild_end");
+    }
+
+    fn run_telemetry_timer(&self) {
+        let now = self.now();
+        let active = self.window_is_active();
+        let plan = self.ivars().session.borrow_mut().telemetry_due(now, active);
+        if let Some(plan) = plan {
+            gate::trace_mark("telemetry_timer");
+            self.request_telemetry(plan);
+        }
+        self.restore_park_feedback_if_due(now);
+        // The telemetry response applies values and updates only the Memory pane, and only
+        // when its formatted presentation changed. This timer must not re-apply the whole
+        // window: an unchanged sample has to cost nothing on the main thread.
+        self.schedule_timer();
+    }
+
+    fn run_preview_finished(&self) {
+        self.ivars().preview_started.set(None);
+        if let Some(ui) = self.ivars().ui.borrow().as_ref()
+            && let Some(general) = ui.general.as_ref()
+        {
+            general.motion_preview.stop();
+        }
+    }
+
+    fn run_geometry_resize_due(&self) {
+        if self.ivars().status.is_open() {
+            self.log_geometry("resize");
+        }
+    }
+
+    fn run_memory_refresh(&self) {
+        if !self.ivars().status.is_open() {
+            return;
+        }
+        let pane = self
+            .ivars()
+            .ui
+            .borrow()
+            .as_ref()
+            .map(|ui| ui.pane)
+            .unwrap_or(0);
+        if pane != 2 {
+            return;
+        }
+        let session = self.ivars().session.borrow();
+        let narrow = self
+            .ivars()
+            .ui
+            .borrow()
+            .as_ref()
+            .is_some_and(|ui| ui.window.frame().size.width < 900.0);
+        gate::trace_mark("memory_update_begin");
+        let started = Instant::now();
+        if let Some(ui) = self.ivars().ui.borrow().as_ref()
+            && let Some(memory) = ui.memory.as_ref()
+        {
+            pages::update_memory(memory, &session, narrow);
+        }
+        gate::note_build_stage("memory_update", started.elapsed().as_micros() as u64);
+        gate::trace_mark("memory_update_end");
+    }
+
+    fn run_preview_rekey(&self) {
+        if !self.ivars().preview_restore_key.replace(false) {
+            return;
+        }
+        let Some(window) = self
+            .ivars()
+            .ui
+            .borrow()
+            .as_ref()
+            .map(|ui| ui.window.clone())
+        else {
+            return;
+        };
+        // Re-key only after the notch has collapsed (this timer) and only while the
+        // pointer is still over the panel; a click elsewhere means the user moved on.
+        let pointer = objc2_app_kit::NSEvent::mouseLocation();
+        let frame = window.frame();
+        let over_panel = pointer.x >= frame.origin.x
+            && pointer.x <= frame.origin.x + frame.size.width
+            && pointer.y >= frame.origin.y
+            && pointer.y <= frame.origin.y + frame.size.height;
+        if window.isVisible()
+            && !window.isKeyWindow()
+            && over_panel
+            && settings_may_take_keys(
+                self.ivars().open_mode.get(),
+                SettingsKeyTrigger::Click,
+                app_is_active(),
+            )
+        {
+            window.allow_key_request();
+            window.makeKeyWindow();
+            if !window.isKeyWindow() {
+                window.deny_key_request();
+                return;
+            }
+            diag::event(Level::Info, "settings.preview")
+                .field("action", "rekey")
+                .emit();
+        }
+    }
+
+    fn run_deferred_scroll_edge(&self) {
+        self.ivars().scroll_edge_pending.set(false);
+        self.update_scroll_edge();
+        if real_input() {
+            let _ = write_real_input_targets();
+        }
     }
 
     /// Builds and shows a window that `open_or_focus` created on a previous turn. The chrome is
@@ -1540,23 +1541,17 @@ impl SettingsWindowController {
                 if let Some(build) = self.ivars().build.borrow_mut().as_mut() {
                     build.stage = next;
                 }
-                // SAFETY: `self` is a live controller; the +1 retain keeps it alive until the
-                // scheduled stage runs (and the stage checks for cancellation).
-                let controller = unsafe { Retained::retain(self as *const Self as *mut Self) };
-                if let Some(controller) = controller {
-                    // A zero-delay performSelector timer (not a main-queue block) lets the
-                    // run loop service the 8 ms gate tick between stages. Back-to-back queue
-                    // blocks starved it and looked like one 30 ms main-thread block.
-                    // SAFETY: `controller` is an owned +1 retain of the live controller and
-                    // the selector is its own advance method; the null object is accepted.
-                    let _: () = unsafe {
-                        msg_send![
-                            &*controller,
-                            performSelector: sel!(advanceBuild:),
-                            withObject: std::ptr::null_mut::<AnyObject>(),
-                            afterDelay: 0.0
-                        ]
-                    };
+                if let Some(controller) = self.retain_self() {
+                    // Schedule the next build stage on the next main run-loop turn so AppKit
+                    // services display-link ticks and events between stages without spawning
+                    // threads or coalescing stages into one long main-thread block.
+                    scheduler::schedule_keyed_next_turn(
+                        self.schedule_scope(),
+                        KEY_ADVANCE_BUILD,
+                        move || {
+                            controller.advance_build_timer(sel!(advanceBuild:), None);
+                        },
+                    );
                 }
             }
             Some(Err(err)) => {
@@ -2335,19 +2330,18 @@ impl SettingsWindowController {
                 window.deny_key_request();
             }
         }
-        std::thread::Builder::new()
-            .name("glance-settings-activate-retry".into())
-            .spawn(|| {
-                std::thread::sleep(Duration::from_millis(150));
-                schedule_main_unsend(|| {
-                    if let Some(mtm) = MainThreadMarker::new()
-                        && !NSApplication::sharedApplication(mtm).isActive()
-                    {
-                        let _ = focus::activate_settings_app();
-                    }
-                });
-            })
-            .ok();
+        scheduler::schedule_keyed_after(
+            Duration::from_millis(150),
+            self.schedule_scope(),
+            KEY_ACTIVATE_RETRY,
+            || {
+                if let Some(mtm) = MainThreadMarker::new()
+                    && !NSApplication::sharedApplication(mtm).isActive()
+                {
+                    let _ = focus::activate_settings_app();
+                }
+            },
+        );
     }
 
     fn request_telemetry(&self, plan: TelemetryPlan) {
@@ -2518,15 +2512,10 @@ impl SettingsWindowController {
                 .as_ref()
                 .is_some_and(|ui| ui.window.isKeyWindow()),
         );
-        if let Some(timer) = self.ivars().preview_timer.borrow_mut().take() {
-            views::timer_invalidate(&timer);
-        }
-        if let Some(timer) = self.ivars().memory_refresh_timer.borrow_mut().take() {
-            views::timer_invalidate(&timer);
-        }
-        if let Some(timer) = self.ivars().preview_rekey_timer.borrow_mut().take() {
-            views::timer_invalidate(&timer);
-        }
+        let scope = self.schedule_scope();
+        scheduler::cancel_key(scope, KEY_PREVIEW_FINISHED);
+        scheduler::cancel_key(scope, KEY_MEMORY_REFRESH);
+        scheduler::cancel_key(scope, KEY_PREVIEW_REKEY);
         // The real-notch preview takes key while it expands. Re-key the panel only after the
         // notch has finished collapsing, and only if the pointer is still over the panel.
         let exit = f64::from(
@@ -2537,30 +2526,28 @@ impl SettingsWindowController {
                 .notch_exit
                 .duration,
         );
-        // SAFETY: The target is this live controller and the selector is an `@objc` method.
-        let rekey = unsafe {
-            NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
-                duration + exit + 0.25,
-                self,
-                sel!(previewRekey:),
-                None,
-                false,
-            )
-        };
-        *self.ivars().preview_rekey_timer.borrow_mut() = Some(rekey);
-        // One one-shot timer only, to clear the running flag; the spring itself is animated by
-        // Core Animation in the window server.
-        // SAFETY: The target is this live controller and the selector is an `@objc` method.
-        let timer = unsafe {
-            NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
-                duration,
-                self,
-                sel!(previewFinished:),
-                None,
-                false,
-            )
-        };
-        *self.ivars().preview_timer.borrow_mut() = Some(timer);
+        if let Some(controller) = self.retain_self() {
+            scheduler::schedule_keyed_after(
+                Duration::from_secs_f64((duration + exit + 0.25).max(0.0)),
+                scope,
+                KEY_PREVIEW_REKEY,
+                move || {
+                    controller.run_preview_rekey();
+                },
+            );
+        }
+        // One one-shot deadline only, to clear the running flag; the spring itself is animated
+        // by Core Animation in the window server.
+        if let Some(controller) = self.retain_self() {
+            scheduler::schedule_keyed_after(
+                Duration::from_secs_f64(duration.max(0.0)),
+                scope,
+                KEY_PREVIEW_FINISHED,
+                move || {
+                    controller.run_preview_finished();
+                },
+            );
+        }
     }
 
     fn maybe_show_park_feedback(&self) {
@@ -2781,20 +2768,16 @@ impl SettingsWindowController {
 
     /// Coalesces a resize gesture into one trailing geometry record.
     fn schedule_geometry_resize(&self) {
-        if let Some(timer) = self.ivars().geometry_resize_timer.borrow_mut().take() {
-            views::timer_invalidate(&timer);
+        if let Some(controller) = self.retain_self() {
+            scheduler::schedule_keyed_after(
+                Duration::from_millis(100),
+                self.schedule_scope(),
+                KEY_GEOMETRY_RESIZE,
+                move || {
+                    controller.run_geometry_resize_due();
+                },
+            );
         }
-        // SAFETY: the target is this live controller and the selector is an `@objc` method.
-        let timer = unsafe {
-            NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
-                0.1,
-                self,
-                sel!(geometryResizeDue:),
-                None,
-                false,
-            )
-        };
-        *self.ivars().geometry_resize_timer.borrow_mut() = Some(timer);
     }
 
     fn publish_status(&self) {
@@ -2814,25 +2797,18 @@ impl SettingsWindowController {
     }
 
     fn schedule_timer(&self) {
-        if let Some(timer) = self.ivars().timer.borrow_mut().take() {
-            views::timer_invalidate(&timer);
-        }
+        let scope = self.schedule_scope();
+        scheduler::cancel_key(scope, KEY_TELEMETRY);
         let next = self.ivars().session.borrow().next_deadline();
         let Some(due) = next else {
             return;
         };
-        let interval = (due - self.now()).max(0.001);
-        // SAFETY: The target is this live controller and the selector is an `@objc` method.
-        let timer = unsafe {
-            NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
-                interval,
-                self,
-                sel!(timerFired:),
-                None,
-                false,
-            )
-        };
-        *self.ivars().timer.borrow_mut() = Some(timer);
+        let interval = Duration::from_secs_f64((due - self.now()).max(0.001));
+        if let Some(controller) = self.retain_self() {
+            scheduler::schedule_keyed_after(interval, scope, KEY_TELEMETRY, move || {
+                controller.run_telemetry_timer();
+            });
+        }
     }
 
     /// The synchronous "this page must be complete now" entry. It first drains a matching
@@ -3328,15 +3304,16 @@ impl SettingsWindowController {
     }
 
     fn schedule_page_build_turn(&self, delay: f64) {
-        // SAFETY: schedules a selector defined on this live controller.
-        let _: () = unsafe {
-            msg_send![
-                self,
-                performSelector: sel!(pageBuildTurn:),
-                withObject: std::ptr::null_mut::<AnyObject>(),
-                afterDelay: delay
-            ]
-        };
+        if let Some(controller) = self.retain_self() {
+            scheduler::schedule_keyed_after(
+                Duration::from_secs_f64(delay.max(0.0)),
+                self.schedule_scope(),
+                KEY_PAGE_BUILD_TURN,
+                move || {
+                    controller.advance_page_build();
+                },
+            );
+        }
     }
 
     fn schedule_next_prebuild(&self) {
@@ -3346,15 +3323,16 @@ impl SettingsWindowController {
         if std::env::var_os("GLANCE_NO_PANE_PREBUILD").is_some() {
             return;
         }
-        // SAFETY: schedules a selector defined on this live controller.
-        let _: () = unsafe {
-            msg_send![
-                self,
-                performSelector: sel!(prebuildNextPane:),
-                withObject: std::ptr::null_mut::<AnyObject>(),
-                afterDelay: 0.02
-            ]
-        };
+        if let Some(controller) = self.retain_self() {
+            scheduler::schedule_keyed_after(
+                Duration::from_millis(20),
+                self.schedule_scope(),
+                KEY_PREBUILD_NEXT_PANE,
+                move || {
+                    controller.run_prebuild_next_pane();
+                },
+            );
+        }
     }
 
     #[cfg(feature = "harness")]
@@ -3462,20 +3440,16 @@ impl SettingsWindowController {
     }
 
     fn schedule_memory_refresh(&self) {
-        if let Some(timer) = self.ivars().memory_refresh_timer.borrow_mut().take() {
-            views::timer_invalidate(&timer);
+        if let Some(controller) = self.retain_self() {
+            scheduler::schedule_keyed_after(
+                Duration::from_millis(200),
+                self.schedule_scope(),
+                KEY_MEMORY_REFRESH,
+                move || {
+                    controller.run_memory_refresh();
+                },
+            );
         }
-        // SAFETY: The target is this live controller and the selector is an `@objc` method.
-        let timer = unsafe {
-            NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
-                0.2,
-                self,
-                sel!(memoryRefresh:),
-                None,
-                false,
-            )
-        };
-        *self.ivars().memory_refresh_timer.borrow_mut() = Some(timer);
     }
 
     fn show_pane(&self, index: usize) {
@@ -3746,19 +3720,16 @@ impl SettingsWindowController {
                             None,
                         );
                     }
-                    std::thread::Builder::new()
-                        .name("glance-settings-fallback".into())
-                        .spawn(|| {
-                            std::thread::sleep(Duration::from_millis(300));
-                            schedule_main_unsend(|| {
-                                if let Some(controller) =
-                                    CURRENT_CONTROLLER.with(|slot| slot.borrow().clone())
-                                {
-                                    controller.activate_after_menu();
-                                }
-                            });
-                        })
-                        .ok();
+                    if let Some(controller) = self.retain_self() {
+                        scheduler::schedule_keyed_after(
+                            Duration::from_millis(300),
+                            self.schedule_scope(),
+                            KEY_ACTIVATE_AFTER_MENU,
+                            move || {
+                                controller.activate_after_menu();
+                            },
+                        );
+                    }
                     window.orderFrontRegardless();
                 }
                 ActivationMode::Immediate => {
@@ -3782,16 +3753,16 @@ impl SettingsWindowController {
         if focused && !qa {
             // Making the panel key is a WindowServer round-trip (~5 ms measured). Order it
             // front and display first, then key it on the next run-loop turn so the visible
-            // frame is not blocked by that round-trip. `makeKeyDeferred:` asks the one focus
+            // frame is not blocked by that round-trip. `make_key_deferred` asks the one focus
             // rule and keeps the keyboard with the user's app when Glance is inactive.
-            // SAFETY: schedules a selector defined on this live controller.
-            unsafe {
-                let _: () = msg_send![
-                    self,
-                    performSelector: sel!(makeKeyDeferred:),
-                    withObject: std::ptr::null_mut::<AnyObject>(),
-                    afterDelay: 0.0
-                ];
+            if let Some(controller) = self.retain_self() {
+                scheduler::schedule_keyed_next_turn(
+                    self.schedule_scope(),
+                    KEY_MAKE_KEY_DEFERRED,
+                    move || {
+                        controller.make_key_deferred(sel!(makeKeyDeferred:), None);
+                    },
+                );
             }
         }
         let mtm = MainThreadMarker::new();
@@ -3819,16 +3790,17 @@ impl SettingsWindowController {
         // but retained and laid out, so the first tab switch is an isHidden toggle rather than
         // a 12-23 ms construction on the click. This happens after the first frame, before a
         // hand can reach the sidebar.
-        if std::env::var_os("GLANCE_NO_PANE_PREBUILD").is_none() {
-            // SAFETY: schedules a selector defined on this live controller.
-            unsafe {
-                let _: () = msg_send![
-                    self,
-                    performSelector: sel!(prebuildNextPane:),
-                    withObject: std::ptr::null_mut::<AnyObject>(),
-                    afterDelay: 0.03
-                ];
-            }
+        if std::env::var_os("GLANCE_NO_PANE_PREBUILD").is_none()
+            && let Some(controller) = self.retain_self()
+        {
+            scheduler::schedule_keyed_after(
+                Duration::from_millis(30),
+                self.schedule_scope(),
+                KEY_PREBUILD_NEXT_PANE,
+                move || {
+                    controller.run_prebuild_next_pane();
+                },
+            );
         }
         if focused {
             let now = self.now();
@@ -3849,6 +3821,7 @@ impl SettingsWindowController {
     }
 
     fn reopen(&self, request: SettingsRequest, focused: bool) {
+        self.invalidate_scheduled_work("window-reopened");
         {
             let mut session = self.ivars().session.borrow_mut();
             session.model_mut().sync_from_notch(
@@ -3905,31 +3878,17 @@ impl SettingsWindowController {
         self.log_geometry("close");
         self.ivars().status.set_pending_open(false);
         *self.ivars().build.borrow_mut() = None;
-        // Invalidate every in-flight page build before the window's views go away. A turn that
-        // was already scheduled will see the new generation and drop itself; the job's scroll
-        // is removed here so nothing half-built survives the close.
-        self.ivars()
-            .build_generation
-            .set(self.ivars().build_generation.get().wrapping_add(1));
-        if let Some(job) = self.ivars().page_build.borrow_mut().take() {
-            self.discard_page_build(job, "window-closed");
-        }
+        // Invalidate every scheduled callback and in-flight page build before the window's
+        // views go away. Pending closures are dropped immediately so no stale turn can run
+        // and no scheduled closure retains this controller past close.
+        self.invalidate_scheduled_work("window-closed");
         // Keep the controller alive through AppKit's close notification and the callback.
         // SAFETY: `self` is a live Objective-C object for the duration of this method.
         let keep_alive = unsafe { Retained::retain(self as *const Self as *mut Self) };
         let Some(keep_alive) = keep_alive else {
             return;
         };
-        if let Some(timer) = self.ivars().timer.borrow_mut().take() {
-            views::timer_invalidate(&timer);
-        }
-        if let Some(timer) = self.ivars().preview_timer.borrow_mut().take() {
-            views::timer_invalidate(&timer);
-        }
         if let Some(timer) = self.ivars().stress_timer.borrow_mut().take() {
-            views::timer_invalidate(&timer);
-        }
-        if let Some(timer) = self.ivars().geometry_resize_timer.borrow_mut().take() {
             views::timer_invalidate(&timer);
         }
         // Join the telemetry worker and drop the samplers it owned. Both own closures over the
@@ -4179,19 +4138,17 @@ impl SettingsWindowController {
         };
         *self.ivars().qa_menu.borrow_mut() = Some(menu.clone());
         *self.ivars().qa_menu_path.borrow_mut() = Some(path.to_string());
-        // SAFETY: The target is this live controller and the selector is an `@objc` method.
-        let timer = unsafe {
-            NSTimer::timerWithTimeInterval_target_selector_userInfo_repeats(
-                0.8,
-                self,
-                sel!(qaMenuCaptureTimer:),
-                None,
-                false,
-            )
-        };
-        // SAFETY: `timer` is live and the common run-loop mode is a valid AppKit mode.
-        unsafe {
-            NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
+        if let Some(controller) = self.retain_self() {
+            // The main-thread scheduler arms its NSTimer in `NSRunLoopCommonModes`, so this
+            // fires during menu tracking mode and cancels tracking after capture.
+            scheduler::schedule_keyed_after(
+                Duration::from_millis(800),
+                self.schedule_scope(),
+                KEY_QA_MENU_CAPTURE,
+                move || {
+                    controller.finish_menu_capture();
+                },
+            );
         }
         let _ = menu.popUpMenuPositioningItem_atLocation_inView(None, NSPoint::ZERO, Some(&popup));
         true
@@ -4484,20 +4441,26 @@ pub fn precreate_shell_on_hover() {
 
 /// Schedules the one-time Settings asset/text prewarm on an idle turn after launch.
 pub fn schedule_prewarm() {
-    std::thread::Builder::new()
-        .name("glance-settings-prewarm".into())
-        .spawn(|| {
-            std::thread::sleep(std::time::Duration::from_secs(2));
-            schedule_main_unsend(|| {
+    let arm = || {
+        scheduler::schedule_keyed_after(
+            Duration::from_secs(2),
+            ScheduleScope::GLOBAL,
+            KEY_PREWARM,
+            || {
                 views::prewarm_text_system();
                 let arg = gate_shell_arg();
                 let mode = std::env::var("GLANCE_SETTINGS_SHELL").ok().or(arg);
                 if mode.as_deref() == Some("launch") {
                     precreate_shell();
                 }
-            });
-        })
-        .ok();
+            },
+        );
+    };
+    if MainThreadMarker::new().is_some() {
+        arm();
+    } else {
+        schedule_main(arm);
+    }
 }
 
 pub fn open_or_focus(
@@ -4521,7 +4484,10 @@ pub fn open_or_focus(
     });
     if let Some((status, controller)) = existing {
         if status.is_open() {
-            schedule_main_unsend(move || controller.reopen(request, focused));
+            let scope = controller.schedule_scope();
+            scheduler::schedule_keyed_next_turn(scope, KEY_REOPEN, move || {
+                controller.reopen(request, focused);
+            });
             return Ok(status);
         }
         if status.is_pending() {
@@ -4547,7 +4513,8 @@ pub fn open_or_focus(
     // Build on the next main run-loop turn: `open_or_focus` is called from inside a Rune frame,
     // and a 100 ms AppKit build there stalls the notch animation for a dozen frames.
     let builder = controller.clone();
-    schedule_main_unsend(move || {
+    let scope = controller.schedule_scope();
+    scheduler::schedule_keyed_next_turn(scope, KEY_OPEN_CONFIGURE, move || {
         if let Err(err) = builder.configure_and_show(request, focused) {
             crate::objc_guard::guarded_void("configure_and_show_failure", || {
                 builder.fail_build(&err);
@@ -4578,26 +4545,12 @@ pub fn close_active() {
     }
 }
 
-/// Schedules main-thread-only work (an AppKit object that is neither Send nor Sync) on the next
-/// main-queue turn. The block is copied by the main queue and only ever runs there.
-fn schedule_main_unsend(work: impl FnOnce() + 'static) {
-    let work = RefCell::new(Some(work));
-    let block = block2::RcBlock::new(move || {
-        if let Some(work) = work.borrow_mut().take() {
-            work();
-        }
-    });
-    // SAFETY: mainQueue is thread-safe and copies the block; the block runs on the main thread.
-    unsafe {
-        objc2_foundation::NSOperationQueue::mainQueue().addOperationWithBlock(&block);
-    }
-}
-
+/// Dispatches cross-thread work onto AppKit's main queue, guarded against unwinding.
 fn schedule_main(work: impl FnOnce() + Send + 'static) {
-    let work = RefCell::new(Some(work));
+    let work = std::sync::Mutex::new(Some(work));
     let block = block2::RcBlock::new(move || {
-        if let Some(work) = work.borrow_mut().take() {
-            work();
+        if let Some(work) = work.lock().ok().and_then(|mut slot| slot.take()) {
+            crate::objc_guard::guarded_void("schedule_main", work);
         }
     });
     // SAFETY: `mainQueue` is thread-safe and copies the block; the block only touches
@@ -5442,7 +5395,7 @@ pub fn qa_schedule_main(work: impl FnOnce() + Send + 'static) {
     let work = std::sync::Mutex::new(Some(work));
     let block = block2::RcBlock::new(move || {
         if let Some(work) = work.lock().ok().and_then(|mut slot| slot.take()) {
-            work();
+            crate::objc_guard::guarded_void("qa_schedule_main", work);
         }
     });
     // SAFETY: mainQueue is thread-safe and copies the block; the block only touches main-thread
@@ -5679,12 +5632,13 @@ pub fn qa_observer_count() -> usize {
     })
 }
 
-/// QA-only: the controller's one-shot telemetry timer plus the Preview timer.
+/// QA-only: the controller's one-shot telemetry deadline plus the Preview deadline.
 pub fn qa_timer_count() -> usize {
     WINDOW.with(|slot| {
         slot.borrow().as_ref().map_or(0, |open| {
-            usize::from(open.controller.ivars().timer.borrow().is_some())
-                + usize::from(open.controller.ivars().preview_timer.borrow().is_some())
+            let scope = open.controller.schedule_scope();
+            usize::from(scheduler::has_pending_key(scope, KEY_TELEMETRY))
+                + usize::from(scheduler::has_pending_key(scope, KEY_PREVIEW_FINISHED))
         })
     })
 }

@@ -27,6 +27,7 @@ pub mod media_time;
 pub mod motion;
 pub mod platform;
 pub mod presentation;
+pub mod scheduler;
 pub mod settings;
 pub mod settings_geometry;
 pub mod settings_page_build;
