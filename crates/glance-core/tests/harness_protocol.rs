@@ -348,6 +348,38 @@ fn snapshots_and_responses_round_trip() {
 }
 
 #[test]
+fn subsystems_are_optional_on_the_wire_and_round_trip_when_present() {
+    use glance_core::health::{SubsystemHealthEntry, SubsystemKind, SubsystemStatus};
+
+    // A snapshot from an older build has no `subsystems` field; it reads as empty.
+    let mut snapshot = Snapshot::capture(open_snapshot());
+    let mut older = serde_json::to_value(&snapshot).expect("snapshot encodes");
+    older
+        .as_object_mut()
+        .expect("snapshot is an object")
+        .remove("subsystems");
+    let parsed: Snapshot =
+        serde_json::from_value(older).expect("snapshot without subsystems parses");
+    assert!(parsed.subsystems.is_empty());
+
+    // Populated by the serving host (#119): present on the wire and round-trips.
+    snapshot.subsystems = vec![
+        SubsystemHealthEntry::new(SubsystemKind::Tray, SubsystemStatus::Healthy),
+        SubsystemHealthEntry::new(
+            SubsystemKind::EdgeMonitor,
+            SubsystemStatus::Failed {
+                reason: "install_returned_none".to_owned(),
+            },
+        ),
+    ];
+    let line =
+        serde_json::to_string(&Response::snapshot(snapshot.clone())).expect("response encodes");
+    assert!(line.contains("\"subsystems\""), "wire line: {line}");
+    let parsed: Response = serde_json::from_str(&line).expect("response parses");
+    assert_eq!(parsed.snapshot, Some(snapshot));
+}
+
+#[test]
 fn the_check_runs_on_the_snapshot_not_on_private_state() {
     let mut settings = open_snapshot();
     settings.geometry.as_mut().expect("snapshot is open").scroll =

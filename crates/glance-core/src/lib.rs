@@ -16,6 +16,7 @@ pub mod ffi_guard;
 pub mod focus;
 #[cfg(feature = "harness")]
 pub mod harness;
+pub mod health;
 pub mod hidden_gate;
 pub mod hotkey;
 pub mod machine;

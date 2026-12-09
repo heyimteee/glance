@@ -13,6 +13,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::display::Rect;
+use crate::health::SubsystemHealthEntry;
 use crate::platform::SettingsTab;
 use crate::settings_geometry::{GeometryViolationKind, SettingsGeometry};
 
@@ -210,6 +211,12 @@ pub struct Snapshot {
     pub version: u32,
     pub settings: SettingsSnapshot,
     pub violations: Vec<Violation>,
+    /// Subsystem startup health (#119), populated by the serving host from
+    /// [`crate::health::report`]. Empty when the host recorded none; absent from the
+    /// wire in that case, and a snapshot written by an older build (no such field)
+    /// reads as empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subsystems: Vec<SubsystemHealthEntry>,
 }
 
 impl Snapshot {
@@ -220,6 +227,7 @@ impl Snapshot {
             version: PROTOCOL_VERSION,
             settings,
             violations,
+            subsystems: Vec::new(),
         }
     }
 

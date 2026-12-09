@@ -47,6 +47,7 @@ use glance_core::display::{
 };
 use glance_core::drop::{DropTarget, DropZone};
 use glance_core::focus::FocusSnapshot;
+use glance_core::health::{self, SubsystemKind, SubsystemStatus};
 #[cfg(target_os = "macos")]
 use glance_core::hotkey::{ShelfPasteShortcut, ShelfPasteShortcutChange};
 use glance_core::machine::{NotchConfig, NotchMachine, NotchPhase, NotchTab};
@@ -69,9 +70,9 @@ use glance_core::telemetry::{
 };
 use glance_ui::notch_shell::{self, NotchShellState};
 use rune::{
-    Align, AnyWindowSpec, App, AppHandle, AppSpec, DisplayTarget, GpuBackend, KeyPolicy,
-    NativeDisplayId, OverlayHandle, OverlayInput, OverlayLevel, OverlayOptions, OverlayPlacement,
-    OverlaySpec, RunOptions, ScreenEdge, Tx, WindowOptions, WindowSpec,
+    Align, AnyWindowSpec, App, AppHandle, AppSpec, Availability, DisplayTarget, GpuBackend,
+    KeyPolicy, NativeDisplayId, OverlayHandle, OverlayInput, OverlayLevel, OverlayOptions,
+    OverlayPlacement, OverlaySpec, RunOptions, ScreenEdge, Tx, WindowOptions, WindowSpec,
 };
 
 #[derive(Clone)]
@@ -117,6 +118,11 @@ static CALENDAR_RECHECKS: AtomicU64 = AtomicU64::new(0);
 
 /// Coalesced off-main-thread config writer drained synchronously in `on_quit`.
 static CONFIG_SAVER: Mutex<Option<Arc<ConfigSaver>>> = Mutex::new(None);
+
+/// Clone of the overlay handle for the availability health callback (#119). Rune's
+/// `on_availability` hook is a plain `fn` that receives no handle, so the startup path
+/// publishes the handle here and the callback reads `failure()` from it.
+static OVERLAY_HEALTH_HANDLE: Mutex<Option<OverlayHandle<NotchShellState>>> = Mutex::new(None);
 
 /// Unix ms when the Settings open request was built (gate evidence).
 static SETTINGS_REQUEST_MS: AtomicU64 = AtomicU64::new(0);
@@ -1644,6 +1650,8 @@ fn wire_overlay_command_sink(
             });
         Arc::new(Mutex::new(ShelfPasteShortcut::new(backend)))
     };
+    #[cfg(target_os = "macos")]
+    health::record(SubsystemKind::Hotkey, SubsystemStatus::Healthy);
 
     let raw_sink = Arc::new(move |cmd: PlatformCommand| match cmd {
         PlatformCommand::SetOverlayDisplay { display_id } => {
@@ -1828,6 +1836,15 @@ fn wire_overlay_command_sink(
                         diag::event(Level::Warn, "shelf.hover_paste_unavailable")
                             .field("error", error)
                             .emit();
+                        // Refresh the stored hotkey health silently (#119): the startup
+                        // `subsystem.health` line already recorded Healthy for the
+                        // constructed controller and is not repeated.
+                        health::record(
+                            SubsystemKind::Hotkey,
+                            SubsystemStatus::Degraded {
+                                reason: "register_failed".to_owned(),
+                            },
+                        );
                     }
                     Ok(ShelfPasteShortcutChange::Unchanged) => {}
                     Err(_) => {
@@ -2218,6 +2235,10 @@ fn with_lazy_calendar(
 ) {
     if let Ok(mut guard) = slot.lock() {
         let adapter = guard.get_or_insert_with(|| {
+            // First real calendar use (#119): refreshes the startup `Disabled{lazy}` entry
+            // to Healthy in the report; the one startup `subsystem.health` line already
+            // recorded at attach is not repeated.
+            health::record(SubsystemKind::Calendar, SubsystemStatus::Healthy);
             let cb_overlay = overlay.clone();
             glance_macos::calendar::LazyEventKitAdapter::new(Arc::new(move |ev: PlatformEvent| {
                 cb_overlay.update(move |state, tx| {
@@ -2411,6 +2432,42 @@ fn install_overlay_drop_target(
     }
 }
 
+/// Maps Rune overlay availability to a startup health status (#119, 02-F2). `Unknown` is
+/// only reachable before the first show; Rune fires `on_availability` on transitions to
+/// Available/Unavailable, so the recorded line is the first real outcome.
+fn overlay_health_status(availability: Availability, failure: Option<&str>) -> SubsystemStatus {
+    match availability {
+        Availability::Available => SubsystemStatus::Healthy,
+        Availability::Unavailable => SubsystemStatus::Failed {
+            reason: failure
+                .filter(|reason| !reason.is_empty())
+                .unwrap_or("overlay_unavailable")
+                .to_owned(),
+        },
+        Availability::Unknown => SubsystemStatus::Degraded {
+            reason: "availability_unknown_at_startup".to_owned(),
+        },
+    }
+}
+
+/// Rune `on_availability` hook: records the overlay's startup health outcome (exactly one
+/// `subsystem.health` line; later transitions refresh the entry silently) and reads the
+/// failure reason from the published handle (#119).
+fn record_overlay_availability(
+    _state: &mut NotchShellState,
+    availability: Availability,
+    _tx: &mut Tx,
+) {
+    let failure = OVERLAY_HEALTH_HANDLE
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().and_then(|handle| handle.failure()));
+    health::record(
+        SubsystemKind::Overlay,
+        overlay_health_status(availability, failure.as_deref()),
+    );
+}
+
 fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
     #[cfg(target_os = "macos")]
     if let Some(index) = std::env::args().position(|arg| arg == "--settings-qa-appearance")
@@ -2422,6 +2479,26 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
     let settings_slot: SettingsWindowSlot = Arc::new(Mutex::new(None));
     let (config_saver, initial_config) = load_runtime_config();
     let (shelf_store, startup_shelf) = load_runtime_shelf_store();
+    // Shelf startup outcome (#119): a missing store disables persistence (the loader has
+    // already logged `shelf.persistence_disabled`); a corrupt file recovered to an empty
+    // shelf is degraded, not healthy. The specific event stays; this is the one health line.
+    health::record(
+        SubsystemKind::Shelf,
+        match (&shelf_store, &startup_shelf) {
+            (None, _) => SubsystemStatus::Failed {
+                reason: "persistence_disabled".to_owned(),
+            },
+            (Some(_), Some(loaded)) => match loaded.status {
+                ShelfLoadStatus::RecoveredFromCorrupt { .. } => SubsystemStatus::Degraded {
+                    reason: "recovered_from_corrupt_shelf".to_owned(),
+                },
+                ShelfLoadStatus::Loaded | ShelfLoadStatus::Missing => SubsystemStatus::Healthy,
+            },
+            (Some(_), None) => SubsystemStatus::Degraded {
+                reason: "shelf_not_loaded".to_owned(),
+            },
+        },
+    );
 
     #[cfg(target_os = "macos")]
     let initial_displays = glance_macos::display::current_displays();
@@ -2477,7 +2554,8 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
         })
         .release_gpu_when_hidden()
         .poll(notch_shell::poll)
-        .on_key(notch_shell::on_key);
+        .on_key(notch_shell::on_key)
+        .on_availability(record_overlay_availability);
 
     // Glance owns the overlay's macOS drag destination: every panel (including each recreated
     // one) gets a transparent drop view that routes file drags by the shared core layout.
@@ -2517,6 +2595,11 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
             .set_config(effective_notch_config);
     }
     let overlay = app.overlay(configured, initial_state);
+    // Publish the handle for `record_overlay_availability` (#119): the callback is a plain
+    // fn and cannot capture it, but it needs `failure()` when the overlay is unavailable.
+    if let Ok(mut guard) = OVERLAY_HEALTH_HANDLE.lock() {
+        *guard = Some(overlay.clone());
+    }
     #[cfg(target_os = "macos")]
     {
         if let Ok(mut guard) = drop_overlay_slot.lock() {
@@ -3447,14 +3530,26 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
 
     #[cfg(target_os = "macos")]
     {
-        let quiet_probe = pacing_probe_enabled() || std::env::var_os("GLANCE_LIVE_E2E").is_some();
+        let live_e2e = std::env::var_os("GLANCE_LIVE_E2E").is_some();
+        let quiet_probe = pacing_probe_enabled() || live_e2e;
         // The live harness normally skips the global monitor so a real cursor cannot perturb a
         // scenario. Hover scenarios that need the real passive path opt in explicitly.
         let live_edge_monitor =
             std::env::var("GLANCE_LIVE_EDGE_MONITOR").ok().as_deref() == Some("1");
+        // Calendar startup outcome (#119): the adapter is lazy (no EventKit store until the
+        // first calendar command), so startup records Disabled{lazy}; `with_lazy_calendar`
+        // refreshes the stored entry to Healthy on first use without a second health line.
+        health::record(
+            SubsystemKind::Calendar,
+            SubsystemStatus::Disabled {
+                reason: "lazy_until_first_use".to_owned(),
+            },
+        );
         let edge_overlay = overlay.clone();
-        if (!quiet_probe || live_edge_monitor)
-            && let Some(monitor) = glance_macos::hover::install_passive_edge_monitor(
+        // Edge monitor startup outcome (#119): without it there is no hover wake at all, so
+        // a refused install (None) is recorded Failed and logged, and startup continues.
+        let edge_install = (!quiet_probe || live_edge_monitor).then(|| {
+            glance_macos::hover::install_passive_edge_monitor(
                 initial_displays.clone(),
                 initial_target_id,
                 move |wake_event| {
@@ -3464,14 +3559,41 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
                     });
                 },
             )
-        {
-            EDGE_MONITOR.with(|slot| {
-                *slot.borrow_mut() = Some(monitor);
-            });
+        });
+        match edge_install {
+            Some(Some(monitor)) => {
+                health::record(SubsystemKind::EdgeMonitor, SubsystemStatus::Healthy);
+                EDGE_MONITOR.with(|slot| {
+                    *slot.borrow_mut() = Some(monitor);
+                });
+            }
+            Some(None) => {
+                health::record(
+                    SubsystemKind::EdgeMonitor,
+                    SubsystemStatus::Failed {
+                        reason: "install_returned_none".to_owned(),
+                    },
+                );
+            }
+            None => {
+                health::record(
+                    SubsystemKind::EdgeMonitor,
+                    SubsystemStatus::Disabled {
+                        reason: if live_e2e {
+                            "live_e2e_disabled".to_owned()
+                        } else {
+                            "quiet_probe".to_owned()
+                        },
+                    },
+                );
+            }
         }
 
         let tray_overlay = overlay.clone();
-        if let Some(controller) =
+        // Tray startup outcome (#119): without the status item there is no menu, no
+        // Settings entry and no Quit, so a refused install is Failed, never silent.
+        let tray_install = health::install_option(
+            SubsystemKind::Tray,
             glance_macos::tray::install_status_item(tray_config, move |action| {
                 if matches!(
                     action,
@@ -3485,8 +3607,10 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
                 tray_overlay.update(move |state, tx| {
                     let _ = state.dispatch(PlatformEvent::TrayAction(action), tx);
                 });
-            })
-        {
+            }),
+            "install_returned_none",
+        );
+        if let Some(controller) = tray_install {
             STATUS_ITEM.with(|slot| {
                 *slot.borrow_mut() = Some(controller);
             });
@@ -3494,7 +3618,10 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
         }
 
         let observer_overlay = overlay.clone();
-        if let Some(observer) =
+        // Display observer startup outcome (#119): without it multi-display and hot-plug
+        // changes are dead, so a refused install is Failed, never silent.
+        let display_install = health::install_option(
+            SubsystemKind::DisplayObserver,
             glance_macos::display::install_screen_change_observer(move |updated_displays| {
                 let active_uuid = glance_macos::display::current_active_display_uuid();
                 EDGE_MONITOR.with(|slot| {
@@ -3513,19 +3640,28 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
                     );
                     let _ = state.set_displays(updated_displays, tx);
                 });
-            })
-        {
+            }),
+            "install_returned_none",
+        );
+        if let Some(observer) = display_install {
             DISPLAY_OBSERVER.with(|slot| {
                 *slot.borrow_mut() = Some(observer);
             });
         }
 
         let fullscreen_overlay = overlay.clone();
-        if let Some(monitor) = glance_macos::fullscreen::install_fullscreen_monitor(move |event| {
-            fullscreen_overlay.update(move |state, tx| {
-                let _ = state.dispatch(event, tx);
-            });
-        }) {
+        // Fullscreen monitor startup outcome (#119): without it full-screen auto-hide is
+        // dead, so a refused install is Failed, never silent.
+        let fullscreen_install = health::install_option(
+            SubsystemKind::FullscreenMonitor,
+            glance_macos::fullscreen::install_fullscreen_monitor(move |event| {
+                fullscreen_overlay.update(move |state, tx| {
+                    let _ = state.dispatch(event, tx);
+                });
+            }),
+            "install_returned_none",
+        );
+        if let Some(monitor) = fullscreen_install {
             initial_fullscreen_states = monitor.initial_fullscreen_states();
             if let Some(active) = monitor.initial_active_display_uuid() {
                 initial_active_display_uuid = Some(active);
@@ -3536,18 +3672,22 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
         }
 
         let power_overlay = overlay.clone();
-        if let Some(observer) =
+        // Power observer startup outcome (#119): the health Failed line replaces the old
+        // `power.observer_unavailable` warn, so sleep/wake resync loss is one recorded,
+        // error-level outcome instead of a second, differently-coded line.
+        let power_install = health::install_option(
+            SubsystemKind::PowerObserver,
             glance_macos::power::install_power_observer(Arc::new(move |event| {
                 power_overlay.update(move |state, tx| {
                     let _ = state.dispatch(event, tx);
                 });
-            }))
-        {
+            })),
+            "install_returned_none",
+        );
+        if let Some(observer) = power_install {
             POWER_OBSERVER.with(|slot| {
                 *slot.borrow_mut() = Some(observer);
             });
-        } else {
-            diag::event(Level::Warn, "power.observer_unavailable").emit();
         }
 
         let media_overlay = overlay.clone();
@@ -3608,28 +3748,64 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
                 }),
             )
         });
+        // Media startup outcome (#119): constructed means the native observers are
+        // registered; a quiet/live-e2e run deliberately skips the monitor (Disabled).
         if let Some(media_monitor) = media_monitor {
+            health::record(SubsystemKind::Media, SubsystemStatus::Healthy);
             media_monitor.probe_running_players();
             MEDIA_MONITOR.with(|slot| {
                 *slot.borrow_mut() = Some(media_monitor);
             });
+        } else {
+            health::record(
+                SubsystemKind::Media,
+                SubsystemStatus::Disabled {
+                    reason: if live_e2e {
+                        "live_e2e_disabled".to_owned()
+                    } else {
+                        "quiet_probe".to_owned()
+                    },
+                },
+            );
         }
 
         let battery_overlay = overlay.clone();
-        if std::env::var_os("GLANCE_LIVE_E2E").is_none()
-            && let Some(monitor) = glance_macos::battery::install_battery_monitor(move |event| {
+        // Battery monitor startup outcome (#119): installed, refused (None), or skipped
+        // by the live-e2e harness. A refusal is Failed and logged; startup continues.
+        let battery_install = (!live_e2e).then(|| {
+            glance_macos::battery::install_battery_monitor(move |event| {
                 battery_overlay.update(move |state, tx| {
                     let _ = state.dispatch(event, tx);
                 });
             })
-        {
-            let initial_battery = monitor.initial_snapshot();
-            BATTERY_MONITOR.with(|slot| {
-                *slot.borrow_mut() = Some(monitor);
-            });
-            overlay.update(move |state, tx| {
-                let _ = state.dispatch(PlatformEvent::BatteryUpdated(initial_battery), tx);
-            });
+        });
+        match battery_install {
+            Some(Some(monitor)) => {
+                health::record(SubsystemKind::Battery, SubsystemStatus::Healthy);
+                let initial_battery = monitor.initial_snapshot();
+                BATTERY_MONITOR.with(|slot| {
+                    *slot.borrow_mut() = Some(monitor);
+                });
+                overlay.update(move |state, tx| {
+                    let _ = state.dispatch(PlatformEvent::BatteryUpdated(initial_battery), tx);
+                });
+            }
+            Some(None) => {
+                health::record(
+                    SubsystemKind::Battery,
+                    SubsystemStatus::Failed {
+                        reason: "install_returned_none".to_owned(),
+                    },
+                );
+            }
+            None => {
+                health::record(
+                    SubsystemKind::Battery,
+                    SubsystemStatus::Disabled {
+                        reason: "live_e2e_disabled".to_owned(),
+                    },
+                );
+            }
         }
     }
     #[cfg(not(target_os = "macos"))]
