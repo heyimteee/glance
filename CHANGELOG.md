@@ -5,17 +5,29 @@
 > [ADR 0006](./docs/adr/0006-ceilings-policy.md) and the current architecture is in
 > [docs/architecture.md](./docs/architecture.md).
 
-## v1.3.5 — unreleased
+## v1.3.5 — 2026-12-09
 
-Two fixes found in v1.3.4 user testing. No new features.
+Focused reliability, polish, and focus-safety release on top of v1.3.4, certified through the new
+`glance-gate` hidden + away certification pipeline (`e3af49d`).
 
-### Notch
+### Notch & Calendar
 
-- **The compact pill's time row has one owner.** The `/` between elapsed and duration used to be
-  drawn by the old renderer while the digits were drawn by the native layer, so the slash kept a
-  stale position when a track changed and the row read unevenly. One layout rule now places
-  elapsed, slash and duration for both renderers, and the row reads like the expanded card.
-  (#154)
+- **Compact pill time row has one owner and stays vertically centered.** Elapsed, `/`, and
+  duration now share one layout rule with exact 9 pt optical glyph rendering, contextual `0:0`
+  colon height, and shared optical centering against the synth bars. Cleared the native overlay
+  view's autoresizing mask and added a frame-drift self-heal so panel resizes (`44 ↔ 52 ↔ 220 pt`)
+  can no longer drop the synth bars or timer to the floor or ceiling. (#154)
+- **Compact Pill layout option.** Added a **Compact Pill** selector (`Full` / `Minimal` / `None`)
+  in Media Settings so you can choose the full pill, a compact cover + synth pill, or hide the
+  compact pill while audio plays.
+- **Hover reliability and smooth expand.** Commit-gated shell expand priming (`frames_built`),
+  preserved the compact focus rect across display notifications, cleared stale dismissal fences on
+  outside-to-inside pointer entry, and resynced the live pointer position after key-window
+  resignation so switching `Now → Shelf → Now` with a stationary cursor no longer collapses the
+  notch.
+- **Calendar left padding.** Added 12 pt left padding inside the authorized expanded Calendar week
+  pane (`16 pt` total off the vertical divider) while keeping centered empty/permission states
+  unchanged.
 
 ### Settings
 
@@ -24,23 +36,52 @@ Two fixes found in v1.3.4 user testing. No new features.
   focused field. Opening Settings now leaves the keyboard where it is. A click in Settings acts
   first, and once its page is on screen the keyboard moves to Settings, so Tab and Esc work
   there. Closing still activates nothing. (#155)
-- **Settings goes behind when you click another window.** It opens in front like a normal window
-  and stays above others only while it has the keyboard. (#155)
+- **Settings goes behind when you click another window.** It opens at normal window level
+  (`layer 0`) and yields behind other apps when you click outside. (#155)
+- **Responsive two-column Settings layout.** Widening Settings past `920 pt` detail width switches
+  pages to a two-column layout (`1180 pt` max width, `24 pt` column gap); default `720×620` and
+  `900×700` remain single-column.
+- **Bounded pre-show and tab-layout turns.** Split Media tab layout, pre-show initial pane
+  construction/layout, and sidebar header layout into bounded main-thread turns (`initial_pane`
+  `15.8 ms`, `sidebar_header` `1.86 ms`).
 
 ### Release and testing
 
-- **The real-input gate checks your keyboard.** A real key pressed right after Settings opens must
-  reach the app in front, and Settings may take the keyboard only after a click. (#155)
-- **The mouse pointer is no longer mistaken for a user window.** The system pointer hiding by
-  itself used to abort a real-input run. (#156)
-
-### Memory ranges
-
+- **Unified `glance-gate` certification harness.** Added `crates/glance-gate` with `prepare --for
+  away`, `run --mode away`, `proved`, host-verified rehearsal, and a listen-only user-input
+  detector; the real-input gate checks keyboard safety on inactive opens (#155), ignores the
+  system cursor (#156), and verifies window level ordering (`settings-level-order`).
 - **Memory limits are ranges with a floor and a maximum.** The floor is what Glance builds for;
-  the maximum (floor + 5 MB) only decides whether a release is blocked. Settings may use up to
-  33 MB open (floor 28) and 29.4 MB closed (floor 24.4); the notch up to 23 / 27 / 35 / 51 MB
-  (floors 18 / 22 / 30 / 46). A reading above the floor is reported with its number; below the
-  floor is the goal. (#176)
+  the maximum (floor + 5 MB) decides whether a release is blocked. Settings may use up to 33 MB
+  open (floor 28) and 29.4 MB closed (floor 24.4); the notch up to 23 / 27 / 35 / 51 MB (floors
+  18 / 22 / 30 / 46). (#176)
+
+### Certified release record (`e3af49d`)
+
+- **Hidden tier (`v135-cert12-hidden`, 0 violations):** `40/40` stages passed fresh (`PROOF_OK`),
+  `APP IDENTITY PASS` (`082c12373bfc9af6` identical across dev and production bundles).
+- **Away certification (`v135-cert12-away2`, 22/22 PASS, 12m 45s):**
+  - Visible Settings: open **97 ms**, first frame **99 ms** (`0` frame gaps), Tab 1 first switch
+    **15 ms** (`10 ms` commit, `1` drop), handover order ok, Tab 2 **6 ms** (`0` drops), Tab 0
+    **1 ms** (`0` drops), Preview **8 ms** (`1` gap), idle CPU **0.016% / 0.004% / 0.088%**,
+    memory **28.61 MB** open / **24.25 MB** closed, **0.00 MB** graphics.
+  - Real-cursor `10/10` (`open_p50=65 ms`, `click_p50=54 ms`, cursor & user windows unchanged),
+    `LEVEL_ORDER PASS` (`layer 0`), `ORACLE PASS`, `PEER_TIE PASS`, `FIDELITY PASS`, calibration
+    record `26B131-be74dced1e8f94d5` (`RELEASE RECORD VERIFIED`).
+  - Final memory gate (`away.final`, `8/8` ranges under floor): deep dormant **15.38 MB**, warm
+    dormant **15.41 MB**, warmed deep **22.31 MB**, compact **20.84 MB**, expanded **28.33 MB**,
+    Settings open **26.84 MB** (displayed **26.89 MB**), Settings closed/warm **24.66 MB**;
+    compact-playing **0 presents / 0 wakes / 0.0235% idle CPU** (3 synth bars).
+- **Installer:** `Glance-v1.3.5-arm64.dmg` (`12,900,369` bytes), SHA-256
+  `334c1e101b6ba1a10aedbabae95ed649d5ca9c9da7b3a59fc6b84c7295595f24`.
+- **Known limits (disclosed):**
+  - **#155 post-frame key-transition stall (`31–42 ms`):** on the first click inside an inactive
+    Settings window, the click acts and commits its frame first, after which AppKit's
+    `makeKeyWindow` round-trip costs `31–42 ms` once to move keyboard focus to Settings. Subsequent
+    clicks while Settings is key pay zero transition cost.
+  - **3-cycle visible Settings closed memory delta:** cycle 1 closed at `24.25 MB` (under floor),
+    cycles 2–3 settled at `25.33 / 25.38 MB` (`+1.08 / +1.13 MB`, well below the `29.4 MB` max;
+    `away.final` `settings_open_warm` measured `24.66 MB` under floor).
 
 ## v1.3.4 — 2026-12-07
 

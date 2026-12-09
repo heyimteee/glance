@@ -63,6 +63,8 @@ release history below and in [CHANGELOG.md](./CHANGELOG.md).
 >
 > **v1.3.2 final gate — certified at `3167698` (ticket/82-release-v1.3.2).** The quiet-host certification ran on the reference Apple M4 (macOS 27.2.1, real 220 pt notch): deep dormant **11.91 MB**, warm dormant **11.91 MB**, compact **18.72 MB**, expanded **28.24 MB**, Settings open **26.33 MB** / warm **24.84 MB**, post-churn **21.27 MB** (churn delta **-0.30 MB**, FD **0**), compact-playing presents/wakes/idle CPU **0 / 0 / 0.0242%** (three synth bars attached). Advisory evidence: startup high-water **66.58 MB** (settles to 12.16 MB), per-stage lifetime peaks compact **75.05 MB**, hover **84.55 MB**, expanded **85.92 MB**, Settings open **26.81 MB** / warm **25.34 MB**, churn max **113.44 MB**, and reveal latency warm p50 **103.81 ms** / p95 **106.77 ms**, release p50 **114.96 ms** / p95 **117.01 ms** (extra p95 **10.23 ms**, release parked 5/5). `Glance-v1.3.2-arm64.dmg` is **11 MB** (11,712,856 bytes), SHA-256 `e58787c4b5be11793eec0348ec636cd47a8791f0f1c72f244259ffd52319e955`. Ceilings are unchanged from v1.3.1, and the 43-stage focus/cursor/key evidence remained unchanged.
 >
+> **v1.3.5 final gate — certified at `e3af49d` (`renewal/integration` / `gates/integration`).** Certified on the reference Apple M4 via the unified `glance-gate` pipeline (`40/40` fresh hidden stages `PROOF_OK`, `22/22` away stages PASS in 12m 45s, `APP IDENTITY PASS` `082c12373bfc9af6`, calibration `26B131-be74dced1e8f94d5` `RELEASE RECORD VERIFIED`): all 8/8 memory ranges under floor — deep dormant **15.38 MB**, warm dormant **15.41 MB**, warmed deep **22.31 MB**, compact **20.84 MB**, expanded **28.33 MB**, Settings open **26.84 MB** (displayed **26.89 MB**), Settings closed/warm **24.66 MB**; visible Settings open **97 ms** / first frame **99 ms** (`0` gaps), Tab 1 **15 ms** (`1` drop), Preview **8 ms** (`1` gap), idle CPU **0.016% / 0.004% / 0.088%**, graphics **0.00 MB**; compact-playing **0 presents / 0 wakes / 0.0235% idle CPU** (3 synth bars); real-cursor **10/10**, `LEVEL_ORDER PASS` (`layer 0`), `ORACLE PASS`, `PEER_TIE PASS`, `FIDELITY PASS`. `Glance-v1.3.5-arm64.dmg` is **12 MB** (`12,900,369` bytes), SHA-256 `334c1e101b6ba1a10aedbabae95ed649d5ca9c9da7b3a59fc6b84c7295595f24`.
+>
 > **v1.3.3 final gate — hidden gate PASS (expected canaries only), soak 10 runs/420 checks/0 flakes; calibration 26B131-b214bc39 on app code 2add7599 (visible oracle 225/0, real-cursor 10/10, REG-154 confirmation 6/6); visible Settings memory 26.22 MB open / 22.72 MB closed, graphics 0.00 MB; idle CPU 0.099/0.092/0.180 %.** Certified on the reference Apple M4 with the new background test harness (hidden tier: every interaction scenario, canaries and soak) plus a one-time real-cursor calibration on the release build (visible routing oracle, real-cursor calibration, visible memory). `Glance-v1.3.3-arm64.dmg` SHA-256 `6a23ffe1d2bbaacc9fbc2908fce23ebae2afdbfff1a44c077929305cbc9e698e`. Ceilings are unchanged from v1.3.2; two Settings timing residuals are disclosed in the changelog (#86).
 >
 > **v1.3 fixed canvas:** the overlay canvas is now **680 pt wide in every phase** (warm `680×44`, compact `680×52`, expanded `680×220`), so the panel origin never moves and the shell always grows from the hardware notch instead of sliding. The compact pill keeps its `460×38 pt` silhouette. The two extra 2× BGRA drawables cost about **+0.9 MiB warm** and **+0.4 MiB compact**; Deep Dormant is unchanged because its surface is released.
@@ -77,6 +79,14 @@ release history below and in [CHANGELOG.md](./CHANGELOG.md).
 
 ## Features
 
+### v1.3.5 Scope
+- **Keyboard-safe inactive Settings (#155)** — Opening Settings no longer takes keyboard focus from the front app; the first click acts and commits its frame before handing keys to Settings, and clicking outside lets Settings fall behind normal windows (`layer 0`).
+- **Compact pill alignment & layout modes (#154)** — Single-owner compact time row with 9 pt optical glyph rendering, contextual `0:0` colon height, and frame-drift self-heal across panel resizes, plus a **Compact Pill** layout setting (`Full` / `Minimal` / `None`) in Media Settings.
+- **Hover reliability & Calendar polish** — Commit-gated expand priming, preserved compact focus rect on display changes, pointer resync after key-window resignation (fixing `Now → Shelf → Now` stationary-cursor collapse), and 12 pt left padding in the authorized Calendar pane.
+- **Wide Settings two-column layout & bounded build turns** — Pages switch to a two-column layout when widened past `920 pt` detail width while keeping default sizes unchanged; Media layout, initial pane, and sidebar header are split into bounded turns.
+- **Unified `glance-gate` certification (#156, #176)** — `crates/glance-gate` runs hidden prep + away certification + proof checks with floor/maximum memory ranges (`release.toml`).
+- **Known** — Glance is ad-hoc signed; after updating, macOS may ask for Calendar access once more. Remaining timing and memory limits are disclosed in [Known Limits](#known-limits-v135).
+
 ### v1.3.4 Scope
 - **Settings clipping fixed (#105, #106)** — Settings no longer opens with part of the page cropped or with a blank band. The page derives its size from the window on every install, attach and resize; the copied frame and the deferred layout chain that caused the bug are gone.
 - **Taller Settings (#92)** — The default is 720×620 (620 pt instead of 500 pt), so General fits without scrolling. A window you resize keeps that size when you close and reopen Settings.
@@ -87,7 +97,7 @@ release history below and in [CHANGELOG.md](./CHANGELOG.md).
 - **Artwork ownership (#100)** — A cover is attached only to the track it belongs to; a cover for another track waits in the recent cache and is shown again when you skip back.
 - **Private structured log (#90)** — One `key=value` event per line with a stable code, owner-only files, a 16 KiB line cap and bounded rotation. Titles, file names and paths are short per-install keyed hashes, never clear text.
 - **Checked docs and release records (#102, #107, #108, #109, #142, #143)** — `scripts/check-docs.sh` verifies the current facts in CI, the ledger states each row's red proof, `release.toml` is the only ceiling source, and `--final` verifies an environment-bound calibration record instead of re-running the away tier.
-- **Known** — Glance is ad-hoc signed; after updating, macOS may ask for Calendar access once more. Remaining timing and memory limits are disclosed in [Known Limits](#known-limits-v134).
+- **Known** — Glance is ad-hoc signed; after updating, macOS may ask for Calendar access once more. Remaining timing and memory limits are disclosed in [Known Limits](#known-limits-v134-historical).
 
 ### v1.3.3 Scope
 - **Native Settings Redesign (#84)** — Settings opens fast and no longer freezes. The window is built in stages, draws with layers only, and releases the notch GPU while it is open: about **27 MB open / 23 MB closed** with **0 MB graphics**. First clicks work on the first open, Preview plays the real notch reliably and returns the phase label to the live notch, the titlebar band and padding are restored, and AppKit callback panics are contained in release builds.
@@ -256,9 +266,14 @@ documented in [docs/evidence.md](docs/evidence.md). The December 2026 audit unde
 > [ADR 0003](./docs/adr/0003-focus-safety.md), and the v1.3.5 notes are in
 > [CHANGELOG.md](./CHANGELOG.md).
 
-### v1.3.5 (Unreleased)
-- [x] Compact pill time row: one layout rule and one owner for elapsed, slash and duration (#154)
-- [x] Settings keeps the keyboard with your app on an inactive open; a click hands it over (#155)
+### v1.3.5 (Shipped)
+- [x] Compact pill time row (#154): one layout rule and one owner for elapsed, slash and duration, 9 pt optical glyph rendering, contextual colon height, cleared autoresizing mask + frame-drift self-heal, plus `Full` / `Minimal` / `None` Compact Pill layout setting
+- [x] Keyboard-safe Settings (#155): inactive open keeps the keyboard with the front app, first click acts before handing keys over, normal window level (`layer 0`) yields behind clicked apps
+- [x] Hover reliability & Calendar polish: commit-gated expand priming, preserved compact focus rect on display changes, key-resign pointer resync (`Now → Shelf → Now`), 12 pt authorized Calendar left padding
+- [x] Wide Settings two-column layout (`>= 920 pt` detail width) and bounded pre-show / Media layout turns (`initial_pane` `15.8 ms`, `sidebar_header` `1.86 ms`)
+- [x] Unified `glance-gate` certification harness (#156, #176): `prepare --for away`, `run --mode away`, `proved`, host-verified rehearsal, floor/max memory ranges
+- [x] Certified final gate at `e3af49d`: `40/40` hidden fresh (`PROOF_OK`), `22/22` away stages (`12m 45s`), `8/8` memory ranges under floor (deep **15.38 MB**, warm **15.41 MB**, warmed deep **22.31 MB**, compact **20.84 MB**, expanded **28.33 MB**, Settings open **26.84 MB** / displayed **26.89 MB** / warm **24.66 MB**), compact-playing **0 presents / 0 wakes / 0.0235% idle CPU**, real-cursor **10/10**, `LEVEL_ORDER PASS`, calibration `26B131-be74dced1e8f94d5`
+- [x] `Glance-v1.3.5-arm64.dmg` — 12,900,369 bytes, SHA-256 `334c1e101b6ba1a10aedbabae95ed649d5ca9c9da7b3a59fc6b84c7295595f24`
 
 ### v1.3.4 (Shipped)
 - [x] Settings clipping fixed (#105, #106): pages derive their size from the window on install, attach and resize; the copied frame and the deferred layout chain are gone
@@ -316,7 +331,23 @@ documented in [docs/evidence.md](docs/evidence.md). The December 2026 audit unde
 - [x] Quiet-host final gate — certified at `00cb027`: deep **12.05 MB**, warm **12.05 MB**, compact **18.99 MB**, expanded **30.63 MB**, Settings open **26.24 MB** / warm **24.78 MB**, post-churn **21.25 MB** (churn delta **-0.38 MB**, FD **0**), compact-playing **0 presents / 0 wakes / 0.0314% idle CPU**; ceilings unchanged (deep 18 / warm 22 / compact 30 / expanded 46 / Settings 55 MB, post-churn ≤30, churn <2, FD 0, idle CPU <0.05%)
 - [x] `Glance-v1.3.0-arm64.dmg` — 11 MB, SHA-256 `7273c8ef2530684aaa063b8fdd0610142abd56d575b50ca6ba61617685c84bc4`
 
-### Known Limits (v1.3.4)
+### Known Limits (v1.3.5)
+
+- **Post-frame Settings key-transition stall (`31–42 ms`, #155):** on the first click inside an
+  inactive Settings window, the click acts and commits its frame first, and AppKit's subsequent
+  `makeKeyWindow` round-trip takes `31–42 ms` once to hand keyboard focus to Settings. Subsequent
+  clicks while Settings is key have zero transition stall.
+- **3-cycle visible Settings closed memory delta:** cycle 1 closed at `24.25 MB` (under floor),
+  while cycles 2–3 settled at `25.33 / 25.38 MB` (`+1.08 / +1.13 MB`, well below the approved
+  ceiling in [ADR 0006](./docs/adr/0006-ceilings-policy.md); the final memory gate's
+  `settings_open_warm` measured `24.66 MB`).
+- **An open notch holds extra GPU memory for a while after each redraw,** as in earlier releases,
+  and for longer while the Mac is busy. The active browser-media helper can cause a needless
+  redraw every 5 s (#135). The native notch removes this cost (#67).
+- **Ad-hoc signing:** Glance is not notarised; after updating, macOS may ask for Calendar access
+  once more.
+
+### Known Limits (v1.3.4, historical)
 
 - **Presenting the Settings window missed its internal 8 ms budget in the hidden runs of both
   releases:** 14.5–20.4 ms (v1.3.3: 14.1–16.9 ms). Most of it is the two WindowServer round-trips
