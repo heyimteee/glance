@@ -172,7 +172,7 @@ exists.
 (`contents: read`); no extra secret.
 
 The pinned git dependencies (`rune`, `rune-core`, `rune-motion`, `procwatch` and the three
-`[patch.crates-io]` entries, all rev `81a4765…`) come from **`heyimteee/rune`, which is public**
+`[patch.crates-io]` entries, all rev `2316443…`) come from **`heyimteee/rune`, which is public**
 (`gh repo view heyimteee/rune --json visibility` → `PUBLIC`, checked 2026-12-06). Cargo fetches it
 anonymously over HTTPS, so **no secret is required today**.
 

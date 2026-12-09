@@ -324,6 +324,20 @@ pub enum ShelfClipboardItem {
     Text(String),
 }
 
+/// Launch-time lazy-GPU policy (#120, REG-T120-2): whether Glance's Rune root app opts
+/// into deferred GPU creation (`App::lazy_gpu`) at launch.
+///
+/// A normal launch starts dormant — the notch overlay is hidden until hover, and its
+/// surface is already deferred by `release_gpu_when_hidden` — so it must make no Metal
+/// device at launch: `true`. An immediate visible scene (Rune's headless tooling run,
+/// which builds a shown window to render a scene right away) draws at once and must not
+/// defer its prewarm: `false`. Live overlay probes (`live_e2e`, pacing/gate probes) run
+/// on the normal dormant path and reach the device through `PrewarmOverlay`/`ShowOverlay`
+/// on demand, so they keep the lazy launch.
+pub const fn launch_lazy_gpu(immediate_visible_scene: bool) -> bool {
+    !immediate_visible_scene
+}
+
 /// Commands emitted by Glance's core state machine across the `PlatformBridge` seam.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PlatformCommand {
