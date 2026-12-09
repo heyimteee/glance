@@ -1,7 +1,7 @@
 {
   "name": "scroll",
-  "description": "Open Settings, click to key, shrink the window so the page overflows, scroll the page shell and poll until it moves, then scroll back to the top.",
-  "settings_qa": false,
+  "description": "Open Settings in the QA session (window bottom-left, mirroring scenarioSettingsScroll), click to key, shrink the window so the page overflows, scroll the page shell at the Swift-relative point and poll until it moves, then scroll back to the top.",
+  "settings_qa": true,
   "activation_debug": null,
   "tests_time_itself": false,
   "required_paths": ["notch-hover", "notch-gear-click", "routed-settings-click", "settings-scroll"],

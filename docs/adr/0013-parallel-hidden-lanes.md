@@ -184,3 +184,26 @@ this is required for the default path.
   `--session-slots 0` exit 64.
 - The Mac behaviour (real WindowServer, real pasteboard, the full hidden gate on the Mac) is not
   verified here; it needs the lead's Mac OK.
+
+## Addendum (2026-12-10, Wave 4 rounds 3–5): slot > 0 hover scenarios are unproven
+
+Parallel-lane evidence on the MacBook, hidden tier only:
+
+- The initial probe (2026-12-09) ran slots 0 and 1 simultaneously with both passing.
+- Since then, slot 1 consistently goes silent: the dylib installs, `state`/`preflight`
+  answer (panel at its slot sub-band level), then the app process exits without a crash
+  report — `Glance.log` stops after `diag.session_start` + one `hover.decision disarm`
+  (290 bytes), stdout stays empty, and the pid is gone by the time the FIFO is polled
+  again. Slot 0 running concurrently is unaffected. No product single-instance check was
+  found in this repo (the table above stands: several instances of one bundle are legal,
+  launched by executable path), and every tools-side resource (HOME, data dir, vp
+  log/cmd/state, dylib copy, pasteboard name, hidden sub-band) is per-slot.
+- The tools therefore fail closed: `startSession` runs a post-preflight liveness command
+  and stops/releases the slot with an error that distinguishes *app exited after
+  preflight* (pid gone) from *app unresponsive* (pid alive, command timed out). A leaked
+  slot lock from a timed-out start no longer wedges later runs.
+- Until the second-instance exit is diagnosed Mac-side (Rune/WindowServer behaviour in
+  the external runtime is the remaining suspect space), **hover/interaction scenarios on
+  slot > 0 are unproven**: parallel lanes may start and preflight, but do not trust a
+  slot > 0 pass/fail beyond preflight. Serial (slot 0) hidden proofs are unaffected.
+  The Mac-side hidden watcher also tracks only the slot 0 pid (outside this repo).

@@ -1030,6 +1030,47 @@ fn launch_config_is_strict_and_default_empty() {
 }
 
 #[test]
+fn the_scroll_contract_itself_is_valid_and_narrow() {
+    // Swift's scenarioSettingsScroll runs in the default QA session
+    // (window bottom-left at x=0); the data scroll spec mirrors that
+    // exact launch shape (settings_qa=true, no activation debug) so
+    // the wheel point and window placement match the proven canary.
+    let mut spec = minimal_spec();
+    spec.name = "scroll".to_owned();
+    spec.settings_qa = true;
+    assert_eq!(validate_spec(&spec), Ok(()), "{:?}", errors_of(&spec));
+
+    // scroll + immediate is not a contract (immediate stays
+    // activation/compact-time only).
+    let mut spec = minimal_spec();
+    spec.name = "scroll".to_owned();
+    spec.settings_qa = true;
+    spec.activation_debug = Some("immediate".to_owned());
+    assert_rejected(&spec, "activation_debug");
+
+    // The committed spec declares the QA launch shape.
+    let committed = load_committed("scroll.json");
+    assert!(committed.settings_qa, "scroll mirrors Swift QA placement");
+    assert_eq!(committed.activation_debug, None);
+    assert_eq!(
+        validate_spec(&committed),
+        Ok(()),
+        "{:?}",
+        errors_of(&committed)
+    );
+
+    // Swift mirror names the same narrow pairing.
+    let swift_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tools/vsession/scenario/Sources/DataScenario.swift");
+    let swift = std::fs::read_to_string(&swift_path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", swift_path.display()));
+    assert!(
+        swift.contains("spec.name == \"scroll\""),
+        "DataScenario.swift must mirror the scroll contract"
+    );
+}
+
+#[test]
 fn compact_time_spec_declares_the_probe_launch_contract() {
     // scripts/vsession-compact-time-hidden.sh launches with
     // --arg --glance-harness=compact-time plus GLANCE_COMPACT_TIME_PROBE,

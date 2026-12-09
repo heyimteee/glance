@@ -690,7 +690,12 @@ func runDataScenario(atPath path: String, runner: VSRunner) throws -> Bool {
     // pairing in Rust and Swift, rejected for every other name.
     let compactTimeContract = spec.name == "compact-time" && spec.settingsQa
         && spec.activationDebug == "immediate"
-    let launchContract = activationContract || compactTimeContract
+    // scroll mirrors scenarioSettingsScroll's default QA session
+    // (window bottom-left, no activation debug); identical narrow
+    // pairing in Rust and Swift.
+    let scrollContract = spec.name == "scroll" && spec.settingsQa
+        && spec.activationDebug == nil
+    let launchContract = activationContract || compactTimeContract || scrollContract
     if spec.settingsQa && !launchContract {
         throw fail("data scenario settings_qa=true rejected on a user-path scenario")
     }

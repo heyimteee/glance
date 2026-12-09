@@ -89,6 +89,14 @@ class StartTimeoutCleanupTest(unittest.TestCase):
         self.assertIn("unresponsive after preflight", text)
         self.assertIn('sendCommand(session, "state", timeout: 3)', text)
 
+    def test_liveness_gate_distinguishes_exited_from_unresponsive(self):
+        # Round-5 evidence: the slot1 pid is GONE by liveness check
+        # (app exited after preflight, no crash report), not merely
+        # hung. The error must say which, by checking pid liveness.
+        text = (REPO / "tools/vsession/ctl/Sources/VSSession.swift").read_text()
+        self.assertIn("app exited after preflight", text)
+        self.assertIn("processAlive(session.pid)", text)
+
     def test_stop_session_cleans_up_before_identity_refusal(self):
         text = (REPO / "tools/vsession/ctl/Sources/VSSession.swift").read_text()
         # A pid-identity mismatch must not skip lock/pointer cleanup:

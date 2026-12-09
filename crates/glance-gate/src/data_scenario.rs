@@ -13,7 +13,9 @@
 //! - a user-path Settings scenario must not use the QA open path
 //!   (`settings_qa == true` is only a launch contract's shape, see below);
 //! - `activation_debug: "immediate"` is only valid together with a launch
-//!   contract (name `activation` or `compact-time`, `settings_qa == true`),
+//!   contract (name `activation` or `compact-time`, `settings_qa == true`;
+//!   `scroll` is the third contract shape: `settings_qa == true` with no
+//!   activation debug, mirroring Swift's QA-session scroll scenario),
 //!   mirroring `main.swift`'s `--no-settings-qa cannot be combined with
 //!   --activation-debug` guard;
 //! - there are no arbitrary sleeps: the only timed step is `TimedWait`, which
@@ -800,12 +802,15 @@ pub fn validate_spec(spec: &ScenarioSpec) -> Result<(), Vec<String>> {
         errors.push("steps must be non-empty".to_owned());
     }
 
-    // Two named launch contracts may combine the QA open path with an
-    // immediate activation debug mode, mirroring main.swift's
-    // `--no-settings-qa cannot be combined with --activation-debug`
-    // guard: the activation contract, and compact-time, whose proven
-    // script launches through vsessionctl defaults (QA on) with
-    // --activation-debug immediate. Every other name/shaped pairing is
+    // Named launch contracts may use the QA open path, mirroring
+    // main.swift's `--no-settings-qa cannot be combined with
+    // --activation-debug` guard: activation and compact-time (QA on +
+    // immediate; compact-time's proven script launches through
+    // vsessionctl defaults with --activation-debug immediate), and
+    // scroll (QA on, no activation debug — Swift's
+    // scenarioSettingsScroll runs in the default QA session with the
+    // window at the bottom-left, and its canary wheel point only
+    // moves the page there). Every other name/shaped pairing is
     // rejected.
     let is_activation_contract = spec.name == "activation"
         && spec.settings_qa
@@ -813,18 +818,20 @@ pub fn validate_spec(spec: &ScenarioSpec) -> Result<(), Vec<String>> {
     let is_compact_time_contract = spec.name == "compact-time"
         && spec.settings_qa
         && spec.activation_debug.as_deref() == Some("immediate");
-    let launch_contract = is_activation_contract || is_compact_time_contract;
+    let is_scroll_contract =
+        spec.name == "scroll" && spec.settings_qa && spec.activation_debug.is_none();
+    let launch_contract = is_activation_contract || is_compact_time_contract || is_scroll_contract;
     if spec.settings_qa && !launch_contract {
         errors.push(
             "settings_qa=true is rejected on a user-path scenario: Settings must open \
-             the way a user opens it (only the activation and compact-time \
-             contracts may use settings_qa)"
+             the way a user opens it (only the activation, compact-time, and \
+             scroll contracts may use settings_qa)"
                 .to_owned(),
         );
     }
     match spec.activation_debug.as_deref() {
         None => {}
-        Some("immediate") if launch_contract => {}
+        Some("immediate") if is_activation_contract || is_compact_time_contract => {}
         Some("immediate") => errors.push(
             "activation_debug immediate requires a launch contract \
              (name activation or compact-time, with settings_qa=true)"

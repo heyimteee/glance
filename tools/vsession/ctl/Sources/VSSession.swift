@@ -250,9 +250,19 @@ func startSession(appPath: String, id: String, hidden: Bool, dylib: String,
         do {
             _ = try sendCommand(session, "state", timeout: 3)
         } catch {
-            throw fail("app unresponsive after preflight on slot \(slot) "
-                + "(state command timed out; parallel slot unavailable, "
-                + "session stopped and slot released): \(error)")
+            // Distinguish the two failure shapes: round-5 slot1 evidence
+            // is a pid that is GONE (app exited after preflight, no
+            // crash report) rather than a hung main thread. Either way
+            // the catch above stops/releases the slot; the message
+            // must say which one the Mac actually did.
+            if processAlive(session.pid) {
+                throw fail("app unresponsive after preflight on slot \(slot) "
+                    + "(pid alive but state command timed out; parallel slot "
+                    + "unavailable, session stopped and slot released): \(error)")
+            }
+            throw fail("app exited after preflight on slot \(slot) "
+                + "(pid \(session.pid) gone, FIFO without reader; parallel "
+                + "slot unavailable, slot released): \(error)")
         }
         return session
     } catch {
