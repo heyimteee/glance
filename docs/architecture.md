@@ -65,7 +65,7 @@ values, and any current README Settings ceiling, with `release.toml`.
 - `docs/regressions.md` is the only regression ledger. `scripts/check-docs.sh --ledger-summary`
   prints its observed-red, unproven and total counts; the ledger stores no count and only an
   `observed red` row counts as verified.
-- `crates/glance-e2e/tests/notch_e2e.rs` is the parity suite. Parity scenarios: **45** in that file.
+- `crates/glance-e2e/tests/notch_e2e.rs` is the parity suite. Parity scenarios: **46** in that file.
 - `cargo test -p glance-core` and the pure notch suite (`cargo test -p glance-e2e --test
   notch_e2e`) run on Linux. `cargo test -p glance-gate` also runs on Linux: the planner, runner
   and journal are tested with a fake executor, virtual clock and scripted guard, and

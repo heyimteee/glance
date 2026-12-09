@@ -5,7 +5,7 @@ Renderer-independent end-to-end tests for the Glance notch. The suite talks only
 No Rune type appears in the interface, so the v1.4.0 native notch implements the same trait and
 the scenarios run unchanged.
 
-- `tests/notch_e2e.rs` — the parity suite (45 scenarios: lifecycle/pointer, media/battery,
+- `tests/notch_e2e.rs` — the parity suite (46 scenarios: lifecycle/pointer, media/battery,
   scoped `Cmd+V`/keys, Shelf/drag/drop, Calendar, displays/fullscreen, teardown).
 - `tests/notch_stress.rs` — seam-5 randomised stress, `#[ignore]` by default:
 
