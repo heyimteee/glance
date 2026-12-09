@@ -1,7 +1,7 @@
-//! Declarative Settings scenarios as data on the harness protocol (#167).
+//! Declarative scenarios as data on the harness protocol (#167 Settings, #168 Notch).
 //!
 //! A [`ScenarioSpec`] is the typed form of the JSON files under
-//! `tools/vsession/scenarios/settings/`. The Rust schema here and the Swift
+//! `tools/vsession/scenarios/settings/` and `tools/vsession/scenarios/notch/`. The Rust schema here and the Swift
 //! interpreter in `tools/vsession/scenario/Sources/DataScenario.swift` decode the
 //! identical files: every field is named explicitly (`kind` discriminators are
 //! kebab-case, `deny_unknown_fields` rejects anything else), and a Rust test
@@ -90,6 +90,39 @@ pub enum Step {
     Activate,
     /// Move to the notch once; a following wait judges expansion.
     HoverNotch,
+    /// Park the virtual pointer away from the notch (`900,600`, the move every
+    /// shipped scenario uses to reset the notch); this collapses it and, via
+    /// pointer-leave, releases the shelf hotkey.
+    ParkPointer,
+    /// Move the virtual pointer to an explicit edge point (`x`, `y` in points);
+    /// a following wait judges expansion.
+    HoverEdge {
+        /// Edge x coordinate in points.
+        x: u32,
+        /// Edge y coordinate in points.
+        y: u32,
+    },
+    /// Stage `text` on the private pasteboard (never the user's).
+    PrivatePaste {
+        /// Text to stage privately; must be non-empty.
+        text: String,
+    },
+    /// Post the shelf paste hotkey (Cmd+V); exercises `shelf-paste-hotkey`.
+    HotkeyPaste,
+    /// Capture the settled notch under `capture-data/<scenario>/<label>`; a
+    /// following `NotchCaptureHasContent` assert judges the capture.
+    CaptureNotch {
+        /// Single path component naming the capture; no `/`, `\`, whitespace,
+        /// `.` or `..`.
+        label: String,
+    },
+    /// Record a check that the shelf hotkey is (in)active as `expected`.
+    CheckHotkeyActive {
+        /// Whether the hotkey must be active.
+        expected: bool,
+        /// Unique id of the recorded check.
+        check_id: String,
+    },
     /// Click the expanded notch's gear.
     ClickGear,
     /// Press the status item and click its Settings item (the real menu path).
@@ -231,6 +264,24 @@ pub enum Predicate {
     InactiveKeystrokeDropped,
     /// The first sidebar click changed the page before any key handover.
     FirstClickPageBeforeKey,
+    /// The shelf paste hotkey is registered (active) while the notch is expanded.
+    HotkeyRegistered,
+    /// The shelf paste hotkey has been released (inactive).
+    HotkeyReleased,
+    /// The shelf holds an item with exactly this text.
+    ShelfTextStaged {
+        /// Expected staged text; must be non-empty.
+        text: String,
+    },
+    /// The preceding `CaptureNotch` has real content (an ok settled capture of
+    /// at least 1000 pt wide, the hidden-flow notch-capture rule).
+    NotchCaptureHasContent,
+    /// The compact pill's time row is present (the app-side compact-time probe
+    /// reported `ok=true`).
+    CompactTimeRowPresent,
+    /// The hidden-mode occlusion override is applied (`occlusion_override`
+    /// with `enabled=true` in the harness event log).
+    OcclusionOverrideApplied,
 }
 
 // Deserialization is hand-written over a flat field bag. Serde's
@@ -265,6 +316,16 @@ struct StepFields {
     ms: Option<u32>,
     #[serde(default)]
     reason: Option<String>,
+    #[serde(default)]
+    x: Option<u32>,
+    #[serde(default)]
+    y: Option<u32>,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    expected: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -281,6 +342,8 @@ struct PredicateFields {
     height: Option<u32>,
     #[serde(default)]
     tolerance: Option<u32>,
+    #[serde(default)]
+    text: Option<String>,
 }
 
 impl<'de> Deserialize<'de> for Step {
@@ -293,7 +356,7 @@ impl<'de> Deserialize<'de> for Step {
             format!("step kind {:?} does not take field {name:?}", fields.kind)
         };
         let reject_extra = |allowed: &[&str]| -> Result<(), String> {
-            let present: [(&str, bool); 11] = [
+            let present: [(&str, bool); 16] = [
                 ("row", fields.row.is_some()),
                 ("code", fields.code.is_some()),
                 ("flags", fields.flags.is_some()),
@@ -305,6 +368,11 @@ impl<'de> Deserialize<'de> for Step {
                 ("timeout_ms", fields.timeout_ms.is_some()),
                 ("ms", fields.ms.is_some()),
                 ("reason", fields.reason.is_some()),
+                ("x", fields.x.is_some()),
+                ("y", fields.y.is_some()),
+                ("text", fields.text.is_some()),
+                ("label", fields.label.is_some()),
+                ("expected", fields.expected.is_some()),
             ];
             for (name, is_present) in present {
                 if is_present && !allowed.contains(&name) {
@@ -322,6 +390,39 @@ impl<'de> Deserialize<'de> for Step {
             "resign" => build(Step::Resign, &[]),
             "activate" => build(Step::Activate, &[]),
             "hover-notch" => build(Step::HoverNotch, &[]),
+            "park-pointer" => build(Step::ParkPointer, &[]),
+            "hover-edge" => match (fields.x, fields.y) {
+                (Some(x), Some(y)) => build(Step::HoverEdge { x, y }, &["x", "y"]),
+                _ => Err("step kind \"hover-edge\" requires fields \"x\" and \"y\"".into()),
+            },
+            "private-paste" => match &fields.text {
+                Some(text) => build(Step::PrivatePaste { text: text.clone() }, &["text"]),
+                None => Err("step kind \"private-paste\" is missing field \"text\"".into()),
+            },
+            "hotkey-paste" => build(Step::HotkeyPaste, &[]),
+            "capture-notch" => match &fields.label {
+                Some(label) => build(
+                    Step::CaptureNotch {
+                        label: label.clone(),
+                    },
+                    &["label"],
+                ),
+                None => Err("step kind \"capture-notch\" is missing field \"label\"".into()),
+            },
+            "check-hotkey-active" => match (fields.expected, &fields.check_id) {
+                (Some(expected), Some(check_id)) => build(
+                    Step::CheckHotkeyActive {
+                        expected,
+                        check_id: check_id.clone(),
+                    },
+                    &["expected", "check_id"],
+                ),
+                _ => Err(
+                    "step kind \"check-hotkey-active\" requires fields \"expected\" \
+                           and \"check_id\""
+                        .into(),
+                ),
+            },
             "click-gear" => build(Step::ClickGear, &[]),
             "open-status-menu" => build(Step::OpenStatusMenu, &[]),
             "click-toggle" => build(Step::ClickToggle, &[]),
@@ -429,12 +530,13 @@ impl<'de> Deserialize<'de> for Predicate {
     {
         let fields = PredicateFields::deserialize(deserializer)?;
         let reject_extra = |allowed: &[&str]| -> Result<(), String> {
-            let present: [(&str, bool); 5] = [
+            let present: [(&str, bool); 6] = [
                 ("require_key", fields.require_key.is_some()),
                 ("class", fields.class_name.is_some()),
                 ("width", fields.width.is_some()),
                 ("height", fields.height.is_some()),
                 ("tolerance", fields.tolerance.is_some()),
+                ("text", fields.text.is_some()),
             ];
             for (name, is_present) in present {
                 if is_present && !allowed.contains(&name) {
@@ -504,6 +606,17 @@ impl<'de> Deserialize<'de> for Predicate {
             "below-wallpaper" => build(Predicate::BelowWallpaper, &[]),
             "inactive-keystroke-dropped" => build(Predicate::InactiveKeystrokeDropped, &[]),
             "first-click-page-before-key" => build(Predicate::FirstClickPageBeforeKey, &[]),
+            "hotkey-registered" => build(Predicate::HotkeyRegistered, &[]),
+            "hotkey-released" => build(Predicate::HotkeyReleased, &[]),
+            "shelf-text-staged" => match &fields.text {
+                Some(text) => build(Predicate::ShelfTextStaged { text: text.clone() }, &["text"]),
+                None => {
+                    Err("predicate kind \"shelf-text-staged\" is missing field \"text\"".into())
+                }
+            },
+            "notch-capture-has-content" => build(Predicate::NotchCaptureHasContent, &[]),
+            "compact-time-row-present" => build(Predicate::CompactTimeRowPresent, &[]),
+            "occlusion-override-applied" => build(Predicate::OcclusionOverrideApplied, &[]),
             other => Err(format!("unknown predicate kind {other:?}")),
         };
         predicate.map_err(D::Error::custom)
@@ -523,6 +636,18 @@ fn timeout_ok(ms: u32) -> bool {
     ms > 0 && ms <= MAX_TIMEOUT_MS
 }
 
+/// A capture label becomes one directory component under
+/// `capture-data/<scenario>/` in the Swift interpreter, so it must be a single
+/// component with no separators or traversal.
+fn label_ok(label: &str) -> bool {
+    !label.trim().is_empty()
+        && label != "."
+        && label != ".."
+        && !label
+            .chars()
+            .any(|c| c.is_whitespace() || c == '/' || c == '\\')
+}
+
 fn collect_predicate_errors(predicate: &Predicate, errors: &mut Vec<String>) {
     match predicate {
         Predicate::FirstResponderIs { class_name } if class_name.trim().is_empty() => {
@@ -530,6 +655,9 @@ fn collect_predicate_errors(predicate: &Predicate, errors: &mut Vec<String>) {
         }
         Predicate::SettingsSizeMatches { width, height, .. } if *width == 0 || *height == 0 => {
             errors.push("settings-size-matches width and height must be > 0".to_owned());
+        }
+        Predicate::ShelfTextStaged { text } if text.trim().is_empty() => {
+            errors.push("shelf-text-staged text must be non-empty".to_owned());
         }
         _ => {}
     }
@@ -539,7 +667,8 @@ fn collect_predicate_errors(predicate: &Predicate, errors: &mut Vec<String>) {
 /// Swift runner records (`ScenarioPath` in `Scenarios.swift`): the hover, gear
 /// and status-menu actions record themselves, routed Settings clicks record
 /// `routed-settings-click`, a key posts `keyboard`, an explicit `Activate`
-/// records `activation-request`, and a page scroll records `settings-scroll`.
+/// records `activation-request`, a page scroll records `settings-scroll`, and
+/// the shelf hotkey paste records `shelf-paste-hotkey`.
 /// Asserting `AppActive` under the `immediate` activation contract also
 /// exercises `activation-request`, whose whole point is that the open grants
 /// activation.
@@ -562,6 +691,10 @@ pub fn exercised_paths(spec: &ScenarioSpec) -> BTreeSet<String> {
         match step {
             Step::Resign
             | Step::HoverSidebarRow
+            | Step::ParkPointer
+            | Step::PrivatePaste { .. }
+            | Step::CaptureNotch { .. }
+            | Step::CheckHotkeyActive { .. }
             | Step::ResizeSettings { .. }
             | Step::CloseSettings
             | Step::CaptureSettings
@@ -569,7 +702,8 @@ pub fn exercised_paths(spec: &ScenarioSpec) -> BTreeSet<String> {
             | Step::CheckBelowWallpaper { .. }
             | Step::TimedWait { .. } => {}
             Step::Activate => insert("activation-request", &mut exercised),
-            Step::HoverNotch => insert("notch-hover", &mut exercised),
+            Step::HoverNotch | Step::HoverEdge { .. } => insert("notch-hover", &mut exercised),
+            Step::HotkeyPaste => insert("shelf-paste-hotkey", &mut exercised),
             Step::ClickGear => insert("notch-gear-click", &mut exercised),
             Step::OpenStatusMenu => {
                 insert("status-item-press", &mut exercised);
@@ -682,6 +816,18 @@ pub fn validate_spec(spec: &ScenarioSpec) -> Result<(), Vec<String>> {
             Step::CheckUnroutable { check_id } | Step::CheckBelowWallpaper { check_id } => {
                 note_check_id(check_id, &mut errors);
             }
+            Step::CheckHotkeyActive { check_id, .. } => {
+                note_check_id(check_id, &mut errors);
+            }
+            Step::PrivatePaste { text } if text.trim().is_empty() => {
+                errors.push("private-paste text must be non-empty".to_owned());
+            }
+            Step::CaptureNotch { label } if !label_ok(label) => {
+                errors.push(format!(
+                    "capture-notch label {label:?} must be one path component \
+                     (non-empty, no whitespace, '/' or '\\', not . or ..)"
+                ));
+            }
             Step::TimedWait { ms, reason } => {
                 if !timeout_ok(*ms) {
                     errors.push(format!(
@@ -776,6 +922,21 @@ pub enum MockFault {
     UnroutableLeak,
     /// An own window sits at or above wallpaper level.
     AboveWallpaper,
+    /// `GLANCE_VOCCLUSION=0`: the hidden occlusion override is off, so a cold
+    /// hover expands the frame but the Rune regions stay compact and the gear
+    /// is dead (REG-157 negative control).
+    OcclusionOverrideOff,
+    /// `GLANCE_VHOTKEY=0`: the shelf hotkey never registers while expanded.
+    HotkeyNeverRegisters,
+    /// The shelf hotkey registers but the Cmd+V paste never stages the item.
+    HotkeyPasteSwallowed,
+    /// `GLANCE_VHOTKEYLEAK=1`: parking the pointer never releases the hotkey
+    /// (REG-047).
+    HotkeyLeak,
+    /// The settled notch capture is blank/unusable.
+    NotchCaptureBlank,
+    /// The compact pill's time row is missing.
+    CompactTimeRowMissing,
 }
 
 /// One check recorded by a mock run.
@@ -836,6 +997,12 @@ struct MockState {
     first_click_page_before_key: bool,
     unroutable_leak: bool,
     below_wallpaper_ok: bool,
+    hotkey_active: bool,
+    private_paste_text: Option<String>,
+    shelf_text: Option<String>,
+    notch_capture_has_content: bool,
+    compact_time_row_present: bool,
+    occlusion_applied: bool,
 }
 
 impl MockState {
@@ -869,6 +1036,35 @@ impl MockState {
             first_click_page_before_key: false,
             unroutable_leak: fault == MockFault::UnroutableLeak,
             below_wallpaper_ok: fault != MockFault::AboveWallpaper,
+            hotkey_active: false,
+            private_paste_text: None,
+            shelf_text: None,
+            notch_capture_has_content: false,
+            compact_time_row_present: fault != MockFault::CompactTimeRowMissing,
+            occlusion_applied: fault != MockFault::OcclusionOverrideOff,
+        }
+    }
+
+    /// One notch hover (either the named move or an explicit edge move): the
+    /// frame expands, the expanded regions publish unless a fault stops them,
+    /// and the shelf hotkey registers while expanded.
+    fn expand_notch(&mut self) {
+        if self.fault == MockFault::NotchHoverFails {
+            return;
+        }
+        self.notch_expanded = true;
+        self.regions_ready = self.fault != MockFault::RegionsNotReady
+            && self.fault != MockFault::OcclusionOverrideOff;
+        self.hotkey_active = self.fault != MockFault::HotkeyNeverRegisters;
+    }
+
+    /// Parking the virtual pointer collapses the notch and releases the
+    /// hotkey through pointer-leave, unless the leak fault holds it.
+    fn park(&mut self) {
+        self.notch_expanded = false;
+        self.regions_ready = false;
+        if self.fault != MockFault::HotkeyLeak {
+            self.hotkey_active = false;
         }
     }
 
@@ -882,6 +1078,9 @@ impl MockState {
         self.first_responder = "-".to_owned();
         self.notch_expanded = false;
         self.regions_ready = false;
+        if self.fault != MockFault::HotkeyLeak {
+            self.hotkey_active = false;
+        }
         if self.fault == MockFault::CloseRequestsActivation {
             self.activation_requests += 1;
         }
@@ -889,6 +1088,11 @@ impl MockState {
 
     fn open_via_gear(&mut self, spec: &ScenarioSpec) {
         if !self.notch_expanded {
+            return;
+        }
+        // With the occlusion override off the regions stay compact and the
+        // gear is dead on a cold hover (REG-157 negative control).
+        if self.fault == MockFault::OcclusionOverrideOff {
             return;
         }
         self.settings_open = true;
@@ -959,6 +1163,14 @@ impl MockState {
             Predicate::BelowWallpaper => self.below_wallpaper_ok,
             Predicate::InactiveKeystrokeDropped => self.inactive_keystroke_dropped,
             Predicate::FirstClickPageBeforeKey => self.first_click_page_before_key,
+            Predicate::HotkeyRegistered => self.hotkey_active,
+            Predicate::HotkeyReleased => !self.hotkey_active,
+            Predicate::ShelfTextStaged { text } => {
+                self.shelf_text.as_deref() == Some(text.as_str())
+            }
+            Predicate::NotchCaptureHasContent => self.notch_capture_has_content,
+            Predicate::CompactTimeRowPresent => self.compact_time_row_present,
+            Predicate::OcclusionOverrideApplied => self.occlusion_applied,
         }
     }
 }
@@ -975,12 +1187,23 @@ pub fn execute_mock(spec: &ScenarioSpec, fault: MockFault) -> Result<MockRun, Ve
         match step {
             Step::Resign => state.active = false,
             Step::Activate => state.active = true,
-            Step::HoverNotch => {
-                if fault != MockFault::NotchHoverFails {
-                    state.notch_expanded = true;
-                    state.regions_ready = fault != MockFault::RegionsNotReady;
+            Step::HoverNotch | Step::HoverEdge { .. } => state.expand_notch(),
+            Step::ParkPointer => state.park(),
+            Step::PrivatePaste { text } => {
+                state.private_paste_text = Some(text.clone());
+            }
+            Step::HotkeyPaste => {
+                if state.hotkey_active && fault != MockFault::HotkeyPasteSwallowed {
+                    state.shelf_text = state.private_paste_text.clone();
                 }
             }
+            Step::CaptureNotch { .. } => {
+                state.notch_capture_has_content = fault != MockFault::NotchCaptureBlank;
+            }
+            Step::CheckHotkeyActive { expected, check_id } => checks.push(MockCheck {
+                id: check_id.clone(),
+                ok: state.hotkey_active == *expected,
+            }),
             Step::ClickGear => state.open_via_gear(spec),
             Step::OpenStatusMenu => {
                 if fault != MockFault::StatusMenuFails {

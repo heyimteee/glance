@@ -192,3 +192,70 @@ fn scripts_stop_only_their_own_session_and_soak_keeps_no_settings_qa() {
         "fidelity must take the run dir from start JSON and stop it in a finally block"
     );
 }
+
+#[test]
+fn data_scenario_cli_is_wired_from_the_spec_before_start_session() {
+    let main = repo_file("tools/vsession/scenario/Sources/main.swift");
+    let data = repo_file("tools/vsession/scenario/Sources/DataScenario.swift");
+    assert!(
+        main.contains("\"--data-scenario\"")
+            && main.contains("loadDataScenarioSpec(atPath: path)")
+            && main.contains("settingsQa = spec.settingsQa")
+            && main.contains("activationDebug = spec.activationDebug")
+            && main.contains("settingsQa: spec.settingsQa")
+            && main.contains("runDataScenario(atPath: dataPath, runner: dataRunner)")
+            && main.contains("\"slot\": session.slot")
+            && main.contains("\"setup_direct\""),
+        "main.swift must pre-parse the spec, start with its exact settingsQa/activationDebug, run it, and print the typed JSON including slot"
+    );
+    assert!(
+        main.contains("contradicts data scenario settings_qa=true")
+            && main.contains("contradicts data scenario activation_debug")
+            && main.contains("--data-scenario requires the data scenario"),
+        "contradictory CLI flags must be refused before a session starts (#167 wiring)"
+    );
+    assert!(
+        data.contains("func loadDataScenarioSpec(atPath path: String) throws -> DataScenarioSpec"),
+        "the spec pre-parse must reuse the unknown-key rejection, not a second lax decoder"
+    );
+}
+
+#[test]
+fn notch_scenario_files_name_the_new_kinds() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let dir = root.join("tools/vsession/scenarios/notch");
+    for file in [
+        "hover.json",
+        "wake.json",
+        "shelf-hotkey.json",
+        "hidden-consistency.json",
+        "compact-time.json",
+    ] {
+        assert!(dir.join(file).is_file(), "missing notch scenario {file}");
+    }
+    let hover = repo_file("tools/vsession/scenarios/notch/hover.json");
+    assert!(
+        hover.contains("\"hover-edge\"")
+            && hover.contains("\"park-pointer\"")
+            && hover.contains("\"capture-notch\""),
+        "hover.json must use the declarative notch actions"
+    );
+    let shelf = repo_file("tools/vsession/scenarios/notch/shelf-hotkey.json");
+    assert!(
+        shelf.contains("\"private-paste\"")
+            && shelf.contains("\"hotkey-paste\"")
+            && shelf.contains("\"shelf-text-staged\""),
+        "shelf-hotkey.json must drive the private-paste shelf path"
+    );
+}
+
+#[test]
+fn soak_exit_test_simulates_the_slot_zero_pointer() {
+    let text = repo_file("tools/vsession/tests/test_soak_exit.sh");
+    assert!(
+        text.contains("glance-vsession/current-0")
+            && text.contains("rm -f \"$H/Library/Caches/glance-vsession/current-0\"")
+            && !text.contains("glance-vsession/current\""),
+        "LEAK_CTL must leave the slot-0 pointer vsession-soak.sh checks (ADR 0013), not the retired shared current"
+    );
+}

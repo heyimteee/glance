@@ -1,0 +1,15 @@
+{
+  "name": "compact-time",
+  "description": "REG-T154 compact pill at rest: parked away from the notch, the time row is present in the settled capture. Requires a session started with the compact-time probe (GLANCE_COMPACT_TIME_PROBE=1) so the app-side probe writes its result.",
+  "settings_qa": false,
+  "activation_debug": null,
+  "tests_time_itself": false,
+  "required_paths": [],
+  "steps": [
+    { "kind": "park-pointer" },
+    { "kind": "wait-for", "predicate": { "kind": "compact-time-row-present" }, "timeout_ms": 10000, "check_id": "compact_time_row_present" },
+    { "kind": "capture-notch", "label": "compact-time" },
+    { "kind": "assert", "check_id": "compact_time_captured", "predicate": { "kind": "notch-capture-has-content" } },
+    { "kind": "assert", "check_id": "compact_time_row_present_after_capture", "predicate": { "kind": "compact-time-row-present" } }
+  ]
+}
