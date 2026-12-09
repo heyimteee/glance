@@ -152,8 +152,7 @@ pub fn parse_notification_fields(
 mod imp {
     use std::ffi::{CStr, c_char, c_int, c_void};
     use std::ptr::{self, NonNull};
-    use std::sync::{Arc, Mutex, mpsc};
-    use std::thread::{self, JoinHandle};
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     use block2::RcBlock;
@@ -161,6 +160,9 @@ mod imp {
         ARTWORK_MAX_ENCODED_BYTES, ArtworkDeliveryDedupe, DecodedArtwork, MediaCommand,
         MediaIdentity, MediaProvider, MediaTrack, PlaybackState, RepeatMode,
         decode_and_bound_artwork,
+    };
+    use glance_core::worker::{
+        ShutdownToken, WorkerConfig, WorkerHandle, WorkerReceiver, WorkerSender,
     };
     use objc2::AnyThread;
     use objc2::rc::{Retained, autoreleasepool};
@@ -186,6 +188,12 @@ mod imp {
     const POST_COMMAND_SETTLE_DELAY: Duration = Duration::from_millis(80);
     /// Retry an unresolved artwork URL after this long without adding a timer.
     const ARTWORK_URL_RETRY: Duration = Duration::from_secs(30);
+    /// Maximum time `MediaMonitor::shutdown` / `Drop` waits for an in-flight AppleScript
+    /// refresh or transport call before detaching the `glance-media` worker so quit never hangs.
+    const MEDIA_WORKER_SHUTDOWN_GRACE: Duration = Duration::from_millis(25);
+    /// Upper bound for each AppleScript Apple Event reply so a hung Music/Spotify app cannot
+    /// pin the worker (or a detached worker after shutdown) for macOS's multi-minute default timeout.
+    const APPLESCRIPT_TIMEOUT_SECS: u64 = 2;
 
     const RTLD_LAZY: c_int = 0x1;
 
@@ -332,12 +340,26 @@ mod imp {
             provider: MediaProvider,
             command: MediaCommand,
         },
-        Shutdown,
     }
 
-    struct WorkerHandle {
-        tx: mpsc::Sender<WorkerMsg>,
-        join: Option<JoinHandle<()>>,
+    struct MediaWorker {
+        tx: WorkerSender<WorkerMsg>,
+        handle: WorkerHandle,
+    }
+
+    enum WorkerSlot {
+        Idle,
+        Running(MediaWorker),
+        Stopped,
+    }
+
+    impl WorkerSlot {
+        fn take_for_shutdown(&mut self) -> Option<MediaWorker> {
+            match std::mem::replace(self, Self::Stopped) {
+                Self::Running(worker) => Some(worker),
+                Self::Idle | Self::Stopped => None,
+            }
+        }
     }
 
     /// Native zero-subprocess macOS media monitor for Apple Music & Spotify with strictly
@@ -345,7 +367,7 @@ mod imp {
     pub struct MediaMonitor {
         sink: UpdateSink,
         observers: Vec<DistributedObserver>,
-        worker: Arc<Mutex<Option<WorkerHandle>>>,
+        worker: Arc<Mutex<WorkerSlot>>,
         media_remote: Arc<Mutex<Option<MediaRemoteHandle>>>,
         system: SystemMediaSupervisor,
     }
@@ -354,7 +376,7 @@ mod imp {
         /// Installs native `NSDistributedNotificationCenter` observers for Apple Music and
         /// Spotify without spawning any child processes or eagerly starting background threads.
         pub fn new(universal_media_remote: bool, sink: UpdateSink) -> Self {
-            let worker: Arc<Mutex<Option<WorkerHandle>>> = Arc::new(Mutex::new(None));
+            let worker: Arc<Mutex<WorkerSlot>> = Arc::new(Mutex::new(WorkerSlot::Idle));
             let media_remote = Arc::new(Mutex::new(if universal_media_remote {
                 MediaRemoteHandle::open()
             } else {
@@ -459,19 +481,20 @@ mod imp {
             );
         }
 
-        /// Cleanly shuts down the lazy background worker thread (if started).
+        /// Shuts down the lazy background worker thread (if started) within a bounded grace
+        /// window so quit never blocks on a hung AppleScript or slow media probe.
         pub fn shutdown(&mut self) {
+            let worker = self
+                .worker
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take_for_shutdown());
+            if let Some(worker) = worker.as_ref() {
+                worker.handle.request_stop();
+            }
             self.system.shutdown();
-            let handle = self.worker.lock().ok().and_then(|mut g| g.take());
-            if let Some(mut handle) = handle {
-                if handle.tx.send(WorkerMsg::Shutdown).is_err() {
-                    // Worker already exited.
-                }
-                if let Some(join) = handle.join.take()
-                    && join.join().is_err()
-                {
-                    // Worker exited abnormally; nothing to propagate on teardown.
-                }
+            if let Some(mut worker) = worker {
+                let _ = worker.handle.stop(MEDIA_WORKER_SHUTDOWN_GRACE);
             }
         }
     }
@@ -487,7 +510,7 @@ mod imp {
     }
 
     fn enqueue_worker(
-        worker_slot: &Arc<Mutex<Option<WorkerHandle>>>,
+        worker_slot: &Arc<Mutex<WorkerSlot>>,
         sink: &UpdateSink,
         media_remote: &Arc<Mutex<Option<MediaRemoteHandle>>>,
         msg: WorkerMsg,
@@ -495,24 +518,25 @@ mod imp {
         let Ok(mut guard) = worker_slot.lock() else {
             return;
         };
-        if guard.is_none() {
-            let (tx, rx) = mpsc::channel::<WorkerMsg>();
-            let worker_sink = Arc::clone(sink);
-            let worker_mr = Arc::clone(media_remote);
-            if let Ok(join) = thread::Builder::new()
-                .name("glance-media".into())
-                .spawn(move || run_media_worker(rx, worker_sink, worker_mr))
-            {
-                *guard = Some(WorkerHandle {
-                    tx,
-                    join: Some(join),
-                });
+        match &*guard {
+            WorkerSlot::Stopped => return,
+            WorkerSlot::Idle => {
+                let worker_sink = Arc::clone(sink);
+                let worker_mr = Arc::clone(media_remote);
+                let config = WorkerConfig::new("glance-media")
+                    .with_shutdown_grace(MEDIA_WORKER_SHUTDOWN_GRACE);
+                if let Ok((tx, handle)) =
+                    WorkerHandle::spawn_with_mailbox(config, move |rx, token| {
+                        run_media_worker(rx, token, worker_sink, worker_mr);
+                    })
+                {
+                    *guard = WorkerSlot::Running(MediaWorker { tx, handle });
+                }
             }
+            WorkerSlot::Running(_) => {}
         }
-        if let Some(worker) = guard.as_ref()
-            && worker.tx.send(msg).is_err()
-        {
-            // Worker already exited during shutdown.
+        if let WorkerSlot::Running(worker) = &*guard {
+            let _ = worker.tx.send(msg);
         }
     }
 
@@ -520,7 +544,7 @@ mod imp {
         notif_name: &'static str,
         provider: MediaProvider,
         sink: UpdateSink,
-        worker: Arc<Mutex<Option<WorkerHandle>>>,
+        worker: Arc<Mutex<WorkerSlot>>,
         media_remote: Arc<Mutex<Option<MediaRemoteHandle>>>,
     ) -> DistributedObserver {
         let center = NSDistributedNotificationCenter::defaultCenter();
@@ -708,14 +732,18 @@ mod imp {
     }
 
     fn run_media_worker(
-        rx: mpsc::Receiver<WorkerMsg>,
+        rx: WorkerReceiver<WorkerMsg>,
+        token: ShutdownToken,
         sink: UpdateSink,
         media_remote: Arc<Mutex<Option<MediaRemoteHandle>>>,
     ) {
         let mut state = WorkerState::new();
         let current_identity = Arc::new(Mutex::new(None));
 
-        while let Ok(msg) = rx.recv() {
+        while let Some(msg) = rx.recv() {
+            if token.is_cancelled() {
+                break;
+            }
             match msg {
                 WorkerMsg::RefreshProvider {
                     provider,
@@ -728,6 +756,7 @@ mod imp {
                             &mut state,
                             &sink,
                             &current_identity,
+                            &token,
                         );
                     });
                 }
@@ -736,7 +765,9 @@ mod imp {
                         execute_transport(provider, command, &media_remote);
                     });
                     if matches!(provider, MediaProvider::AppleMusic | MediaProvider::Spotify) {
-                        thread::sleep(POST_COMMAND_SETTLE_DELAY);
+                        if token.wait_timeout(POST_COMMAND_SETTLE_DELAY) {
+                            break;
+                        }
                         let fetch_art = matches!(
                             command,
                             MediaCommand::NextTrack | MediaCommand::PreviousTrack
@@ -748,24 +779,27 @@ mod imp {
                                 &mut state,
                                 &sink,
                                 &current_identity,
+                                &token,
                             );
                         });
                     }
                 }
-                WorkerMsg::Shutdown => break,
             }
         }
         store_current_identity(&current_identity, None);
     }
 
     fn run_applescript(source: &str) -> Option<Retained<NSAppleEventDescriptor>> {
-        let ns_src = NSString::from_str(source);
+        let bounded =
+            format!("with timeout of {APPLESCRIPT_TIMEOUT_SECS} seconds\n{source}\nend timeout");
+        let ns_src = NSString::from_str(&bounded);
         let script = NSAppleScript::initWithSource(NSAppleScript::alloc(), &ns_src)?;
         let err_out: *mut *mut AnyObject = ptr::null_mut();
         // SAFETY: `NSAppleScript` executes strictly on the single dedicated `glance-media`
         // background worker thread. Using `msg_send!` returning `Option<Retained<_>>` safely
-        // handles `nil` returns on Automation TCC denial or script error (Apple's header omits
-        // `_Nullable` on `executeAndReturnError:`, which would otherwise panic in `objc2`).
+        // handles `nil` returns on Automation TCC denial, script timeout, or script error
+        // (Apple's header omits `_Nullable` on `executeAndReturnError:`, which would otherwise
+        // panic in `objc2`).
         unsafe { objc2::msg_send![&script, executeAndReturnError: err_out] }
     }
 
@@ -803,21 +837,22 @@ mod imp {
         state: &mut WorkerState,
         sink: &UpdateSink,
         current_identity: &Arc<Mutex<Option<MediaIdentity>>>,
+        token: &ShutdownToken,
     ) {
         let Some(bundle_id) = provider.bundle_id() else {
             return;
         };
-        if !is_app_running(bundle_id) {
+        if token.is_cancelled() || !is_app_running(bundle_id) {
             return;
         }
 
         let started = Instant::now();
         match provider {
             MediaProvider::AppleMusic => {
-                refresh_apple_music(fetch_artwork, started, state, sink, current_identity);
+                refresh_apple_music(fetch_artwork, started, state, sink, current_identity, token);
             }
             MediaProvider::Spotify => {
-                refresh_spotify(fetch_artwork, started, state, sink, current_identity);
+                refresh_spotify(fetch_artwork, started, state, sink, current_identity, token);
             }
             MediaProvider::MediaRemote => {}
         }
@@ -829,6 +864,7 @@ mod imp {
         state: &mut WorkerState,
         sink: &UpdateSink,
         current_identity: &Arc<Mutex<Option<MediaIdentity>>>,
+        token: &ShutdownToken,
     ) {
         let script = if fetch_artwork {
             r#"tell application "Music"
@@ -917,7 +953,7 @@ mod imp {
         let Some(desc) = run_applescript(script) else {
             return;
         };
-        if desc.numberOfItems() < 9 {
+        if token.is_cancelled() || desc.numberOfItems() < 9 {
             return;
         }
 
@@ -1005,6 +1041,7 @@ mod imp {
         state: &mut WorkerState,
         sink: &UpdateSink,
         current_identity: &Arc<Mutex<Option<MediaIdentity>>>,
+        token: &ShutdownToken,
     ) {
         let script = r#"tell application "Spotify"
             if player state is stopped then return {false, "", "", "", 0, 0, false, false, false, ""}
@@ -1041,7 +1078,7 @@ mod imp {
         let Some(desc) = run_applescript(script) else {
             return;
         };
-        if desc.numberOfItems() < 10 {
+        if token.is_cancelled() || desc.numberOfItems() < 10 {
             return;
         }
 
@@ -1117,8 +1154,12 @@ mod imp {
             let dedupe = Arc::clone(&state.artwork_dedupe);
             let current = Arc::clone(current_identity);
             let sink = Arc::clone(sink);
+            let art_token = token.clone();
             let expected = identity;
             fetch_artwork_url_async(art_url, move |artwork| {
+                if art_token.is_cancelled() {
+                    return;
+                }
                 if !current
                     .lock()
                     .is_ok_and(|current| current.as_ref() == Some(&expected))

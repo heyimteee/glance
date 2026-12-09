@@ -34,3 +34,4 @@ pub mod share;
 pub mod shelf;
 pub mod telemetry;
 pub mod wake;
+pub mod worker;
