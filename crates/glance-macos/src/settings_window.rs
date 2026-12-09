@@ -553,6 +553,7 @@ enum BuildStage {
     Window,
     Content,
     SidebarHeader,
+    SidebarHeaderLayout,
     SidebarTable,
     TableRows,
     TableLayout,
@@ -561,7 +562,10 @@ enum BuildStage {
     SidebarLayoutTail,
     Detail,
     Ui,
-    InitialPane,
+    InitialPaneStart,
+    InitialPaneFinish,
+    InitialPaneInstall,
+    InitialPaneLayout,
     OrderFront,
     Present,
     Done,
@@ -573,6 +577,7 @@ impl BuildStage {
             Self::Window => "window",
             Self::Content => "content",
             Self::SidebarHeader => "sidebar_header",
+            Self::SidebarHeaderLayout => "sidebar_header_layout",
             Self::SidebarTable => "sidebar_table",
             Self::TableRows => "table_rows",
             Self::TableLayout => "table_layout",
@@ -581,7 +586,9 @@ impl BuildStage {
             Self::SidebarLayoutTail => "sidebar_layout_tail",
             Self::Detail => "detail",
             Self::Ui => "ui",
-            Self::InitialPane => "initial_pane",
+            Self::InitialPaneStart | Self::InitialPaneFinish => "pane_build",
+            Self::InitialPaneInstall => "pane_layout",
+            Self::InitialPaneLayout => "initial_pane",
             Self::OrderFront => "order_front",
             Self::Present => "present",
             Self::Done => "done",
@@ -606,6 +613,8 @@ struct BuildState {
     bar_separator: Option<Retained<views::Panel>>,
     footer_phase: Option<Retained<views::ThemedLabel>>,
     footer_dot: Option<Retained<NSBox>>,
+    initial_general_draft: Option<pages::GeneralDraft>,
+    initial_work: Option<PageWork>,
 }
 
 /// Live native Settings controllers. The gate asserts this returns to zero after a close.
@@ -1491,6 +1500,8 @@ impl SettingsWindowController {
             bar_separator: None,
             footer_phase: None,
             footer_dot: None,
+            initial_general_draft: None,
+            initial_work: None,
         });
         self.advance_build();
         Ok(())
@@ -1577,6 +1588,7 @@ impl SettingsWindowController {
             BuildStage::Window => Some(self.build_window()),
             BuildStage::Content => Some(self.build_content()),
             BuildStage::SidebarHeader => Some(self.build_sidebar_header()),
+            BuildStage::SidebarHeaderLayout => Some(self.build_sidebar_header_layout()),
             BuildStage::SidebarTable => Some(self.build_sidebar_table()),
             BuildStage::TableRows => Some(self.build_table_rows()),
             BuildStage::TableLayout => Some(self.build_table_layout()),
@@ -1585,7 +1597,10 @@ impl SettingsWindowController {
             BuildStage::SidebarLayoutTail => Some(self.build_sidebar_layout_tail()),
             BuildStage::Detail => Some(self.build_detail()),
             BuildStage::Ui => Some(self.build_ui()),
-            BuildStage::InitialPane => Some(self.build_initial_pane()),
+            BuildStage::InitialPaneStart => Some(self.build_initial_pane()),
+            BuildStage::InitialPaneFinish => Some(self.build_initial_pane_finish()),
+            BuildStage::InitialPaneInstall => Some(self.build_initial_pane_install()),
+            BuildStage::InitialPaneLayout => Some(self.build_initial_pane_layout()),
             BuildStage::OrderFront => Some(self.build_order_front()),
             BuildStage::Present => Some(self.build_present()),
             BuildStage::Done => None,
@@ -1769,14 +1784,25 @@ impl SettingsWindowController {
         sidebar_stack.setCustomSpacing_afterView(12.0, &nav_rule);
 
         if let Some(build) = self.ivars().build.borrow_mut().as_mut() {
-            build.sidebar_stack = Some(sidebar_stack.clone());
+            build.sidebar_stack = Some(sidebar_stack);
         }
+        gate::trace_mark("header_done");
+        Ok(BuildStage::SidebarHeaderLayout)
+    }
+
+    fn build_sidebar_header_layout(&self) -> Result<BuildStage, String> {
+        let sidebar_stack = {
+            let build = self.ivars().build.borrow();
+            build
+                .as_ref()
+                .and_then(|build| build.sidebar_stack.clone())
+                .ok_or_else(|| String::from("no sidebar stack"))?
+        };
         // The first sidebar layout was a 29 ms implicit turn when left to the run loop. Do it
-        // here as a measured stage; if it is over budget the stage trace says which part.
+        // here in its own bounded stage so header construction and layout each stay under 4 ms.
         gate::trace_mark("header_layout_begin");
         sidebar_stack.layoutSubtreeIfNeeded();
         gate::trace_mark("header_layout_done");
-        gate::trace_mark("header_done");
         Ok(BuildStage::SidebarTable)
     }
 
@@ -2129,14 +2155,15 @@ impl SettingsWindowController {
         views::install_restyle_hook(Box::new(move || controller.appearance_restyle()));
         views::install_reduce_motion_observer(self, sel!(reduceMotionChanged:));
         self.ivars().observer_count.set(2);
-        Ok(BuildStage::InitialPane)
+        Ok(BuildStage::InitialPaneStart)
     }
 
-    /// Builds, lays out and attaches the pane the window opens on while the window is still
-    /// hidden. This is an accepted pre-show stage (ceil 20 ms); after `present` no pane work
-    /// remains that can exceed the 8 ms interaction budget.
+    /// Starts building the pane the window opens on while the window is still hidden, splitting
+    /// view construction, scroll installation and the subtree layout solve into bounded turns so
+    /// no pre-show turn rides the 28 ms ceiling even on battery.
     fn build_initial_pane(&self) -> Result<BuildStage, String> {
         gate::trace_mark("initial_pane_begin");
+        let mtm = MainThreadMarker::new().ok_or_else(|| String::from("not main thread"))?;
         let index = self.ivars().initial_pane.get();
         // Pin the designed size before the initial pane is built. AppKit fits a staged window
         // to its content between build turns; a pane laid out while the window is mid-fit
@@ -2151,7 +2178,84 @@ impl SettingsWindowController {
         {
             window.setContentSize(NSSize::new(WINDOW_MIN_W, WINDOW_DEFAULT_H));
         }
-        if !self.ensure_page(index) {
+        if index == 0 {
+            gate::trace_mark("pane_build_begin");
+            let draft = {
+                let session = self.ivars().session.borrow();
+                pages::start_general(mtm, self, &session)
+            };
+            if let Some(build) = self.ivars().build.borrow_mut().as_mut() {
+                build.initial_general_draft = Some(draft);
+            }
+            return Ok(BuildStage::InitialPaneFinish);
+        }
+        let Some(work) = self.construct_page_work(index) else {
+            return Ok(BuildStage::OrderFront);
+        };
+        if let Some(build) = self.ivars().build.borrow_mut().as_mut() {
+            build.initial_work = Some(work);
+        }
+        Ok(BuildStage::InitialPaneInstall)
+    }
+
+    fn build_initial_pane_finish(&self) -> Result<BuildStage, String> {
+        let mtm = MainThreadMarker::new().ok_or_else(|| String::from("not main thread"))?;
+        let draft = self
+            .ivars()
+            .build
+            .borrow_mut()
+            .as_mut()
+            .and_then(|build| build.initial_general_draft.take())
+            .ok_or_else(|| String::from("missing initial general draft"))?;
+        let (view, handles) = {
+            let session = self.ivars().session.borrow();
+            pages::finish_general(draft, mtm, self, &session)
+        };
+        gate::trace_mark("pane_built");
+        let Some(work) = self.wrap_page_work(mtm, 0, view, Some(handles), None, None) else {
+            return Ok(BuildStage::OrderFront);
+        };
+        if let Some(build) = self.ivars().build.borrow_mut().as_mut() {
+            build.initial_work = Some(work);
+        }
+        Ok(BuildStage::InitialPaneInstall)
+    }
+
+    fn build_initial_pane_install(&self) -> Result<BuildStage, String> {
+        let work = self
+            .ivars()
+            .build
+            .borrow_mut()
+            .as_mut()
+            .and_then(|build| build.initial_work.take())
+            .ok_or_else(|| String::from("missing initial pane work"))?;
+        let ok = self.layout_page_work(&work, true);
+        if !ok {
+            self.unobserve_scroll_edge(&work.scroll);
+            work.scroll.removeFromSuperview();
+            return Ok(BuildStage::OrderFront);
+        }
+        if let Some(build) = self.ivars().build.borrow_mut().as_mut() {
+            build.initial_work = Some(work);
+        }
+        Ok(BuildStage::InitialPaneLayout)
+    }
+
+    fn build_initial_pane_layout(&self) -> Result<BuildStage, String> {
+        let index = self.ivars().initial_pane.get();
+        let work = self
+            .ivars()
+            .build
+            .borrow_mut()
+            .as_mut()
+            .and_then(|build| build.initial_work.take())
+            .ok_or_else(|| String::from("missing initial pane work"))?;
+        if !self.layout_page_work(&work, false) {
+            self.unobserve_scroll_edge(&work.scroll);
+            work.scroll.removeFromSuperview();
+            return Ok(BuildStage::OrderFront);
+        }
+        if !self.commit_page_work(work) {
             return Ok(BuildStage::OrderFront);
         }
         self.attach_page(index);
@@ -2991,6 +3095,18 @@ impl SettingsWindowController {
             }
         };
         gate::trace_mark("pane_built");
+        self.wrap_page_work(mtm, index, view, general, media, memory)
+    }
+
+    fn wrap_page_work(
+        &self,
+        mtm: MainThreadMarker,
+        index: usize,
+        view: Retained<NSView>,
+        general: Option<pages::GeneralPane>,
+        media: Option<pages::MediaPane>,
+        memory: Option<pages::MemoryPane>,
+    ) -> Option<PageWork> {
         let mut guard = self.ivars().ui.borrow_mut();
         let ui = guard.as_mut()?;
         // Each pane keeps its own scroll view; switching is an isHidden toggle, not a document
