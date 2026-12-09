@@ -8,7 +8,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use glance_core::calendar::{CalendarAuthStatus, CalendarWeekRequest};
-use glance_core::calendar_worker::{CalendarBackend, CalendarService, EventSink};
+use glance_core::calendar_worker::{
+    CalendarBackend, CalendarService, EventSink, TrustedCalendarGrants,
+};
 use glance_core::diag::{self, Config};
 use glance_core::display::{DisplayGeometry, Rect};
 use glance_core::machine::{NotchConfig, NotchSession};
@@ -72,7 +74,13 @@ impl CalendarBackend for DiagCalendarBackend {
 
     fn request_reminders_access(&mut self, _store: &()) {}
 
-    fn fetch_week(&mut self, _store: &(), _week: CalendarWeekRequest) {}
+    fn fetch_week(
+        &mut self,
+        _store: &(),
+        _week: CalendarWeekRequest,
+        _trusted: TrustedCalendarGrants,
+    ) {
+    }
 
     fn set_reminder_completed(&mut self, _store: &(), _id: &str, _completed: bool) -> bool {
         true

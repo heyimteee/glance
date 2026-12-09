@@ -14,6 +14,7 @@ use glance_core::calendar::{
 };
 use glance_core::calendar_worker::{
     CalendarBackend, CalendarService, CalendarWorkerMessage, EventSink, StatusProbe,
+    TrustedCalendarGrants,
 };
 use glance_core::display::{DisplayGeometry, Rect};
 use glance_core::machine::{NotchConfig, NotchSession};
@@ -91,7 +92,12 @@ impl CalendarBackend for FakeBackend {
 
     fn request_reminders_access(&mut self, _store: &()) {}
 
-    fn fetch_week(&mut self, _store: &(), week: CalendarWeekRequest) {
+    fn fetch_week(
+        &mut self,
+        _store: &(),
+        week: CalendarWeekRequest,
+        _trusted: TrustedCalendarGrants,
+    ) {
         let now = *self
             .now
             .lock()

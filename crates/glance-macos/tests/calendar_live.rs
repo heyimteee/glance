@@ -12,7 +12,8 @@ fn main() {
     use glance_core::platform::PlatformEvent;
     use glance_macos::calendar::{
         LazyEventKitAdapter, combine_auth_statuses, current_authorization_status,
-        has_calendar_usage_description, has_reminders_usage_description, week_day_bounds,
+        has_calendar_usage_description, has_reminders_usage_description, should_query_entity,
+        week_day_bounds,
     };
     use objc2_event_kit::EKAuthorizationStatus;
     use objc2_foundation::{NSCalendar, NSDate, NSString, NSTimeZone};
@@ -135,6 +136,28 @@ fn main() {
         ),
         CalendarAuthStatus::Denied
     );
+
+    // 0b. Entity query gate allows FullAccess, or NotDetermined with a trusted grant, and
+    //     never allows Denied, Restricted, or WriteOnly even when trusted is true (#179).
+    assert!(should_query_entity(
+        EKAuthorizationStatus::FullAccess,
+        false
+    ));
+    assert!(should_query_entity(EKAuthorizationStatus::FullAccess, true));
+    assert!(!should_query_entity(
+        EKAuthorizationStatus::NotDetermined,
+        false
+    ));
+    assert!(should_query_entity(
+        EKAuthorizationStatus::NotDetermined,
+        true
+    ));
+    assert!(!should_query_entity(EKAuthorizationStatus::Denied, true));
+    assert!(!should_query_entity(
+        EKAuthorizationStatus::Restricted,
+        true
+    ));
+    assert!(!should_query_entity(EKAuthorizationStatus::WriteOnly, true));
 
     // 1. Static authorization check never instantiates EKEventStore or crashes.
     let status = current_authorization_status();

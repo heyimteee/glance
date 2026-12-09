@@ -42,6 +42,44 @@ pub enum GrantKind {
     Reminders,
 }
 
+/// Per-entity grants reported as `granted = true` by `requestFullAccess*` completions in this
+/// process.
+///
+/// macOS TCC can keep caching `NotDetermined` for the lifetime of an ad-hoc process even after
+/// the user clicks Allow. Forwarding these per-entity grants lets the EventKit adapter query
+/// only the granted entity while `NotDetermined` is cached, without ever querying a `Denied` or
+/// `Restricted` entity.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TrustedCalendarGrants {
+    pub events: bool,
+    pub reminders: bool,
+}
+
+impl TrustedCalendarGrants {
+    pub const fn any(self) -> bool {
+        self.events || self.reminders
+    }
+
+    pub fn grant(&mut self, kind: GrantKind) {
+        match kind {
+            GrantKind::Events => self.events = true,
+            GrantKind::Reminders => self.reminders = true,
+        }
+    }
+
+    pub fn clear_entity(&mut self, kind: GrantKind) {
+        match kind {
+            GrantKind::Events => self.events = false,
+            GrantKind::Reminders => self.reminders = false,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.events = false;
+        self.reminders = false;
+    }
+}
+
 /// Messages processed by [`CalendarWorker`] and exchanged through [`CalendarService`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CalendarWorkerMessage {
@@ -81,7 +119,16 @@ pub trait CalendarBackend {
     fn request_reminders_access(&mut self, store: &Self::Store);
 
     /// Fetches one week from `store` and publishes `CalendarUpdated`.
-    fn fetch_week(&mut self, store: &Self::Store, week: CalendarWeekRequest);
+    ///
+    /// `trusted` carries per-entity grants reported by `GrantCompleted { granted: true }` in
+    /// this process so the backend can still query granted entities while macOS TCC caches
+    /// `NotDetermined`.
+    fn fetch_week(
+        &mut self,
+        store: &Self::Store,
+        week: CalendarWeekRequest,
+        trusted: TrustedCalendarGrants,
+    );
 
     /// Persists a reminder completion through `store`; `false` when the save failed.
     fn set_reminder_completed(&mut self, store: &Self::Store, id: &str, completed: bool) -> bool;
@@ -174,8 +221,10 @@ pub struct CalendarWorker<B: CalendarBackend> {
     store_generation: u64,
     /// A prompt completion reported the user allowed even though a later passive TCC read
     /// still says NotDetermined (the per-process cache/identity case). Keep loading the week;
-    /// a Denied read or an explicit revoke clears it.
+    /// a Denied read or an explicit revoke clears it along with `trusted_grants`.
     auth_trusted: bool,
+    /// Per-entity prompt grants reported as `granted = true` in this process.
+    trusted_grants: TrustedCalendarGrants,
     /// The week the UI currently wants. Shared with [`CalendarService`] so background
     /// refreshes (store change, recheck) reload the displayed week instead of week 0.
     desired: Arc<Mutex<CalendarWeekRequest>>,
@@ -198,6 +247,7 @@ impl<B: CalendarBackend> CalendarWorker<B> {
             reminders_requested: false,
             store_generation: 0,
             auth_trusted: false,
+            trusted_grants: TrustedCalendarGrants::default(),
             desired,
         }
     }
@@ -231,6 +281,11 @@ impl<B: CalendarBackend> CalendarWorker<B> {
     /// Monotonic id of the store currently owned by the worker (0 = none yet).
     pub const fn store_generation(&self) -> u64 {
         self.store_generation
+    }
+
+    /// Per-entity grants currently trusted from prompt completions in this process.
+    pub const fn trusted_grants(&self) -> TrustedCalendarGrants {
+        self.trusted_grants
     }
 
     /// Handles one message. Returns `false` when the worker should exit.
@@ -274,9 +329,31 @@ impl<B: CalendarBackend> CalendarWorker<B> {
         }
     }
 
+    /// Clears any per-entity trusted grant whose TCC status is now revoked (`Denied` /
+    /// `Disabled`), keeping `auth_trusted` consistent if all prompt-trusted grants were revoked.
+    fn prune_revoked_grants(&mut self) {
+        let had_trusted = self.trusted_grants.any();
+        if matches!(
+            self.backend.entity_status(GrantKind::Events),
+            CalendarAuthStatus::Denied | CalendarAuthStatus::Disabled
+        ) {
+            self.trusted_grants.events = false;
+        }
+        if matches!(
+            self.backend.entity_status(GrantKind::Reminders),
+            CalendarAuthStatus::Denied | CalendarAuthStatus::Disabled
+        ) {
+            self.trusted_grants.reminders = false;
+        }
+        if had_trusted && !self.trusted_grants.any() {
+            self.auth_trusted = false;
+        }
+    }
+
     /// Re-reads TCC (and the current week when authorized) after init, a recheck or a change.
     fn reconcile(&mut self) {
         let status = self.backend.authorization_status();
+        self.prune_revoked_grants();
         diag::event(Level::Info, "calendar.recheck")
             .field("status", format_args!("{status:?}"))
             .field("trusted", self.auth_trusted)
@@ -286,6 +363,7 @@ impl<B: CalendarBackend> CalendarWorker<B> {
             self.auth_trusted = true;
         } else if status == CalendarAuthStatus::Denied || status == CalendarAuthStatus::Disabled {
             self.auth_trusted = false;
+            self.trusted_grants.clear();
         }
         // Never publish a passive downgrade of a grant this run already applied.
         if !(self.auth_trusted && status == CalendarAuthStatus::NotDetermined) {
@@ -302,6 +380,7 @@ impl<B: CalendarBackend> CalendarWorker<B> {
     /// or leave the denied state for the UI to explain. Never a silent no-op.
     fn request_access(&mut self) {
         let status = self.backend.authorization_status();
+        self.prune_revoked_grants();
         diag::event(Level::Info, "calendar.access_requested")
             .field("status", format_args!("{status:?}"))
             .field("trusted", self.auth_trusted)
@@ -310,7 +389,12 @@ impl<B: CalendarBackend> CalendarWorker<B> {
             .emit();
         // Force the transition even when the status is unchanged: the machine may have missed
         // the last event, and a silent click is the stuck-CTA bug.
-        self.published.publish_force(&self.sink, status);
+        let effective_status = if self.auth_trusted && status == CalendarAuthStatus::NotDetermined {
+            CalendarAuthStatus::Authorized
+        } else {
+            status
+        };
+        self.published.publish_force(&self.sink, effective_status);
         match status {
             CalendarAuthStatus::Authorized => {
                 self.auth_trusted = true;
@@ -342,6 +426,7 @@ impl<B: CalendarBackend> CalendarWorker<B> {
             }
             CalendarAuthStatus::Denied | CalendarAuthStatus::Disabled => {
                 self.auth_trusted = false;
+                self.trusted_grants.clear();
             }
         }
     }
@@ -384,6 +469,12 @@ impl<B: CalendarBackend> CalendarWorker<B> {
     }
 
     fn on_grant_completed(&mut self, kind: GrantKind, granted: bool) {
+        if granted {
+            self.trusted_grants.grant(kind);
+        } else {
+            self.trusted_grants.clear_entity(kind);
+        }
+        self.prune_revoked_grants();
         let observed = self.backend.authorization_status();
         // `granted` is the direct answer to the system prompt. TCC can keep reporting
         // NotDetermined for this process after an allow (cache/identity), so a granted
@@ -393,9 +484,16 @@ impl<B: CalendarBackend> CalendarWorker<B> {
             CalendarAuthStatus::Authorized
         } else if observed == CalendarAuthStatus::Authorized {
             observed
+        } else if observed == CalendarAuthStatus::NotDetermined && self.trusted_grants.any() {
+            // The other entity was already granted in this process while TCC caches
+            // NotDetermined; denying this prompt must not downgrade that grant.
+            CalendarAuthStatus::Authorized
         } else {
             self.backend.wait_for_settled_status()
         };
+        if status == CalendarAuthStatus::Denied || status == CalendarAuthStatus::Disabled {
+            self.trusted_grants.clear();
+        }
         self.auth_trusted = status == CalendarAuthStatus::Authorized;
         diag::event(Level::Info, "calendar.grant")
             .field("kind", format_args!("{kind:?}"))
@@ -439,6 +537,7 @@ impl<B: CalendarBackend> CalendarWorker<B> {
 
     fn refresh(&mut self, week: CalendarWeekRequest) {
         let status = self.backend.authorization_status();
+        self.prune_revoked_grants();
         match status {
             CalendarAuthStatus::Authorized => {
                 self.auth_trusted = true;
@@ -449,6 +548,7 @@ impl<B: CalendarBackend> CalendarWorker<B> {
             // instead of the permission prompt.
             CalendarAuthStatus::Denied | CalendarAuthStatus::Disabled => {
                 self.auth_trusted = false;
+                self.trusted_grants.clear();
                 self.published.publish(&self.sink, status);
                 return;
             }
@@ -467,8 +567,10 @@ impl<B: CalendarBackend> CalendarWorker<B> {
             diag::event(Level::Info, "calendar.fetch")
                 .field("week", format_args!("{week:?}"))
                 .field("store_gen", self.store_generation)
+                .field("trusted_events", self.trusted_grants.events)
+                .field("trusted_reminders", self.trusted_grants.reminders)
                 .emit();
-            self.backend.fetch_week(store, week);
+            self.backend.fetch_week(store, week, self.trusted_grants);
         }
     }
 
