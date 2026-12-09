@@ -650,14 +650,12 @@ pub fn record_stage(root: &Path, out: &str, order: u32) -> Stage {
 }
 
 fn set_mtime(path: &Path, now: SystemTime) {
-    let secs = now
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0);
-    if let Err(error) = Command::new("touch")
-        .args(["-d", &format!("@{secs}"), &path.to_string_lossy()])
-        .status()
-    {
+    // `touch -d @...` is GNU-only; BSD/macOS touch rejects it. Set the mtime directly.
+    let result = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .and_then(|file| file.set_times(fs::FileTimes::new().set_modified(now)));
+    if let Err(error) = result {
         eprintln!("touch {}: {error}", path.display());
     }
 }

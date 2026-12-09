@@ -6,7 +6,7 @@
 mod support;
 
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use glance_gate::away::{AwayFacts, AwayRun, run_away};
 use glance_gate::plan::{AwayApproval, HostOs, Mode, Plan, Request, StageTable, plan};
@@ -62,12 +62,16 @@ impl World {
     }
 
     fn old_record(&self) {
-        let status = std::process::Command::new("touch")
-            .args(["-d", "@1000000000"])
-            .arg(self.root.join("tools/vsession/calibration/record.json"))
-            .status()
-            .expect("touch");
-        assert!(status.success());
+        // `touch -d @...` is GNU-only; BSD/macOS touch rejects it. Set the mtime directly.
+        let path = self.root.join("tools/vsession/calibration/record.json");
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("record");
+        file.set_times(
+            std::fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(1_000_000_000)),
+        )
+        .expect("set record mtime");
     }
 
     fn no_final_line(&self) {
