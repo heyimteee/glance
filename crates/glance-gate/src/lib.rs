@@ -27,6 +27,7 @@ pub mod progress;
 pub mod proved;
 pub mod quick;
 pub mod rehearse;
+pub mod release;
 pub mod resume;
 pub mod run;
 pub mod scenario;
