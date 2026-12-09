@@ -98,6 +98,8 @@ allow it; the dry run prints the schedule, its estimate and the limiting resourc
 is today's serial run. --session-slots N is the tools' session-slot capability (default 1, the
 current single slot); --session-pointers says the scripts take a run directory instead of the
 shared `current` pointer. Both default to today's behaviour.
+--real-cursor-rounds N defaults to strictly 10; 3 (the minimum) is an explicit switch that flows
+to the real-cursor stage and the calibration record, and below 3 is refused in every mode.
 Without --stored-verdicts or --fresh, run is unchanged: every stage runs. --fresh ignores
 stored passes and re-proves them. Release runs refuse stored passes until the user approves.
 
@@ -253,9 +255,19 @@ impl Options {
                     index += 2;
                 }
                 "--real-cursor-rounds" => {
-                    options.real_cursor_rounds = next("--real-cursor-rounds")?
+                    let rounds: u32 = next("--real-cursor-rounds")?
                         .parse()
                         .map_err(|_| "--real-cursor-rounds needs an integer".to_owned())?;
+                    if rounds < glance_gate::away::REAL_CURSOR_MIN_ROUNDS {
+                        return Err(format!(
+                            "--real-cursor-rounds needs at least {} rounds (default {}); \
+                             {} is an explicit switch, never the default",
+                            glance_gate::away::REAL_CURSOR_MIN_ROUNDS,
+                            glance_gate::away::REAL_CURSOR_ROUNDS,
+                            glance_gate::away::REAL_CURSOR_MIN_ROUNDS
+                        ));
+                    }
+                    options.real_cursor_rounds = rounds;
                     index += 2;
                 }
                 "--prepared-dir" => {

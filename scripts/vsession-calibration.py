@@ -3,9 +3,12 @@
 
 The record is written only by the away bundle, only from evidence files produced in that run.
 The key is the macOS build, hardware model, display profile, the SHA-256 of every compiled
-harness binary and the harness protocol version. The app build is provenance only: rebuilding
-or editing the app never invalidates the record, and a tool source edit cannot invalidate it
-unless the compiled binary changes. `write` hashes and parses every required file itself; there
+pointer-path harness binary (`dylib`, `ctl`, `user_input`, `peer`, `real_gate`) and the harness
+protocol version. The app build and the scenario binary are provenance only (#164): rebuilding
+or editing the app, or changing `Scenarios.swift`/`vsession-scenario`, never invalidates the
+record, and a pointer-tool source edit cannot invalidate it unless the compiled binary changes.
+A change to the macOS build, hardware, display profile, protocol or any pointer-path tool above
+does retire it. `write` hashes and parses every required file itself; there
 are no default-pass flags. `check` re-hashes and re-parses the stored copies, and rejects a
 stale environment, a changed tool binary, a changed protocol, failed result, missing evidence
 or tampered file. It also stores the approved ceilings from `release.toml` (ADR 0006) and
@@ -15,7 +18,10 @@ the visible `settings-visible.log` certifies, the hidden measurement (when prese
 `deferred-to-visible` with its measured offset, and `check` prints which tier certified.
 
 Schema 6 (FAST-135, user approval 2026-12-08): the away run keeps at least ten real-cursor
-rounds; the old-build REG-154 confirmation and the duplicate hidden Settings gate leave the
+rounds by default. #164 makes fewer rounds an explicit switch only: `--real-cursor-rounds N`
+with N >= 3 (never below 3) on `write` and on `check`; the default stays strictly 10, so a
+3-round record is refused by a default `check` and verifies only with `--real-cursor-rounds 3`.
+The old-build REG-154 confirmation and the duplicate hidden Settings gate leave the
 record. `real-reg154.txt` and `settings-hidden/*` are accepted as extra evidence when the
 fallback bundle still produces them, but they are not required. The hidden chain, the oracle
 (real-current) and the visible Settings log remain required and are parsed here.
@@ -42,14 +48,17 @@ import vsession_memory_tier  # noqa: E402
 SCHEMA = 6
 # Bump when the snapshot/act/wait protocol or the record's interface changes.
 PROTOCOL = 2
+# Pointer-path tools only (#164). The scenario binary is deliberately absent: it is hashed
+# into `provenance` at write time (when present) and never keys the record, so an app or
+# Scenario change does not retire it while any change below does.
 TOOL_BINARIES = {
     "dylib": "tools/vsession/build/vpointer.dylib",
     "ctl": "tools/vsession/build/vsessionctl",
-    "scenario": "tools/vsession/build/vsession-scenario",
     "user_input": "tools/vsession/user-input/build/user-input-detect",
     "peer": "tools/vsession/peer/dist/GlancePeer.app/Contents/MacOS/GlancePeer",
     "real_gate": "tools/vsession/build/real-input-gate",
 }
+SCENARIO_BINARY = "tools/vsession/build/vsession-scenario"
 # Required by schema 6. The oracle (real-current), the visible Settings log and the hidden
 # chain are what the record certifies. The hidden chain is produced before the user leaves.
 EVIDENCE = (
@@ -67,7 +76,10 @@ OPTIONAL_EVIDENCE = (
     "settings-hidden/summary.json",
     "settings-compare.json",
 )
-REQUIRED_CURRENT_ROUNDS = 10
+# The default is strictly 10 (FAST-135); 3 is reachable only as the explicit switch (#164).
+DEFAULT_REQUIRED_CURRENT_ROUNDS = 10
+MIN_REQUIRED_CURRENT_ROUNDS = 3
+REQUIRED_CURRENT_ROUNDS = DEFAULT_REQUIRED_CURRENT_ROUNDS
 REQUIRED_CHECKS = (
     "gear_opens_settings",
     "menu_opens_settings",
@@ -200,6 +212,12 @@ def tool_hashes(root: Path):
     return hashes
 
 
+def scenario_sha256(root: Path):
+    """Provenance only (#164): the scenario binary hash at write time, never a key field."""
+    path = root / SCENARIO_BINARY
+    return _sha256(path) if path.is_file() else None
+
+
 def environment_key(root: Path, macos=None, hardware=None, display=None, protocol=None):
     return {
         "macos_build": macos or macos_build(),
@@ -251,6 +269,38 @@ def key_differences(expected, actual):
     return differences
 
 
+def _key_ignoring_scenario(key):
+    if not isinstance(key, dict):
+        return None
+    copied = json.loads(json.dumps(key))
+    tools = copied.get("tools")
+    if isinstance(tools, dict):
+        tools.pop("scenario", None)
+    return copied
+
+
+def _same_key_ignoring_scenario(left, right) -> bool:
+    """True when two keys agree on everything except a legacy `tools.scenario` entry."""
+    ignored_left = _key_ignoring_scenario(left)
+    return ignored_left is not None and ignored_left == _key_ignoring_scenario(right)
+
+
+def _legacy_scenario_records(root, key):
+    """Pre-#164 records whose key differs from the current key only by `tools.scenario`."""
+    matches = []
+    calibration = root / "tools/vsession/calibration"
+    for candidate in sorted(calibration.glob("*.json")):
+        try:
+            record = json.loads(candidate.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(record.get("key"), dict) and _same_key_ignoring_scenario(
+            record["key"], key
+        ):
+            matches.append(candidate)
+    return matches
+
+
 def _read(path: Path) -> str:
     return path.read_text(encoding="utf-8", errors="ignore")
 
@@ -263,7 +313,7 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def parse_real_current(text: str):
+def parse_real_current(text: str, required_rounds=REQUIRED_CURRENT_ROUNDS):
     match = re.search(
         r"REAL_SUMMARY runs=(\d+) keeps=(\d+) takes=(\d+) click=(\d+) row2=(\d+) row0=(\d+) "
         r".*? tab=(\d+) esc=(\d+) gear=(\d+) menu=(\d+)",
@@ -287,7 +337,8 @@ def parse_real_current(text: str):
     )
     windows_ok = bool(restored and restored.group(5) == "true" and restored.group(6) == "true")
     passed = (
-        runs >= REQUIRED_CURRENT_ROUNDS
+        required_rounds >= MIN_REQUIRED_CURRENT_ROUNDS
+        and runs >= required_rounds
         and all(
             count == runs
             for count in (keeps, takes, click, row2, row0, tab, esc, gear, menu)
@@ -297,7 +348,7 @@ def parse_real_current(text: str):
     )
     return {
         "passed": passed,
-        "required_runs": REQUIRED_CURRENT_ROUNDS,
+        "required_runs": required_rounds,
         "runs": runs,
         "keeps": keeps,
         "takes": takes,
@@ -604,7 +655,7 @@ def evidence_files(run_dir: Path):
     return present, missing
 
 
-def collect_evidence(run_dir: Path, ceilings):
+def collect_evidence(run_dir: Path, ceilings, required_rounds=REQUIRED_CURRENT_ROUNDS):
     required, missing = evidence_files(run_dir)
     if missing:
         return None, f"missing evidence files: {missing}"
@@ -612,7 +663,9 @@ def collect_evidence(run_dir: Path, ceilings):
     hidden_path = run_dir / "settings-hidden/gate.log"
     hidden_text = _read(hidden_path) if hidden_path.is_file() else ""
     results = {
-        "real_current": parse_real_current(_read(run_dir / "real-current.txt")),
+        "real_current": parse_real_current(
+            _read(run_dir / "real-current.txt"), required_rounds
+        ),
         "settings_visible": parse_settings_gate(visible_text, ceilings=ceilings),
         # The hidden log is optional (FAST-135); when the fallback bundle produced it, keep its
         # measurements as deferred evidence. The visible log is always the certifier.
@@ -718,6 +771,12 @@ def main() -> int:
     check_parser.add_argument("--app-commit", default=None)
     check_parser.add_argument("--app-code-sha256", default=None)
     check_parser.add_argument("--require-live-app", action="store_true")
+    check_parser.add_argument(
+        "--real-cursor-rounds",
+        type=int,
+        default=DEFAULT_REQUIRED_CURRENT_ROUNDS,
+        help="rounds this check requires (default strictly 10; 3 is the explicit switch)",
+    )
 
     write_parser = sub.add_parser("write")
     _add_key_arguments(write_parser)
@@ -725,8 +784,23 @@ def main() -> int:
     write_parser.add_argument("--app-commit", required=True)
     write_parser.add_argument("--app-code-sha256", required=True)
     write_parser.add_argument("--ab-evidence", default=None)
+    write_parser.add_argument(
+        "--real-cursor-rounds",
+        type=int,
+        default=DEFAULT_REQUIRED_CURRENT_ROUNDS,
+        help="rounds required of the evidence (default strictly 10; 3 is the explicit switch)",
+    )
 
     args = parser.parse_args()
+    required_rounds = getattr(args, "real_cursor_rounds", DEFAULT_REQUIRED_CURRENT_ROUNDS)
+    if args.command in ("check", "write") and required_rounds < MIN_REQUIRED_CURRENT_ROUNDS:
+        print(
+            f"calibration required: --real-cursor-rounds needs at least "
+            f"{MIN_REQUIRED_CURRENT_ROUNDS} (default {DEFAULT_REQUIRED_CURRENT_ROUNDS}); "
+            f"got {required_rounds}",
+            file=sys.stderr,
+        )
+        return 64
     root = Path(args.root or parser.get_default("root")).resolve()
     try:
         key = environment_key(
@@ -772,6 +846,7 @@ def main() -> int:
             args.app_commit,
             args.app_code_sha256,
             args.require_live_app,
+            required_rounds,
         )
     if args.command == "write":
         return write(
@@ -782,6 +857,7 @@ def main() -> int:
             args.app_commit,
             args.app_code_sha256,
             args.ab_evidence,
+            required_rounds,
         )
     return 2
 
@@ -808,7 +884,11 @@ def _missing_record(root, key, path):
                 file=sys.stderr,
             )
         else:
-            differences = key_differences(key, record["key"])
+            # A legacy record's `tools.scenario` entry is not a difference (#164):
+            # only macOS, hardware, display, protocol and pointer-path tools retire it.
+            differences = key_differences(
+                _key_ignoring_scenario(key), _key_ignoring_scenario(record["key"])
+            )
             detail = "; ".join(differences[:4]) or "record key mismatch"
             print(f"calibration required: key changed: {detail}", file=sys.stderr)
     elif legacy:
@@ -827,10 +907,33 @@ def _missing_record(root, key, path):
     return 1
 
 
-def check(root, key, ceilings, live_commit=None, live_code=None, require_live=False):
+def check(
+    root,
+    key,
+    ceilings,
+    live_commit=None,
+    live_code=None,
+    require_live=False,
+    required_rounds=DEFAULT_REQUIRED_CURRENT_ROUNDS,
+):
     path = record_path(root, key)
     if not path.is_file():
-        return _missing_record(root, key, path)
+        # A pre-#164 record keyed with the scenario binary is the same record: every
+        # other key field (macOS, hardware, display, protocol, pointer tools) must
+        # still match exactly, so only the scenario entry may differ.
+        legacy = _legacy_scenario_records(root, key)
+        if len(legacy) == 1:
+            path = legacy[0]
+        elif len(legacy) > 1:
+            print(
+                "calibration required: ambiguous legacy calibration records match "
+                "this environment; re-record with "
+                "scripts/vsession-away-bundle.sh --user-approved-away <token>",
+                file=sys.stderr,
+            )
+            return 1
+        else:
+            return _missing_record(root, key, path)
     try:
         record = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
@@ -844,10 +947,49 @@ def check(root, key, ceilings, live_commit=None, live_code=None, require_live=Fa
             file=sys.stderr,
         )
         return 1
-    if record.get("key") != key:
+    if record.get("key") != key and not _same_key_ignoring_scenario(
+        record.get("key"), key
+    ):
         differences = key_differences(key, record.get("key") or {})
         detail = "; ".join(differences[:4]) or "record key mismatch"
         print(f"calibration required: key changed: {detail}", file=sys.stderr)
+        return 1
+    # The rounds the record was written under must agree with its own evidence and
+    # never be below the floor; a legacy record without the field was written under
+    # the old strictly-10 rule (its evidence `required_runs` says so too).
+    stored_real = {}
+    for entry in record.get("evidence") or []:
+        if entry.get("name") == "real-current.txt":
+            stored_real = entry.get("results") or {}
+    stored_required_top = record.get("required_real_cursor_rounds")
+    stored_required_evidence = stored_real.get("required_runs")
+    if (
+        stored_required_top is not None
+        and stored_required_evidence is not None
+        and stored_required_top != stored_required_evidence
+    ):
+        print(
+            "calibration required: record required_real_cursor_rounds does not match "
+            "its real-cursor evidence",
+            file=sys.stderr,
+        )
+        return 1
+    stored_required = (
+        stored_required_top
+        if stored_required_top is not None
+        else stored_required_evidence
+        if stored_required_evidence is not None
+        else DEFAULT_REQUIRED_CURRENT_ROUNDS
+    )
+    if (
+        isinstance(stored_required, bool)
+        or not isinstance(stored_required, int)
+        or stored_required < MIN_REQUIRED_CURRENT_ROUNDS
+    ):
+        print(
+            "calibration required: record required_real_cursor_rounds is invalid",
+            file=sys.stderr,
+        )
         return 1
     if record.get("key_id") != key_digest(record["key"]):
         print("calibration required: record key digest mismatch", file=sys.stderr)
@@ -919,15 +1061,39 @@ def check(root, key, ceilings, live_commit=None, live_code=None, require_live=Fa
             print(f"calibration required: evidence {name} tampered", file=sys.stderr)
             return 1
         results[name] = entry.get("results") or {}
-    parsed, error = collect_evidence(base, ceilings)
+    parsed, error = collect_evidence(base, ceilings, required_rounds)
     if error:
         print(f"calibration required: {error}", file=sys.stderr)
         return 1
     parsed = apply_ab(parsed, record.get("ab_evidence"))
+    # The switch is explicit in both directions: this check requires `required_rounds`
+    # actual passing rounds in the evidence, whatever the record was written under.
+    # The default check therefore refuses a 3-round record (requires 10).
+    parsed_real = parsed.get("real_current") or {}
+    runs_seen = parsed_real.get("runs")
+    if not isinstance(runs_seen, int) or runs_seen < required_rounds:
+        print(
+            f"calibration required: real-cursor evidence has {runs_seen} rounds but "
+            f"this check requires {required_rounds} "
+            f"(default {DEFAULT_REQUIRED_CURRENT_ROUNDS}; pass --real-cursor-rounds "
+            f"{required_rounds} only as the approved switch)",
+            file=sys.stderr,
+        )
+        return 1
     failures = evidence_failures(parsed)
     if failures:
         print(f"calibration required: failed evidence {failures}", file=sys.stderr)
         return 1
+    # `required_runs` labels the rounds a parse required; the stored evidence keeps
+    # the label it was written under. The counts and the runs gate above are the
+    # proof, so compare everything else exactly and only that label on its own terms.
+    if "real_current" in parsed and isinstance(results.get("real_current"), dict):
+        stored_label = results["real_current"].get("required_runs")
+        if stored_label is not None:
+            parsed["real_current"] = {
+                **parsed["real_current"],
+                "required_runs": stored_label,
+            }
     for name, result in parsed.items():
         if name in results and results[name] != result:
             print(f"calibration required: evidence {name} results changed", file=sys.stderr)
@@ -995,7 +1161,8 @@ def check(root, key, ceilings, live_commit=None, live_code=None, require_live=Fa
     print(
         f"calibration OK macos_build={key['macos_build']} key={digest[:16]} "
         f"protocol={key['protocol']} hw={key['hardware']['model']} "
-        f"displays={key['display']['count']}"
+        f"displays={key['display']['count']} "
+        f"real_cursor_rounds={runs_seen}/{required_rounds}"
     )
     print(
         f"calibration provenance app_commit={app['app_commit'][:12]} "
@@ -1032,12 +1199,28 @@ def check(root, key, ceilings, live_commit=None, live_code=None, require_live=Fa
     return 0
 
 
-def write(root, key, ceilings, run_dir, app_commit, code_sha, ab_path):
+def write(
+    root,
+    key,
+    ceilings,
+    run_dir,
+    app_commit,
+    code_sha,
+    ab_path,
+    required_rounds=DEFAULT_REQUIRED_CURRENT_ROUNDS,
+):
+    if required_rounds < MIN_REQUIRED_CURRENT_ROUNDS:
+        print(
+            f"calibration write refused: --real-cursor-rounds needs at least "
+            f"{MIN_REQUIRED_CURRENT_ROUNDS} (default {DEFAULT_REQUIRED_CURRENT_ROUNDS})",
+            file=sys.stderr,
+        )
+        return 64
     if not run_dir:
         print("calibration write refused: --run-dir with this run's evidence is required", file=sys.stderr)
         return 1
     run_dir = Path(run_dir).resolve()
-    results, error = collect_evidence(run_dir, ceilings)
+    results, error = collect_evidence(run_dir, ceilings, required_rounds)
     if error:
         print(f"calibration write refused: {error}", file=sys.stderr)
         return 1
@@ -1098,8 +1281,10 @@ def write(root, key, ceilings, run_dir, app_commit, code_sha, ab_path):
         "created_at": datetime.now(timezone.utc).isoformat(),
         "ceilings": ceilings,
         "ceilings_sha256": release_ceilings.digest(ceilings),
+        "required_real_cursor_rounds": required_rounds,
         "provenance": {
             **app,
+            "scenario_sha256": scenario_sha256(root),
             "recorded_by": "scripts/vsession-away-bundle.sh",
         },
         "evidence": evidence,
