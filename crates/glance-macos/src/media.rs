@@ -16,9 +16,7 @@
 //!   (`AppConfig.universal_media_remote`, on by default), while the adapter helper process
 //!   only starts after CoreAudio detects sustained non-system audio output.
 
-use glance_core::media::{
-    DecodedArtwork, MediaIdentity, MediaProvider, MediaTrack, PlaybackState, RepeatMode,
-};
+use glance_core::media::{DecodedArtwork, MediaIdentity, MediaProvider, MediaTrack, PlaybackState};
 use glance_core::media_adapter::MediaHelperInfo;
 
 /// macOS bundle identifier for Apple Music.
@@ -142,10 +140,34 @@ pub fn parse_notification_fields(
         } else {
             0.0
         },
-        shuffle: false,
-        repeat: RepeatMode::Off,
+        // Distributed notifications carry no shuffle/repeat fields; stay unknown (spec #88
+        // US25) until the AppleScript refresh reports the player's real state.
+        shuffle: None,
+        repeat: None,
         artwork_key: Some(track_id),
     })
+}
+
+#[cfg(test)]
+mod shuffle_repeat_tests {
+    use super::{RawNotificationFields, parse_notification_fields};
+    use glance_core::media::MediaProvider;
+
+    // REG-T181-1
+    #[test]
+    fn notification_tracks_do_not_fabricate_shuffle_or_repeat() {
+        let track = parse_notification_fields(
+            MediaProvider::Spotify,
+            &RawNotificationFields {
+                player_state: Some("playing".to_string()),
+                name: Some("Song".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("playing notification parses to a track");
+        assert_eq!(track.shuffle, None);
+        assert_eq!(track.repeat, None);
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -157,9 +179,10 @@ mod imp {
 
     use block2::RcBlock;
     use glance_core::media::{
-        ARTWORK_MAX_ENCODED_BYTES, ArtworkDeliveryDedupe, DecodedArtwork, MediaCommand,
+        ARTWORK_MAX_ENCODED_BYTES, ArtworkDeliveryDedupe, DecodedArtwork,
+        MEDIA_REMOTE_ADVANCE_REPEAT_COMMAND, MEDIA_REMOTE_ADVANCE_SHUFFLE_COMMAND, MediaCommand,
         MediaIdentity, MediaProvider, MediaTrack, PlaybackState, RepeatMode,
-        decode_and_bound_artwork,
+        decode_and_bound_artwork, post_command_refresh_required,
     };
     use glance_core::worker::{
         ShutdownToken, WorkerConfig, WorkerHandle, WorkerReceiver, WorkerSender,
@@ -233,8 +256,6 @@ mod imp {
         lib: *mut c_void,
         send_command: Option<unsafe extern "C" fn(c_int, *const c_void) -> bool>,
         set_elapsed: Option<unsafe extern "C" fn(f64)>,
-        set_shuffle: Option<unsafe extern "C" fn(c_int)>,
-        set_repeat: Option<unsafe extern "C" fn(c_int)>,
     }
 
     // SAFETY: The `MediaRemote.framework` dynamic library handle and resolved C function
@@ -261,16 +282,10 @@ mod imp {
                 });
                 let set_elapsed = resolve_sym(lib, c"MRMediaRemoteSetElapsedTime")
                     .map(|p| std::mem::transmute::<*mut c_void, unsafe extern "C" fn(f64)>(p));
-                let set_shuffle = resolve_sym(lib, c"MRMediaRemoteSetShuffleMode")
-                    .map(|p| std::mem::transmute::<*mut c_void, unsafe extern "C" fn(c_int)>(p));
-                let set_repeat = resolve_sym(lib, c"MRMediaRemoteSetRepeatMode")
-                    .map(|p| std::mem::transmute::<*mut c_void, unsafe extern "C" fn(c_int)>(p));
                 Some(Self {
                     lib,
                     send_command,
                     set_elapsed,
-                    set_shuffle,
-                    set_repeat,
                 })
             }
         }
@@ -288,18 +303,11 @@ mod imp {
                         unsafe { f(position_secs.max(0.0)) };
                     }
                 }
-                MediaCommand::ToggleShuffle => {
-                    if let Some(f) = self.set_shuffle {
-                        // SAFETY: Resolved `MRMediaRemoteSetShuffleMode(int)` (`3` = All).
-                        unsafe { f(3) };
-                    }
-                }
-                MediaCommand::CycleRepeat => {
-                    if let Some(f) = self.set_repeat {
-                        // SAFETY: Resolved `MRMediaRemoteSetRepeatMode(int)` (`3` = All).
-                        unsafe { f(3) };
-                    }
-                }
+                // Advance commands let the player cycle its own shuffle/repeat modes;
+                // never a hardcoded `MRMediaRemoteSet*Mode(3)`. `call_cmd` no-ops cleanly
+                // when `MRMediaRemoteSendCommand` could not be resolved.
+                MediaCommand::ToggleShuffle => self.call_cmd(MEDIA_REMOTE_ADVANCE_SHUFFLE_COMMAND),
+                MediaCommand::CycleRepeat => self.call_cmd(MEDIA_REMOTE_ADVANCE_REPEAT_COMMAND),
             }
         }
 
@@ -764,7 +772,7 @@ mod imp {
                     autoreleasepool(|_| {
                         execute_transport(provider, command, &media_remote);
                     });
-                    if matches!(provider, MediaProvider::AppleMusic | MediaProvider::Spotify) {
+                    if post_command_refresh_required(provider, command) {
                         if token.wait_timeout(POST_COMMAND_SETTLE_DELAY) {
                             break;
                         }
@@ -1003,8 +1011,8 @@ mod imp {
             } else {
                 PlaybackState::Paused
             },
-            shuffle,
-            repeat,
+            shuffle: Some(shuffle),
+            repeat: Some(repeat),
             artwork_key: Some(track_key.clone()),
         };
 
@@ -1134,8 +1142,8 @@ mod imp {
             } else {
                 PlaybackState::Paused
             },
-            shuffle,
-            repeat,
+            shuffle: Some(shuffle),
+            repeat: Some(repeat),
             artwork_key: art_key,
         };
 
@@ -1290,8 +1298,8 @@ mod imp {
                 position_known: true,
                 playback_state: PlaybackState::Playing,
                 playback_rate: 1.0,
-                shuffle: false,
-                repeat: RepeatMode::Off,
+                shuffle: Some(false),
+                repeat: Some(RepeatMode::Off),
                 artwork_key: Some(format!("https://example.com/{title}.png")),
             }
         }

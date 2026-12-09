@@ -118,6 +118,41 @@ pub enum MediaCommand {
     CycleRepeat,
 }
 
+/// `MRMediaRemoteSendCommand` code that advances the shuffle mode (`kMRAdvanceShuffleMode`).
+pub const MEDIA_REMOTE_ADVANCE_SHUFFLE_COMMAND: i32 = 7;
+/// `MRMediaRemoteSendCommand` code that advances the repeat mode (`kMRAdvanceRepeatMode`).
+pub const MEDIA_REMOTE_ADVANCE_REPEAT_COMMAND: i32 = 6;
+
+impl MediaCommand {
+    /// The `MRMediaRemoteSendCommand` code for this command, when it has one.
+    ///
+    /// Shuffle and repeat use the advance commands (`7`/`6`) so the player cycles its own
+    /// states; there is no hardcoded mode. Seek has no command code (it uses
+    /// `MRMediaRemoteSetElapsedTime` instead).
+    pub const fn media_remote_command_code(self) -> Option<i32> {
+        Some(match self {
+            Self::Play => 0,
+            Self::Pause => 1,
+            Self::PlayPause => 2,
+            Self::NextTrack => 4,
+            Self::PreviousTrack => 5,
+            Self::ToggleShuffle => MEDIA_REMOTE_ADVANCE_SHUFFLE_COMMAND,
+            Self::CycleRepeat => MEDIA_REMOTE_ADVANCE_REPEAT_COMMAND,
+            Self::Seek { .. } => return None,
+        })
+    }
+}
+
+/// Whether a native (Apple Music/Spotify) transport command must be followed by an immediate
+/// re-query once it settles, so the UI reflects the player's new state (notably shuffle and
+/// repeat) instead of waiting for a distributed notification or poll.
+pub const fn post_command_refresh_required(
+    provider: MediaProvider,
+    _command: MediaCommand,
+) -> bool {
+    matches!(provider, MediaProvider::AppleMusic | MediaProvider::Spotify)
+}
+
 /// Perceptual OKLCH accent color extracted from a `16×16` album art sample.
 ///
 /// Enforces a readability brightness floor (`l >= 0.56`) so dark or near-black album
@@ -202,8 +237,14 @@ pub struct MediaTrack {
     /// Provider playback rate (`1.0` normal, `0.0`/missing pauses local advance).
     #[serde(default = "default_playback_rate")]
     pub playback_rate: f64,
-    pub shuffle: bool,
-    pub repeat: RepeatMode,
+    /// Shuffle state when the source actually reports one; `None` means unknown/unsupported
+    /// (spec #88 US25: never show a made-up value). Legacy payloads without the field decode
+    /// as unknown rather than as a fabricated `false`.
+    #[serde(default)]
+    pub shuffle: Option<bool>,
+    /// Repeat mode when the source actually reports one; `None` means unknown/unsupported.
+    #[serde(default)]
+    pub repeat: Option<RepeatMode>,
     pub artwork_key: Option<String>,
 }
 
@@ -272,6 +313,16 @@ impl MediaTrack {
     /// Returns normalized playback progress in `0.0..=1.0` at `now_secs`.
     pub fn progress_at(&self, now_secs: f64) -> f32 {
         progress_fraction(self.estimated_position_at(now_secs), self.duration_secs)
+    }
+
+    /// Whether the source reported a real shuffle state (only then may the UI show it).
+    pub const fn shuffle_known(&self) -> bool {
+        self.shuffle.is_some()
+    }
+
+    /// Whether the source reported a real repeat mode (only then may the UI show it).
+    pub const fn repeat_known(&self) -> bool {
+        self.repeat.is_some()
     }
 
     /// Returns the real source bundle identifier, falling back to the provider's known
@@ -1284,6 +1335,18 @@ impl MediaState {
         let provider = track.provider;
         let mut outbound = command;
 
+        // Unknown shuffle/repeat is never shown as a live control, so a stray transport
+        // event for it must not dispatch a dead command or fabricate a state.
+        match command {
+            MediaCommand::ToggleShuffle if track.shuffle.is_none() => {
+                return (None, Effects::none());
+            }
+            MediaCommand::CycleRepeat if track.repeat.is_none() => {
+                return (None, Effects::none());
+            }
+            _ => {}
+        }
+
         match command {
             MediaCommand::PlayPause => {
                 track.position_secs = self.clock.elapsed_at(now_secs);
@@ -1334,11 +1397,15 @@ impl MediaState {
                 };
             }
             MediaCommand::ToggleShuffle => {
-                track.shuffle = !track.shuffle;
+                if let Some(shuffle) = track.shuffle {
+                    track.shuffle = Some(!shuffle);
+                }
                 self.revision = self.revision.wrapping_add(1);
             }
             MediaCommand::CycleRepeat => {
-                track.repeat = track.repeat.next();
+                if let Some(repeat) = track.repeat {
+                    track.repeat = Some(repeat.next());
+                }
                 self.revision = self.revision.wrapping_add(1);
             }
             MediaCommand::NextTrack | MediaCommand::PreviousTrack => {}

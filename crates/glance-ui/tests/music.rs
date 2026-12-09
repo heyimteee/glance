@@ -86,8 +86,8 @@ fn sample_track(state: PlaybackState) -> MediaTrack {
         position_known: true,
         playback_rate: 1.0,
         playback_state: state,
-        shuffle: false,
-        repeat: RepeatMode::Off,
+        shuffle: Some(false),
+        repeat: Some(RepeatMode::Off),
         artwork_key: Some("am-art-42".into()),
     }
 }
@@ -398,6 +398,43 @@ fn expanded_music_player_renders_controls_and_dispatches_transport_without_colla
             .contains(&PlatformCommand::RequestOverlayKeys),
         "media controls are mouse-only: a click must never take the keyboard"
     );
+}
+
+// REG-T181-1
+#[test]
+fn unknown_shuffle_and_repeat_controls_are_hidden_for_media_remote_tracks() {
+    let (mut rt, _commands) = make_runtime();
+    let mut unknown = sample_track(PlaybackState::Playing);
+    unknown.provider = MediaProvider::MediaRemote;
+    unknown.source_bundle_id = Some("net.imput.helium".into());
+    unknown.source_label = "Helium".into();
+    unknown.shuffle = None;
+    unknown.repeat = None;
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::MediaPlaybackUpdated(unknown), tx);
+        let _ = state.dispatch(PlatformEvent::NotchClicked, tx);
+    });
+    step_seconds(&mut rt, 0.8);
+
+    assert!(rt.state.machine().is_expanded());
+    assert!(
+        rt.presented(KEY_MUSIC_BTN_SHUFFLE).is_none(),
+        "unknown shuffle must not render a dead control"
+    );
+    assert!(
+        rt.presented(KEY_MUSIC_BTN_REPEAT).is_none(),
+        "unknown repeat must not render a dead control"
+    );
+    for key in [
+        KEY_MUSIC_BTN_PREV,
+        KEY_MUSIC_BTN_PLAY_PAUSE,
+        KEY_MUSIC_BTN_NEXT,
+    ] {
+        assert!(
+            rt.presented(key).is_some(),
+            "supported transport control {key} must stay presented"
+        );
+    }
 }
 
 #[test]
@@ -970,8 +1007,8 @@ fn system_media_track(bundle: Option<&str>, label: &str, state: PlaybackState) -
         position_known: true,
         playback_rate: 1.0,
         playback_state: state,
-        shuffle: false,
-        repeat: RepeatMode::Off,
+        shuffle: Some(false),
+        repeat: Some(RepeatMode::Off),
         artwork_key: None,
     }
 }
@@ -1034,8 +1071,8 @@ fn a_no_artist_browser_video_shows_its_source_instead_of_an_empty_line() {
         position_known: true,
         playback_state: PlaybackState::Playing,
         playback_rate: 1.0,
-        shuffle: false,
-        repeat: RepeatMode::Off,
+        shuffle: Some(false),
+        repeat: Some(RepeatMode::Off),
         artwork_key: None,
     };
     rt.update(|state, tx| {

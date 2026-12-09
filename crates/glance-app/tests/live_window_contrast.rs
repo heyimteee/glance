@@ -112,8 +112,8 @@ fn live_overlay_states_render_readable_text_on_black() {
         position_known: true,
         playback_state: PlaybackState::Playing,
         playback_rate: 1.0,
-        shuffle: false,
-        repeat: RepeatMode::Off,
+        shuffle: Some(false),
+        repeat: Some(RepeatMode::Off),
         artwork_key: None,
     }));
     driver.advance(Duration::from_millis(200));

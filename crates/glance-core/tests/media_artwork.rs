@@ -25,8 +25,8 @@ fn track(provider: MediaProvider, track_id: &str, title: &str, artist: &str) -> 
         position_known: true,
         playback_state: PlaybackState::Playing,
         playback_rate: 1.0,
-        shuffle: false,
-        repeat: RepeatMode::Off,
+        shuffle: Some(false),
+        repeat: Some(RepeatMode::Off),
         artwork_key: Some("irrelevant-art-key".into()),
     }
 }

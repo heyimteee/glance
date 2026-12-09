@@ -47,8 +47,8 @@ fn sample_track(provider: MediaProvider, state: PlaybackState) -> MediaTrack {
         position_known: true,
         playback_state: state,
         playback_rate: 1.0,
-        shuffle: false,
-        repeat: RepeatMode::Off,
+        shuffle: Some(false),
+        repeat: Some(RepeatMode::Off),
         artwork_key: Some("art-1".into()),
     }
 }
@@ -275,8 +275,8 @@ fn transport_commands_dispatch_to_active_provider_and_update_optimistic_state() 
         now_secs: 1_013.0,
     });
     let track = session.machine().media().track().expect("active track");
-    assert!(track.shuffle);
-    assert_eq!(track.repeat, RepeatMode::All);
+    assert_eq!(track.shuffle, Some(true));
+    assert_eq!(track.repeat, Some(RepeatMode::All));
 
     // PlayPause toggles Playing -> Paused, emits SendMediaCommand, and arms pause grace.
     session.platform_mut().clear_commands();

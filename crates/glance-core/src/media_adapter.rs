@@ -237,6 +237,14 @@ struct RawPayload {
     playing: Option<bool>,
     #[serde(default, rename = "playbackRate")]
     playback_rate: Option<f64>,
+    /// MediaRemoteAdapter `shuffleMode` (`1`=off, `2`=titles, `3`=albums); absent when the
+    /// source (e.g. a browser MediaSession) does not report shuffle at all.
+    #[serde(default, rename = "shuffleMode")]
+    shuffle_mode: Option<i32>,
+    /// MediaRemoteAdapter `repeatMode` (`1`=off, `2`=one, `3`=all/playlist); absent when
+    /// the source does not report repeat.
+    #[serde(default, rename = "repeatMode")]
+    repeat_mode: Option<i32>,
     #[serde(default, rename = "artworkData")]
     artwork_data: Option<String>,
     #[serde(default, rename = "artworkUrl")]
@@ -389,6 +397,21 @@ fn parse_payload(raw: RawPayload, captured_at: Instant) -> AdapterEvent {
         .map(|art| format!("fp:{}", art.fingerprint))
         .or_else(|| artwork_url.as_ref().map(|url| format!("url:{url}")));
 
+    // Spec #88 US25: shuffle/repeat are known only when the adapter actually reported them.
+    // Browser MediaSessions emit neither key, so they stay `None` instead of the fabricated
+    // `false`/`Off` the player pane used to render as dead controls.
+    let shuffle = match raw.shuffle_mode {
+        Some(1) => Some(false),
+        Some(2 | 3) => Some(true),
+        _ => None,
+    };
+    let repeat = match raw.repeat_mode {
+        Some(1) => Some(RepeatMode::Off),
+        Some(2) => Some(RepeatMode::One),
+        Some(3) => Some(RepeatMode::All),
+        _ => None,
+    };
+
     AdapterEvent::Snapshot(Box::new(AdapterNowPlaying {
         track: MediaTrack {
             provider: MediaProvider::MediaRemote,
@@ -404,8 +427,8 @@ fn parse_payload(raw: RawPayload, captured_at: Instant) -> AdapterEvent {
             position_known,
             playback_state,
             playback_rate,
-            shuffle: false,
-            repeat: RepeatMode::Off,
+            shuffle,
+            repeat,
             artwork_key,
         },
         artwork,

@@ -100,8 +100,8 @@ fn sample_track(state: PlaybackState) -> MediaTrack {
         } else {
             0.0
         },
-        shuffle: false,
-        repeat: RepeatMode::Off,
+        shuffle: Some(false),
+        repeat: Some(RepeatMode::Off),
         artwork_key: None,
     }
 }

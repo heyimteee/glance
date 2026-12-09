@@ -164,8 +164,8 @@ fn track(state: PlaybackState, title: &str) -> MediaTrack {
         position_known: true,
         playback_state: state,
         playback_rate: 1.0,
-        shuffle: false,
-        repeat: glance_e2e::RepeatMode::Off,
+        shuffle: Some(false),
+        repeat: Some(glance_e2e::RepeatMode::Off),
         artwork_key: None,
     }
 }

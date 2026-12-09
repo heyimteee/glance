@@ -725,8 +725,8 @@ fn media_track(
         position_known: position_known.unwrap_or(true),
         playback_state,
         playback_rate: 1.0,
-        shuffle: false,
-        repeat: glance_core::media::RepeatMode::Off,
+        shuffle: Some(false),
+        repeat: Some(glance_core::media::RepeatMode::Off),
         artwork_key: None,
     }
 }
