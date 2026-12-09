@@ -360,13 +360,14 @@ guard !NSWorkspace.shared.frontmostApplication.map({ $0.processIdentifier == dev
     die("opening Settings activated the dev app")
 }
 
-// Click the peer's own window at a corner outside Settings, then check the order flips.
+// Click the peer's own content area below the 28 pt titlebar (avoiding the top-left close
+// traffic-light button near `minY + 16`), outside Settings, then check the order flips.
 let settingsFrame = settings.bounds
 let candidates = [
-    CGPoint(x: peerAtOpen.bounds.minX + 16, y: peerAtOpen.bounds.minY + 16),
-    CGPoint(x: peerAtOpen.bounds.minX + 16, y: peerAtOpen.bounds.maxY - 16),
-    CGPoint(x: peerAtOpen.bounds.maxX - 16, y: peerAtOpen.bounds.minY + 16),
-    CGPoint(x: peerAtOpen.bounds.maxX - 16, y: peerAtOpen.bounds.maxY - 16),
+    CGPoint(x: peerAtOpen.bounds.minX + 24, y: peerAtOpen.bounds.maxY - 24),
+    CGPoint(x: peerAtOpen.bounds.maxX - 24, y: peerAtOpen.bounds.maxY - 24),
+    CGPoint(x: peerAtOpen.bounds.minX + 24, y: peerAtOpen.bounds.minY + 48),
+    CGPoint(x: peerAtOpen.bounds.maxX - 24, y: peerAtOpen.bounds.minY + 48),
 ]
 guard let clickPoint = candidates.first(where: { !settingsFrame.contains($0) }) else {
     dev.terminate()

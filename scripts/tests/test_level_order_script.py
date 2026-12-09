@@ -118,6 +118,16 @@ class LevelOrderCursorTest(unittest.TestCase):
         click_guard = text[text.index("let candidates = ["): text.index("CGWarpMouseCursorPosition(clickPoint)")]
         self.assertIn("!isSystemChromeOverlay($0)", click_guard)
 
+    def test_peer_click_candidates_stay_below_the_titlebar_close_button(self):
+        # GlancePeer is a titled, closable NSWindow whose red close button sits near
+        # (minX + 16, minY + 16) in top-left WindowServer coordinates. Clicking there closes
+        # the peer window instead of focusing it.
+        text = source()
+        block = text[text.index("let candidates = ["): text.index("guard let clickPoint")]
+        self.assertNotIn("minY + 16", block, "candidate click lands on the peer's close button")
+        self.assertIn("maxY - 24", block)
+        self.assertIn("minY + 48", block)
+
 
 if __name__ == "__main__":
     unittest.main()
