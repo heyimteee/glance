@@ -37,6 +37,7 @@ pub mod stage;
 pub mod stored;
 pub mod user_app;
 pub mod verdict;
+pub mod visible_parallel;
 pub mod watch;
 pub mod work_budget;
 
