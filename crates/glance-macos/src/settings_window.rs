@@ -2847,8 +2847,8 @@ impl SettingsWindowController {
     }
 
     /// Runs one phase on the owned work. Construct is normally done by `start_page_build`, but
-    /// the synchronous attach path can ask for it too; layout and raster need the work. Memory's
-    /// layout is the one phase split across two owned turns: install, then lay out.
+    /// the synchronous attach path can ask for it too; layout and raster need the work. Media and
+    /// Memory split layout across two owned turns (install, then lay out) to stay under 8 ms.
     fn run_page_build_phase(
         &self,
         phase: PageBuildPhase,
@@ -2870,7 +2870,7 @@ impl SettingsWindowController {
                     .work
                     .as_ref()
                     .ok_or_else(|| String::from("layout without a page"))?;
-                let split = job.build.pane() == 2;
+                let split = job.build.splits_layout();
                 if split && job.layout_step == 0 {
                     if !self.layout_page_work(work, true) {
                         return Err(String::from("layout install lost its window"));
@@ -3035,10 +3035,10 @@ impl SettingsWindowController {
     }
 
     /// Installs and/or lays the page out at the pane width. `install_only` is the first half of
-    /// Memory's one permitted layout split: add the prepared scroll and set the one pane rect,
-    /// leaving the page layout for the next turn. A post-show page is unhidden below the active
-    /// page for the layout pass so AppKit tiles it, then hidden again; the initial page is laid
-    /// out while the window is still off-screen.
+    /// a split layout phase (Media and Memory): add the prepared scroll and set the one pane
+    /// rect, leaving the page layout for the next turn. A post-show page is unhidden below the
+    /// active page for the layout pass so AppKit tiles it, then hidden again; the initial page is
+    /// laid out while the window is still off-screen.
     fn layout_page_work(&self, work: &PageWork, install_only: bool) -> bool {
         {
             let guard = self.ivars().ui.borrow();

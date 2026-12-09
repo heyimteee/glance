@@ -99,3 +99,10 @@ fn finishing_a_done_build_returns_nothing() {
     assert!(build.finish().is_empty());
     assert_eq!(build.claim(1, false), PageBuildTurn::Commit);
 }
+
+#[test]
+fn media_and_memory_panes_split_layout_while_general_uses_one_turn() {
+    assert!(!PageBuild::new(0, 1).splits_layout());
+    assert!(PageBuild::new(1, 1).splits_layout());
+    assert!(PageBuild::new(2, 1).splits_layout());
+}
