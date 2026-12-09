@@ -11,10 +11,11 @@
 //! scenario pass:
 //!
 //! - a user-path Settings scenario must not use the QA open path
-//!   (`settings_qa == true` is only the `activation` contract's shape, see below);
-//! - `activation_debug: "immediate"` is only valid together with that contract
-//!   (name `activation`, `settings_qa == true`), mirroring `main.swift`'s
-//!   `--no-settings-qa cannot be combined with --activation-debug` guard;
+//!   (`settings_qa == true` is only a launch contract's shape, see below);
+//! - `activation_debug: "immediate"` is only valid together with a launch
+//!   contract (name `activation` or `compact-time`, `settings_qa == true`),
+//!   mirroring `main.swift`'s `--no-settings-qa cannot be combined with
+//!   --activation-debug` guard;
 //! - there are no arbitrary sleeps: the only timed step is `TimedWait`, which
 //!   requires `tests_time_itself == true` and a non-empty reason naming why time
 //!   itself is under test;
@@ -782,30 +783,40 @@ pub fn validate_spec(spec: &ScenarioSpec) -> Result<(), Vec<String>> {
         errors.push("steps must be non-empty".to_owned());
     }
 
-    // The activation contract is the only shape allowed to combine the QA open
-    // path with an immediate activation debug mode.
+    // Two named launch contracts may combine the QA open path with an
+    // immediate activation debug mode, mirroring main.swift's
+    // `--no-settings-qa cannot be combined with --activation-debug`
+    // guard: the activation contract, and compact-time, whose proven
+    // script launches through vsessionctl defaults (QA on) with
+    // --activation-debug immediate. Every other name/shaped pairing is
+    // rejected.
     let is_activation_contract = spec.name == "activation"
         && spec.settings_qa
         && spec.activation_debug.as_deref() == Some("immediate");
-    if spec.settings_qa && !is_activation_contract {
+    let is_compact_time_contract = spec.name == "compact-time"
+        && spec.settings_qa
+        && spec.activation_debug.as_deref() == Some("immediate");
+    let launch_contract = is_activation_contract || is_compact_time_contract;
+    if spec.settings_qa && !launch_contract {
         errors.push(
             "settings_qa=true is rejected on a user-path scenario: Settings must open \
-             the way a user opens it (only the activation contract may use settings_qa)"
+             the way a user opens it (only the activation and compact-time \
+             contracts may use settings_qa)"
                 .to_owned(),
         );
     }
     match spec.activation_debug.as_deref() {
         None => {}
-        Some("immediate") if is_activation_contract => {}
+        Some("immediate") if launch_contract => {}
         Some("immediate") => errors.push(
-            "activation_debug immediate requires the activation contract \
-             (name activation with settings_qa=true)"
+            "activation_debug immediate requires a launch contract \
+             (name activation or compact-time, with settings_qa=true)"
                 .to_owned(),
         ),
         Some("") => errors.push("activation_debug must be null or \"immediate\"".to_owned()),
         Some(other) => errors.push(format!(
-            "activation_debug {other:?} is unsupported; only \"immediate\" (with the \
-             activation contract) is defined"
+            "activation_debug {other:?} is unsupported; only \"immediate\" (with a \
+             launch contract) is defined"
         )),
     }
 

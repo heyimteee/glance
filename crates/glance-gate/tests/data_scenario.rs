@@ -965,12 +965,54 @@ fn launch_env_and_args_are_strict_and_default_empty() {
 }
 
 #[test]
+fn the_compact_time_contract_itself_is_valid_and_narrow() {
+    // scripts/vsession-compact-time-hidden.sh launches via vsessionctl
+    // with its defaults: settings QA on and --activation-debug
+    // immediate. The compact-time spec mirrors that exact launch shape;
+    // no other name may combine settings_qa with immediate.
+    let mut spec = minimal_spec();
+    spec.name = "compact-time".to_owned();
+    spec.settings_qa = true;
+    spec.activation_debug = Some("immediate".to_owned());
+    spec.required_paths = Vec::new();
+    spec.steps = vec![
+        Step::ParkPointer,
+        Step::WaitFor {
+            predicate: Predicate::CompactTimeRowPresent,
+            timeout_ms: 30_000,
+            check_id: "compact_time_row_present".to_owned(),
+        },
+    ];
+    assert_eq!(validate_spec(&spec), Ok(()), "{:?}", errors_of(&spec));
+
+    // Same debug value without the QA half of the contract is rejected,
+    // as is immediate on any other name with QA on.
+    let mut spec = minimal_spec();
+    spec.name = "compact-time".to_owned();
+    spec.activation_debug = Some("immediate".to_owned());
+    assert_rejected(&spec, "activation_debug");
+
+    let mut spec = minimal_spec();
+    spec.name = "hover".to_owned();
+    spec.settings_qa = true;
+    spec.activation_debug = Some("immediate".to_owned());
+    assert_rejected(&spec, "activation_debug");
+}
+
+#[test]
 fn compact_time_spec_declares_the_probe_launch_contract() {
     // scripts/vsession-compact-time-hidden.sh launches with
     // --arg --glance-harness=compact-time plus GLANCE_COMPACT_TIME_PROBE,
     // the synthetic-adapter dir and the advance/out paths; the data spec
     // must declare the identical contract ({tmp} is expanded per run).
     let spec = load_notch_committed("compact-time.json");
+    // The script's launch shape: vsessionctl defaults (settings QA on)
+    // plus --activation-debug immediate.
+    assert!(
+        spec.settings_qa,
+        "compact-time mirrors the script's QA-on launch"
+    );
+    assert_eq!(spec.activation_debug.as_deref(), Some("immediate"));
     assert_eq!(spec.app_args, vec!["--glance-harness=compact-time"]);
     assert_eq!(
         spec.env
@@ -993,6 +1035,35 @@ fn compact_time_spec_declares_the_probe_launch_contract() {
         );
     }
     assert_eq!(validate_spec(&spec), Ok(()), "{:?}", errors_of(&spec));
+}
+
+#[test]
+fn data_interpreter_selects_the_page_shell_by_window_local_x() {
+    // VSRunner.settingsPageShell() filters scroll-state entries by SCREEN
+    // x > 240 (Scenarios.swift), which only separates sidebar from page
+    // when Settings sits at the QA bottom-left (window x ~= 0). Data
+    // scenarios run the user path (window centred, x ~= 396), where the
+    // sidebar shell also passes > 240 and is walked first — the page
+    // predicates then read the sidebar (max_y == 0) and can never move.
+    // The interpreter must select by window-local x instead.
+    let data_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tools/vsession/scenario/Sources/DataScenario.swift");
+    let swift = std::fs::read_to_string(&data_path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", data_path.display()));
+    assert!(
+        swift.contains("func dataPageShell()"),
+        "DataScenario.swift must select the page shell itself, window-locally"
+    );
+    assert!(
+        swift.contains("frameX + 240"),
+        "page-shell selection must offset the screen-x filter by the window frame x"
+    );
+    for helper in ["runner.settingsPageShell()", "runner.settingsPageScroll()"] {
+        assert!(
+            !swift.contains(helper),
+            "page predicates must not use {helper} (screen-x filter assumes QA placement)"
+        );
+    }
 }
 
 #[test]

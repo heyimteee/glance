@@ -1,8 +1,8 @@
 {
   "name": "compact-time",
-  "description": "REG-T154 compact pill at rest: launched with --glance-harness=compact-time and the compact-time probe env (synthetic MediaRemote adapter generated under a per-run {tmp} root, as in scripts/vsession-compact-time-hidden.sh), parked away from the notch, the app-side probe captures both durations and reports ok=true. The probe quits the app when it finishes, so no post-result window capture is attempted; the probe's own pixel-checked captures are the capture proof.",
-  "settings_qa": false,
-  "activation_debug": null,
+  "description": "REG-T154 compact pill at rest: launched with --glance-harness=compact-time and the compact-time probe env (synthetic MediaRemote adapter generated under a per-run {tmp} root, as in scripts/vsession-compact-time-hidden.sh), with that script's launch shape (settings QA on, activation-debug immediate), parked away from the notch, the app-side probe captures both durations and reports ok=true. The probe quits the app when it finishes, so no post-result window capture is attempted; the probe's own pixel-checked captures are the capture proof.",
+  "settings_qa": true,
+  "activation_debug": "immediate",
   "tests_time_itself": false,
   "app_args": ["--glance-harness=compact-time"],
   "env": {

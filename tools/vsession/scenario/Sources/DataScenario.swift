@@ -277,17 +277,17 @@ final class DataScenarioInterpreter {
             let now = runner.state()["first_responder"] as? String ?? ""
             return now != before && !now.isEmpty && now != "-"
         case "page-scroll-moved":
-            guard let before = pageOffsetBefore, let page = runner.settingsPageScroll() else {
+            guard let before = pageOffsetBefore, let page = dataPageScroll() else {
                 return false
             }
             return abs(page.y - before) > 0.5
         case "page-scroll-unchanged":
-            guard let before = pageOffsetBefore, let page = runner.settingsPageScroll() else {
+            guard let before = pageOffsetBefore, let page = dataPageScroll() else {
                 return false
             }
             return abs(page.y - before) < 1.0
         case "page-at-top":
-            guard let shell = runner.settingsPageShell(),
+            guard let shell = dataPageShell(),
                   let offsetY = (shell["offset_y"] as? NSNumber)?.doubleValue else { return false }
             return offsetY < 1.0
         case "settings-size-matches":
@@ -335,6 +335,36 @@ final class DataScenarioInterpreter {
         default:
             return false
         }
+    }
+
+    /// The Settings page shell from `scroll-state`, selected by
+    /// WINDOW-LOCAL x. `VSRunner.settingsPageShell()` filters by screen
+    /// x > 240, which only separates sidebar from page when the window
+    /// sits at the QA bottom-left (x ~= 0, the shipped Swift scenario's
+    /// placement). Data scenarios run the user path — the window is
+    /// centred (x ~= 396) — where the sidebar shell also passes > 240
+    /// and is walked first, so the runner helper reads the sidebar
+    /// (max_y == 0) and page predicates can never move. Offsetting the
+    /// same 240 threshold by the live frame x restores the intended
+    /// discrimination at any placement.
+    func dataPageShell() -> [String: Any]? {
+        guard let frame = runner.settingsWindowFrame(), frame.count == 4 else { return nil }
+        let frameX = frame[0].doubleValue
+        let entries = (runner.command("scroll-state")["result"] as? [[String: Any]]) ?? []
+        return entries.first {
+            (($0["x"] as? NSNumber)?.doubleValue ?? 0) > frameX + 240 &&
+            ($0["max_y"] as? NSNumber) != nil
+        }
+    }
+
+    /// The page shell's scroll offset when the page actually overflows
+    /// (max_y > 0), mirroring `VSRunner.settingsPageScroll` but on the
+    /// window-locally selected shell.
+    func dataPageScroll() -> (y: Double, maxY: Double)? {
+        guard let shell = dataPageShell(),
+              let y = (shell["offset_y"] as? NSNumber)?.doubleValue,
+              let maxY = (shell["max_y"] as? NSNumber)?.doubleValue, maxY > 0 else { return nil }
+        return (y, maxY)
     }
 
     // The app-side compact-time probe (scripts/vsession-compact-time-hidden.sh)
@@ -442,8 +472,8 @@ final class DataScenarioInterpreter {
         guard (-32768...32767).contains(dy) else {
             throw fail("scroll-settings dy \(dy) does not fit Int32 wheel delta")
         }
-        pageOffsetBefore = runner.settingsPageScroll()?.y
-            ?? (runner.settingsPageShell()?["offset_y"] as? NSNumber)?.doubleValue
+        pageOffsetBefore = dataPageScroll()?.y
+            ?? (dataPageShell()?["offset_y"] as? NSNumber)?.doubleValue
         let frame = runner.settingsWindowFrame()
         let top = frame.map { screenPointSize().height - ($0[1].doubleValue + $0[3].doubleValue) } ?? 549
         let x = frame.map { $0[0].doubleValue + 250 } ?? 250
@@ -636,12 +666,18 @@ func runDataScenario(atPath path: String, runner: VSRunner) throws -> Bool {
     // loudly on the Mac instead of executing a QA shortcut by accident.
     let activationContract = spec.name == "activation" && spec.settingsQa
         && spec.activationDebug == "immediate"
-    if spec.settingsQa && !activationContract {
+    // compact-time mirrors its proven script launch (vsessionctl
+    // defaults: QA on, --activation-debug immediate); identical narrow
+    // pairing in Rust and Swift, rejected for every other name.
+    let compactTimeContract = spec.name == "compact-time" && spec.settingsQa
+        && spec.activationDebug == "immediate"
+    let launchContract = activationContract || compactTimeContract
+    if spec.settingsQa && !launchContract {
         throw fail("data scenario settings_qa=true rejected on a user-path scenario")
     }
     if let activationDebug = spec.activationDebug,
-       !(activationDebug == "immediate" && activationContract) {
-        throw fail("data scenario activation_debug \(activationDebug) requires the activation contract")
+       !(activationDebug == "immediate" && launchContract) {
+        throw fail("data scenario activation_debug \(activationDebug) requires a launch contract")
     }
     guard runner.settingsQa == spec.settingsQa else {
         throw fail("runner settings_qa \(runner.settingsQa) does not match scenario settings_qa \(spec.settingsQa)")
