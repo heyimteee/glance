@@ -121,19 +121,22 @@ fn detects_borderless_fullscreen_window_without_false_positives_on_maximized_sys
         // Glance's own panel must NEVER trigger full-screen.
         RawWindowInfo {
             layer: 27,
+            alpha: 1.0,
             bounds: Rect::new(0.0, 0.0, 1512.0, 982.0),
             owner_pid: self_pid,
             owner_name: Some("Glance".into()),
         },
-        // System Wallpaper / Dock / menu bar / overlay above layer 24 must NEVER trigger.
+        // System Wallpaper / Dock / menu bar / overlay above layer 15 must NEVER trigger.
         RawWindowInfo {
             layer: -2_147_483_623,
+            alpha: 1.0,
             bounds: Rect::new(0.0, 0.0, 1512.0, 982.0),
             owner_pid: 50,
             owner_name: Some("Wallpaper".into()),
         },
         RawWindowInfo {
             layer: 25,
+            alpha: 1.0,
             bounds: Rect::new(0.0, 0.0, 1512.0, 982.0),
             owner_pid: 51,
             owner_name: Some("ScreenDimmer".into()),
@@ -141,6 +144,7 @@ fn detects_borderless_fullscreen_window_without_false_positives_on_maximized_sys
         // Normal maximized window starting below menu bar (`y = 38.0`) must NOT trigger.
         RawWindowInfo {
             layer: 0,
+            alpha: 1.0,
             bounds: Rect::new(0.0, 38.0, 1512.0, 944.0),
             owner_pid: 42,
             owner_name: Some("Music".into()),
@@ -148,6 +152,7 @@ fn detects_borderless_fullscreen_window_without_false_positives_on_maximized_sys
         // Borderless full-screen game covering entire Studio Display frame (`1512..4072, 0..1440`).
         RawWindowInfo {
             layer: 0,
+            alpha: 1.0,
             bounds: Rect::new(1512.0, 0.0, 2560.0, 1440.0),
             owner_pid: 77,
             owner_name: Some("Game".into()),
