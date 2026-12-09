@@ -18,8 +18,10 @@ fn the_level_order_click_is_tagged_and_checks_the_window_owner_first() {
         "the click is not tagged for the listen-only detector"
     );
     assert!(
-        text.contains("onScreenWindows().first(where: { $0.bounds.contains(clickPoint) })"),
-        "the click point's WindowServer owner is not checked"
+        text.contains("onScreenWindows().first(where:")
+            && text.contains("!isSystemChromeOverlay($0) && $0.bounds.contains(clickPoint)")
+            && text.contains("guard window.layer >= dock else { return false }"),
+        "the click point's WindowServer owner is not checked (and non-system overlays must not be skipped)"
     );
     assert!(
         text.contains("owner == peerPid"),
