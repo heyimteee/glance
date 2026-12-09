@@ -24,7 +24,7 @@ TMP=$(mktemp -d "${TMPDIR:-/tmp}/glance-compact-time.XXXXXX")
 PIDFILE="$TMP/pid"
 cleanup() {
     if [ -s "$PIDFILE" ]; then
-        "$V" stop >/dev/null 2>&1 || true
+        "$V" stop --session "$(cat "$PIDFILE")" >/dev/null 2>&1 || true
     fi
     rm -rf "$TMP"
 }
@@ -71,17 +71,17 @@ exit 0;
 PERL
 chmod +x "$AD/mediaremote-adapter.pl"
 
-"$V" start --app "$APP" --id "compact-time-$$" --activation-debug immediate \
+START=$("$V" start --app "$APP" --id "compact-time-$$" --activation-debug immediate \
     --env "GLANCE_MEDIAREMOTE_ADAPTER_DIR=$AD" \
     --env "GLANCE_COMPACT_TIME_PROBE=1" \
     --env "GLANCE_COMPACT_TIME_ADVANCE=$TMP/advance" \
     --env "GLANCE_COMPACT_TIME_OUT=$TMP/captures" \
-    --arg --glance-harness=compact-time >/dev/null 2>&1 || {
+    --arg --glance-harness=compact-time) || {
         echo "compact-time hidden: start failed" >&2
         exit 1
     }
-D=$(cat "$HOME/Library/Caches/glance-vsession/current")
-PID=$(python3 -c "import json;print(json.load(open('$D/session.json'))['pid'])")
+D=$(printf '%s' "$START" | python3 -c 'import json,sys; print(json.load(sys.stdin)["session"]["runDir"])')
+PID=$(printf '%s' "$START" | python3 -c 'import json,sys; print(json.load(sys.stdin)["session"]["pid"])')
 printf '%s\n' "$D" > "$PIDFILE"
 
 RESULT=""
@@ -102,7 +102,7 @@ if [ -n "${GLANCE_EVIDENCE_DIR:-}" ] && [ -d "$TMP/captures" ]; then
     cp "$D/app.log" "$GLANCE_EVIDENCE_DIR/compact-time-app.log" 2>/dev/null || true
 fi
 
-"$V" stop >/dev/null 2>&1 || true
+"$V" stop --session "$D" >/dev/null 2>&1 || true
 : > "$PIDFILE"
 
 if [ -z "$RESULT" ]; then

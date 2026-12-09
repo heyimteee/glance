@@ -413,6 +413,10 @@ final class VSRunner {
     func unroutable() -> (Bool, [String: Any]) {
         var leaks: [[String: Any]] = []
         var samples = 0
+        // ADR 0013: with parallel sibling slots, WindowServer answering with ANY hidden-band
+        // window (any owner pid) at our points is a leak; the old own-pid check let a sibling
+        // at the same point mask a real leak. Record the owner pid and layer either way.
+        let hiddenBase = Int(CGWindowLevelForKey(.minimumWindow))
         // Use the app's in-process frames: hidden windows are absent from the WindowServer
         // on-screen list by construction.
         for entry in stateWindows() {
@@ -429,8 +433,10 @@ final class VSRunner {
                 for fy in [0.1, 0.5, 0.9] {
                     let point = CGPoint(x: x + w * fx, y: top + h * fy)
                     samples += 1
-                    if let route = driver.route(point), route.pid == session.pid {
-                        leaks.append(["window": windowNumber, "x": point.x, "y": point.y])
+                    if let route = driver.route(point),
+                       route.layer >= hiddenBase && route.layer < hiddenBase + 32 {
+                        leaks.append(["window": windowNumber, "x": point.x, "y": point.y,
+                                      "owner": route.pid, "layer": route.layer])
                     }
                 }
             }

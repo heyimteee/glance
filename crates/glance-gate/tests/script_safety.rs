@@ -77,3 +77,116 @@ fn the_hidden_chain_uses_the_shipped_no_settings_qa_focus_path() {
         "Scenarios.swift must assert non-key open while inactive and key handover after click (#175)"
     );
 }
+
+fn repo_file(relative: &str) -> String {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    std::fs::read_to_string(root.join(relative)).expect(relative)
+}
+
+#[test]
+fn session_slots_are_per_slot_and_ambiguous_loads_fail() {
+    let core = repo_file("tools/vsession/ctl/Sources/VSCore.swift");
+    let session = repo_file("tools/vsession/ctl/Sources/VSSession.swift");
+    assert!(
+        core.contains("decodeIfPresent(Int.self, forKey: .slot)")
+            && core.contains("currentSlotFile")
+            && core.contains("current-\\(slot)")
+            && core.contains("no current session for slot")
+            && core.contains("multiple active sessions"),
+        "VSSession.slot must decode default 0 and unqualified loads must refuse ambiguity (ADR 0013)"
+    );
+    assert!(
+        core.contains("if session.slot == 0")
+            && core.contains("write(to: currentFile(for: session.id)"),
+        "saveSession must keep the shared current pointer for slot 0 only"
+    );
+    assert!(
+        session.contains("slots")
+            && session.contains("lock")
+            && session.contains("slot-\\(slot)")
+            && session.contains("environment[\"VSESSION_SLOT\"] = \"\\(slot)\""),
+        "the lock and runDir must be per-slot and the app env must carry VSESSION_SLOT"
+    );
+    for main in [
+        "tools/vsession/ctl/Sources/main.swift",
+        "tools/vsession/scenario/Sources/main.swift",
+    ] {
+        let text = repo_file(main);
+        assert!(
+            text.contains("--slot") && text.contains("invalid slot"),
+            "{main} must parse and validate --slot 0...3"
+        );
+    }
+}
+
+#[test]
+fn pasteboard_and_hidden_bands_are_per_slot_and_preflights_are_sibling_safe() {
+    let pasteboard = repo_file("tools/vsession/dylib/src/vp_pasteboard.m");
+    assert!(
+        pasteboard.contains("VSESSION_SLOT")
+            && pasteboard.contains("pasteboard.%")
+            && pasteboard.contains("com.heyimteee.glance.vsession.pasteboard"),
+        "slot 0 keeps the legacy pasteboard name, slots 1..3 get a suffix (ADR 0013)"
+    );
+    let route_h = repo_file("tools/vsession/dylib/include/vp_route.h");
+    let route_c = repo_file("tools/vsession/dylib/src/vp_route.c");
+    assert!(
+        route_h.contains("vp_route_hidden_slot_level")
+            && route_c.contains("hidden_base + slot * 8 + rank"),
+        "the hidden band must split into per-slot sub-bands"
+    );
+    let hidden = repo_file("tools/vsession/dylib/src/vp_hidden.m");
+    assert!(
+        hidden.contains("VSESSION_SLOT") && hidden.contains("vp_route_hidden_slot_level"),
+        "hidden windows must be placed in their slot's sub-band"
+    );
+    let preflight = repo_file("tools/vsession/dylib/src/vp_preflight.m");
+    assert!(
+        preflight.contains("vp_route_in_hidden_band(ws.level")
+            && preflight.contains("ws_pid")
+            && preflight.contains("ws_layer"),
+        "preflight must fail on any window in the hidden band, not only own-pid, and record owner/layer"
+    );
+    let scenarios = repo_file("tools/vsession/scenario/Sources/Scenarios.swift");
+    assert!(
+        scenarios.contains("route.layer >= hiddenBase")
+            && scenarios.contains("route.layer < hiddenBase + 32")
+            && scenarios.contains("\"owner\": route.pid"),
+        "unroutable() must fail on any hidden-band window and record its owner pid (#166)"
+    );
+}
+
+#[test]
+fn scripts_stop_only_their_own_session_and_soak_keeps_no_settings_qa() {
+    for name in [
+        "vsession-hidden-consistency.sh",
+        "vsession-settings-seam.sh",
+        "vsession-settings-clipping-repro.sh",
+        "vsession-settings-page-build.sh",
+        "vsession-soak.sh",
+        "vsession-compact-time-hidden.sh",
+    ] {
+        let text = script(name);
+        assert!(
+            text.contains("stop --session") && !text.contains("\"$V\" stop >"),
+            "{name} must stop --session <run-dir>, never unqualified"
+        );
+        assert!(
+            !text.contains("glance-vsession/current\""),
+            "{name} must not read the shared current pointer"
+        );
+    }
+    let soak = script("vsession-soak.sh");
+    assert!(
+        soak.matches("--no-settings-qa").count() == 2
+            && soak.contains("export VSESSION_SLOT=\"$SLOT\""),
+        "soak must keep #175 --no-settings-qa and export its slot to the scenario"
+    );
+    let fidelity = script("vsession-fidelity.py");
+    assert!(
+        fidelity.contains("\"--session\"")
+            && fidelity.contains("stop(run_dir)")
+            && fidelity.contains("document.get(\"session\")"),
+        "fidelity must take the run dir from start JSON and stop it in a finally block"
+    );
+}

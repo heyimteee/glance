@@ -31,10 +31,10 @@ func positional(_ arguments: [String]) -> [String] {
     for (index, argument) in arguments.enumerated() {
         if skip { skip = false; continue }
         if argument.hasPrefix("--") {
-            if ["--id", "--app", "--dylib", "--pid", "--at"].contains(argument) { skip = true }
+            if ["--id", "--app", "--dylib", "--pid", "--at", "--slot", "--session"].contains(argument) { skip = true }
             continue
         }
-        if index > 0, ["--id", "--app", "--dylib", "--pid", "--at"].contains(arguments[index - 1]) {
+        if index > 0, ["--id", "--app", "--dylib", "--pid", "--at", "--slot", "--session"].contains(arguments[index - 1]) {
             continue
         }
         result.append(argument)
@@ -65,7 +65,8 @@ struct VSCommandResult {
 /// including the `route`/`windows` fallbacks); batch mode returns the session it loaded once.
 typealias VSSessionSource = () throws -> VSSession
 
-func runCommand(_ arguments: [String], sessionSource: VSSessionSource) throws -> VSCommandResult {
+func runCommand(_ arguments: [String], sessionSource: VSSessionSource,
+                slot: Int? = nil) throws -> VSCommandResult {
     guard let command = arguments.first else {
         return VSCommandResult(["ok": false, "error": usage])
     }
@@ -123,12 +124,18 @@ func runCommand(_ arguments: [String], sessionSource: VSSessionSource) throws ->
             index += 1
         }
         let shelfText = option(rest, "--shelf-text")
+        var startSlot = slot
+        if let rawSlot = option(rest, "--slot") {
+            startSlot = try parseSlotValue(rawSlot)
+        }
         let session = try startSession(appPath: app, id: id, hidden: hidden, dylib: dylib,
                                       activationDebug: activationDebug, extraEnv: extraEnv,
                                       config: config, appArgs: appArgs, shelfText: shelfText,
-                                      settingsQa: !flag(rest, "--no-settings-qa"))
+                                      settingsQa: !flag(rest, "--no-settings-qa"),
+                                      slot: startSlot)
         let preflight = try sendCommand(session, "preflight", timeout: 10)
-        return VSCommandResult(["ok": true, "session": sessionObject(session), "preflight": preflight],
+        return VSCommandResult(["ok": true, "slot": session.slot,
+                                "session": sessionObject(session), "preflight": preflight],
                                session: session)
 
     case "stop":
@@ -364,17 +371,27 @@ func runCLI() throws {
         explicitSession = arguments[index + 1]
         arguments.removeSubrange(index...(index + 1))
     }
+    var explicitSlot: Int?
+    if let index = arguments.firstIndex(of: "--slot") {
+        guard arguments.count > index + 1 else {
+            throw fail("invalid slot: --slot needs a value 0...3")
+        }
+        explicitSlot = try parseSlotValue(arguments[index + 1])
+        arguments.removeSubrange(index...(index + 1))
+    }
     guard let command = arguments.first else {
         printJSON(["ok": false, "error": usage])
         return
     }
     if command == "batch" {
+        if let explicitSlot { setenv("VSESSION_SLOT", "\(explicitSlot)", 1) }
         let code = try runBatch(explicit: explicitSession)
         if code != 0 { exit(code) }
         return
     }
     let started = Date()
-    let outcome = try runCommand(arguments, sessionSource: { try loadSession(explicitSession) })
+    let outcome = try runCommand(arguments, sessionSource: { try loadSession(explicitSession, slot: explicitSlot) },
+                                 slot: explicitSlot)
     printJSON(outcome.object)
     if ProcessInfo.processInfo.environment["VSESSION_TIMING"] != nil {
         let milliseconds = Date().timeIntervalSince(started) * 1000
