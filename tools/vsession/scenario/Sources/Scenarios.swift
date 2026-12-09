@@ -434,7 +434,7 @@ final class VSRunner {
                     let point = CGPoint(x: x + w * fx, y: top + h * fy)
                     samples += 1
                     if let route = driver.route(point),
-                       route.layer >= hiddenBase && route.layer < hiddenBase + 32 {
+                       route.pid == session.pid || (route.layer >= hiddenBase && route.layer < hiddenBase + 32) {
                         leaks.append(["window": windowNumber, "x": point.x, "y": point.y,
                                       "owner": route.pid, "layer": route.layer])
                     }

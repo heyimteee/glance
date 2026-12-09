@@ -142,17 +142,19 @@ fn pasteboard_and_hidden_bands_are_per_slot_and_preflights_are_sibling_safe() {
     );
     let preflight = repo_file("tools/vsession/dylib/src/vp_preflight.m");
     assert!(
-        preflight.contains("vp_route_in_hidden_band(ws.level")
+        preflight.contains("ws.pid == getpid()")
+            && preflight.contains("vp_route_in_hidden_band(ws.level")
             && preflight.contains("ws_pid")
             && preflight.contains("ws_layer"),
-        "preflight must fail on any window in the hidden band, not only own-pid, and record owner/layer"
+        "preflight must fail on own-pid at any layer OR any window in the hidden band and record owner/layer"
     );
     let scenarios = repo_file("tools/vsession/scenario/Sources/Scenarios.swift");
     assert!(
-        scenarios.contains("route.layer >= hiddenBase")
+        scenarios.contains("route.pid == session.pid")
+            && scenarios.contains("route.layer >= hiddenBase")
             && scenarios.contains("route.layer < hiddenBase + 32")
             && scenarios.contains("\"owner\": route.pid"),
-        "unroutable() must fail on any hidden-band window and record its owner pid (#166)"
+        "unroutable() must fail on own-pid at any layer OR any hidden-band window and record its owner pid (#166)"
     );
 }
 

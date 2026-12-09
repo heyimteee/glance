@@ -93,7 +93,8 @@ static BOOL hidden_not_routable(NSMutableArray *checks) {
                                             top + frame.size.height * iy / 10.0);
                 vp_ws_answer ws;
                 vp_ws_answer_at(point, &ws);
-                if (ws.wid != 0 && vp_route_in_hidden_band(ws.level, vp_route_hidden_base())) {
+                if (ws.pid == getpid() ||
+                    (ws.wid != 0 && vp_route_in_hidden_band(ws.level, vp_route_hidden_base()))) {
                     if (leaks == 0) {
                         firstOwnerPid = ws.pid;
                         firstLayer = ws.level;
