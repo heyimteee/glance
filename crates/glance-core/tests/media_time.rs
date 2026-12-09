@@ -12,7 +12,8 @@ use glance_core::media_time::{
     COMPACT_SYNTH_BARS, COMPACT_SYNTH_KEYFRAMES, CompactMediaGeometry, CompactMediaTimeStyle,
     CompactSynth, MediaTimeFrame, MediaTimeGeometry, MediaTimeStyle,
     NATIVE_MEDIA_TIME_MIN_DELAY_SECS, NATIVE_MEDIA_TIME_SCRUB_TICK_SECS,
-    NATIVE_MEDIA_TIME_TICK_SECS, UNKNOWN_MEDIA_TIME_TEXT, clamp_playback_rate,
+    NATIVE_MEDIA_TIME_TICK_SECS, TRACK_END_SETTLE_SECS, TrackEndProbeGuard,
+    UNKNOWN_MEDIA_TIME_TEXT, clamp_elapsed_to_duration, clamp_playback_rate,
     compact_first_colon_cell, next_compact_tick, next_label_second, next_update_due,
 };
 
@@ -547,16 +548,16 @@ fn compact_style_defaults_match_the_rune_left_wing() {
 // REG-009: see docs/regressions.md
 #[test]
 fn compact_tick_targets_the_next_displayed_second_across_rates_seeks_and_rollovers() {
-    let one = |elapsed: f64| next_compact_tick(elapsed, true, true, 1.0).expect("1x tick");
+    let one = |elapsed: f64| next_compact_tick(elapsed, 0.0, true, true, 1.0).expect("1x tick");
     // Mid-second and a seek within the same second both target the same boundary.
     assert!((one(10.10) - 0.902).abs() < 1e-9);
     assert!((one(10.90) - 0.102).abs() < 1e-9);
     assert!(one(10.999_999) >= NATIVE_MEDIA_TIME_MIN_DELAY_SECS);
 
     // 2x and 0.5x divide the wall delay, never skip or double a media second.
-    let fast = next_compact_tick(10.0, true, true, 2.0).expect("2x tick");
+    let fast = next_compact_tick(10.0, 0.0, true, true, 2.0).expect("2x tick");
     assert!((fast - 0.502).abs() < 1e-9);
-    let slow = next_compact_tick(10.0, true, true, 0.5).expect("0.5x tick");
+    let slow = next_compact_tick(10.0, 0.0, true, true, 0.5).expect("0.5x tick");
     assert!((slow - 2.002).abs() < 1e-9);
 
     // Whole-minute and whole-hour rollovers format the next second, not the previous one.
@@ -568,9 +569,114 @@ fn compact_tick_targets_the_next_displayed_second_across_rates_seeks_and_rollove
 
 #[test]
 fn compact_tick_is_absent_for_paused_or_unknown_elapsed() {
-    assert_eq!(next_compact_tick(10.0, true, false, 1.0), None);
-    assert_eq!(next_compact_tick(10.0, false, true, 1.0), None);
-    assert_eq!(next_compact_tick(f64::NAN, true, true, 1.0), None);
+    assert_eq!(next_compact_tick(10.0, 0.0, true, false, 1.0), None);
+    assert_eq!(next_compact_tick(10.0, 0.0, false, true, 1.0), None);
+    assert_eq!(next_compact_tick(f64::NAN, 0.0, true, true, 1.0), None);
+}
+
+// REG-T183-1: see docs/regressions.md
+#[test]
+fn compact_elapsed_never_exceeds_a_known_duration() {
+    // The reported #183 shape: a 3:22 track whose position runs past its end
+    // while no newer track sample has arrived. The live clock may carry no
+    // duration of its own, so the frame (which takes the duration from the
+    // track) must clamp itself, never render `3:53 / 3:22`.
+    let mut clock = PlaybackClock::new();
+    clock.observe(
+        PlaybackObservation {
+            content: PlaybackContent::new("Midnight City", "M83", "", 0.0),
+            position_secs: Some(190.0),
+            duration_secs: 0.0,
+            playback_state: PlaybackState::Playing,
+            rate: 1.0,
+            age: PlaybackObservationAge::Receipt,
+        },
+        100.0,
+    );
+    let overrun = MediaTrack {
+        duration_secs: 202.0,
+        ..track(PlaybackState::Playing, 190.0)
+    };
+    let frame = MediaTimeFrame::at(&overrun, &clock, 143.0);
+    assert_eq!(frame.elapsed_secs, 202.0);
+    assert_eq!(frame.elapsed_text, "3:22");
+    assert_eq!(frame.duration_text, "3:22");
+    assert_eq!(frame.progress, 1.0);
+    // The clamp helper itself: known durations bound, unknown ones pass through.
+    assert_eq!(clamp_elapsed_to_duration(233.0, 202.0), 202.0);
+    assert_eq!(clamp_elapsed_to_duration(233.0, 0.0), 233.0);
+    assert_eq!(clamp_elapsed_to_duration(-1.0, 202.0), 0.0);
+    assert_eq!(clamp_elapsed_to_duration(f64::NAN, 202.0), 0.0);
+}
+
+// REG-T183-1: see docs/regressions.md
+#[test]
+fn compact_tick_stops_at_a_known_duration_but_live_streams_keep_ticking() {
+    // At and past the end of a known-duration track there is no next tick:
+    // zero wasted wakes past track end (#183).
+    assert_eq!(next_compact_tick(202.0, 202.0, true, true, 1.0), None);
+    assert_eq!(next_compact_tick(233.0, 202.0, true, true, 1.0), None);
+    assert_eq!(next_compact_tick(202.0, 202.0, true, false, 1.0), None);
+
+    // The wake before the end lands on the end boundary, not a second past it.
+    let to_end = next_compact_tick(201.6, 202.0, true, true, 1.0).expect("tick to end");
+    assert!((to_end - 0.402).abs() < 1e-9, "got {to_end}");
+    // A fractional duration ends before the next whole second; the tick is
+    // capped at the remaining wall time instead of overshooting the track.
+    let fractional = next_compact_tick(202.1, 202.5, true, true, 1.0).expect("fractional end");
+    assert!((fractional - 0.402).abs() < 1e-9, "got {fractional}");
+    // Rate divides the remaining wall time the same way it divides a second.
+    let fast = next_compact_tick(201.6, 202.0, true, true, 2.0).expect("2x to end");
+    assert!((fast - 0.202).abs() < 1e-9, "got {fast}");
+
+    // Live streams (unknown duration) tick forever, past any elapsed value.
+    assert!(next_compact_tick(202.0, 0.0, true, true, 1.0).is_some());
+    assert!(next_compact_tick(233.0, 0.0, true, true, 1.0).is_some());
+    assert!(next_compact_tick(233.0, -5.0, true, true, 1.0).is_some());
+    assert!(next_compact_tick(233.0, f64::NAN, true, true, 1.0).is_some());
+}
+
+// REG-T183-1: see docs/regressions.md
+#[test]
+fn track_end_probe_fires_once_per_track_and_never_loops() {
+    let mut guard = TrackEndProbeGuard::new();
+    // Below the end: no probe.
+    assert!(!guard.observe(7, 201.9, 202.0, true, true));
+    // At the end: exactly one probe.
+    assert!(guard.observe(7, 202.0, 202.0, true, true));
+    // The same track stuck at/past the end never re-fires (no polling loop).
+    for _ in 0..10 {
+        assert!(!guard.observe(7, 202.0, 202.0, true, true));
+        assert!(!guard.observe(7, 250.0, 202.0, true, true));
+    }
+    // A different track (new seed) reaching its own end fires again.
+    assert!(guard.observe(8, 180.0, 180.0, true, true));
+    assert!(!guard.observe(8, 180.0, 180.0, true, true));
+    // The same seed at a different duration is a different end.
+    assert!(guard.observe(8, 200.0, 200.0, true, true));
+    // Seeking back below the end re-arms that track's single probe.
+    assert!(!guard.observe(8, 10.0, 200.0, true, true));
+    assert!(guard.observe(8, 200.0, 200.0, true, true));
+    // The settle delay the native layer waits before probing is bounded.
+    assert!((0.5..=1.0).contains(&TRACK_END_SETTLE_SECS));
+}
+
+// REG-T183-1: see docs/regressions.md
+#[test]
+fn track_end_probe_never_fires_paused_unknown_or_live() {
+    let mut guard = TrackEndProbeGuard::new();
+    // Paused at the end does not fire and does not consume the one shot.
+    assert!(!guard.observe(9, 202.0, 202.0, true, false));
+    assert!(guard.observe(9, 202.0, 202.0, true, true));
+    // Unknown duration (live) and unknown elapsed never fire.
+    assert!(!guard.observe(10, 999.0, 0.0, true, true));
+    assert!(!guard.observe(10, 999.0, -1.0, true, true));
+    assert!(!guard.observe(10, 999.0, f64::NAN, true, true));
+    assert!(!guard.observe(10, 202.0, 202.0, false, true));
+    assert!(!guard.observe(10, f64::NAN, 202.0, true, true));
+    // A fractional end fires only once actually reached.
+    assert!(!guard.observe(11, 202.4, 202.5, true, true));
+    assert!(guard.observe(11, 202.5, 202.5, true, true));
 }
 
 #[test]

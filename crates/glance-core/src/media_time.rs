@@ -41,6 +41,13 @@ pub const NATIVE_MEDIA_TIME_BOUNDARY_GUARD_SECS: f64 = 0.002;
 pub const NATIVE_MEDIA_TIME_RATE_MIN: f64 = 0.1;
 /// Fastest playback rate the native cadence divides by (`8×`).
 pub const NATIVE_MEDIA_TIME_RATE_MAX: f64 = 8.0;
+/// Settle delay before the single bounded track-end probe fires (`#183`).
+///
+/// At the exact end boundary a browser/MediaRemote source may not have
+/// advanced to the next track yet; waiting this long once lets the rollover
+/// land before the one guarded probe asks for Now Playing again. It is a
+/// single one-shot delay, never a polling interval.
+pub const TRACK_END_SETTLE_SECS: f64 = 0.75;
 
 /// Clamps a provider playback rate into the range the native cadence can schedule.
 ///
@@ -700,6 +707,13 @@ impl MediaTimeFrame {
             0.0
         };
         let duration_known = duration > 0.0;
+        // A known duration bounds the label even when the clock that supplied
+        // the position carried no duration of its own (#183: `3:53 / 3:22`).
+        let elapsed = if elapsed_known {
+            clamp_elapsed_to_duration(elapsed, duration)
+        } else {
+            elapsed
+        };
         Self {
             elapsed_secs: elapsed,
             duration_secs: duration,
@@ -794,10 +808,34 @@ pub fn next_update_due(
     Some(now_secs + delay.max(NATIVE_MEDIA_TIME_MIN_DELAY_SECS))
 }
 
-/// Wall delay to the next compact label boundary, or `None` when the clock is paused or has
-/// no trustworthy position. The compact native view arms exactly one one-shot timer with it.
+/// Clamps an elapsed position into `0.0..=duration_secs` for a known duration.
+///
+/// A live stream or unknown duration (`duration_secs <= 0.0`, negative or
+/// non-finite) passes the position through unchanged apart from the `0.0`
+/// floor; a non-finite position reads as `0.0` rather than poisoning labels.
+pub fn clamp_elapsed_to_duration(elapsed_secs: f64, duration_secs: f64) -> f64 {
+    if !elapsed_secs.is_finite() {
+        return 0.0;
+    }
+    let base = elapsed_secs.max(0.0);
+    if duration_secs.is_finite() && duration_secs > 0.0 {
+        base.min(duration_secs)
+    } else {
+        base
+    }
+}
+
+/// Wall delay to the next compact label boundary, or `None` when the clock is paused, has
+/// no trustworthy position, or has reached a known duration.
+///
+/// The compact native view arms exactly one one-shot timer with it. At or past
+/// `duration_secs` (when the duration is known) ticking stops cleanly — no
+/// wasted wakes past track end (#183). Live streams with an unknown duration
+/// keep ticking. The wake before the end is capped at the remaining wall time
+/// so it lands on the end boundary instead of overshooting into the next track.
 pub fn next_compact_tick(
     elapsed_secs: f64,
+    duration_secs: f64,
     elapsed_known: bool,
     playing: bool,
     playback_rate: f64,
@@ -805,7 +843,76 @@ pub fn next_compact_tick(
     if !elapsed_known || !elapsed_secs.is_finite() {
         return None;
     }
-    next_update_due(0.0, elapsed_secs, playing, false, playback_rate)
+    let known_duration = duration_secs.is_finite() && duration_secs > 0.0;
+    if known_duration && elapsed_secs >= duration_secs {
+        return None;
+    }
+    let due = next_update_due(0.0, elapsed_secs, playing, false, playback_rate)?;
+    if !known_duration {
+        return Some(due);
+    }
+    let remaining = (duration_secs - elapsed_secs) / clamp_playback_rate(playback_rate)
+        + NATIVE_MEDIA_TIME_BOUNDARY_GUARD_SECS;
+    Some(due.min(remaining.max(NATIVE_MEDIA_TIME_MIN_DELAY_SECS)))
+}
+
+/// One-shot guard for the bounded track-end probe (#183).
+///
+/// When a playing track with a known duration reaches its end, the native
+/// layer asks once for a fresh Now Playing probe so a browser/MediaRemote
+/// rollover refreshes without waiting for hover. The guard keys that single
+/// shot on `(track seed, duration)`: if the source never advances, the same
+/// key never fires again — zero polling loops and zero repeated wakes. Seeing
+/// the same track below its end again (seek back, replay) re-arms it. Paused,
+/// unknown-position and live/unknown-duration observations never fire and
+/// never consume the shot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TrackEndProbeGuard {
+    fired_key: Option<u64>,
+}
+
+impl TrackEndProbeGuard {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Forgets any fired probe, e.g. when the compact wing hides.
+    pub fn reset(&mut self) {
+        self.fired_key = None;
+    }
+
+    /// Whether this observation should fire the single track-end probe.
+    ///
+    /// `track_seed` is any stable per-track identity (the synth seed derived
+    /// from the track id is the native layer's); the duration joins it so the
+    /// same track reporting a new duration is a new end.
+    pub fn observe(
+        &mut self,
+        track_seed: u64,
+        elapsed_secs: f64,
+        duration_secs: f64,
+        elapsed_known: bool,
+        playing: bool,
+    ) -> bool {
+        if !playing || !elapsed_known || !elapsed_secs.is_finite() {
+            return false;
+        }
+        if !(duration_secs.is_finite() && duration_secs > 0.0) {
+            return false;
+        }
+        let key = track_seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ duration_secs.to_bits();
+        if elapsed_secs < duration_secs {
+            if self.fired_key == Some(key) {
+                self.fired_key = None;
+            }
+            return false;
+        }
+        if self.fired_key == Some(key) {
+            return false;
+        }
+        self.fired_key = Some(key);
+        true
+    }
 }
 
 /// The whole-second boundary this frame's elapsed time is heading for, for tests and probes.

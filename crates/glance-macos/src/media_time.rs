@@ -127,6 +127,10 @@ pub struct MediaTimeOverlayStats {
     pub compact: bool,
     /// How many of the three compact bars carry a running window-server animation.
     pub synth_animating: u64,
+    /// Bounded track-end probes fired since launch (#183).
+    pub track_end_probes: u64,
+    /// Whether the single settle-delayed track-end probe timer is armed.
+    pub track_end_armed: bool,
 }
 
 /// Pure data view of the native layer for live tests and probes.
@@ -200,6 +204,50 @@ static COMPACT: AtomicBool = AtomicBool::new(false);
 static SYNTH_ANIMATING: AtomicU64 = AtomicU64::new(0);
 /// Whether the compact native one-shot label timer is armed (gate evidence).
 static COMPACT_TIMER_ARMED: AtomicBool = AtomicBool::new(false);
+/// Bounded track-end probes fired by the native layer since launch (#183).
+static TRACK_END_PROBES: AtomicU64 = AtomicU64::new(0);
+/// Whether the single settle-delayed track-end probe timer is armed.
+static TRACK_END_ARMED: AtomicBool = AtomicBool::new(false);
+
+/// Callback the app installs to probe Now Playing once at a track end (#183).
+///
+/// The native layer reaches a track end on the main thread from its own
+/// one-shot timer, but it owns no media supervisor; the app wires this to the
+/// same bounded probe a hover wake sends. Invoked at most once per
+/// `(track, duration)` end (see core `TrackEndProbeGuard`), never as a loop.
+pub type TrackEndCallback = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+static TRACK_END_CALLBACK: std::sync::Mutex<Option<TrackEndCallback>> = std::sync::Mutex::new(None);
+
+/// Installs (or clears, with `None`) the track-end probe callback.
+pub fn set_track_end_callback(callback: Option<TrackEndCallback>) {
+    if let Ok(mut slot) = TRACK_END_CALLBACK.lock() {
+        *slot = callback;
+    }
+}
+
+/// Bounded track-end probes fired since launch.
+pub fn track_end_probes() -> u64 {
+    TRACK_END_PROBES.load(Ordering::Relaxed)
+}
+
+/// Whether the single settle-delayed track-end probe timer is armed.
+pub fn track_end_probe_armed() -> bool {
+    TRACK_END_ARMED.load(Ordering::Relaxed)
+}
+
+fn set_track_end_armed(armed: bool) {
+    TRACK_END_ARMED.store(armed, Ordering::Relaxed);
+}
+
+/// Fires the installed track-end callback once and counts it.
+fn fire_track_end_callback() {
+    TRACK_END_PROBES.fetch_add(1, Ordering::Relaxed);
+    let callback = TRACK_END_CALLBACK.lock().ok().and_then(|slot| slot.clone());
+    if let Some(callback) = callback {
+        callback();
+    }
+}
 
 #[inline]
 fn store_f32(slot: &AtomicU32, value: f32) {
@@ -235,6 +283,8 @@ pub fn media_time_overlay_stats() -> MediaTimeOverlayStats {
         expected_view_y: load_f32(&EXPECTED_VIEW_Y_BITS),
         compact: COMPACT.load(Ordering::Relaxed),
         synth_animating: SYNTH_ANIMATING.load(Ordering::Relaxed),
+        track_end_probes: TRACK_END_PROBES.load(Ordering::Relaxed),
+        track_end_armed: TRACK_END_ARMED.load(Ordering::Relaxed),
     }
 }
 
@@ -247,6 +297,7 @@ mod imp {
     use glance_core::media_time::{
         COMPACT_SYNTH_BARS, CompactMediaGeometry, CompactMediaTimeStyle, CompactSynth,
         MediaTimeFrame, MediaTimeGeometry, MediaTimeStyle, MediaTimeUpdate, RgbaSrgb,
+        TRACK_END_SETTLE_SECS, TrackEndProbeGuard, clamp_elapsed_to_duration,
         compact_synth_key_times, compact_time_line_height, next_compact_tick,
     };
     use objc2::rc::{Retained, Weak};
@@ -334,6 +385,10 @@ mod imp {
         compact_target: RefCell<Option<Retained<CompactTickTarget>>>,
         /// Elapsed position and wall instant the next compact tick advances from.
         compact_base: Cell<Option<(f64, std::time::Instant)>>,
+        /// Single bounded track-end probe guard for this view (#183).
+        track_end_probe: RefCell<TrackEndProbeGuard>,
+        /// The one settle-delayed track-end probe timer (`None` unless armed).
+        track_end_timer: RefCell<Option<Retained<NSTimer>>>,
     }
 
     define_class!(
@@ -382,6 +437,17 @@ mod imp {
                         return;
                     };
                     view.compact_tick();
+                });
+            }
+
+            #[unsafe(method(trackEndTick:))]
+            fn track_end_tick(&self, timer: &NSTimer) {
+                crate::objc_guard::guarded_void("track_end_tick", || {
+                    let Some(view) = self.ivars().view.load() else {
+                        timer.invalidate();
+                        return;
+                    };
+                    view.track_end_tick();
                 });
             }
         }
@@ -440,6 +506,8 @@ mod imp {
                 compact_timer: RefCell::new(None),
                 compact_target: RefCell::new(None),
                 compact_base: Cell::new(None),
+                track_end_probe: RefCell::new(TrackEndProbeGuard::new()),
+                track_end_timer: RefCell::new(None),
             });
             // SAFETY: `NSView`'s designated initializer runs on a freshly allocated subclass
             // whose ivars were initialized through `set_ivars`.
@@ -475,6 +543,7 @@ mod imp {
             CATransaction::setDisableActions(true);
 
             self.stop_compact_timer();
+            self.stop_track_end_timer();
             self.enter_mode(false);
             self.apply_style(style);
             self.stop_synth();
@@ -1041,6 +1110,8 @@ mod imp {
 
         fn hide(&self) {
             self.stop_compact_timer();
+            self.stop_track_end_timer();
+            self.ivars().track_end_probe.borrow_mut().reset();
             for glyph in &self.ivars().compact_glyphs {
                 glyph.removeAllAnimations();
                 // Hiding resets the mode flag; also restore the shared text layer so the next
@@ -1067,6 +1138,70 @@ mod imp {
             }
             self.ivars().compact_base.set(None);
             COMPACT_TIMER_ARMED.store(false, Ordering::Relaxed);
+        }
+
+        /// Stops the single settle-delayed track-end probe timer, if armed.
+        fn stop_track_end_timer(&self) {
+            if let Some(timer) = self.ivars().track_end_timer.borrow_mut().take() {
+                timer.invalidate();
+            }
+            super::set_track_end_armed(false);
+        }
+
+        /// Arms the one track-end probe wake after the bounded settle delay.
+        ///
+        /// The guard has already consumed this track's single shot, so this
+        /// timer is armed at most once per `(track, duration)` end; if the
+        /// probe still reports the old track, nothing re-arms it.
+        fn start_track_end_timer(&self) {
+            self.stop_track_end_timer();
+            let Some(mtm) = MainThreadMarker::new() else {
+                return;
+            };
+            let target = {
+                let mut slot = self.ivars().compact_target.borrow_mut();
+                slot.get_or_insert_with(|| CompactTickTarget::new(mtm, self))
+                    .clone()
+            };
+            // SAFETY: the target is the weak proxy for this live view and the selector is an
+            // `@objc` method. `repeats=false`: the probe fires once and never re-arms itself.
+            let timer = unsafe {
+                NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+                    TRACK_END_SETTLE_SECS.max(0.001),
+                    &target,
+                    sel!(trackEndTick:),
+                    None,
+                    false,
+                )
+            };
+            *self.ivars().track_end_timer.borrow_mut() = Some(timer);
+            super::set_track_end_armed(true);
+        }
+
+        /// The settle-delayed wake: fire the app's one bounded Now Playing probe.
+        fn track_end_tick(&self) {
+            self.stop_track_end_timer();
+            super::fire_track_end_callback();
+        }
+
+        /// Clamps the stored frame's elapsed (and its text/progress) to its duration.
+        fn clamp_stored_frame(&self) {
+            let ivars = self.ivars();
+            let mut frame_ref = ivars.frame.borrow_mut();
+            if let Some(frame) = frame_ref.as_mut() {
+                let clamped = clamp_elapsed_to_duration(frame.elapsed_secs, frame.duration_secs);
+                if clamped != frame.elapsed_secs {
+                    frame.elapsed_secs = clamped;
+                    if frame.elapsed_known {
+                        format_media_time_into(&mut frame.elapsed_text, clamped);
+                    }
+                    frame.progress = if frame.duration_secs > 0.0 {
+                        (clamped / frame.duration_secs).clamp(0.0, 1.0) as f32
+                    } else {
+                        frame.progress
+                    };
+                }
+            }
         }
 
         /// Arms exactly one one-shot tick at the next displayed-second boundary.
@@ -1099,28 +1234,63 @@ mod imp {
         }
 
         /// Re-arms from the authoritative frame at the next displayed-second boundary. Live
-        /// streams with an unknown duration still tick; only a paused or unknown position stops.
+        /// streams with an unknown duration still tick; only a paused or unknown position
+        /// stops. At a known duration's end the label timer stops for good and the single
+        /// guarded track-end probe is armed instead (#183).
         fn schedule_compact_timer(&self) {
             if !self.ivars().compact_time_visible.get() {
                 self.stop_compact_timer();
+                self.stop_track_end_timer();
                 return;
             }
-            let (elapsed, known, playing, rate) = {
+            let (elapsed, duration, known, playing, rate, seed) = {
                 let frame = self.ivars().frame.borrow();
                 let Some(frame) = frame.as_ref() else {
                     return;
                 };
+                let seed = self
+                    .ivars()
+                    .synth
+                    .borrow()
+                    .as_ref()
+                    .map(|synth| synth.seed)
+                    .unwrap_or(0);
                 (
                     frame.elapsed_secs,
+                    frame.duration_secs,
                     frame.elapsed_known,
                     frame.playing,
                     frame.playback_rate,
+                    seed,
                 )
             };
             if !playing || !known {
+                self.stop_track_end_timer();
                 return;
             }
-            let Some(delay) = next_compact_tick(elapsed, known, playing, rate) else {
+            let known_duration = duration.is_finite() && duration > 0.0;
+            if known_duration && elapsed >= duration {
+                // Track end: never tick past it, and probe exactly once.
+                self.clamp_stored_frame();
+                self.stop_compact_timer();
+                let fire = self
+                    .ivars()
+                    .track_end_probe
+                    .borrow_mut()
+                    .observe(seed, elapsed, duration, known, playing);
+                if fire {
+                    self.start_track_end_timer();
+                }
+                return;
+            }
+            // Below the end: re-arm the guard for this track and drop any
+            // probe still settling for a previous track/end.
+            self.ivars()
+                .track_end_probe
+                .borrow_mut()
+                .observe(seed, elapsed, duration, known, playing);
+            self.stop_track_end_timer();
+            let Some(delay) = next_compact_tick(elapsed, duration, known, playing, rate) else {
                 return;
             };
             self.start_compact_timer(delay, elapsed);
@@ -1149,11 +1319,21 @@ mod imp {
                 .take()
                 .unwrap_or((frame.elapsed_secs, now));
             let rate = frame.playback_rate.clamp(0.1, 4.0);
-            let elapsed = (base + now.saturating_duration_since(at).as_secs_f64() * rate).max(0.0);
+            let raw = (base + now.saturating_duration_since(at).as_secs_f64() * rate).max(0.0);
+            // Never display past a known duration (`3:53 / 3:22`, #183); the
+            // schedule pass below then stops the label timer at the end.
+            let elapsed = clamp_elapsed_to_duration(raw, frame.duration_secs);
             frame.elapsed_secs = elapsed;
+            if frame.duration_secs > 0.0 {
+                frame.progress = (elapsed / frame.duration_secs).clamp(0.0, 1.0) as f32;
+            }
             format_media_time_into(&mut frame.elapsed_text, elapsed);
             self.update_compact_glyphs(&frame.elapsed_text, false);
             LAST_ELAPSED_MS.store((elapsed.max(0.0) * 1000.0) as u64, Ordering::Relaxed);
+            LAST_PROGRESS_BP.store(
+                (f64::from(frame.progress.clamp(0.0, 1.0)) * 10_000.0) as u64,
+                Ordering::Relaxed,
+            );
             UPDATES.fetch_add(1, Ordering::Relaxed);
             drop(frame_ref);
             self.schedule_compact_timer();
@@ -1286,6 +1466,7 @@ mod imp {
     impl Drop for GlanceMediaTimeOverlayView {
         fn drop(&mut self) {
             self.stop_compact_timer();
+            self.stop_track_end_timer();
         }
     }
 
@@ -1560,6 +1741,7 @@ mod imp {
         for view in content.subviews().to_vec() {
             if let Ok(old) = view.clone().downcast::<GlanceMediaTimeOverlayView>() {
                 old.stop_compact_timer();
+                old.stop_track_end_timer();
                 old.removeFromSuperview();
             }
         }
@@ -1619,6 +1801,7 @@ mod imp {
         VIEW.with_borrow_mut(|slot| {
             if let Some(view) = slot.take() {
                 view.stop_compact_timer();
+                view.stop_track_end_timer();
                 view.removeFromSuperview();
             }
         });
