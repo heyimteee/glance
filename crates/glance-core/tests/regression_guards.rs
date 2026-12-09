@@ -728,9 +728,29 @@ fn reg_090_settings_has_no_rune_or_metal_dependency() {
 #[test]
 fn reg_093_app_never_reexecs_itself_to_inject_environment() {
     let app = read("crates/glance-app/src/main.rs");
+    // #184 exception, scoped to its delimited block: the ephemeral share helper is the one
+    // sanctioned self-spawn (it presents one sheet in a throwaway process and exits; it is
+    // not a startup re-exec and injects no environment). Everywhere else in `main.rs` the
+    // original prohibition still applies verbatim.
+    let block_start = app
+        .find("#184 ephemeral share helper")
+        .expect("the #184 delimited share-helper block must exist in main.rs");
+    let block_end = app[block_start..]
+        .find("\nfn main() {")
+        .map(|end| block_start + end)
+        .expect("the #184 share-helper block must end at fn main");
+    let outside_block = format!("{}{}", &app[..block_start], &app[block_end..]);
+    let helper_block = &app[block_start..block_end];
+    assert!(
+        helper_block.contains("SHARE_HELPER_FLAG")
+            && helper_block.contains("run_ephemeral_share_request")
+            && app.contains("args_contain_share_helper(std::env::args_os())")
+            && app.contains("std::process::exit(run_share_helper_mode())"),
+        "the #184 self-spawn must stay the delimited helper entry at the top of main"
+    );
     for forbidden in ["Command::new(exe)", "Command::new(current_exe)", ".exec()"] {
         assert!(
-            !app.contains(forbidden),
+            !outside_block.contains(forbidden),
             "startup must not re-exec through {forbidden}; LSEnvironment owns the allocator flag"
         );
     }

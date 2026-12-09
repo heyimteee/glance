@@ -66,6 +66,9 @@ mod imp {
 
     use glance_core::platform::PlatformEvent;
     use glance_core::share::{ShareAnchor, ShareFileSpec, ShareTarget};
+    use glance_core::share_helper::{
+        ShareHelperOutcome, ShareHelperRequest, outcome_for_platform_event,
+    };
     use glance_core::shelf::{decode_base64, normalize_path};
     use objc2::rc::{Retained, Weak};
     use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
@@ -79,7 +82,8 @@ mod imp {
         NSWindowStyleMask,
     };
     use objc2_foundation::{
-        NSArray, NSError, NSObject, NSPoint, NSRect, NSRectEdge, NSSize, NSString, NSURL,
+        NSArray, NSDate, NSDefaultRunLoopMode, NSError, NSObject, NSPoint, NSRect, NSRectEdge,
+        NSRunLoop, NSSize, NSString, NSURL,
     };
 
     use super::{anchor_rect_in_view, is_user_cancelled_error};
@@ -637,6 +641,98 @@ mod imp {
         MainThreadMarker::new().map(|mtm| LazyShareController::new(mtm, sink))
     }
 
+    /// Ephemeral-helper entry point (#184): runs one native share session on this (helper)
+    /// process's main thread and returns its terminal outcome.
+    ///
+    /// The session itself is the ordinary lazy controller session (same delegate callbacks,
+    /// same red-`×` handling: a dismissed AirDrop sheet arrives as `didFailToShareItems:`
+    /// with `NSUserCancelledError` and a dismissed picker as a `nil` chosen service, both
+    /// already mapped to `Cancelled` above). The only helper-specific pieces are the sink —
+    /// which records the first terminal outcome through the pure core mapping — and pumping
+    /// the main run loop in short slices until that outcome lands. Pumping (rather than
+    /// `NSApplication::run`) keeps the exit in this process's hands: once the outcome is
+    /// recorded the loop stops, the controller and its delegates/security-scoped guards are
+    /// dropped here, and the caller writes the outcome and exits the process immediately.
+    ///
+    /// The centered host is kept alive for the whole session and supplies the picker anchor
+    /// window number, since a helper process has no notch overlay to anchor to.
+    pub fn run_ephemeral_share_request(request: &ShareHelperRequest) -> ShareHelperOutcome {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return ShareHelperOutcome::Failed {
+                reason: String::from("share helper must run on the macOS main thread"),
+            };
+        };
+        crate::autofill::disable_autofill_for_app();
+        let _app = NSApplication::sharedApplication(mtm);
+
+        let items = request.share_file_specs();
+        if items.is_empty() {
+            return ShareHelperOutcome::Failed {
+                reason: String::from("No accessible files to share"),
+            };
+        }
+
+        let outcome_slot: Arc<std::sync::Mutex<Option<ShareHelperOutcome>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let sink_slot = Arc::clone(&outcome_slot);
+        let sink: EventSink = Arc::new(move |event: PlatformEvent| {
+            if let Some(outcome) = outcome_for_platform_event(&event)
+                && let Ok(mut slot) = sink_slot.lock()
+                && slot.is_none()
+            {
+                *slot = Some(outcome);
+            }
+        });
+
+        let host = ShareHostWindow::centered(mtm, None);
+        let host_window_number = host.as_ref().and_then(|host| {
+            let number = host.window.windowNumber();
+            (number > 0).then_some(number as u32)
+        });
+
+        let mut controller = LazyShareController::new(mtm, sink);
+        controller.share_items(
+            request.session_id,
+            request.target.to_share_target(),
+            &items,
+            request.anchor_rect.map(|rect| ShareAnchor {
+                x: rect.x,
+                y: rect.y,
+            }),
+            host_window_number,
+        );
+
+        // Synchronous failures (no accessible files, no anchor) land in the slot during
+        // `share_items`; only a live sheet needs the run-loop pump.
+        let run_loop = NSRunLoop::mainRunLoop();
+        loop {
+            if outcome_slot
+                .lock()
+                .map(|slot| slot.is_some())
+                .unwrap_or(true)
+            {
+                break;
+            }
+            let until = NSDate::dateWithTimeIntervalSinceNow(0.1);
+            // SAFETY: `NSDefaultRunLoopMode` is a live static mode and `until` is a valid
+            // `NSDate`; pumping the main run loop delivers the delegate callbacks above.
+            unsafe {
+                let _ = run_loop.runMode_beforeDate(NSDefaultRunLoopMode, &until);
+            }
+        }
+
+        let outcome = outcome_slot
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+            .unwrap_or_else(|| ShareHelperOutcome::Failed {
+                reason: String::from("share session ended without an outcome"),
+            });
+        drop(controller);
+        drop(host);
+        outcome
+    }
+
     /// Lazily resolves `NSSharingServiceNameSendViaAirDrop` and returns its localized title
     /// without invoking any interactive UI sheet (used by live macOS verification).
     pub fn probe_airdrop_service_title() -> Option<String> {
@@ -835,5 +931,6 @@ mod imp {
 #[cfg(target_os = "macos")]
 pub use imp::{
     AirDropDelegateDiagnostics, LazyShareController, create_lazy_share_controller,
-    probe_airdrop_service_title, verify_airdrop_delegate_and_raii_cleanup,
+    probe_airdrop_service_title, run_ephemeral_share_request,
+    verify_airdrop_delegate_and_raii_cleanup,
 };

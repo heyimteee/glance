@@ -369,8 +369,9 @@ impl ThemedLabel {
         // SAFETY: Initializing the allocated subclass with its superclass initializer.
         let label: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
         label.setBezeled(false);
-        label.setEditable(false);
-        label.setSelectable(false);
+        // #184: a label is decoration, never a text-input/AutoFill target (also covers the
+        // explicit nil content type; rendering and hit-testing are unchanged).
+        crate::autofill::disable_autofill_for_text_field(&label);
         label.setDrawsBackground(false);
         label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
         label.setMaximumNumberOfLines(1);
@@ -463,6 +464,8 @@ pub fn prewarm_text_system() {
     for size in [9.5, 10.0, 11.0, 11.5, 12.0, 13.0, 14.0] {
         for weight in [regular(), medium(), semibold()] {
             let field = NSTextField::new(mtm);
+            // #184: prewarm probes are throwaway sizing fields, never editable inputs.
+            crate::autofill::disable_autofill_for_text_field(&field);
             field.setStringValue(&NSString::from_str(
                 "Glance Settings memory footprint and calendar access",
             ));
@@ -472,6 +475,7 @@ pub fn prewarm_text_system() {
     }
     for size in [10.0, 11.0, 12.0] {
         let field = NSTextField::new(mtm);
+        crate::autofill::disable_autofill_for_text_field(&field);
         field.setStringValue(&NSString::from_str("173.0 MB 0.05 % 1,234 files"));
         field.setFont(Some(&mono_font(size, medium())));
         field.sizeToFit();

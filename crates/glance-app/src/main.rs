@@ -2063,30 +2063,45 @@ fn wire_overlay_command_sink(
                 let shared_paths: Vec<std::path::PathBuf> =
                     items.iter().map(|item| item.path.clone()).collect();
                 glance_macos::drop::mark_share_pending(&shared_paths);
-                with_lazy_airdrop(&cmd_overlay, |controller| {
-                    controller.share_items(
-                        session_id,
-                        target,
-                        &items,
-                        anchor,
-                        cmd_overlay.window_number(),
-                    );
-                });
+                SHARE_HELPER_CURRENT_SESSION.store(session_id, Ordering::SeqCst);
+                // #184: prefer the ephemeral helper process; fall back in-process only
+                // when spawning it fails (logged in `try_spawn_share_helper`).
+                let request = glance_core::share_helper::ShareHelperRequest::from_share_items(
+                    session_id, target, &items, anchor,
+                );
+                if !try_spawn_share_helper(&cmd_overlay, request) {
+                    with_lazy_airdrop(&cmd_overlay, |controller| {
+                        controller.share_items(
+                            session_id,
+                            target,
+                            &items,
+                            anchor,
+                            cmd_overlay.window_number(),
+                        );
+                    });
+                }
             }
             #[cfg(not(target_os = "macos"))]
             let _ = (session_id, target, items, anchor);
         }
         PlatformCommand::CancelShare { session_id } => {
             #[cfg(target_os = "macos")]
-            AIRDROP_CONTROLLER.with(|slot| {
-                if let Ok(mut guard) = slot.try_borrow_mut()
-                    && let Some(controller) = guard.as_mut()
-                {
-                    controller.cancel_session(Some(session_id));
+            {
+                // #184: a matched helper cancel kills the child from its worker; pending
+                // staged files stay protected until that worker's terminal event releases
+                // them, exactly like a completion. Only the in-process fallback releases
+                // synchronously here.
+                if !cancel_share_helper_if_active(session_id) {
+                    AIRDROP_CONTROLLER.with(|slot| {
+                        if let Ok(mut guard) = slot.try_borrow_mut()
+                            && let Some(controller) = guard.as_mut()
+                        {
+                            controller.cancel_session(Some(session_id));
+                        }
+                    });
+                    glance_macos::drop::release_share_pending();
                 }
-            });
-            #[cfg(target_os = "macos")]
-            glance_macos::drop::release_share_pending();
+            }
             #[cfg(not(target_os = "macos"))]
             let _ = session_id;
         }
@@ -2407,6 +2422,12 @@ fn on_quit(_state: &mut (), _tx: &mut Tx) {
         AIRDROP_CONTROLLER.with(|slot| {
             if let Ok(mut guard) = slot.try_borrow_mut() {
                 let _ = guard.take();
+            }
+        });
+        // #184: a live ephemeral helper must not outlive the main process on quit.
+        SHARE_HELPER_SESSION.with(|slot| {
+            if let Ok(mut guard) = slot.try_borrow_mut() {
+                retire_share_helper_session(guard.take());
             }
         });
         MEDIA_MONITOR.with(|slot| {
@@ -8364,7 +8385,255 @@ fn settings_bundle_id() -> &'static str {
     "com.heyimteee.glance.dev.gate"
 }
 
+// ============================================================================
+// #184 ephemeral share helper — delimited block (keep separate from #116 work)
+// ============================================================================
+
+/// Ephemeral share-helper mode (#184), entered from the very top of `main` before any
+/// identity, diagnostic-log, Rune, Metal, overlay, tray, media, calendar, or Shelf setup.
+///
+/// Reads one [`glance_core::share_helper::ShareHelperRequest`] JSON line from stdin, runs
+/// one native share session, writes the [`glance_core::share_helper::ShareHelperOutcome`]
+/// JSON line to stdout, and returns `0` so `main` exits the process immediately;
+/// non-zero is reserved for a dying helper, which the parent maps to `ShareFailed`.
+fn run_share_helper_mode() -> i32 {
+    use glance_core::share_helper::ShareHelperOutcome;
+
+    let request = match glance_core::share_helper::read_request(std::io::stdin()) {
+        Ok(request) if request.validate().is_ok() => request,
+        _ => {
+            return write_share_helper_outcome(ShareHelperOutcome::Failed {
+                reason: String::from("invalid share helper request"),
+            });
+        }
+    };
+
+    #[cfg(target_os = "macos")]
+    let outcome = glance_macos::airdrop::run_ephemeral_share_request(&request);
+    #[cfg(not(target_os = "macos"))]
+    let outcome = {
+        let _ = &request;
+        ShareHelperOutcome::Failed {
+            reason: String::from("share helper is unavailable on this platform"),
+        }
+    };
+    write_share_helper_outcome(outcome)
+}
+
+fn write_share_helper_outcome(outcome: glance_core::share_helper::ShareHelperOutcome) -> i32 {
+    use std::io::Write as _;
+
+    let stdout = std::io::stdout();
+    let mut lock = stdout.lock();
+    drop(glance_core::share_helper::write_outcome(
+        &mut lock, &outcome,
+    ));
+    drop(lock.flush());
+    0
+}
+
+/// Session id of the newest share request. A superseded helper's worker must not release
+/// the *new* session's pending staged files when its own terminal event lands late.
+#[cfg(target_os = "macos")]
+static SHARE_HELPER_CURRENT_SESSION: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(target_os = "macos")]
+struct ShareHelperSession {
+    session_id: u64,
+    worker: glance_core::worker::WorkerHandle,
+}
+
+#[cfg(target_os = "macos")]
+thread_local! {
+    static SHARE_HELPER_SESSION: RefCell<Option<ShareHelperSession>> = const { RefCell::new(None) };
+}
+
+/// Signals a helper worker to stop without waiting on the main thread: the worker observes
+/// its token, kills the child, and still dispatches exactly one terminal event. A finished
+/// worker is joined immediately; a running one is detached (its zero-grace stop is logged
+/// by the worker module) but remains responsible for killing its child.
+#[cfg(target_os = "macos")]
+fn retire_share_helper_session(session: Option<ShareHelperSession>) {
+    if let Some(mut session) = session {
+        let _ = session.worker.stop(Duration::ZERO);
+    }
+}
+
+/// Cancels the tracked helper iff it belongs to `session_id`. Returns whether one matched;
+/// a matched cancel leaves staged-file release to the worker's terminal event.
+#[cfg(target_os = "macos")]
+fn cancel_share_helper_if_active(session_id: u64) -> bool {
+    SHARE_HELPER_SESSION.with(|slot| {
+        let matched = slot
+            .try_borrow()
+            .map(|guard| {
+                guard
+                    .as_ref()
+                    .is_some_and(|session| session.session_id == session_id)
+            })
+            .unwrap_or(false);
+        if matched && let Ok(mut guard) = slot.try_borrow_mut() {
+            retire_share_helper_session(guard.take());
+        }
+        matched
+    })
+}
+
+/// Spawns the ephemeral helper for one share request (#184).
+///
+/// The child spawn itself happens synchronously here on the main thread (fast fail): only
+/// a *spawn* failure — `current_exe`, child spawn, request encode, or monitor-thread spawn
+/// — falls back to the in-process controller, and every such failure is logged. Waiting is
+/// never done here: a managed worker thread writes the request, polls the child, maps its
+/// exit through the pure core guard, releases pending staged files for the still-current
+/// session, and dispatches the terminal event. A helper that dies badly after a successful
+/// spawn maps to `ShareFailed` in the parent; there is no second, in-process attempt.
+#[cfg(target_os = "macos")]
+fn try_spawn_share_helper(
+    overlay: &OverlayHandle<NotchShellState>,
+    request: glance_core::share_helper::ShareHelperRequest,
+) -> bool {
+    use glance_core::share_helper::{ShareHelperExit, ShareHelperGuard};
+
+    let session_id = request.session_id;
+    let spawn_failed = |stage: &'static str, kind: Option<std::io::ErrorKind>| {
+        let mut event = diag::event(Level::Warn, "share.helper_spawn_failed")
+            .field("session", session_id)
+            .field("stage", stage);
+        if let Some(kind) = kind {
+            event = event.field("io_kind", format_args!("{kind:?}"));
+        }
+        event.emit();
+    };
+
+    let encoded = match request.encode() {
+        Ok(encoded) => encoded,
+        Err(_) => {
+            spawn_failed("request-encode", None);
+            return false;
+        }
+    };
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(error) => {
+            spawn_failed("current-exe", Some(error.kind()));
+            return false;
+        }
+    };
+    let child = match std::process::Command::new(exe)
+        .arg(glance_core::share_helper::SHARE_HELPER_FLAG)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) => {
+            spawn_failed("spawn", Some(error.kind()));
+            return false;
+        }
+    };
+    diag::event(Level::Info, "share.helper_spawned")
+        .field("session", session_id)
+        .field(
+            "target",
+            match request.target {
+                glance_core::share_helper::ShareHelperTarget::AirDrop => "airdrop",
+                glance_core::share_helper::ShareHelperTarget::SystemPicker => "system-picker",
+            },
+        )
+        .field("items", request.paths.len())
+        .emit();
+
+    let mut guard = ShareHelperGuard::begin(&request);
+    let cb_overlay = overlay.clone();
+    let worker = glance_core::worker::WorkerHandle::spawn(
+        glance_core::worker::WorkerConfig::new("glance-share-helper"),
+        move |token| {
+            use std::io::{Read as _, Write as _};
+
+            let mut child = child;
+            if let Some(mut stdin) = child.stdin.take() {
+                drop(stdin.write_all(encoded.as_bytes()));
+                drop(stdin.write_all(b"\n"));
+                drop(stdin.flush());
+                drop(stdin);
+            }
+            let mut stdout = child.stdout.take();
+            let mut cancelled = false;
+            let exit = loop {
+                if token.is_cancelled() && !cancelled {
+                    cancelled = true;
+                    drop(child.kill());
+                }
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        break ShareHelperExit::from_exit_code(status.code());
+                    }
+                    Ok(None) => {}
+                    Err(_) => break ShareHelperExit::Signalled,
+                }
+                if cancelled {
+                    std::thread::sleep(Duration::from_millis(2));
+                } else {
+                    let _ = token.wait_timeout(Duration::from_millis(20));
+                }
+            };
+            let mut output = String::new();
+            if let Some(mut pipe) = stdout.take() {
+                drop(pipe.read_to_string(&mut output));
+            }
+            if let Some(finish) = guard.finish_child(&output, exit, cancelled) {
+                let outcome_label = match &finish.outcome {
+                    glance_core::share_helper::ShareHelperOutcome::Completed => "completed",
+                    glance_core::share_helper::ShareHelperOutcome::Cancelled => "cancelled",
+                    glance_core::share_helper::ShareHelperOutcome::Failed { .. } => "failed",
+                };
+                diag::event(Level::Info, "share.helper_finished")
+                    .field("session", finish.session_id)
+                    .field("outcome", outcome_label)
+                    .emit();
+                if SHARE_HELPER_CURRENT_SESSION.load(Ordering::SeqCst) == finish.session_id {
+                    glance_macos::drop::on_share_event(&finish.event);
+                }
+                let event = finish.event;
+                cb_overlay.update(move |state, tx| {
+                    let _ = state.dispatch(event, tx);
+                });
+            }
+        },
+    );
+
+    match worker {
+        Ok(handle) => {
+            let previous = SHARE_HELPER_SESSION.with(|slot| {
+                slot.borrow_mut().replace(ShareHelperSession {
+                    session_id,
+                    worker: handle,
+                })
+            });
+            retire_share_helper_session(previous);
+            true
+        }
+        Err(error) => {
+            // The closure (and its child pipes) was dropped with the failed thread spawn,
+            // so the helper sees stdin EOF, fails fast, and exits instead of lingering.
+            spawn_failed("worker-spawn", Some(error.kind()));
+            false
+        }
+    }
+}
+
 fn main() {
+    // #184 delimited: ephemeral share-helper mode first, before identity, the diagnostic
+    // log, Rune/Metal, the overlay, tray, media, calendar, or Shelf exist in this process.
+    if glance_core::share_helper::args_contain_share_helper(std::env::args_os()) {
+        std::process::exit(run_share_helper_mode());
+    }
+    // #184 Part A: opt the whole app out of heuristic one-time-code AutoFill before
+    // AppKit can create any field editor (no Glance form ever needs it; key handling for
+    // Cmd+V/C/W/Esc/Tab does not depend on AutoFill and is unchanged).
+    glance_macos::autofill::disable_autofill_for_app();
     // Identity first: every data path (config, shelf, Drop Cache, logs) keys off it.
     if let Some(bundle_id) = glance_macos::app_identity::bundle_identifier() {
         let _ = glance_core::data_root::DataRoot::set_process_bundle_id(bundle_id);
