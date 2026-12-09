@@ -22,6 +22,7 @@ use glance_core::calendar::{
 };
 use glance_core::calendar_worker::{
     CalendarBackend, CalendarService, CalendarWorkerMessage, EventSink, GrantKind, StatusProbe,
+    TrustedCalendarGrants,
 };
 use glance_core::config::{AppConfig, ConfigStore};
 use glance_core::display::{DisplayGeometry, Rect};
@@ -334,22 +335,34 @@ impl CalendarBackend for FakeBackend {
         }
     }
 
-    fn fetch_week(&mut self, store: &FakeStore, week: CalendarWeekRequest) {
-        // Production `deliver_week_snapshot` checks FullAccess on every delivery: a revoked
-        // grant yields an empty week, not the cached one.
-        let (events_granted, reminders_granted) = self
+    fn fetch_week(
+        &mut self,
+        store: &FakeStore,
+        week: CalendarWeekRequest,
+        trusted: TrustedCalendarGrants,
+    ) {
+        // Production `deliver_week_snapshot` queries an entity when TCC reports FullAccess, or
+        // when TCC caches NotDetermined and this process already received a trusted grant for
+        // that entity (#179); a revoked/denied grant always yields an empty week.
+        let (events_allowed, reminders_allowed) = self
             .auth
             .lock()
             .map(|model| {
+                let can_query = |status: CalendarAuthStatus, trusted_entity: bool| {
+                    status == CalendarAuthStatus::Authorized
+                        || (status == CalendarAuthStatus::NotDetermined && trusted_entity)
+                };
                 (
-                    model.events != GrantTruth::Denied,
-                    model.reminders != GrantTruth::Denied,
+                    model.events != GrantTruth::Denied
+                        && can_query(model.events_status, trusted.events),
+                    model.reminders != GrantTruth::Denied
+                        && can_query(model.reminders_status, trusted.reminders),
                 )
             })
             .unwrap_or((false, false));
         let snapshot = week_snapshot(
-            store.sees_events && events_granted,
-            store.sees_reminders && reminders_granted,
+            store.sees_events && events_allowed,
+            store.sees_reminders && reminders_allowed,
         );
         let items = snapshot.days().iter().map(|day| day.item_count()).sum();
         {

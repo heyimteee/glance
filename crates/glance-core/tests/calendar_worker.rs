@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use glance_core::calendar::{CalendarAuthStatus, CalendarWeekRequest};
 use glance_core::calendar_worker::{
-    CalendarBackend, CalendarService, CalendarWorker, CalendarWorkerMessage, EventSink,
-    PublishedAuth, StatusProbe, run_calendar_worker,
+    CalendarBackend, CalendarService, CalendarWorker, CalendarWorkerMessage, EventSink, GrantKind,
+    PublishedAuth, StatusProbe, TrustedCalendarGrants, run_calendar_worker,
 };
 use glance_core::platform::PlatformEvent;
 
@@ -33,7 +33,12 @@ impl CalendarBackend for CountingBackend {
 
     fn request_reminders_access(&mut self, _store: &()) {}
 
-    fn fetch_week(&mut self, _store: &(), _week: CalendarWeekRequest) {
+    fn fetch_week(
+        &mut self,
+        _store: &(),
+        _week: CalendarWeekRequest,
+        _trusted: TrustedCalendarGrants,
+    ) {
         self.fetches.fetch_add(1, Ordering::SeqCst);
     }
 
@@ -112,7 +117,12 @@ impl CalendarBackend for SlowBackend {
 
     fn request_reminders_access(&mut self, _store: &()) {}
 
-    fn fetch_week(&mut self, _store: &(), _week: CalendarWeekRequest) {
+    fn fetch_week(
+        &mut self,
+        _store: &(),
+        _week: CalendarWeekRequest,
+        _trusted: TrustedCalendarGrants,
+    ) {
         self.started.store(true, Ordering::SeqCst);
         thread::sleep(self.delay);
     }
@@ -151,4 +161,335 @@ fn shutdown_never_blocks_the_caller_on_an_in_flight_eventkit_fetch() {
         elapsed < Duration::from_millis(100),
         "quit must not join a blocked EventKit worker (waited {elapsed:?})"
     );
+}
+
+#[derive(Clone, Copy)]
+struct ScriptedAuth {
+    events: CalendarAuthStatus,
+    reminders: CalendarAuthStatus,
+}
+
+impl ScriptedAuth {
+    fn both(status: CalendarAuthStatus) -> Self {
+        Self {
+            events: status,
+            reminders: status,
+        }
+    }
+
+    fn combined(self) -> CalendarAuthStatus {
+        if self.events == CalendarAuthStatus::Authorized
+            || self.reminders == CalendarAuthStatus::Authorized
+        {
+            CalendarAuthStatus::Authorized
+        } else if self.events == CalendarAuthStatus::NotDetermined
+            || self.reminders == CalendarAuthStatus::NotDetermined
+        {
+            CalendarAuthStatus::NotDetermined
+        } else if self.events == CalendarAuthStatus::Disabled
+            && self.reminders == CalendarAuthStatus::Disabled
+        {
+            CalendarAuthStatus::Disabled
+        } else {
+            CalendarAuthStatus::Denied
+        }
+    }
+}
+
+struct RecordingTrustBackend {
+    auth: ScriptedAuth,
+    fetches: Vec<(CalendarWeekRequest, TrustedCalendarGrants)>,
+}
+
+impl RecordingTrustBackend {
+    fn new(auth: ScriptedAuth) -> Self {
+        Self {
+            auth,
+            fetches: Vec::new(),
+        }
+    }
+}
+
+impl CalendarBackend for RecordingTrustBackend {
+    type Store = ();
+
+    fn authorization_status(&self) -> CalendarAuthStatus {
+        self.auth.combined()
+    }
+
+    fn entity_status(&self, kind: GrantKind) -> CalendarAuthStatus {
+        match kind {
+            GrantKind::Events => self.auth.events,
+            GrantKind::Reminders => self.auth.reminders,
+        }
+    }
+
+    fn create_store(&mut self) {}
+
+    fn request_events_access(&mut self, _store: &()) {}
+
+    fn request_reminders_access(&mut self, _store: &()) {}
+
+    fn fetch_week(
+        &mut self,
+        _store: &(),
+        week: CalendarWeekRequest,
+        trusted: TrustedCalendarGrants,
+    ) {
+        self.fetches.push((week, trusted));
+    }
+
+    fn set_reminder_completed(&mut self, _store: &(), _id: &str, _completed: bool) -> bool {
+        true
+    }
+}
+
+fn recording_worker(
+    auth: ScriptedAuth,
+) -> (
+    CalendarWorker<RecordingTrustBackend>,
+    Arc<Mutex<Vec<PlatformEvent>>>,
+) {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink_events = Arc::clone(&events);
+    let sink: EventSink = Arc::new(move |event: PlatformEvent| {
+        if let Ok(mut guard) = sink_events.lock() {
+            guard.push(event);
+        }
+    });
+    let worker = CalendarWorker::new(
+        RecordingTrustBackend::new(auth),
+        PublishedAuth::new(),
+        sink,
+        Arc::new(Mutex::new(CalendarWeekRequest::Today)),
+    );
+    (worker, events)
+}
+
+#[test]
+fn grant_completed_forwards_per_entity_trusted_grants_while_tcc_caches_not_determined() {
+    let (mut worker, events) =
+        recording_worker(ScriptedAuth::both(CalendarAuthStatus::NotDetermined));
+
+    // Events prompt completes with granted=true while TCC still reports NotDetermined.
+    worker.handle(CalendarWorkerMessage::GrantCompleted {
+        kind: GrantKind::Events,
+        granted: true,
+    });
+    assert_eq!(
+        worker.trusted_grants(),
+        TrustedCalendarGrants {
+            events: true,
+            reminders: false,
+        }
+    );
+    assert_eq!(
+        worker.backend().fetches,
+        vec![(
+            CalendarWeekRequest::Today,
+            TrustedCalendarGrants {
+                events: true,
+                reminders: false,
+            }
+        )],
+        "Events grant must pass trusted.events=true and trusted.reminders=false to fetch_week"
+    );
+    assert_eq!(
+        *events.lock().expect("events"),
+        vec![PlatformEvent::CalendarAuthChanged(
+            CalendarAuthStatus::Authorized
+        )]
+    );
+
+    // Subsequent passive refresh while TCC still caches NotDetermined preserves trusted.events.
+    worker.handle(CalendarWorkerMessage::Refresh {
+        week: CalendarWeekRequest::Offset(1),
+    });
+    assert_eq!(
+        worker.backend().fetches.last().copied(),
+        Some((
+            CalendarWeekRequest::Offset(1),
+            TrustedCalendarGrants {
+                events: true,
+                reminders: false,
+            }
+        ))
+    );
+
+    // Sequential Reminders prompt completes with granted=true while TCC still caches NotDetermined.
+    worker.handle(CalendarWorkerMessage::GrantCompleted {
+        kind: GrantKind::Reminders,
+        granted: true,
+    });
+    assert_eq!(
+        worker.trusted_grants(),
+        TrustedCalendarGrants {
+            events: true,
+            reminders: true,
+        }
+    );
+    assert_eq!(
+        worker.backend().fetches.last().copied(),
+        Some((
+            CalendarWeekRequest::Today,
+            TrustedCalendarGrants {
+                events: true,
+                reminders: true,
+            }
+        )),
+        "Reminders grant must also set trusted.reminders=true"
+    );
+}
+
+#[test]
+fn revocation_clears_trusted_grants_and_stops_fetching() {
+    for revoked in [CalendarAuthStatus::Denied, CalendarAuthStatus::Disabled] {
+        let (mut worker, events) =
+            recording_worker(ScriptedAuth::both(CalendarAuthStatus::NotDetermined));
+
+        worker.handle(CalendarWorkerMessage::GrantCompleted {
+            kind: GrantKind::Events,
+            granted: true,
+        });
+        worker.handle(CalendarWorkerMessage::GrantCompleted {
+            kind: GrantKind::Reminders,
+            granted: true,
+        });
+        assert_eq!(
+            worker.trusted_grants(),
+            TrustedCalendarGrants {
+                events: true,
+                reminders: true,
+            }
+        );
+        let fetches_before_revoke = worker.backend().fetches.len();
+        assert!(fetches_before_revoke >= 2);
+
+        // User revokes access (or feature is disabled).
+        worker.backend_mut().auth = ScriptedAuth::both(revoked);
+        worker.handle(CalendarWorkerMessage::Refresh {
+            week: CalendarWeekRequest::Today,
+        });
+
+        assert_eq!(
+            worker.trusted_grants(),
+            TrustedCalendarGrants::default(),
+            "revocation ({revoked:?}) must clear all trusted grants immediately"
+        );
+        assert_eq!(
+            worker.backend().fetches.len(),
+            fetches_before_revoke,
+            "revocation ({revoked:?}) must stop fetching immediately"
+        );
+        if revoked == CalendarAuthStatus::Denied {
+            assert_eq!(
+                events.lock().expect("events").last(),
+                Some(&PlatformEvent::CalendarAuthChanged(
+                    CalendarAuthStatus::Denied
+                )),
+                "Denied revocation must publish CalendarAuthChanged(Denied)"
+            );
+        }
+
+        // Even if TCC later reads NotDetermined again without a new grant, auth_trusted and
+        // trusted_grants stay cleared so no stale fetch happens.
+        worker.backend_mut().auth = ScriptedAuth::both(CalendarAuthStatus::NotDetermined);
+        worker.handle(CalendarWorkerMessage::Refresh {
+            week: CalendarWeekRequest::Today,
+        });
+        assert_eq!(
+            worker.backend().fetches.len(),
+            fetches_before_revoke,
+            "post-revocation NotDetermined refresh must not fetch without a fresh grant"
+        );
+    }
+}
+
+#[test]
+fn denying_reminders_after_events_grant_keeps_events_trusted_without_trusting_reminders() {
+    let (mut worker, events) =
+        recording_worker(ScriptedAuth::both(CalendarAuthStatus::NotDetermined));
+
+    worker.handle(CalendarWorkerMessage::GrantCompleted {
+        kind: GrantKind::Events,
+        granted: true,
+    });
+    // Reminders prompt is denied while Events TCC status remains cached NotDetermined.
+    worker.backend_mut().auth.reminders = CalendarAuthStatus::Denied;
+    worker.handle(CalendarWorkerMessage::GrantCompleted {
+        kind: GrantKind::Reminders,
+        granted: false,
+    });
+
+    assert_eq!(
+        worker.trusted_grants(),
+        TrustedCalendarGrants {
+            events: true,
+            reminders: false,
+        }
+    );
+    assert_eq!(
+        worker.backend().fetches.last().copied(),
+        Some((
+            CalendarWeekRequest::Today,
+            TrustedCalendarGrants {
+                events: true,
+                reminders: false,
+            }
+        ))
+    );
+    assert_eq!(
+        *events.lock().expect("events"),
+        vec![PlatformEvent::CalendarAuthChanged(
+            CalendarAuthStatus::Authorized
+        )],
+        "denying Reminders must not downgrade an already-granted Events session"
+    );
+}
+
+#[test]
+fn revoking_single_trusted_entity_prunes_that_entity_grant() {
+    let (mut worker, _events) =
+        recording_worker(ScriptedAuth::both(CalendarAuthStatus::NotDetermined));
+
+    worker.handle(CalendarWorkerMessage::GrantCompleted {
+        kind: GrantKind::Events,
+        granted: true,
+    });
+    worker.handle(CalendarWorkerMessage::GrantCompleted {
+        kind: GrantKind::Reminders,
+        granted: true,
+    });
+
+    // Events is revoked while Reminders remains cached NotDetermined.
+    worker.backend_mut().auth.events = CalendarAuthStatus::Denied;
+    worker.handle(CalendarWorkerMessage::Refresh {
+        week: CalendarWeekRequest::Today,
+    });
+    assert_eq!(
+        worker.trusted_grants(),
+        TrustedCalendarGrants {
+            events: false,
+            reminders: true,
+        }
+    );
+    assert_eq!(
+        worker.backend().fetches.last().copied(),
+        Some((
+            CalendarWeekRequest::Today,
+            TrustedCalendarGrants {
+                events: false,
+                reminders: true,
+            }
+        ))
+    );
+
+    // Revoking Reminders as well clears everything and stops fetching.
+    let fetches_before = worker.backend().fetches.len();
+    worker.backend_mut().auth.reminders = CalendarAuthStatus::Denied;
+    worker.handle(CalendarWorkerMessage::Refresh {
+        week: CalendarWeekRequest::Today,
+    });
+    assert_eq!(worker.trusted_grants(), TrustedCalendarGrants::default());
+    assert_eq!(worker.backend().fetches.len(), fetches_before);
 }

@@ -42,6 +42,7 @@ mod imp {
 
     use crate::calendar_auth::{
         CalendarBackend, CalendarService, CalendarWorkerMessage, EventSink, GrantKind, StatusProbe,
+        TrustedCalendarGrants,
     };
 
     const REMINDER_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
@@ -67,6 +68,17 @@ mod imp {
         } else {
             CalendarAuthStatus::Denied
         }
+    }
+
+    /// Returns `true` when EventKit should be queried for one entity type.
+    ///
+    /// Full access always authorizes the query. When macOS TCC caches `NotDetermined` for
+    /// the lifetime of an ad-hoc process after an allow (`granted = true`), the worker's
+    /// per-entity trusted grant authorizes querying that entity without ever querying a
+    /// `Denied`, `Restricted`, or `WriteOnly` entity.
+    pub fn should_query_entity(auth: EKAuthorizationStatus, trusted: bool) -> bool {
+        auth == EKAuthorizationStatus::FullAccess
+            || (auth == EKAuthorizationStatus::NotDetermined && trusted)
     }
 
     /// Queries macOS EventKit authorization status without instantiating `EKEventStore`.
@@ -291,8 +303,13 @@ mod imp {
             request_reminders_access(store.store(), self.tx.clone());
         }
 
-        fn fetch_week(&mut self, store: &EventKitStore, week: CalendarWeekRequest) {
-            deliver_week_snapshot(store.store(), &self.sink, week);
+        fn fetch_week(
+            &mut self,
+            store: &EventKitStore,
+            week: CalendarWeekRequest,
+            trusted: TrustedCalendarGrants,
+        ) {
+            deliver_week_snapshot(store.store(), &self.sink, week, trusted);
         }
 
         fn set_reminder_completed(
@@ -559,7 +576,12 @@ mod imp {
         )
     }
 
-    fn deliver_week_snapshot(store: &EKEventStore, sink: &EventSink, week: CalendarWeekRequest) {
+    fn deliver_week_snapshot(
+        store: &EKEventStore,
+        sink: &EventSink,
+        week: CalendarWeekRequest,
+        trusted: TrustedCalendarGrants,
+    ) {
         let now = NSDate::now();
         let now_epoch_secs = now.timeIntervalSince1970().floor() as i64;
         let cal = NSCalendar::currentCalendar();
@@ -577,7 +599,7 @@ mod imp {
         };
 
         let mut items = Vec::new();
-        if events_auth == EKAuthorizationStatus::FullAccess {
+        if should_query_entity(events_auth, trusted.events) {
             items.extend(fetch_week_events(
                 store,
                 &range.start,
@@ -585,7 +607,7 @@ mod imp {
                 &time_zone,
             ));
         }
-        if reminders_auth == EKAuthorizationStatus::FullAccess {
+        if should_query_entity(reminders_auth, trusted.reminders) {
             items.extend(fetch_due_reminders(
                 store,
                 &range.end,
@@ -868,5 +890,6 @@ mod imp {
 #[cfg(target_os = "macos")]
 pub use imp::{
     LazyEventKitAdapter, combine_auth_statuses, current_authorization_status,
-    has_calendar_usage_description, has_reminders_usage_description, week_day_bounds,
+    has_calendar_usage_description, has_reminders_usage_description, should_query_entity,
+    week_day_bounds,
 };
