@@ -4,7 +4,7 @@ import AppKit
 func scenarioCLI() throws {
     var arguments = Array(CommandLine.arguments.dropFirst())
     guard let name = arguments.first else {
-        throw fail("usage: vsession-scenario <hidden-flow|reg027|reg076|menu-settings|settings-close-focus|settings-scroll|settings-size|reg-t155|shelf-hotkey|activation|preflight|gear-click-right-after-wake-negative> [--app path] [--session dir] [--slot 0...3] [--activation-debug immediate] [--no-settings-qa] [--expect-fail=check[,check]]")
+        throw fail("usage: vsession-scenario <hidden-flow|reg027|reg076|menu-settings|settings-close-focus|settings-scroll|settings-size|reg-t155|shelf-hotkey|activation|preflight|gear-click-right-after-wake-negative|data> [--data-scenario path] [--app path] [--session dir] [--slot 0...3] [--activation-debug immediate] [--no-settings-qa] [--expect-fail=check[,check]]")
     }
     arguments.removeFirst()
     if name == "safety-self-test" {
@@ -39,8 +39,33 @@ func scenarioCLI() throws {
     let expectFail = !expectFailTargets.isEmpty
     let app = option("--app")
     let sessionPath = option("--session")
-    let activationDebug = option("--activation-debug")
-    let settingsQa = !arguments.contains("--no-settings-qa")
+    var activationDebug = option("--activation-debug")
+    var settingsQa = !arguments.contains("--no-settings-qa")
+    // #167/#168 data scenarios: pre-parse the spec before any session starts
+    // so startSession and the VSRunner use the spec's exact settingsQa and
+    // activationDebug. An explicit CLI flag that contradicts the spec is
+    // refused; with no explicit flag the spec alone decides.
+    var dataSpec: DataScenarioSpec?
+    var dataScenarioPath: String?
+    if name == "data" {
+        guard let path = option("--data-scenario"), !path.isEmpty,
+              !path.hasPrefix("--") else {
+            throw fail("usage: vsession-scenario data --data-scenario <path> --app <app> [--session dir] [--slot 0...3] [--id <id>] [--expect-fail=check[,check]]")
+        }
+        dataScenarioPath = path
+        let spec = try loadDataScenarioSpec(atPath: path)
+        dataSpec = spec
+        if arguments.contains("--no-settings-qa") && spec.settingsQa {
+            throw fail("--no-settings-qa contradicts data scenario settings_qa=true")
+        }
+        if let cliActivationDebug = activationDebug, cliActivationDebug != spec.activationDebug {
+            throw fail("--activation-debug \(cliActivationDebug) contradicts data scenario activation_debug \(spec.activationDebug ?? "null")")
+        }
+        settingsQa = spec.settingsQa
+        activationDebug = spec.activationDebug
+    } else if arguments.contains("--data-scenario") {
+        throw fail("--data-scenario requires the data scenario (vsession-scenario data --data-scenario <path>)")
+    }
     if !settingsQa && activationDebug != nil {
         throw fail("--no-settings-qa cannot be combined with --activation-debug")
     }
@@ -97,6 +122,44 @@ func scenarioCLI() throws {
         throw fail("scenario needs --app or --session")
     }
     guard let session else { throw fail("no session") }
+
+    if name == "data" {
+        guard let dataPath = dataScenarioPath, let spec = dataSpec else {
+            throw fail("data scenario needs --data-scenario <path>")
+        }
+        let dataRunner = VSRunner(session: session, settingsQa: spec.settingsQa)
+        _ = try runDataScenario(atPath: dataPath, runner: dataRunner)
+        let pass = dataRunner.checks.filter { $0.ok }.count
+        let failCount = dataRunner.checks.count - pass
+        let ok = failCount == 0 && !dataRunner.checks.isEmpty
+        let summary: [String: Any] = [
+            "ok": ok,
+            "scenario": spec.name,
+            "session": session.runDir,
+            "slot": session.slot,
+            "pid": session.pid,
+            "pass": pass,
+            "fail": failCount,
+            "checks": dataRunner.checks.map { $0.object },
+            "setup_direct": scenarioSetupDirect[spec.name] ?? [],
+        ]
+        printJSON(summary)
+        if started { try? stopSession(session, quiet: true) }
+        if expectFail {
+            let failed = dataRunner.checks.filter { !$0.ok }.map { $0.id }
+            let missing = expectFailTargets.filter { !failed.contains($0) }
+            let unexpected = failed.filter { !expectFailTargets.contains($0) }
+            if !missing.isEmpty || !unexpected.isEmpty {
+                printJSON(["ok": false, "error": "expect-fail mismatch",
+                           "targets": expectFailTargets, "failed": failed,
+                           "missing": missing, "unexpected": unexpected,
+                           "session": session.runDir])
+                exit(2)
+            }
+            exit(0)
+        }
+        exit(ok ? 0 : 1)
+    }
 
     if name == "chain" {
         let order = ["hidden-flow", "reg027", "reg076", "menu-settings"]

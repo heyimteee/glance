@@ -602,6 +602,18 @@ fn the_swift_interpreter_names_every_step_and_predicate_kind() {
         "\"below-wallpaper\"",
         "\"inactive-keystroke-dropped\"",
         "\"first-click-page-before-key\"",
+        "\"park-pointer\"",
+        "\"hover-edge\"",
+        "\"private-paste\"",
+        "\"hotkey-paste\"",
+        "\"capture-notch\"",
+        "\"check-hotkey-active\"",
+        "\"hotkey-registered\"",
+        "\"hotkey-released\"",
+        "\"shelf-text-staged\"",
+        "\"notch-capture-has-content\"",
+        "\"compact-time-row-present\"",
+        "\"occlusion-override-applied\"",
     ] {
         assert!(
             swift.contains(kind),
@@ -618,10 +630,277 @@ fn the_swift_interpreter_names_every_step_and_predicate_kind() {
         "scrollSettingsPage",
         "settingsWindowFrame",
         "captureHasContent",
+        "privatePaste",
+        "hotkeyPaste",
+        "hotkeyActiveCount",
+        "shelfTextStaged",
+        "captureSettledNotch",
+        "driver.move",
+        "occlusion_override",
+        "COMPACT_TIME_PROBE",
     ] {
         assert!(
             swift.contains(helper),
             "DataScenario.swift must use {helper}"
         );
     }
+}
+
+// --- #168: Notch scenarios as data (tools/vsession/scenarios/notch/*.json). ---
+
+const EXPECTED_NOTCH_FILES: [&str; 5] = [
+    "compact-time.json",
+    "hidden-consistency.json",
+    "hover.json",
+    "shelf-hotkey.json",
+    "wake.json",
+];
+
+fn notch_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/vsession/scenarios/notch")
+}
+
+fn load_notch_committed(file: &str) -> ScenarioSpec {
+    let path = notch_dir().join(file);
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+    load_spec_json(&text).unwrap_or_else(|error| panic!("parse {}: {error}", path.display()))
+}
+
+#[test]
+fn every_committed_notch_file_loads_validates_and_passes_the_healthy_mock() {
+    let dir = notch_dir();
+    let found: Vec<String> = std::fs::read_dir(&dir)
+        .expect("notch scenarios dir")
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            name.ends_with(".json").then_some(name)
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let expected: Vec<String> = EXPECTED_NOTCH_FILES
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect();
+    assert_eq!(found, expected, "exactly the 5 committed Notch scenarios");
+
+    for file in EXPECTED_NOTCH_FILES {
+        let spec = load_notch_committed(file);
+        assert_eq!(
+            validate_spec(&spec),
+            Ok(()),
+            "{file} must validate: {:?}",
+            errors_of(&spec)
+        );
+        let run = execute_mock(&spec, MockFault::Healthy).expect("healthy execution");
+        assert!(!run.checks.is_empty(), "{file} produced no checks");
+        assert_eq!(run.failed_ids(), Vec::<&str>::new(), "{file} healthy mock");
+        for required in &spec.required_paths {
+            assert!(
+                run.exercised_paths.contains(required),
+                "{file} required path {required} not exercised by its steps"
+            );
+        }
+    }
+}
+
+#[test]
+fn notch_actions_map_to_the_real_harness_paths() {
+    let mut spec = minimal_spec();
+    spec.required_paths = Vec::new();
+    spec.steps = vec![
+        Step::HoverEdge { x: 900, y: 8 },
+        Step::ParkPointer,
+        Step::PrivatePaste {
+            text: "hidden-shelf-probe-168".to_owned(),
+        },
+        Step::HotkeyPaste,
+        Step::CaptureNotch {
+            label: "expanded".to_owned(),
+        },
+        Step::CheckHotkeyActive {
+            expected: true,
+            check_id: "hotkey_active_when_expanded".to_owned(),
+        },
+    ];
+    let exercised: BTreeSet<String> = glance_gate::data_scenario::exercised_paths(&spec)
+        .iter()
+        .cloned()
+        .collect();
+    assert_eq!(
+        exercised,
+        failed_set(&["notch-hover", "shelf-paste-hotkey"]),
+        "HoverEdge is a notch hover; HotkeyPaste records shelf-paste-hotkey; the rest record no harness path"
+    );
+}
+
+#[test]
+fn notch_step_fields_are_validated_strictly() {
+    // Empty private-paste text stages nothing; it must be rejected, not executed.
+    let mut spec = minimal_spec();
+    spec.steps.push(Step::PrivatePaste {
+        text: "  ".to_owned(),
+    });
+    assert_rejected(&spec, "private-paste");
+
+    // A capture label becomes a directory component in Swift; traversal is rejected.
+    for label in ["", "a/b", "..", ".", "a b"] {
+        let mut spec = minimal_spec();
+        spec.steps.push(Step::CaptureNotch {
+            label: label.to_owned(),
+        });
+        assert_rejected(&spec, "capture-notch");
+    }
+
+    // An empty ShelfTextStaged text can never be a real staged item.
+    let mut spec = minimal_spec();
+    spec.steps.push(Step::Assert {
+        check_id: "shelf_cmd_v_stages_private_item".to_owned(),
+        predicate: Predicate::ShelfTextStaged {
+            text: String::new(),
+        },
+    });
+    assert_rejected(&spec, "shelf-text-staged");
+
+    // CheckHotkeyActive carries a check id, so duplicates are rejected too.
+    let mut spec = minimal_spec();
+    spec.steps.push(Step::CheckHotkeyActive {
+        expected: true,
+        check_id: "hover_expands_notch".to_owned(),
+    });
+    assert_rejected(&spec, "duplicate check_id");
+}
+
+#[test]
+fn unknown_fields_on_notch_kinds_are_rejected_by_the_typed_schema() {
+    let extra_park = r#"{
+      "name": "hover", "description": "x", "settings_qa": false,
+      "activation_debug": null, "tests_time_itself": false,
+      "required_paths": [],
+      "steps": [{"kind": "park-pointer", "sleep_ms": 500}]
+    }"#;
+    assert!(
+        load_spec_json(extra_park).is_err(),
+        "sleep in disguise on park-pointer"
+    );
+
+    let extra_predicate = r#"{
+      "name": "shelf-hotkey", "description": "x", "settings_qa": false,
+      "activation_debug": null, "tests_time_itself": false,
+      "required_paths": [],
+      "steps": [{"kind": "assert", "check_id": "x",
+                 "predicate": {"kind": "shelf-text-staged", "text": "t", "after_ms": 10}}]
+    }"#;
+    assert!(
+        load_spec_json(extra_predicate).is_err(),
+        "unknown shelf-text-staged field"
+    );
+
+    let missing_expected = r#"{
+      "name": "shelf-hotkey", "description": "x", "settings_qa": false,
+      "activation_debug": null, "tests_time_itself": false,
+      "required_paths": [],
+      "steps": [{"kind": "check-hotkey-active", "check_id": "x"}]
+    }"#;
+    assert!(
+        load_spec_json(missing_expected).is_err(),
+        "check-hotkey-active requires expected"
+    );
+}
+
+#[test]
+fn occlusion_override_off_fails_exactly_the_reg157_named_checks() {
+    // GLANCE_VOCCLUSION=0: the cold hover expands the frame but the regions stay
+    // compact, the override never applies, and the gear stays dead (REG-157).
+    let spec = load_notch_committed("wake.json");
+    assert_eq!(
+        failed_ids(&spec, MockFault::OcclusionOverrideOff),
+        failed_set(&[
+            "rune_regions_expanded_after_wake",
+            "occlusion_override_applied",
+            "gear_opens_settings_right_after_wake",
+        ])
+    );
+}
+
+#[test]
+fn a_hotkey_that_never_registers_fails_exactly_its_named_checks() {
+    // GLANCE_VHOTKEY=0: no registration, so the Cmd+V never stages the shelf item.
+    let spec = load_notch_committed("shelf-hotkey.json");
+    assert_eq!(
+        failed_ids(&spec, MockFault::HotkeyNeverRegisters),
+        failed_set(&[
+            "hotkey_registered_when_expanded",
+            "hotkey_active_when_expanded",
+            "shelf_cmd_v_stages_private_item",
+        ])
+    );
+}
+
+#[test]
+fn a_swallowed_hotkey_paste_fails_exactly_the_shelf_check() {
+    let spec = load_notch_committed("shelf-hotkey.json");
+    assert_eq!(
+        failed_ids(&spec, MockFault::HotkeyPasteSwallowed),
+        failed_set(&["shelf_cmd_v_stages_private_item"])
+    );
+}
+
+#[test]
+fn a_leaked_hotkey_registration_fails_exactly_the_release_checks() {
+    // GLANCE_VHOTKEYLEAK=1 (REG-047): parking the pointer never releases it.
+    let spec = load_notch_committed("shelf-hotkey.json");
+    assert_eq!(
+        failed_ids(&spec, MockFault::HotkeyLeak),
+        failed_set(&["hotkey_released_after_reset", "hotkey_inactive_after_reset",])
+    );
+}
+
+#[test]
+fn hidden_leaks_fail_every_hidden_band_check_and_nothing_else() {
+    let spec = load_notch_committed("hidden-consistency.json");
+    assert_eq!(
+        failed_ids(&spec, MockFault::UnroutableLeak),
+        failed_set(&[
+            "dormant_notch_unroutable",
+            "expanded_notch_unroutable",
+            "collapsed_notch_unroutable",
+        ])
+    );
+    assert_eq!(
+        failed_ids(&spec, MockFault::AboveWallpaper),
+        failed_set(&[
+            "dormant_notch_below_wallpaper",
+            "expanded_notch_below_wallpaper",
+            "collapsed_notch_below_wallpaper",
+        ])
+    );
+}
+
+#[test]
+fn a_blank_notch_capture_fails_exactly_the_capture_checks() {
+    let spec = load_notch_committed("hover.json");
+    assert_eq!(
+        failed_ids(&spec, MockFault::NotchCaptureBlank),
+        failed_set(&[
+            "hidden_notch_expanded_captured",
+            "hidden_notch_collapsed_captured",
+        ])
+    );
+}
+
+#[test]
+fn a_missing_compact_time_row_fails_exactly_the_compact_checks() {
+    let spec = load_notch_committed("compact-time.json");
+    assert_eq!(
+        failed_ids(&spec, MockFault::CompactTimeRowMissing),
+        failed_set(&[
+            "compact_time_row_present",
+            "compact_time_row_present_after_capture",
+        ])
+    );
 }

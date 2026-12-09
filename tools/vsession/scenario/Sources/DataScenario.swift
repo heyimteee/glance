@@ -14,14 +14,21 @@ import CoreGraphics
 // `ensureInactiveForUserOpen`, `verifyNonKeySettingsOpen`,
 // `activateForHiddenRoute` and `clickSettingsBodyToKey`. No method is invented
 // here; anything this file cannot express through those would throw `fail(...)`
-// instead of weakening a check.
+// instead of weakening a check. The #168 Notch kinds reuse the shipped
+// mechanisms exactly: parking is the `driver.move` to (900, 600) every shipped
+// scenario uses to reset the notch, the settled notch capture is
+// `captureSettledNotch` judged by the hidden-flow width rule, the hotkey and
+// shelf steps are `privatePaste`/`hotkeyPaste`/`shelfTextStaged`, the
+// occlusion predicate reads the `occlusion_override` harness event, and the
+// compact-time predicate reads the app-side probe's `COMPACT_TIME_PROBE
+// result ... ok=true` line from app.log (the same file `lastRegionsLine`
+// reads).
 //
-// This file is compiled by `scenario/build.sh` (it globs Sources/*.swift) but
-// nothing calls `runDataScenario` yet: wiring a `--data-scenario <path>` entry
-// point into main.swift (constructing the runner with the spec's own
-// `settings_qa`, and `--activation-debug immediate` for activation.json) is a
-// separate Mac-side step. Until then this is dead code by design, kept honest
-// by the Rust structural test that names every kind it must handle.
+// main.swift wires `--data-scenario <path>` (#167): it pre-parses the spec
+// with `loadDataScenarioSpec`, refuses CLI flags that contradict it, starts
+// the session with the spec's exact `settingsQa`/`activationDebug`, then
+// calls `runDataScenario`. This file is uncompiled on Linux; the Mac compile
+// and run remain required.
 
 struct DataScenarioSpec: Decodable {
     let name: String
@@ -56,6 +63,11 @@ struct DataStep: Decodable {
     let timeoutMs: Int?
     let ms: Int?
     let reason: String?
+    let x: Int?
+    let y: Int?
+    let text: String?
+    let label: String?
+    let expected: Bool?
 
     enum CodingKeys: String, CodingKey {
         case kind
@@ -70,6 +82,11 @@ struct DataStep: Decodable {
         case timeoutMs = "timeout_ms"
         case ms
         case reason
+        case x
+        case y
+        case text
+        case label
+        case expected
     }
 }
 
@@ -80,6 +97,7 @@ struct DataPredicate: Decodable {
     let width: Int?
     let height: Int?
     let tolerance: Int?
+    let text: String?
 
     enum CodingKeys: String, CodingKey {
         case kind
@@ -88,6 +106,7 @@ struct DataPredicate: Decodable {
         case width
         case height
         case tolerance
+        case text
     }
 }
 
@@ -98,6 +117,12 @@ let dataStepFields: [String: Set<String>] = [
     "resign": [],
     "activate": [],
     "hover-notch": [],
+    "park-pointer": [],
+    "hover-edge": ["x", "y"],
+    "private-paste": ["text"],
+    "hotkey-paste": [],
+    "capture-notch": ["label"],
+    "check-hotkey-active": ["expected", "check_id"],
     "click-gear": [],
     "open-status-menu": [],
     "click-toggle": [],
@@ -140,6 +165,12 @@ let dataPredicateFields: [String: Set<String>] = [
     "below-wallpaper": [],
     "inactive-keystroke-dropped": [],
     "first-click-page-before-key": [],
+    "hotkey-registered": [],
+    "hotkey-released": [],
+    "shelf-text-staged": ["text"],
+    "notch-capture-has-content": [],
+    "compact-time-row-present": [],
+    "occlusion-override-applied": [],
 ]
 
 func dataScenarioRejectUnknownKeys(_ data: Data) throws {
@@ -189,6 +220,7 @@ final class DataScenarioInterpreter {
     var firstClickLogLineCount: Int = 0
     var firstClickRow: Int = 1
     var captureHasContentNow: Bool = false
+    var notchCaptureHasContentNow: Bool = false
 
     init(spec: DataScenarioSpec, runner: VSRunner) {
         self.spec = spec
@@ -275,8 +307,35 @@ final class DataScenarioInterpreter {
             }
         case "first-click-page-before-key":
             return firstClickPageBeforeKey()
+        case "hotkey-registered":
+            return runner.hotkeyActiveCount() > 0
+        case "hotkey-released":
+            return runner.hotkeyActiveCount() == 0
+        case "shelf-text-staged":
+            guard let text = predicate.text else { return false }
+            return runner.shelfTextStaged(text)
+        case "notch-capture-has-content":
+            return notchCaptureHasContentNow
+        case "compact-time-row-present":
+            return compactTimeRowPresent()
+        case "occlusion-override-applied":
+            return runner.events(after: 0).contains {
+                ($0["event"] as? String) == "occlusion_override"
+                    && (($0["enabled"] as? NSNumber)?.boolValue ?? false)
+            }
         default:
             return false
+        }
+    }
+
+    // The app-side compact-time probe (scripts/vsession-compact-time-hidden.sh)
+    // writes one `COMPACT_TIME_PROBE result ...` line to app.log per run; the
+    // row is present only when that probe reports ok=true.
+    func compactTimeRowPresent() -> Bool {
+        guard let text = try? String(contentsOfFile: runner.session.runDir + "/app.log",
+                                     encoding: .utf8) else { return false }
+        return text.split(separator: "\n").contains {
+            $0.hasPrefix("COMPACT_TIME_PROBE result ") && $0.contains("ok=true")
         }
     }
 
@@ -404,6 +463,27 @@ final class DataScenarioInterpreter {
         captureHasContentNow = candidates.contains { runner.captureHasContent($0) }
     }
 
+    func captureNotch(_ step: DataStep) throws {
+        guard let label = step.label else {
+            throw fail("capture-notch step is missing label")
+        }
+        guard !label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !label.contains("/"), !label.contains("\\"),
+              label != ".", label != "..",
+              label.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else {
+            throw fail("capture-notch label \(label) must be one path component")
+        }
+        let captureDir = URL(fileURLWithPath: runner.session.runDir)
+            .appendingPathComponent("capture-data/\(spec.name)/\(label)").path
+        let captures = runner.captureSettledNotch(captureDir)
+        // The hidden-flow notch-capture rule: a settled ok panel at least
+        // 1000 pt wide. Opacity alone never certifies a notch capture.
+        notchCaptureHasContentNow = captures.contains {
+            (($0["ok"] as? NSNumber)?.boolValue ?? false)
+                && (($0["width"] as? NSNumber)?.intValue ?? 0) >= 1000
+        }
+    }
+
     func execute(_ step: DataStep) throws {
         switch step.kind {
         case "resign":
@@ -413,6 +493,34 @@ final class DataScenarioInterpreter {
             _ = runner.activateForHiddenRoute()
         case "hover-notch":
             runner.notchHover()
+        case "park-pointer":
+            // The shipped reset move (prepareForNextChainedScenario and the
+            // shelf-hotkey scenario park at the same point with 8 steps).
+            _ = try? runner.driver.move(to: CGPoint(x: 900, y: 600), steps: 8)
+        case "hover-edge":
+            guard let x = step.x, let y = step.y else {
+                throw fail("hover-edge step is missing x or y")
+            }
+            runner.record(.notchHover)
+            _ = try? runner.driver.move(to: CGPoint(x: 900, y: 600), steps: 4)
+            _ = try? runner.driver.move(to: CGPoint(x: Double(x), y: Double(y)), steps: 20)
+        case "private-paste":
+            guard let text = step.text,
+                  !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw fail("private-paste step text must be non-empty")
+            }
+            _ = runner.privatePaste(text)
+        case "hotkey-paste":
+            runner.hotkeyPaste()
+        case "capture-notch":
+            try captureNotch(step)
+        case "check-hotkey-active":
+            guard let expected = step.expected, let checkId = step.checkId else {
+                throw fail("check-hotkey-active step is missing expected or check_id")
+            }
+            let activeCount = runner.hotkeyActiveCount()
+            runner.check(checkId, (activeCount > 0) == expected,
+                         ["expected": expected, "active_count": activeCount])
         case "click-gear":
             runner.gearClick()
         case "open-status-menu":
@@ -498,10 +606,17 @@ final class DataScenarioInterpreter {
     }
 }
 
-func runDataScenario(atPath path: String, runner: VSRunner) throws -> Bool {
+// Pre-parse used by main.swift before `startSession`, so the session starts
+// with the spec's exact settingsQa/activationDebug. Applies the same
+// unknown-key rejection as execution; there is no second lax decoder.
+func loadDataScenarioSpec(atPath path: String) throws -> DataScenarioSpec {
     let data = try Data(contentsOf: URL(fileURLWithPath: path))
     try dataScenarioRejectUnknownKeys(data)
-    let spec = try JSONDecoder().decode(DataScenarioSpec.self, from: data)
+    return try JSONDecoder().decode(DataScenarioSpec.self, from: data)
+}
+
+func runDataScenario(atPath path: String, runner: VSRunner) throws -> Bool {
+    let spec = try loadDataScenarioSpec(atPath: path)
     guard !spec.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
         throw fail("data scenario name must be non-empty")
     }
