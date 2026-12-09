@@ -80,6 +80,15 @@ class StartTimeoutCleanupTest(unittest.TestCase):
         self.assertIn("try? stopSession(session)\n        throw error", text)
         self.assertIn("must release the slot", text)
 
+    def test_start_session_liveness_gate_after_preflight(self):
+        # A slot whose app answers preflight then stops polling its
+        # command FIFO (round-3 slot1 silence) must fail fast at start
+        # with a clear error, releasing the slot via the catch above,
+        # instead of hanging every later runner command.
+        text = (REPO / "tools/vsession/ctl/Sources/VSSession.swift").read_text()
+        self.assertIn("unresponsive after preflight", text)
+        self.assertIn('sendCommand(session, "state", timeout: 3)', text)
+
     def test_stop_session_cleans_up_before_identity_refusal(self):
         text = (REPO / "tools/vsession/ctl/Sources/VSSession.swift").read_text()
         # A pid-identity mismatch must not skip lock/pointer cleanup:

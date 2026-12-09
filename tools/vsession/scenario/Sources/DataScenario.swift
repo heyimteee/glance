@@ -484,25 +484,18 @@ final class DataScenarioInterpreter {
         _ = runner.waitFor(2.0) { self.dataPageScroll() != nil }
         pageOffsetBefore = dataPageScroll()?.y
             ?? (dataPageShell()?["offset_y"] as? NSNumber)?.doubleValue
-        // Wheel at the page shell's own centre (scroll-state screen
-        // coords: x AppKit, y CG-top). A fixed frame-relative point
-        // (frameX+250) sits only ~4pt inside the shell's leading edge
-        // (shell x = frameX+246 for the 450-wide pane), where padding
-        // drift puts the hit on the detail container instead of the
-        // scroll view and the wheel never moves the offset.
-        let point: CGPoint
-        if let shell = dataPageShell(),
-           let sx = (shell["x"] as? NSNumber)?.doubleValue,
-           let sy = (shell["y"] as? NSNumber)?.doubleValue,
-           let sw = (shell["w"] as? NSNumber)?.doubleValue,
-           let sh = (shell["h"] as? NSNumber)?.doubleValue, sw > 0, sh > 0 {
-            point = CGPoint(x: sx + sw / 2, y: sy + sh / 2)
-        } else {
-            let frame = runner.settingsWindowFrame()
-            let top = frame.map { screenPointSize().height - ($0[1].doubleValue + $0[3].doubleValue) } ?? 549
-            let x = frame.map { $0[0].doubleValue + 250 } ?? 250
-            point = CGPoint(x: x, y: top + 181)
-        }
+        // Wheel at the Swift scenario's proven relative point
+        // (250 from the window's left, 181 from its top:
+        // scenarioSettingsScroll's (250, top + 181) in QA placement).
+        // The shell-centre point was disproven on the Mac: at the
+        // centre the hit view is a page control, which consumes the
+        // wheel without scrolling the page. The relative point lands
+        // on the page margin/header area where the wheel reaches the
+        // shell, at any window placement.
+        let frame = runner.settingsWindowFrame()
+        let top = frame.map { screenPointSize().height - ($0[1].doubleValue + $0[3].doubleValue) } ?? 549
+        let x = frame.map { $0[0].doubleValue + 250 } ?? 250
+        let point = CGPoint(x: x, y: top + 181)
         runner.scrollSettingsPage(dy: Int32(dy), at: point)
     }
 

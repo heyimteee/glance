@@ -240,6 +240,20 @@ func startSession(appPath: String, id: String, hidden: Bool, dylib: String,
               (result["ok"] as? Bool) == true else {
             throw fail("preflight failed: \(jsonString(preflight))")
         }
+        // Liveness gate: a slot1 app can answer preflight and then
+        // stop polling its command FIFO (round-3 parallel slot1 went
+        // silent after diag.session_start while slot0 worked; no
+        // product single-instance lock was found — parallel lanes may
+        // need a product-side fix). Fail fast here with a clear error
+        // instead of hanging every later runner command: the catch
+        // above stops the app and releases the slot.
+        do {
+            _ = try sendCommand(session, "state", timeout: 3)
+        } catch {
+            throw fail("app unresponsive after preflight on slot \(slot) "
+                + "(state command timed out; parallel slot unavailable, "
+                + "session stopped and slot released): \(error)")
+        }
         return session
     } catch {
         try? stopSession(session)

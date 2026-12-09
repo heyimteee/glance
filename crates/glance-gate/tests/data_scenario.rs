@@ -1107,21 +1107,26 @@ fn data_interpreter_selects_the_page_shell_by_window_local_x() {
 }
 
 #[test]
-fn data_interpreter_wheels_at_the_page_shell_centre_after_overflow_ready() {
-    // The old fixed point (frameX+250) sits 4pt inside the shell's
-    // leading edge (shell x = frameX+246 for the 450-wide pane in a
-    // 720 window: detail 222 + inset 24), where a small frame/padding
-    // drift moves the hit onto the detail container and the wheel is
-    // inert. The interpreter must wheel at the shell's own centre
-    // (from scroll-state) and wait until the shell actually overflows
+fn data_interpreter_wheels_at_the_swift_relative_point_after_overflow_ready() {
+    // Round-3 centre-of-shell point still failed on the Mac: at the
+    // shell centre the wheel hits page controls (the hit view), which
+    // consume the wheel without scrolling the page. Swift's proven
+    // point is relative (250 from window left, 181 from window top)
+    // over the page margin/header area. The interpreter must use that
+    // Swift-relative point (now that the predicate reads the correct
+    // window-local shell) and wait until the shell actually overflows
     // (max_y > 0) before posting, mirroring Swift's shell-ready wait.
     let data_path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tools/vsession/scenario/Sources/DataScenario.swift");
     let swift = std::fs::read_to_string(&data_path)
         .unwrap_or_else(|error| panic!("read {}: {error}", data_path.display()));
     assert!(
-        swift.contains("sx + sw / 2"),
-        "scroll-settings must wheel at the page shell centre from scroll-state"
+        !swift.contains("sx + sw / 2"),
+        "scroll-settings must not wheel at the shell centre (controls swallow the wheel)"
+    );
+    assert!(
+        swift.contains("top + 181"),
+        "scroll-settings must wheel at the Swift-relative point (top + 181)"
     );
     assert!(
         swift.contains("self.dataPageScroll() != nil"),
