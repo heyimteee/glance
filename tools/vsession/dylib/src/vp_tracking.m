@@ -1,4 +1,5 @@
 #import "vp_tracking.h"
+#import "vp_events.h"
 #import "vp_features.h"
 #import "vp_log.h"
 #import "vp_state.h"
@@ -45,6 +46,12 @@ void vp_tracking_install(void) {
 void vp_tracking_update(NSInteger routedWindow, NSEvent *source) {
     if (!vp_feature_enabled("VTRACK")) return;
     if (!gInside) gInside = [NSMapTable weakToStrongObjectsMapTable];
+    // Judge inside/outside from the source event's own location, not the driver-synced
+    // cursor: the state file is written ahead of the posted event, so the synced cursor can
+    // already describe the next step while an inside event is still being processed. That
+    // synthesized a mouseExited ahead of its own mouseMoved, and the app then accepted the
+    // late inside event as a fresh entry after the leave. REG-T60-1.
+    NSPoint screenPoint = source.CGEvent ? vp_event_screen_point(source) : gVP.location;
     for (NSWindow *window in NSApp.windows) {
         if (!window.contentView) continue;
         // The routed window may be mid-order during the staged Settings build; process it even
@@ -54,7 +61,7 @@ void vp_tracking_update(NSInteger routedWindow, NSEvent *source) {
         NSView *root = window.contentView.superview ?: window.contentView;
         if (window.windowNumber == routedWindow) vp_tracking_refresh(root);
         vp_tracking_collect(root, areas);
-        NSPoint windowPoint = [window convertPointFromScreen:gVP.location];
+        NSPoint windowPoint = [window convertPointFromScreen:screenPoint];
         for (NSArray *pair in areas) {
             NSTrackingArea *area = pair[0];
             NSView *view = pair[1];

@@ -91,7 +91,7 @@ static int64_t vp_event_tag(NSEvent *event) {
     return cg ? CGEventGetIntegerValueField(cg, kCGEventSourceUserData) : 0;
 }
 
-static NSPoint vp_event_screen_point(NSEvent *event) {
+NSPoint vp_event_screen_point(NSEvent *event) {
     CGEventRef cg = event.CGEvent;
     CGPoint p = cg ? CGEventGetLocation(cg) : CGPointZero;
     CGFloat height = NSScreen.screens.firstObject.frame.size.height;

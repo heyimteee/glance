@@ -12,4 +12,7 @@ BOOL vp_events_install(void);
 NSPoint vp_virtual_location(void);
 NSUInteger vp_virtual_buttons(void);
 
+// The event's own location in AppKit screen coordinates (not the driver-synced cursor).
+NSPoint vp_event_screen_point(NSEvent *event);
+
 #endif
