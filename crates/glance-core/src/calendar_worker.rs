@@ -18,13 +18,18 @@
 //! - Sequential prompts: events first, reminders only from the events completion. A completion
 //!   always clears its own in-flight latch, and a later explicit request re-arms.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::calendar::{CalendarAuthStatus, CalendarWeekRequest};
 use crate::diag::{self, Level};
 use crate::platform::PlatformEvent;
+use crate::worker::{WorkerConfig, WorkerHandle};
+
+/// Bounded grace for calendar worker teardown (#116, formerly the hand-rolled
+/// `exited`-flag poll): an in-flight EventKit fetch is detached after this window
+/// instead of blocking quit on the main thread.
+const CALENDAR_WORKER_SHUTDOWN_GRACE: Duration = Duration::from_millis(10);
 
 /// Receives platform events from the worker.
 pub type EventSink = Arc<dyn Fn(PlatformEvent) + Send + Sync>;
@@ -614,16 +619,15 @@ pub struct CalendarService<B: CalendarBackend + Send + 'static> {
     published: PublishedAuth,
     probe: StatusProbe,
     supported: bool,
-    worker: Option<WorkerHandle>,
+    worker: Option<CalendarWorkerHandle>,
     factory: Option<BackendFactory<B>>,
     /// The week the UI currently wants, shared with the worker for background refreshes.
     desired: Arc<Mutex<CalendarWeekRequest>>,
 }
 
-struct WorkerHandle {
+struct CalendarWorkerHandle {
     tx: mpsc::Sender<CalendarWorkerMessage>,
-    join: Option<std::thread::JoinHandle<()>>,
-    exited: Arc<AtomicBool>,
+    worker: WorkerHandle,
 }
 
 impl<B: CalendarBackend + Send + 'static> CalendarService<B> {
@@ -751,23 +755,14 @@ impl<B: CalendarBackend + Send + 'static> CalendarService<B> {
     /// main-thread state, so a worker that does not exit within a few milliseconds is detached
     /// (its store and observer drop when the fetch returns) instead of blocking quit.
     pub fn shutdown(&mut self) {
-        const SHUTDOWN_GRACE: Duration = Duration::from_millis(10);
         let Some(mut handle) = self.worker.take() else {
             return;
         };
         handle.tx.send(CalendarWorkerMessage::Shutdown).ok();
-        let Some(join) = handle.join.take() else {
-            return;
-        };
-        let deadline = Instant::now() + SHUTDOWN_GRACE;
-        while !handle.exited.load(Ordering::Acquire) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_micros(250));
-        }
-        if handle.exited.load(Ordering::Acquire) {
-            join.join().ok();
-        }
-        // Not exited: dropping `join` detaches the worker. It cannot touch the UI, and its
-        // store/observer are released on the worker thread when the in-flight call returns.
+        // Bounded by `CALENDAR_WORKER_SHUTDOWN_GRACE`: if an in-flight fetch does not
+        // return in time the worker thread is detached (it cannot touch the UI, and its
+        // store/observer are released on the worker thread when the call returns).
+        let _ = handle.worker.stop(CALENDAR_WORKER_SHUTDOWN_GRACE);
     }
 
     fn send(&self, message: CalendarWorkerMessage) {
@@ -813,18 +808,17 @@ impl<B: CalendarBackend + Send + 'static> CalendarService<B> {
         let published = self.published.clone();
         let sink = Arc::clone(&self.sink);
         let desired = Arc::clone(&self.desired);
-        let exited = Arc::new(AtomicBool::new(false));
-        let exited_worker = Arc::clone(&exited);
-        let join = std::thread::Builder::new()
-            .name("glance-eventkit".into())
-            .spawn(move || {
+        let worker = WorkerHandle::spawn(
+            WorkerConfig::new("glance-eventkit")
+                .with_shutdown_grace(CALENDAR_WORKER_SHUTDOWN_GRACE),
+            move |_token| {
                 let worker = CalendarWorker::new(backend, published, sink, desired);
                 run_calendar_worker(rx, worker);
-                exited_worker.store(true, Ordering::Release);
-            })
-            .ok();
-        if join.is_some() {
-            self.worker = Some(WorkerHandle { tx, join, exited });
+            },
+        )
+        .ok();
+        if let Some(worker) = worker {
+            self.worker = Some(CalendarWorkerHandle { tx, worker });
             diag::event(Level::Info, "calendar.worker_started").emit();
         }
     }

@@ -34,6 +34,8 @@ use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Mutex, Once, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::worker::{WorkerConfig, WorkerHandle};
+
 /// Longest rendered line. Longer events are cut on a UTF-8 boundary and marked
 /// `truncated=true`, so one runaway value cannot break the file-size bound.
 pub const MAX_LINE_BYTES: usize = 16 * 1024;
@@ -400,6 +402,11 @@ pub struct Logger {
     cap_reported: AtomicBool,
     recent: Mutex<VecDeque<String>>,
     recent_capacity: usize,
+    /// Managed writer-thread handle (#116). Declared last so on drop `tx` closes first:
+    /// the writer drains the queue and exits, then this handle's bounded stop joins it.
+    /// The process-global logger is never dropped, so the writer lives for the process.
+    #[allow(dead_code)]
+    _worker: WorkerHandle,
 }
 
 impl Logger {
@@ -425,9 +432,9 @@ impl Logger {
         let (tx, rx) = mpsc::sync_channel(config.queue_depth.max(1));
         let gate = config.writer_gate;
         let max_bytes = config.max_bytes_per_session.max(1);
-        std::thread::Builder::new()
-            .name("glance-diag".into())
-            .spawn(move || sink.run(rx, gate))?;
+        let worker = WorkerHandle::spawn(WorkerConfig::new("glance-diag"), move |_token| {
+            sink.run(rx, gate)
+        })?;
         Ok(Self {
             tx,
             reveal_private: config.reveal_private,
@@ -438,6 +445,7 @@ impl Logger {
             cap_reported: AtomicBool::new(false),
             recent: Mutex::new(VecDeque::with_capacity(config.recent_capacity)),
             recent_capacity: config.recent_capacity,
+            _worker: worker,
         })
     }
 

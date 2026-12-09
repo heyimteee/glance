@@ -473,11 +473,12 @@ fn settings_window_spawns_zero_os_threads_for_deferred_steps() {
         let source = std::fs::read_to_string(path)
             .unwrap_or_else(|err| panic!("failed to read {rel}: {err}"));
         if name == "telemetry.rs" {
-            // The genuine off-main sampling worker: it names its thread, uses a
-            // blocking channel (no sleep step), and posts back through
+            // The genuine off-main sampling worker: since #116 it runs on the managed
+            // `glance_core::worker` lifecycle (named thread, mailbox, bounded stop)
+            // rather than a raw `thread::Builder`, and posts back through
             // schedule_main. It is the only Settings thread allowed to exist.
             assert!(
-                source.contains("glance-telemetry") && source.contains("thread::Builder"),
+                source.contains("glance-telemetry") && source.contains("WorkerHandle"),
                 "{rel} must keep the genuine off-main telemetry worker"
             );
         } else {

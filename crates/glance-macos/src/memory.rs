@@ -331,9 +331,12 @@ mod imp {
         if WORKER.swap(true, Ordering::AcqRel) {
             return;
         }
-        let spawned = std::thread::Builder::new()
-            .name("glance-malloc-trim".into())
-            .spawn(move || {
+        // One-shot coalesced worker (#116) with no owner to stop it: forget the
+        // handle so dropping it cannot cancel the pending trim; the thread exits
+        // once the request queue drains.
+        match glance_core::worker::WorkerHandle::spawn(
+            glance_core::worker::WorkerConfig::new("glance-malloc-trim"),
+            move |token| {
                 let mut done = 0;
                 loop {
                     let target = REQUESTS.load(Ordering::Acquire);
@@ -350,14 +353,17 @@ mod imp {
                     }
                     let delay = MIN_DELAY_MS.swap(u64::MAX, Ordering::AcqRel);
                     if delay != u64::MAX && delay > 0 {
-                        std::thread::sleep(std::time::Duration::from_millis(delay));
+                        token.wait_timeout(std::time::Duration::from_millis(delay));
                     }
                     trim_malloc_zones();
                     done = target;
                 }
-            });
-        if spawned.is_err() {
-            WORKER.store(false, Ordering::Release);
+            },
+        ) {
+            Ok(handle) => std::mem::forget(handle),
+            Err(_) => {
+                WORKER.store(false, Ordering::Release);
+            }
         }
     }
 }

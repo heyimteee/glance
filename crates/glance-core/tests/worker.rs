@@ -543,3 +543,183 @@ fn media_monitor_style_quit_completes_within_grace_while_fake_media_probe_hangs(
         "expected worker.detach log line for hung media probe:\n{log}"
     );
 }
+
+// REG-T116-1: see docs/regressions.md
+#[test]
+fn calendar_and_store_workers_contain_panics_and_shut_down_within_bound() {
+    use std::sync::atomic::AtomicBool as TestAtomicBool;
+
+    use glance_core::calendar::{CalendarAuthStatus, CalendarWeekRequest};
+    use glance_core::calendar_worker::{
+        CalendarBackend, CalendarService, EventSink, StatusProbe, TrustedCalendarGrants,
+    };
+    use glance_core::platform::PlatformEvent;
+    use glance_core::store::{AsyncStoreWriter, AsyncWriterConfig, Store};
+    use serde::{Deserialize, Serialize, Serializer};
+
+    let log_path = init_diag_log();
+
+    struct PanickingCalendarBackend {
+        started: Arc<TestAtomicBool>,
+    }
+    impl CalendarBackend for PanickingCalendarBackend {
+        type Store = ();
+        fn authorization_status(&self) -> CalendarAuthStatus {
+            CalendarAuthStatus::Authorized
+        }
+        fn create_store(&mut self) {}
+        fn request_events_access(&mut self, _store: &()) {}
+        fn request_reminders_access(&mut self, _store: &()) {}
+        fn fetch_week(
+            &mut self,
+            _store: &(),
+            _week: CalendarWeekRequest,
+            _trusted: TrustedCalendarGrants,
+        ) {
+            self.started.store(true, Ordering::SeqCst);
+            panic!("private calendar title panic payload");
+        }
+        fn set_reminder_completed(&mut self, _store: &(), _id: &str, _completed: bool) -> bool {
+            false
+        }
+    }
+
+    let started = Arc::new(TestAtomicBool::new(false));
+    let started_backend = Arc::clone(&started);
+    let sink: EventSink = Arc::new(|_event: PlatformEvent| {});
+    let probe: StatusProbe = Arc::new(|| CalendarAuthStatus::Authorized);
+    let mut service =
+        CalendarService::new(sink, probe, true, move |_tx| PanickingCalendarBackend {
+            started: started_backend,
+        });
+    service.init();
+    service.refresh(CalendarWeekRequest::Today);
+    assert!(
+        wait_until(|| started.load(Ordering::SeqCst), Duration::from_secs(2)),
+        "calendar fetch never started"
+    );
+    let shutdown_started = Instant::now();
+    service.shutdown();
+    assert!(
+        shutdown_started.elapsed() < Duration::from_millis(500),
+        "calendar shutdown after a worker panic must stay bounded (took {:?})",
+        shutdown_started.elapsed()
+    );
+    assert!(diag::flush(Duration::from_secs(2)));
+    let log = fs::read_to_string(log_path).expect("read diagnostic log");
+    let calendar_saw_panic_event = log
+        .lines()
+        .any(|line| line.contains("code=worker.panic") && line.contains("name=glance-eventkit"));
+    let calendar_payload_hashed = !log.contains("private calendar title panic payload");
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+    struct PanickingDoc {
+        count: u32,
+    }
+    impl Serialize for PanickingDoc {
+        fn serialize<S: Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
+            panic!("private saver payload panic")
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("glance-core-store-panic-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("create store temp dir");
+    let store_path = dir.join("doc.json");
+    let store = Store::<PanickingDoc>::json(&store_path, 1).with_name("worker_panic_store");
+    let writer = AsyncStoreWriter::start_with_config(
+        store,
+        AsyncWriterConfig {
+            debounce: Duration::ZERO,
+            max_coalesce: Duration::ZERO,
+            shutdown_timeout: Duration::from_secs(2),
+        },
+    )
+    .expect("start store writer");
+    writer.enqueue(PanickingDoc { count: 1 });
+
+    let saw_panic_event = wait_until(
+        || {
+            let _ = diag::flush(Duration::from_millis(100));
+            fs::read_to_string(log_path).is_ok_and(|text| {
+                text.lines().any(|line| {
+                    line.contains("code=worker.panic")
+                        && line.contains("name=glance-store-worker_panic_store")
+                })
+            })
+        },
+        Duration::from_secs(3),
+    );
+    let shutdown_started = Instant::now();
+    let drained = writer.shutdown(Duration::from_secs(2));
+    let shutdown_elapsed = shutdown_started.elapsed();
+    drop(writer);
+    assert!(diag::flush(Duration::from_secs(2)));
+    let log = fs::read_to_string(log_path).expect("read diagnostic log");
+    assert!(
+        calendar_saw_panic_event,
+        "calendar worker panic must be contained and logged as worker.panic for glance-eventkit:\n{log}"
+    );
+    assert!(
+        calendar_payload_hashed,
+        "calendar panic payload must be hashed, not written plain:\n{log}"
+    );
+    assert!(
+        saw_panic_event,
+        "store writer panic must be contained and logged as worker.panic for glance-store-worker_panic_store"
+    );
+    assert!(
+        shutdown_elapsed < Duration::from_millis(1000),
+        "store shutdown after a writer panic must return promptly, not wait out the drain timeout (took {shutdown_elapsed:?}, drained={drained})"
+    );
+    assert!(
+        !log.contains("private saver payload panic"),
+        "store panic payload must be hashed, not written plain:\n{log}"
+    );
+    drop(fs::remove_dir_all(&dir));
+}
+
+// REG-T116-1: see docs/regressions.md
+#[test]
+fn migrated_mailbox_worker_styles_detach_within_grace_when_blocking_call_hangs() {
+    let _log = init_diag_log();
+    for name in [
+        "test-shelf-style",
+        "test-telemetry-style",
+        "test-supervisor-style",
+    ] {
+        let in_blocking_call = Arc::new(AtomicBool::new(false));
+        let in_blocking_worker = Arc::clone(&in_blocking_call);
+        let gate = BlockingCallGate::new();
+        let gate_worker = Arc::clone(&gate);
+        let (tx, mut handle) =
+            WorkerHandle::spawn_with_mailbox(WorkerConfig::new(name), move |rx, _token| {
+                while let Some(_msg) = rx.recv() {
+                    in_blocking_worker.store(true, Ordering::Release);
+                    gate_worker.block_for(Duration::from_secs(10));
+                }
+            })
+            .expect("spawn migrated-style worker");
+        assert!(tx.send(()));
+        assert!(
+            wait_until(
+                || in_blocking_call.load(Ordering::Acquire),
+                Duration::from_secs(2)
+            ),
+            "{name} worker never entered its blocking call"
+        );
+        let stop_started = Instant::now();
+        let outcome = handle.stop(Duration::from_millis(50));
+        let elapsed = stop_started.elapsed();
+        gate.release();
+        assert_eq!(
+            outcome,
+            ShutdownOutcome::DetachedAfterGrace,
+            "{name} must detach after grace, not join a hung call"
+        );
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "{name} shutdown must stay within grace (took {elapsed:?})"
+        );
+        drop(tx);
+    }
+}

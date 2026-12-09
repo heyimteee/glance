@@ -342,17 +342,22 @@ mod imp {
         }
 
         fn schedule_recheck(&self, delay: Duration) {
-            // One short-lived thread per trusted grant: EventKit's daemon can expose the
-            // granted calendars a moment after the prompt completes, and the notch should
-            // fill in without another hover or relaunch.
+            // One short-lived managed worker per trusted grant (#116): EventKit's daemon
+            // can expose the granted calendars a moment after the prompt completes, and
+            // the notch should fill in without another hover or relaunch. The token wait
+            // replaces the sleep; the handle is forgotten because this one-shot worker
+            // has no owner to stop it — dropping the handle would cancel the wait at once.
             let tx = self.tx.clone();
-            thread::Builder::new()
-                .name("glance-eventkit-recheck".into())
-                .spawn(move || {
-                    thread::sleep(delay);
-                    tx.send(CalendarWorkerMessage::Recheck).ok();
-                })
-                .ok();
+            if let Ok(handle) = glance_core::worker::WorkerHandle::spawn(
+                glance_core::worker::WorkerConfig::new("glance-eventkit-recheck"),
+                move |token| {
+                    if !token.wait_timeout(delay) {
+                        tx.send(CalendarWorkerMessage::Recheck).ok();
+                    }
+                },
+            ) {
+                std::mem::forget(handle);
+            }
         }
     }
 

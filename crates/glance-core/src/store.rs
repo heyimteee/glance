@@ -25,13 +25,13 @@ use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::diag::{self, ErrorSummary, Level};
+use crate::worker::{WorkerConfig, WorkerHandle};
 
 static STORE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -753,7 +753,7 @@ pub struct AsyncStoreWriter<T: Send + 'static> {
     path: PathBuf,
     config: AsyncWriterConfig,
     shared: Arc<SharedWriter<T>>,
-    worker: Mutex<Option<JoinHandle<()>>>,
+    worker: Mutex<Option<WorkerHandle>>,
 }
 
 /// Alias emphasizing the coalesced persistence role of [`AsyncStoreWriter`].
@@ -802,9 +802,9 @@ where
         });
 
         let worker_shared = Arc::clone(&shared);
-        let handle = thread::Builder::new()
-            .name(thread_name)
-            .spawn(move || run_writer_loop(store, worker_shared, config))?;
+        let handle = WorkerHandle::spawn(WorkerConfig::new(thread_name), move |_token| {
+            run_writer_loop(store, worker_shared, config)
+        })?;
 
         Ok(Self {
             path,
@@ -858,17 +858,27 @@ impl<T: Send + 'static> AsyncStoreWriter<T> {
         }
         self.shared.wake_worker.notify_one();
 
-        while state.completed_seq < target && !state.exited {
+        while state.completed_seq < target && !state.exited && !self.worker_is_finished() {
             let now = Instant::now();
             if now >= deadline {
                 return false;
             }
-            let remaining = deadline.saturating_duration_since(now);
+            let remaining = deadline
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(10));
             let (guard, _) = wait_timeout_unpoisoned(&self.shared.wake_flushers, state, remaining);
             state = guard;
         }
 
         state.completed_seq >= target
+    }
+
+    /// `true` when the writer thread has exited (cleanly or via a contained panic) or was
+    /// already stopped, so `flush`/`shutdown` never wait out their timeout for a dead worker.
+    fn worker_is_finished(&self) -> bool {
+        lock_unpoisoned(&self.worker)
+            .as_ref()
+            .is_none_or(|handle| handle.is_finished())
     }
 
     /// Returns a snapshot of coalescing and persistence counters.
@@ -891,12 +901,14 @@ impl<T: Send + 'static> AsyncStoreWriter<T> {
             state.flush_target_seq = state.flush_target_seq.max(state.enqueued_seq);
             self.shared.wake_worker.notify_one();
 
-            while !state.exited {
+            while !state.exited && !self.worker_is_finished() {
                 let now = Instant::now();
                 if now >= deadline {
                     break;
                 }
-                let remaining = deadline.saturating_duration_since(now);
+                let remaining = deadline
+                    .saturating_duration_since(now)
+                    .min(Duration::from_millis(10));
                 let (guard, _) =
                     wait_timeout_unpoisoned(&self.shared.wake_flushers, state, remaining);
                 state = guard;
@@ -904,8 +916,11 @@ impl<T: Send + 'static> AsyncStoreWriter<T> {
             state.exited
         };
 
-        if exited && let Some(handle) = lock_unpoisoned(&self.worker).take() {
-            handle.join().ok();
+        if let Some(mut handle) = lock_unpoisoned(&self.worker).take() {
+            // Bounded: joins at once when the drain (or a contained panic) already
+            // finished the worker, otherwise detaches after the grace instead of
+            // joining a stuck save indefinitely.
+            let _ = handle.stop(Duration::from_millis(50));
         }
         exited
     }

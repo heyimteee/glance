@@ -1569,9 +1569,12 @@ fn spawn_startup_shelf_loader(
         return;
     }
     let fallback_store = Arc::clone(&store);
-    if let Err(err) = std::thread::Builder::new()
-        .name("glance-shelf-init".into())
-        .spawn(move || {
+    // One-shot managed worker (#116) with no owner to stop it: forget the handle
+    // so dropping it cannot cancel the load; the inner catch_unwind below keeps
+    // the validation-failure marking exactly as before.
+    match glance_core::worker::WorkerHandle::spawn(
+        glance_core::worker::WorkerConfig::new("glance-shelf-init"),
+        move |_token| {
             let validated = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 store.validate_loaded(loaded, glance_macos::shelf::validate_shelf_item)
             }));
@@ -1595,16 +1598,19 @@ fn spawn_startup_shelf_loader(
                     applied_store.mark_startup_applied();
                 });
             }
-        })
-    {
-        // No startup snapshot will ever reach the machine. Release the fence so the session can
-        // collect its own new payloads, but mark validation as failed so the payloads that
-        // predate the session stay protected.
-        fallback_store.mark_validation_failed();
-        fallback_store.mark_startup_applied();
-        diag::event(Level::Error, "shelf.loader_spawn_failed")
-            .error(&err)
-            .emit();
+        },
+    ) {
+        Ok(handle) => std::mem::forget(handle),
+        Err(err) => {
+            // No startup snapshot will ever reach the machine. Release the fence so the session can
+            // collect its own new payloads, but mark validation as failed so the payloads that
+            // predate the session stay protected.
+            fallback_store.mark_validation_failed();
+            fallback_store.mark_startup_applied();
+            diag::event(Level::Error, "shelf.loader_spawn_failed")
+                .error(&err)
+                .emit();
+        }
     }
 }
 

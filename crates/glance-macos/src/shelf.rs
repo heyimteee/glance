@@ -8,7 +8,8 @@
 //! - Every QuickLook thumbnail is drawn at `<= 96×96 px` and un-premultiplied to
 //!   straight-alpha sRGB RGBA8 (`<= 36 KiB`) before crossing into `ThumbnailCache`.
 //! - [`ShelfAdapter`] starts completely dormant (zero background threads at launch)
-//!   and cleanly shuts down and joins its worker thread on teardown/drop.
+//!   and its worker stops with a bounded grace on teardown/drop (#116): a stuck
+//!   save detaches instead of blocking the caller, never corrupting the atomic store.
 
 #[cfg(target_os = "macos")]
 mod imp {
@@ -17,7 +18,9 @@ mod imp {
     use std::io;
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex, mpsc};
-    use std::thread::{self, JoinHandle};
+    use std::time::Duration;
+
+    use glance_core::worker::{WorkerConfig, WorkerHandle};
 
     use glance_core::platform::PlatformEvent;
     use glance_core::shelf::{
@@ -412,20 +415,25 @@ mod imp {
         Shutdown,
     }
 
-    struct WorkerHandle {
+    /// Bounded grace for shelf worker teardown (#116): a save blocked on a busy
+    /// volume detaches after this window rather than blocking quit/teardown.
+    const SHELF_WORKER_SHUTDOWN_GRACE: Duration = Duration::from_millis(50);
+
+    struct ShelfWorkerHandle {
         tx: mpsc::Sender<WorkerMsg>,
-        join: Option<JoinHandle<()>>,
+        handle: WorkerHandle,
     }
 
     /// Strictly lazy native macOS File Shelf worker handling bookmark creation,
     /// atomic `shelf.json` persistence, and async QuickLook thumbnail requests off
     /// the UI main thread.
     ///
-    /// Spawns zero threads at launch while dormant and joins cleanly on shutdown/drop.
+    /// Spawns zero threads at launch while dormant and stops with a bounded grace
+    /// on shutdown/drop (#116).
     pub struct ShelfAdapter {
         store: Option<Arc<ShelfStore>>,
         sink: EventSink,
-        worker: Option<WorkerHandle>,
+        worker: Option<ShelfWorkerHandle>,
     }
 
     impl ShelfAdapter {
@@ -492,23 +500,18 @@ mod imp {
         }
 
         pub fn shutdown(&mut self) {
-            if let Some(mut handle) = self.worker.take() {
-                if handle.tx.send(WorkerMsg::Shutdown).is_err() {
-                    // Worker already exited.
-                }
-                if let Some(join) = handle.join.take()
-                    && join.join().is_err()
-                {
-                    // Worker exited abnormally; nothing to propagate on teardown.
-                }
+            if let Some(mut worker) = self.worker.take() {
+                // `Shutdown` queues behind any pending save, preserving the old
+                // drain ordering; the bounded stop (#116) then joins within the
+                // grace or detaches a worker stuck in a save.
+                worker.tx.send(WorkerMsg::Shutdown).ok();
+                let _ = worker.handle.stop(SHELF_WORKER_SHUTDOWN_GRACE);
             }
         }
 
         fn send(&self, msg: WorkerMsg) {
-            if let Some(worker) = &self.worker
-                && worker.tx.send(msg).is_err()
-            {
-                // Worker exited before receiving message.
+            if let Some(worker) = &self.worker {
+                worker.tx.send(msg).ok();
             }
         }
 
@@ -520,13 +523,11 @@ mod imp {
             let store = self.store.clone();
             let sink = Arc::clone(&self.sink);
 
-            let join = thread::Builder::new()
-                .name("glance-shelf".into())
-                .spawn(move || run_shelf_worker(rx, store, sink))
-                .ok();
-
-            if join.is_some() {
-                self.worker = Some(WorkerHandle { tx, join });
+            if let Ok(handle) = WorkerHandle::spawn(
+                WorkerConfig::new("glance-shelf").with_shutdown_grace(SHELF_WORKER_SHUTDOWN_GRACE),
+                move |_token| run_shelf_worker(rx, store, sink),
+            ) {
+                self.worker = Some(ShelfWorkerHandle { tx, handle });
             }
         }
     }

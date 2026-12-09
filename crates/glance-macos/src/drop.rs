@@ -82,7 +82,6 @@ mod imp {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-    use std::thread;
 
     use glance_core::diag::{self, Level};
     use glance_core::drop::{DropTarget, DropZone};
@@ -92,6 +91,7 @@ mod imp {
         classify_payload_types, default_drop_cache_path, sanitize_file_name,
     };
     use glance_core::platform::PlatformEvent;
+    use glance_core::worker::{WorkerConfig, WorkerHandle};
     use objc2::rc::Retained;
     use objc2::runtime::{Bool, NSObjectProtocol, ProtocolObject};
     use objc2::{
@@ -290,23 +290,25 @@ mod imp {
         sink: Arc<dyn Fn(PlatformEvent) + Send + Sync>,
     ) {
         let fallback_sink = Arc::clone(&sink);
-        let spawned = thread::Builder::new()
-            .name("glance-paste-image".into())
-            .spawn(move || {
-                let result = crate::pasteboard::image_bytes_as_png(data).and_then(|png| {
-                    cache().materialize_image_content_addressed(
-                        &display_name,
-                        &png,
-                        DropCacheRetention::Retained,
-                    )
-                });
-                match result {
-                    Ok(path) => sink(PlatformEvent::ShelfImagePasted { path, display_name }),
-                    Err(error) => sink(rejected(DropZone::Shelf, error)),
-                }
+        // One-shot managed worker (#116) with no owner to stop it: forget the handle
+        // so dropping it cannot cancel the work; the thread exits after delivering.
+        match WorkerHandle::spawn(WorkerConfig::new("glance-paste-image"), move |_token| {
+            let result = crate::pasteboard::image_bytes_as_png(data).and_then(|png| {
+                cache().materialize_image_content_addressed(
+                    &display_name,
+                    &png,
+                    DropCacheRetention::Retained,
+                )
             });
-        if spawned.is_err() {
-            fallback_sink(rejected(DropZone::Shelf, DropPayloadError::Unsupported));
+            match result {
+                Ok(path) => sink(PlatformEvent::ShelfImagePasted { path, display_name }),
+                Err(error) => sink(rejected(DropZone::Shelf, error)),
+            }
+        }) {
+            Ok(handle) => std::mem::forget(handle),
+            Err(_) => {
+                fallback_sink(rejected(DropZone::Shelf, DropPayloadError::Unsupported));
+            }
         }
     }
 
@@ -773,24 +775,26 @@ mod imp {
 
     fn start_image_materialization(zone: DropZone, data: Vec<u8>, sink: EventSink) {
         let fallback_sink = Arc::clone(&sink);
-        let spawned = thread::Builder::new()
-            .name("glance-drop-image".into())
-            .spawn(move || {
-                let result = cache().materialize_image_content_addressed(
-                    "Pasted Image",
-                    &data,
-                    retention_for(zone),
-                );
-                match result {
-                    Ok(path) => sink(PlatformEvent::DropFilesDropped {
-                        zone,
-                        paths: vec![path],
-                    }),
-                    Err(error) => sink(rejected(zone, error)),
-                }
-            });
-        if spawned.is_err() {
-            fallback_sink(rejected(zone, DropPayloadError::Unsupported));
+        // One-shot managed worker (#116) with no owner to stop it: forget the handle
+        // so dropping it cannot cancel the work; the thread exits after delivering.
+        match WorkerHandle::spawn(WorkerConfig::new("glance-drop-image"), move |_token| {
+            let result = cache().materialize_image_content_addressed(
+                "Pasted Image",
+                &data,
+                retention_for(zone),
+            );
+            match result {
+                Ok(path) => sink(PlatformEvent::DropFilesDropped {
+                    zone,
+                    paths: vec![path],
+                }),
+                Err(error) => sink(rejected(zone, error)),
+            }
+        }) {
+            Ok(handle) => std::mem::forget(handle),
+            Err(_) => {
+                fallback_sink(rejected(zone, DropPayloadError::Unsupported));
+            }
         }
     }
 

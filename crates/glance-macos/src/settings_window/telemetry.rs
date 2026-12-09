@@ -6,12 +6,13 @@
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Sender};
-use std::thread::{self, JoinHandle};
+use std::thread;
+use std::time::Duration;
 
 use glance_core::machine::NotchPhase;
 use glance_core::settings::{SettingsLightSampler, SettingsLightUsage, SettingsTelemetrySampler};
 use glance_core::telemetry::MemoryTelemetry;
+use glance_core::worker::{WorkerConfig, WorkerHandle, WorkerSender};
 
 /// Proves from the log that telemetry ran on the worker thread, never on main.
 fn log_sample(kind: &'static str) {
@@ -25,8 +26,11 @@ fn log_sample(kind: &'static str) {
 pub enum Request {
     Full { phase: NotchPhase, seq: u64 },
     Light,
-    Stop,
 }
+
+/// Bounded grace for telemetry worker teardown (#116): a sample stuck in a
+/// procwatch walk detaches after this window instead of blocking Settings close.
+const TELEMETRY_WORKER_SHUTDOWN_GRACE: Duration = Duration::from_millis(50);
 
 pub enum Response {
     Full(MemoryTelemetry),
@@ -43,20 +47,30 @@ pub fn live_workers() -> u64 {
     LIVE_WORKERS.load(Ordering::Relaxed)
 }
 
+/// Decrements [`LIVE_WORKERS`] when the worker body actually exits (including a
+/// detached stuck sample), so the count never claims a live thread is gone.
+struct LiveWorkerGuard;
+
+impl Drop for LiveWorkerGuard {
+    fn drop(&mut self) {
+        LIVE_WORKERS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 pub struct TelemetryQueue {
-    tx: Sender<Request>,
-    join: Option<JoinHandle<()>>,
+    tx: Option<WorkerSender<Request>>,
+    handle: Option<WorkerHandle>,
 }
 
 impl TelemetryQueue {
     pub fn start(full: SettingsTelemetrySampler, light: SettingsLightSampler) -> Self {
-        let (tx, rx) = mpsc::channel::<Request>();
-        let join = thread::Builder::new()
-            .name("glance-telemetry".into())
-            .spawn(move || {
-                while let Ok(request) = rx.recv() {
+        let spawned = WorkerHandle::spawn_with_mailbox(
+            WorkerConfig::new("glance-telemetry")
+                .with_shutdown_grace(TELEMETRY_WORKER_SHUTDOWN_GRACE),
+            move |rx, _token| {
+                let _live_worker = LiveWorkerGuard;
+                while let Some(request) = rx.recv() {
                     match request {
-                        Request::Stop => break,
                         Request::Full { phase, seq } => {
                             log_sample("full");
                             let sample = full(phase, seq);
@@ -68,23 +82,31 @@ impl TelemetryQueue {
                         }
                     }
                 }
-            })
-            .ok();
-        if join.is_some() {
-            LIVE_WORKERS.fetch_add(1, Ordering::Relaxed);
-        }
-        Self { tx, join }
+            },
+        )
+        .ok();
+        let (tx, handle) = match spawned {
+            Some((tx, handle)) => {
+                LIVE_WORKERS.fetch_add(1, Ordering::Relaxed);
+                (Some(tx), Some(handle))
+            }
+            None => (None, None),
+        };
+        Self { tx, handle }
     }
 
     pub fn request(&self, request: Request) -> bool {
-        self.tx.send(request).is_ok()
+        self.tx.as_ref().is_some_and(|tx| tx.send(request))
     }
 
     pub fn stop(&mut self) {
-        self.tx.send(Request::Stop).ok();
-        if let Some(join) = self.join.take() {
-            join.join().ok();
-            LIVE_WORKERS.fetch_sub(1, Ordering::Relaxed);
+        // Dropping our sender plus the bounded stop closes the mailbox, waking a
+        // blocked receiver; a worker stuck in a sample detaches after the grace.
+        self.tx.take();
+        if let Some(mut handle) = self.handle.take() {
+            // `LIVE_WORKERS` is decremented by the worker body's guard on exit,
+            // so a detached (still-running) sample is never reported as gone.
+            let _ = handle.stop(TELEMETRY_WORKER_SHUTDOWN_GRACE);
         }
     }
 }

@@ -19,8 +19,10 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
+
+use glance_core::worker::{WorkerConfig, WorkerHandle};
 
 use glance_core::media::{
     ArtworkDeliveryDedupe, DecodedArtwork, MediaIdentity, MediaProvider, PlaybackState,
@@ -62,6 +64,18 @@ const PROBE_THROTTLE: Duration = Duration::from_secs(1);
 const ADAPTER_ERROR_MAX_CHARS: usize = 180;
 /// Resource directory name inside `Glance.app/Contents/Resources`.
 pub const ADAPTER_RESOURCE_DIR: &str = "MediaRemoteAdapter";
+/// Bounded grace for supervisor teardown (#116): the supervisor may be inside a
+/// bounded health check (2 s) or probe (1.5 s) that cannot see `Stop` yet, so
+/// quit detaches it after this window instead of joining unconditionally. The
+/// parent-death watchdog reaps any adapter process it leaves behind.
+const SUPERVISOR_SHUTDOWN_GRACE: Duration = Duration::from_millis(25);
+/// Bounded grace for joining the adapter stdout reader after the child is killed
+/// (#116): EOF follows the kill immediately, so this only bounds a stuck pipe read.
+const READER_SHUTDOWN_GRACE: Duration = Duration::from_millis(50);
+/// Bounded grace for a probe drain reader (#116): raised to the health-check
+/// horizon because a successful `get` must not lose buffered stdout, while a
+/// drain still blocked after the child died is detached instead of joined forever.
+const DRAIN_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
 /// A tiny watchdog that re-parents to launchd when Glance exits and then terminates the
 /// adapter. `getppid` avoids relying on signal delivery or waitable zombies.
@@ -342,13 +356,32 @@ fn run_with_timeout(mut command: Command, timeout: Duration) -> Result<AdapterRu
     }
 }
 
-fn spawn_bounded_drain(
-    mut pipe: Box<dyn Read + Send>,
-    cap: usize,
-) -> io::Result<JoinHandle<Vec<u8>>> {
-    thread::Builder::new()
-        .name("glance-media-probe-drain".into())
-        .spawn(move || {
+/// One managed probe-drain worker (#116). The worker module's bodies return no
+/// value, so the drained bytes land in a shared slot the bounded join reads back.
+struct BoundedDrain {
+    worker: Option<WorkerHandle>,
+    result: Arc<Mutex<Option<Vec<u8>>>>,
+}
+
+impl BoundedDrain {
+    fn join(mut self) -> Vec<u8> {
+        if let Some(mut worker) = self.worker.take() {
+            let _ = worker.stop(DRAIN_SHUTDOWN_GRACE);
+        }
+        self.result
+            .lock()
+            .ok()
+            .and_then(|result| result.clone())
+            .unwrap_or_default()
+    }
+}
+
+fn spawn_bounded_drain(mut pipe: Box<dyn Read + Send>, cap: usize) -> io::Result<BoundedDrain> {
+    let result: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+    let result_worker = Arc::clone(&result);
+    let worker = WorkerHandle::spawn(
+        WorkerConfig::new("glance-media-probe-drain"),
+        move |_token| {
             let mut retained = Vec::new();
             let mut buf = [0u8; 8 * 1024];
             loop {
@@ -365,14 +398,19 @@ fn spawn_bounded_drain(
                     Err(_) => break,
                 }
             }
-            retained
-        })
+            if let Ok(mut slot) = result_worker.lock() {
+                *slot = Some(retained);
+            }
+        },
+    )?;
+    Ok(BoundedDrain {
+        worker: Some(worker),
+        result,
+    })
 }
 
-fn join_drains(readers: Vec<JoinHandle<Vec<u8>>>) -> (Vec<u8>, Vec<u8>) {
-    let mut outputs = readers
-        .into_iter()
-        .map(|reader| reader.join().unwrap_or_else(|_| Vec::new()));
+fn join_drains(readers: Vec<BoundedDrain>) -> (Vec<u8>, Vec<u8>) {
+    let mut outputs = readers.into_iter().map(|reader| reader.join());
     (
         outputs.next().unwrap_or_default(),
         outputs.next().unwrap_or_default(),
@@ -555,7 +593,7 @@ impl Shared {
 /// only after sustained non-system audio output is reported by CoreAudio.
 pub struct SystemMediaSupervisor {
     shared: Arc<Shared>,
-    thread: Mutex<Option<JoinHandle<()>>>,
+    worker: Mutex<Option<WorkerHandle>>,
     receiver: Mutex<Option<Receiver<Msg>>>,
     audio: Mutex<Option<AudioActivityMonitor>>,
     audio_trigger: bool,
@@ -608,7 +646,7 @@ impl SystemMediaSupervisor {
         });
         let supervisor = Self {
             shared,
-            thread: Mutex::new(None),
+            worker: Mutex::new(None),
             receiver: Mutex::new(Some(rx)),
             audio: Mutex::new(None),
             audio_trigger,
@@ -628,7 +666,7 @@ impl SystemMediaSupervisor {
     /// Spawns the event-driven supervisor thread lazily on first enable; a disabled
     /// install keeps zero helper threads alive.
     fn ensure_thread(&self) {
-        if self.thread.lock().is_ok_and(|thread| thread.is_some()) {
+        if self.worker.lock().is_ok_and(|worker| worker.is_some()) {
             return;
         }
         let receiver = self
@@ -640,13 +678,18 @@ impl SystemMediaSupervisor {
             return;
         };
         let shared = Arc::clone(&self.shared);
-        match thread::Builder::new()
-            .name("glance-media-adapter".into())
-            .spawn(move || run_supervisor(shared, receiver))
-        {
-            Ok(thread) => {
-                if let Ok(mut slot) = self.thread.lock() {
-                    *slot = Some(thread);
+        // Managed worker (#116) over the pre-created `Shared` channel: producers
+        // (audio sink, probes, reader) send through `Shared.tx` before and after
+        // this lazy spawn, so the channel stays mpsc while the lifecycle — named
+        // thread, panic containment, bounded stop — comes from `WorkerHandle`.
+        match WorkerHandle::spawn(
+            WorkerConfig::new("glance-media-adapter")
+                .with_shutdown_grace(SUPERVISOR_SHUTDOWN_GRACE),
+            move |_token| run_supervisor(shared, receiver),
+        ) {
+            Ok(worker) => {
+                if let Ok(mut slot) = self.worker.lock() {
+                    *slot = Some(worker);
                 }
             }
             Err(_) => {
@@ -735,11 +778,10 @@ impl SystemMediaSupervisor {
         if let Ok(mut audio) = self.audio.lock() {
             *audio = None;
         }
-        let thread = self.thread.lock().ok().and_then(|mut thread| thread.take());
-        if let Some(thread) = thread
-            && thread.join().is_err()
-        {
-            // Supervisor thread exited abnormally; teardown continues.
+        // Bounded (#116): `Stop` wakes an idle supervisor at once; one stuck in a
+        // health check or probe detaches after the grace instead of blocking quit.
+        if let Some(mut worker) = self.worker.lock().ok().and_then(|mut worker| worker.take()) {
+            let _ = worker.stop(SUPERVISOR_SHUTDOWN_GRACE);
         }
         if let Ok(mut receiver) = self.receiver.lock() {
             *receiver = None;
@@ -1059,10 +1101,10 @@ fn begin_helper_session(
         return;
     };
     let reader_tx = shared.tx.clone();
-    let reader = match thread::Builder::new()
-        .name("glance-media-adapter-reader".into())
-        .spawn(move || read_adapter_stream(stdout, reader_tx))
-    {
+    let reader = match WorkerHandle::spawn(
+        WorkerConfig::new("glance-media-adapter-reader").with_shutdown_grace(READER_SHUTDOWN_GRACE),
+        move |_token| read_adapter_stream(stdout, reader_tx),
+    ) {
         Ok(reader) => reader,
         Err(err) => {
             drop(child.kill());
@@ -1088,7 +1130,7 @@ fn run_helper_session_loop(
     rx: &Receiver<Msg>,
     session: &mut MediaSession,
     mut child: Child,
-    reader: JoinHandle<()>,
+    reader: WorkerHandle,
     mut watchdog: Option<Child>,
 ) {
     let helper_pid = child.id();
@@ -1449,13 +1491,13 @@ impl Shared {
     }
 }
 
-fn stop_helper(child: &mut Child, reader: JoinHandle<()>, watchdog: &mut Option<Child>) {
+fn stop_helper(child: &mut Child, mut reader: WorkerHandle, watchdog: &mut Option<Child>) {
     drop(child.kill());
     drop(child.wait());
     stop_watchdog(watchdog);
-    if reader.join().is_err() {
-        // Reader already exited; child wait above is authoritative.
-    }
+    // Bounded (#116): EOF follows the kill, so the reader normally joins at once;
+    // a pipe read stuck past the grace detaches instead of blocking teardown.
+    let _ = reader.stop(READER_SHUTDOWN_GRACE);
 }
 
 /// Samples the adapter and its parent-death watchdog and publishes their combined
