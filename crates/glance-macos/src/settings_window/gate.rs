@@ -287,29 +287,27 @@ pub fn install_key_monitor() {
                 .emit();
             let code = event.keyCode();
             // Local monitors see the event before AppKit dispatches it. Re-read the first
-            // responder on the main queue afterwards so Tab focus moves are observable.
-            std::thread::Builder::new()
-                .name("glance-key-focus".into())
-                .spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_millis(40));
-                    super::qa_schedule_main(move || {
-                        let first = super::gate_current_window()
-                            .and_then(|window| window.firstResponder())
-                            .map(|responder| {
-                                objc2::runtime::AnyObject::class(&responder)
-                                    .name()
-                                    .to_string_lossy()
-                                    .into_owned()
-                            })
-                            .unwrap_or_else(|| String::from("nil"));
-                        glance_core::diag::event(glance_core::diag::Level::Debug, "settings.input")
-                            .field("kind", "focus_after")
-                            .field("keycode", code)
-                            .field("first", first)
-                            .emit();
-                    });
-                })
-                .ok();
+            // responder on the main-thread scheduler afterwards so Tab focus moves are observable.
+            crate::scheduler::schedule_after(
+                std::time::Duration::from_millis(40),
+                crate::scheduler::ScheduleScope::GLOBAL,
+                move || {
+                    let first = super::gate_current_window()
+                        .and_then(|window| window.firstResponder())
+                        .map(|responder| {
+                            objc2::runtime::AnyObject::class(&responder)
+                                .name()
+                                .to_string_lossy()
+                                .into_owned()
+                        })
+                        .unwrap_or_else(|| String::from("nil"));
+                    glance_core::diag::event(glance_core::diag::Level::Debug, "settings.input")
+                        .field("kind", "focus_after")
+                        .field("keycode", code)
+                        .field("first", first)
+                        .emit();
+                },
+            );
         }
         event
     });

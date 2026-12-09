@@ -99,7 +99,7 @@ fn post(response: Response) {
     if let Ok(mut pending) = PENDING.lock() {
         *pending = Some(response);
     }
-    super::schedule_main_unsend(|| {
+    super::schedule_main(|| {
         let Some(response) = PENDING.lock().ok().and_then(|mut pending| pending.take()) else {
             return;
         };

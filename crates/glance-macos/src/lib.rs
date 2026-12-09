@@ -19,6 +19,7 @@ pub mod memory;
 pub mod objc_guard;
 pub mod pasteboard;
 pub mod quicklook;
+pub mod scheduler;
 pub mod settings_window;
 pub mod shelf;
 pub mod trash;
