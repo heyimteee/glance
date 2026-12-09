@@ -4,7 +4,7 @@ import AppKit
 func scenarioCLI() throws {
     var arguments = Array(CommandLine.arguments.dropFirst())
     guard let name = arguments.first else {
-        throw fail("usage: vsession-scenario <hidden-flow|reg027|reg076|menu-settings|settings-close-focus|settings-scroll|settings-size|reg-t155|shelf-hotkey|activation|preflight|gear-click-right-after-wake-negative> [--app path] [--session dir] [--activation-debug immediate] [--no-settings-qa] [--expect-fail=check[,check]]")
+        throw fail("usage: vsession-scenario <hidden-flow|reg027|reg076|menu-settings|settings-close-focus|settings-scroll|settings-size|reg-t155|shelf-hotkey|activation|preflight|gear-click-right-after-wake-negative> [--app path] [--session dir] [--slot 0...3] [--activation-debug immediate] [--no-settings-qa] [--expect-fail=check[,check]]")
     }
     arguments.removeFirst()
     if name == "safety-self-test" {
@@ -44,6 +44,13 @@ func scenarioCLI() throws {
     if !settingsQa && activationDebug != nil {
         throw fail("--no-settings-qa cannot be combined with --activation-debug")
     }
+    var slot: Int?
+    if arguments.contains("--slot") {
+        guard let rawSlot = option("--slot") else {
+            throw fail("invalid slot: --slot needs a value 0...3")
+        }
+        slot = try parseSlotValue(rawSlot)
+    }
     let visible = arguments.contains("--visible")
     if visible {
         guard let approval = option("--user-approved-away"), !approval.isEmpty,
@@ -56,7 +63,7 @@ func scenarioCLI() throws {
     var session: VSSession?
     var started = false
     if let sessionPath {
-        session = try loadSession(sessionPath)
+        session = try loadSession(sessionPath, slot: slot)
     } else if let app {
         let id = option("--id") ?? name
         let defaultDylib = URL(fileURLWithPath: CommandLine.arguments[0])
@@ -81,8 +88,11 @@ func scenarioCLI() throws {
                                    pixelRule: !arguments.contains("--no-pixel"),
                                    extraEnv: extraEnv,
                                    shelfText: option("--shelf-text"),
-                                   settingsQa: settingsQa)
+                                   settingsQa: settingsQa,
+                                   slot: slot)
         started = true
+    } else if slot != nil {
+        session = try loadSession(nil, slot: slot)
     } else {
         throw fail("scenario needs --app or --session")
     }
@@ -111,6 +121,7 @@ func scenarioCLI() throws {
                               "checks": runner.checks.map { $0.object }])
         }
         printJSON(["ok": totalFail == 0, "scenario": "chain", "session": session.runDir,
+                   "slot": session.slot,
                    "pass": totalPass, "fail": totalFail, "scenarios": summaries,
                    "setup_direct": scenarioSetupDirect])
         if started { try? stopSession(session, quiet: true) }
@@ -134,6 +145,7 @@ func scenarioCLI() throws {
         "ok": ok,
         "scenario": name,
         "session": session.runDir,
+        "slot": session.slot,
         "pid": session.pid,
         "pass": pass,
         "fail": failCount,

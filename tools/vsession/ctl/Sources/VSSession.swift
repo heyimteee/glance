@@ -56,7 +56,9 @@ func startSession(appPath: String, id: String, hidden: Bool, dylib: String,
                   activationDebug: String? = nil, tracking: Bool = true,
                   pixelRule: Bool = true, extraEnv: [String: String] = [:],
                   config: [String: String] = [:], appArgs: [String] = [],
-                  shelfText: String? = nil, settingsQa: Bool = true) throws -> VSSession {
+                  shelfText: String? = nil, settingsQa: Bool = true,
+                  slot requestedSlot: Int? = nil) throws -> VSSession {
+    let slot = try resolvedSlot(requestedSlot)
     let identity = try appIdentity(appPath)
     let allowedRoot = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("dev/glance-v13", isDirectory: true)
@@ -80,21 +82,27 @@ func startSession(appPath: String, id: String, hidden: Bool, dylib: String,
             throw fail("visible mode requires --user-approved-away <token>; idle time never authorizes")
         }
     }
-    let lockDir = cacheRoot().appendingPathComponent("lock", isDirectory: true)
+    // ADR 0013: one lock per slot (`slots/<slot>/lock`), claimed atomically by mkdir; the
+    // owner recorded in `lock/id` is "<slot>:<session id>" for stop-time ownership checks.
+    let lockDir = cacheRoot().appendingPathComponent("slots", isDirectory: true)
+        .appendingPathComponent("\(slot)", isDirectory: true)
+        .appendingPathComponent("lock", isDirectory: true)
+    try? FileManager.default.createDirectory(
+        at: lockDir.deletingLastPathComponent(), withIntermediateDirectories: true)
     do {
         try FileManager.default.createDirectory(at: lockDir, withIntermediateDirectories: false)
     } catch {
         let owner = (try? String(contentsOf: lockDir.appendingPathComponent("id"), encoding: .utf8)) ?? "?"
-        throw fail("session \(id) refused: another session is active (\(owner.trimmingCharacters(in: .whitespacesAndNewlines)))")
+        throw fail("session \(id) refused: another session is active in slot \(slot) (\(owner.trimmingCharacters(in: .whitespacesAndNewlines)))")
     }
     let lockID = lockDir.appendingPathComponent("id")
-    try? id.write(to: lockID, atomically: true, encoding: .utf8)
+    try? "\(slot):\(id)".write(to: lockID, atomically: true, encoding: .utf8)
     var keepLock = false
     defer { if !keepLock { try? FileManager.default.removeItem(at: lockDir) } }
     let stamp = ISO8601DateFormatter().string(from: Date())
     let runDir = cacheRoot()
         .appendingPathComponent("runs", isDirectory: true)
-        .appendingPathComponent("\(stamp.replacingOccurrences(of: ":", with: "-"))-\(id)",
+        .appendingPathComponent("slot-\(slot)-\(stamp.replacingOccurrences(of: ":", with: "-"))-\(id)",
                                 isDirectory: true)
     let home = runDir.appendingPathComponent("home", isDirectory: true)
     let dataDir = runDir.appendingPathComponent("data", isDirectory: true)
@@ -130,9 +138,10 @@ func startSession(appPath: String, id: String, hidden: Bool, dylib: String,
 
     var environment = ProcessInfo.processInfo.environment
     for key in environment.keys where key.hasPrefix("GLANCE_") || key.hasPrefix("DYLD_") ||
-        key == "HOME" || key == "VSESSION_DIR" {
+        key == "HOME" || key == "VSESSION_DIR" || key == "VSESSION_SLOT" {
         environment.removeValue(forKey: key)
     }
+    environment["VSESSION_SLOT"] = "\(slot)"
     environment["HOME"] = home.path
     environment["GLANCE_DATA_DIR"] = dataDir.path
     // Harness placement: QA_DIR also keeps the overlay's QA lifecycle (the prototype's working
@@ -162,7 +171,7 @@ func startSession(appPath: String, id: String, hidden: Bool, dylib: String,
     // hidden window level, tracking, monitors, enforcement or the pixel rule. They can only
     // change non-safety diagnostics (VSTATUS/VCAPTURE/VLOG/VROUTE, and explicit canaries).
     let safetyReserved: Set<String> = [
-        "HOME", "DYLD_INSERT_LIBRARIES", "GLANCE_DATA_DIR", "GLANCE_VPOINTER_LOG",
+        "HOME", "VSESSION_SLOT", "DYLD_INSERT_LIBRARIES", "GLANCE_DATA_DIR", "GLANCE_VPOINTER_LOG",
         "GLANCE_VPOINTER_CMD", "GLANCE_VHIDDEN", "GLANCE_VFOCUS", "GLANCE_VTRACK",
         "GLANCE_VMONITORS", "GLANCE_VENFORCE", "GLANCE_VNOPIXEL",
     ]
@@ -187,7 +196,7 @@ func startSession(appPath: String, id: String, hidden: Bool, dylib: String,
         pid: pid, app: identity.app, bin: identity.bin, bundleID: identity.bundleID,
         runDir: runDir.path, home: home.path, dataDir: dataDir.path, qaDir: qaDir.path,
         logPath: logPath, fifoPath: fifoPath, hidden: hidden, startedAt: stamp,
-        startStamp: processStartStamp(pid), id: id)
+        startStamp: processStartStamp(pid), id: id, slot: slot)
     try saveSession(session)
     keepLock = true
 
@@ -249,15 +258,24 @@ func stopSession(_ session: VSSession, quiet: Bool = false) throws -> [String: A
     }
     let stopped = URL(fileURLWithPath: session.runDir).appendingPathComponent("stopped")
     try? "\(Date())\n".write(to: stopped, atomically: true, encoding: .utf8)
-    if let current = try? String(contentsOf: currentFile(), encoding: .utf8),
-       current.trimmingCharacters(in: .whitespacesAndNewlines) == session.runDir {
+    // Remove only pointers that still name this run, so stopping a stale session can never
+    // detach a newer sibling that reused the slot or id after this one died.
+    for pointer in [currentSlotFile(session.slot), currentFile(for: session.id)] {
+        if pointerTarget(pointer) == session.runDir {
+            try? FileManager.default.removeItem(at: pointer)
+        }
+    }
+    if pointerTarget(currentFile()) == session.runDir {
         try? FileManager.default.removeItem(at: currentFile())
     }
-    try? FileManager.default.removeItem(at: currentFile(for: session.id))
-    let lockDir = cacheRoot().appendingPathComponent("lock", isDirectory: true)
-    if let owner = try? String(contentsOf: lockDir.appendingPathComponent("id"), encoding: .utf8),
-       owner.trimmingCharacters(in: .whitespacesAndNewlines) == session.id {
-        try? FileManager.default.removeItem(at: lockDir)
+    let lockDir = cacheRoot().appendingPathComponent("slots", isDirectory: true)
+        .appendingPathComponent("\(session.slot)", isDirectory: true)
+        .appendingPathComponent("lock", isDirectory: true)
+    if let owner = try? String(contentsOf: lockDir.appendingPathComponent("id"), encoding: .utf8) {
+        let recorded = owner.trimmingCharacters(in: .whitespacesAndNewlines)
+        if recorded == "\(session.slot):\(session.id)" || recorded == session.id {
+            try? FileManager.default.removeItem(at: lockDir)
+        }
     }
     return ["ok": true, "stopped": session.pid, "run_dir": session.runDir]
 }
