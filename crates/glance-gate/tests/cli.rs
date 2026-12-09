@@ -189,6 +189,81 @@ fn the_away_dry_run_works_on_linux_and_shows_order_estimate_and_deferred() {
     assert!(stdout.contains("--quiet-done"));
     assert!(!stdout.contains("--idle-floor"));
     assert!(!stdout.contains("away.reg154"));
+    assert!(
+        stdout.contains("\"--real-cursor-rounds\", \"10\""),
+        "the default 10 must reach the calibration write: {stdout}"
+    );
+}
+
+#[test]
+fn three_real_cursor_rounds_is_the_explicit_switch_and_flows_to_the_record() {
+    let output = command()
+        .args([
+            "dry-run",
+            "--mode",
+            "away",
+            "--away-words",
+            "coffee break",
+            "--away-at-ms",
+            "1766000000000",
+            "--real-cursor-rounds",
+            "3",
+            "--root",
+        ])
+        .arg(root())
+        .output()
+        .expect("run glance-gate away three-round dry-run");
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("real-cursor-rounds=3"), "{stdout}");
+    assert!(stdout.contains("\"--runs\", \"3\""), "{stdout}");
+    assert!(
+        stdout.contains("\"--real-cursor-rounds\", \"3\""),
+        "the switch must reach the calibration write: {stdout}"
+    );
+}
+
+#[test]
+fn fewer_than_three_real_cursor_rounds_is_refused_with_exit_64_everywhere() {
+    for args in [
+        vec![
+            "dry-run",
+            "--mode",
+            "away",
+            "--away-words",
+            "coffee break",
+            "--away-at-ms",
+            "1766000000000",
+        ],
+        vec!["dry-run", "--mode", "hidden"],
+        vec![
+            "plan",
+            "--mode",
+            "away",
+            "--away-words",
+            "coffee break",
+            "--away-at-ms",
+            "1766000000000",
+        ],
+    ] {
+        let mut full: Vec<&str> = args;
+        full.extend(["--real-cursor-rounds", "2", "--root"]);
+        let output = command()
+            .args(&full)
+            .arg(root())
+            .output()
+            .expect("run glance-gate with two rounds");
+        assert_eq!(output.status.code(), Some(64), "{full:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("--real-cursor-rounds") && stderr.contains("at least 3"),
+            "{full:?}: {stderr}"
+        );
+    }
 }
 
 #[test]

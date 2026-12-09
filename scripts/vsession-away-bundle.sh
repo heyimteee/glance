@@ -12,7 +12,8 @@
 #   GLANCE_453E07B_APP   prebuilt pre-fix app; otherwise the script clones/builds 453e07b
 #   GLANCE_453E07B_BID   its bundle id (default com.heyimteee.glance.dev)
 #   GLANCE_REPO          clone URL for the 453e07b build (default SSH origin)
-#   GLANCE_AWAY_RUNS     current real-cursor runs (default 10)
+#   GLANCE_AWAY_RUNS     current real-cursor runs (default strictly 10; minimum 3,
+#                        and 3 is an explicit switch, never the default)
 #   GLANCE_AWAY_REG154_RUNS  old-build runs (default 6)
 set -eu
 APPROVAL=""
@@ -42,6 +43,15 @@ export GLANCE_SETTINGS_ABOVE_DISCORD=1
 export GLANCE_PEER_LEVEL=4
 export GLANCE_PEER_ORIGIN=40,40
 export GLANCE_REAL_INPUT_ABOVE_USER=1
+# Refuse a below-floor rounds switch before building or starting anything.
+RUNS=${GLANCE_AWAY_RUNS:-10}
+case "$RUNS" in
+    ''|*[!0-9]*) echo "invalid GLANCE_AWAY_RUNS: $RUNS" >&2; exit 64 ;;
+esac
+[ "$RUNS" -ge 3 ] || {
+    echo "GLANCE_AWAY_RUNS below the minimum 3 (default strictly 10): $RUNS" >&2
+    exit 64
+}
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 # shellcheck source=scripts/evidence-archive.sh
 . "$ROOT/scripts/evidence-archive.sh"
@@ -53,7 +63,6 @@ S=${VSESSION_SCENARIO:-"$ROOT/tools/vsession/build/vsession-scenario"}
 FIXED=${VSESSION_FIXED:?VSESSION_FIXED is required (the fixed .dev test app path)}
 export VSESSION_FIXED="$FIXED"
 PEER=${GLANCE_PEER_APP:-"$ROOT/tools/vsession/peer/dist/GlancePeer.app"}
-RUNS=${GLANCE_AWAY_RUNS:-10}
 REG154_RUNS=${GLANCE_AWAY_REG154_RUNS:-6}
 if [ -n "${GLANCE_AWAY_OUT:-}" ]; then
     OUT=$GLANCE_AWAY_OUT
@@ -445,6 +454,7 @@ PY
 APP_COMMIT=$(cat "$FIXED/Contents/Resources/GlanceCommit" 2>/dev/null || echo unknown)
 python3 "$ROOT/scripts/vsession-calibration.py" write --root "$ROOT" \
     --run-dir "$OUT" --app-commit "$APP_COMMIT" --app-code-sha256 "$BUILD_ID" \
+    --real-cursor-rounds "$RUNS" \
     | tee -a "$LOG"
 
 echo "away bundle artifacts: $OUT"
