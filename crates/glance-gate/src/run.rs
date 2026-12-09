@@ -1780,8 +1780,7 @@ fn cleanup_failed_stage(
     handle: &ProcessHandle,
     result: &mut StageResult,
 ) {
-    // A failed stage's log stays for the user who reads the result table. A nightly executor
-    // ignores `keep` and deletes it after capturing the output for its own evidence.
+    // A failed stage's log stays for the user who reads the result table.
     result.output_path = executor.retire(handle, true);
     if !stage.starts_session || plan.mode == Mode::Away {
         // Away mode stops the session once, after the plan, on every exit path.

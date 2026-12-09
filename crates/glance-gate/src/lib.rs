@@ -17,8 +17,6 @@ pub mod executor;
 pub mod guard;
 pub mod journal;
 pub mod mac;
-pub mod nightly;
-pub mod nightly_cli;
 pub mod plan;
 pub mod preflight;
 pub mod prepare;

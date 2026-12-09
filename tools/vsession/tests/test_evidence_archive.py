@@ -171,34 +171,9 @@ class EvidenceArchiveTest(unittest.TestCase):
             self.assertEqual((newest / "nested" / "capture.txt").read_text(encoding="utf-8"), "pixels\n")
             self.assertEqual(json.loads((newest / "run.json").read_text(encoding="utf-8"))["label"], "away-3")
 
-    def test_nightly_tier_is_kept_separate_from_hidden_gate_evidence(self):
-        with tempfile.TemporaryDirectory() as root:
-            hidden = []
-            for index in range(4):
-                output = run(
-                    "new-run", "--tier", "hidden", "--label", f"gate-{index}",
-                    env={"GLANCE_EVIDENCE_ROOT": root},
-                )
-                self.assertEqual(output.returncode, 0, output.stderr)
-                hidden.append(Path(output.stdout.strip()))
-            nightly = []
-            for index in range(4):
-                output = run(
-                    "new-run", "--tier", "nightly", "--label", f"night-{index}",
-                    env={"GLANCE_EVIDENCE_ROOT": root},
-                )
-                self.assertEqual(output.returncode, 0, output.stderr)
-                nightly.append(Path(output.stdout.strip()))
-            hidden_runs = sorted((Path(root) / "runs" / "hidden").iterdir())
-            nightly_runs = sorted((Path(root) / "runs" / "nightly").iterdir())
-            self.assertEqual(len(hidden_runs), 3, "nightly must not prune hidden gate runs")
-            self.assertEqual(len(nightly_runs), 3, "nightly keeps its own newest three")
-            self.assertTrue(all(path.parent.name == "hidden" for path in hidden))
-            self.assertTrue(all(path.parent.name == "nightly" for path in nightly))
-
     def test_unknown_tier_is_refused(self):
         with tempfile.TemporaryDirectory() as root:
-            output = run("new-run", "--tier", "weekly", env={"GLANCE_EVIDENCE_ROOT": root})
+            output = run("new-run", "--tier", "nightly", env={"GLANCE_EVIDENCE_ROOT": root})
             self.assertEqual(output.returncode, 2)
             self.assertIn("tier", output.stderr)
 

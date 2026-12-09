@@ -200,7 +200,7 @@ pub enum NotRunReason {
     Deferred(String),
     /// The stage needs the shipped build; a quick-marked app is refused.
     ReleaseOnly,
-    /// The ten-run soak belongs to the gate and the nightly run, not quick.
+    /// The ten-run soak belongs to the gate, not quick.
     Soak,
     /// Affected, but after the `--first` budget.
     OverBudget,
@@ -216,9 +216,7 @@ impl NotRunReason {
             Self::ReleaseOnly => {
                 "needs the shipped build; the quick build is refused by this stage type".to_owned()
             }
-            Self::Soak => {
-                "the ten-run soak runs in the hidden gate and the nightly run, not quick".to_owned()
-            }
+            Self::Soak => "the ten-run soak runs in the hidden gate, not quick".to_owned(),
             Self::OverBudget => format!(
                 "affected, but after the {QUICK_STAGE_BUDGET_MS} ms --first budget; run the \
                  hidden gate"

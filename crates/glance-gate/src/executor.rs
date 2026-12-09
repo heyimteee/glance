@@ -195,7 +195,7 @@ pub trait Executor {
 
     /// Release a stage's captured output file once the runner has judged it. `keep` leaves the
     /// file for the user and returns its path; otherwise the executor removes it and still
-    /// returns the path it owned. A nightly deletes; the normal Gate keeps a failed stage's log.
+    /// returns the path it owned. The normal Gate keeps a failed stage's log.
     /// Adapters with no file return `None`.
     fn retire(&mut self, _handle: &ProcessHandle, _keep: bool) -> Option<String> {
         None

@@ -26,11 +26,7 @@ Defaults:
 Set `GLANCE_EVIDENCE_ROOT` to move the root (for example a larger disk). The root must be outside
 the checkout; the defaults are.
 
-Tiers are the four test tiers (`hidden`, `visible`, `real-cursor`, `real-display-perf`) plus
-`nightly`, the archive tier for nightly repeats. Nightly keeps its own newest three runs, so it
-never prunes the hidden gate's evidence. The standalone soak still writes under `hidden` (it is a
-hidden-tier process) and therefore competes with the hidden gate; moving it would edit
-`scripts/vsession-soak.sh`, which is in the no-edit list until v1.3.5 is out.
+Tiers are the four test tiers: `hidden`, `visible`, `real-cursor`, `real-display-perf`.
 
 ```sh
 python3 scripts/evidence_archive.py root                  # print the live root
