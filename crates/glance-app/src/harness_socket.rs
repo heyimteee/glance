@@ -219,7 +219,12 @@ fn wait_for(predicate: Predicate, timeout: Duration) -> Result<Snapshot, String>
 }
 
 fn snapshot_on_main() -> Result<Snapshot, String> {
-    on_main(glance_macos::settings_window::harness::snapshot)
+    // Attach the process subsystem health report (#119) so a harness snapshot shows a
+    // failed tray/edge/display install as typed state, not just a log line.
+    on_main(glance_macos::settings_window::harness::snapshot).map(|mut snapshot| {
+        snapshot.subsystems = glance_core::health::report().entries().to_vec();
+        snapshot
+    })
 }
 
 fn on_main<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
