@@ -397,6 +397,14 @@ pub fn request_malloc_trim(_delay_ms: u64) {}
 /// Captures one live [`MemoryTelemetry`] sample from `procwatch::snapshot()`, computing
 /// instantaneous CPU utilization percentage against `prev_cpu_s = Some((prev_cpu_secs, prev_time_secs))`.
 ///
+/// Heap figures come from the conditional counting gate (#120), not from
+/// `procwatch::alloc::Counting` (no longer installed): while counting is enabled - exactly
+/// while Settings shows Memory & Performance - the first sample of a session seeds the
+/// session baseline from the default malloc zone's `size_in_use`, and the displayed heap is
+/// `baseline + session delta`. `unaccounted` keeps the `procwatch` definition
+/// `footprint - heap - gauges` over that heap figure. While counting is OFF the heap is
+/// unknown (`0` bytes, `unaccounted: None`); product sampling never runs then.
+///
 /// Falls back cleanly on non-macOS hosts where `procwatch::snapshot()` returns `None`.
 pub fn sample_procwatch_telemetry(
     prev_cpu_s: Option<(f64, f64)>,
@@ -429,8 +437,18 @@ pub fn sample_procwatch_telemetry(
 
     let artwork_bytes = gauge_bytes(&snap, GAUGE_ARTWORK_RGBA, artwork_fallback);
     let shelf_thumbnail_bytes = gauge_bytes(&snap, GAUGE_SHELF_THUMBNAILS, shelf_fallback);
-    let heap_live_bytes = snap.heap.as_ref().map_or(0, |h| h.live.max(0) as u64);
-    let unaccounted_bytes = snap.unaccounted();
+    let gate = glance_core::alloc_gate::global_gate();
+    let heap_live_bytes = gated_heap_live_bytes(gate);
+    let unaccounted_bytes = match heap_live_bytes {
+        Some(heap) => {
+            let gauges_sum: i64 = snap.gauges.iter().map(|&(_, bytes)| bytes).sum();
+            let footprint = i64::try_from(snap.footprint).unwrap_or(i64::MAX);
+            let heap = i64::try_from(heap).unwrap_or(i64::MAX);
+            Some(footprint - heap - gauges_sum)
+        }
+        None => None,
+    };
+    let heap_live_bytes = heap_live_bytes.unwrap_or(0);
 
     let telemetry = MemoryTelemetry {
         footprint_bytes: snap.footprint,
@@ -448,6 +466,25 @@ pub fn sample_procwatch_telemetry(
     };
 
     (telemetry, (snap.cpu_s, now_secs))
+}
+
+/// The gated session's absolute heap live bytes, seeding the session baseline from the
+/// default malloc zone on the first sample after counting enables (#120). `None` while
+/// counting is OFF or the seed has not landed yet.
+fn gated_heap_live_bytes(gate: &glance_core::alloc_gate::AllocGate) -> Option<u64> {
+    if !gate.is_enabled() {
+        return None;
+    }
+    if let Some(heap) = gate.heap_live_bytes() {
+        return Some(heap);
+    }
+    // First full sample of this session: anchor `baseline + delta` to the zone's live
+    // bytes at this instant (`seed_baseline` subtracts the current delta itself).
+    let zone_live = malloc_zone_samples().default_zone.size_in_use;
+    if zone_live > 0 {
+        let _ = gate.seed_baseline(zone_live);
+    }
+    gate.heap_live_bytes()
 }
 
 /// Reads one named `procwatch::Gauge` from `snap`, falling back when the gauge was never set.

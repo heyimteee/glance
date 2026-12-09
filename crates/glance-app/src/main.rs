@@ -1,8 +1,22 @@
 #![forbid(unsafe_code)]
 
 // REG-070, REG-072, REG-078, REG-079, REG-095, REG-136, REG-138: see docs/regressions.md
+// REG-T120-1: counting is conditional (#120) - OFF by default with zero per-allocation
+// atomic RMWs, ON only while Settings shows Memory & Performance (see
+// `glance_core::alloc_gate` for the session-delta design).
 #[global_allocator]
-static ALLOC: procwatch::alloc::Counting = procwatch::alloc::Counting::system();
+static ALLOC: glance_macos::alloc_gate::GatedCountingAlloc =
+    glance_macos::alloc_gate::GatedCountingAlloc::system();
+
+/// Heap live bytes for gate/soak evidence lines: the gated session figure while counting
+/// is enabled, else the default malloc zone's in-use bytes.
+fn gate_heap_bytes() -> u64 {
+    glance_core::alloc_gate::gated_heap_live_bytes().unwrap_or_else(|| {
+        glance_macos::memory::malloc_zone_samples()
+            .default_zone
+            .size_in_use
+    })
+}
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
@@ -5496,7 +5510,7 @@ fn spawn_soak(
                     mb(snap.footprint_peak),
                     snap.threads.len(),
                     snap.fds,
-                    snap.heap.as_ref().map_or(0.0, |heap| mb(heap.live.max(0) as u64)),
+                    mb(gate_heap_bytes()),
                     zone_mb(zones.default_zone.size_in_use),
                     zone_mb(zones.default_zone.size_allocated),
                     zones.default_zone.frag_pct(),
@@ -5530,7 +5544,7 @@ fn spawn_soak(
             println!(
                 "SOAK_SETTLED settle_ms={final_ms} footprint_mb={settled_mb:.2} peak_mb={:.2} heap_mb={:.2} default_inuse_mb={:.2} default_alloc_mb={:.2} default_frag_pct={:.1} all_inuse_mb={:.2} all_alloc_mb={:.2} all_frag_pct={:.1} blocks={} ov_win={:?}",
                 mb(settled_snap.footprint_peak),
-                settled_snap.heap.as_ref().map_or(0.0, |heap| mb(heap.live.max(0) as u64)),
+                mb(gate_heap_bytes()),
                 zone_mb(settled_zones.default_zone.size_in_use),
                 zone_mb(settled_zones.default_zone.size_allocated),
                 settled_zones.default_zone.frag_pct(),
@@ -5657,7 +5671,7 @@ fn spawn_release_gate(
                     mb(snap.footprint_peak),
                     mb(snap.resident),
                     snap.fds,
-                    snap.heap.as_ref().map_or(0.0, |h| mb(h.live.max(0) as u64)),
+                    mb(gate_heap_bytes()),
                     artwork_rgba_bytes(),
                     shelf_thumbnail_bytes(),
                     stats.totals.presents,
@@ -5718,7 +5732,7 @@ fn spawn_release_gate(
                     settlement.transient_release_mb(),
                     mb(second.footprint),
                     mb(second.resident),
-                    second.heap.as_ref().map_or(0.0, |h| mb(h.live.max(0) as u64)),
+                    mb(gate_heap_bytes()),
                     second.fds,
                 );
                 (second, settlement)
@@ -6281,7 +6295,7 @@ fn spawn_release_gate(
                     "GATE_CYCLE cycle={cycle} had_settings={} footprint_mb={:.2} heap_mb={:.2} fds={} ov_win={:?} set_win={:?} pres={} pace={}",
                     cycle % 3 == 0,
                     mb(cyc_snap.footprint),
-                    cyc_snap.heap.as_ref().map_or(0.0, |h| mb(h.live.max(0) as u64)),
+                    mb(gate_heap_bytes()),
                     cyc_snap.fds,
                     overlay.window_number(),
                     settings_visible(&settings_slot),
@@ -6380,7 +6394,7 @@ fn spawn_release_gate(
                     "GATE_CHURN_FAST cycle={cycle} elapsed_ms={} footprint_mb={:.2} heap_mb={:.2} fds={} set_win={} ov_win={:?}",
                     cycle_start.elapsed().as_millis(),
                     mb(cycle_snap.footprint),
-                    cycle_snap.heap.as_ref().map_or(0.0, |h| mb(h.live.max(0) as u64)),
+                    mb(gate_heap_bytes()),
                     cycle_snap.fds,
                     settings_visible(&settings_slot),
                     overlay.window_number(),

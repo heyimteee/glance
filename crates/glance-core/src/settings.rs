@@ -1343,6 +1343,13 @@ impl SettingsSession {
         self.auto_sample_due = None;
     }
 
+    /// Keeps the process-global allocation-counting gate (#120) exactly aligned with
+    /// [`SettingsModel::should_poll_telemetry`]: counting runs only while Settings is
+    /// visible on the Memory & Performance tab, and stops the moment it is not.
+    fn sync_alloc_counting(&self) {
+        crate::alloc_gate::set_alloc_counting_enabled(self.model.should_poll_telemetry());
+    }
+
     /// Schedules one immediate sample, one settle sample and the visible-pane refresh cadence.
     fn sample_if_visible(&mut self, now: f64, hold_current_display: bool) {
         self.cancel_telemetry_timers();
@@ -1362,6 +1369,7 @@ impl SettingsSession {
         self.unaccounted_baseline = None;
         self.session_peak_bytes = 0;
         self.settled_footprint_bytes = None;
+        self.sync_alloc_counting();
         self.sample_if_visible(now, true);
     }
 
@@ -1369,10 +1377,16 @@ impl SettingsSession {
     /// sample on the switch turn, the full settle sample and the normal heartbeat still run.
     pub fn select_tab_presampled(&mut self, tab: SettingsTab, now: f64) -> bool {
         if !self.model.select_tab(tab) {
+            self.sync_alloc_counting();
             return false;
         }
+        self.sync_alloc_counting();
         if matches!(tab, SettingsTab::MemoryAndPerformance) {
             self.settled_footprint_bytes = None;
+            // A fresh counting session re-seeds its heap baseline at the first full
+            // sample, so the unaccounted delta rebaselines there instead of jumping by
+            // the re-attribution offset between visits.
+            self.unaccounted_baseline = None;
             self.cancel_telemetry_timers();
             self.measuring_footprint = false;
             self.auto_sample_due = Some(now + MEMORY_REFRESH_SECS);
@@ -1387,13 +1401,18 @@ impl SettingsSession {
     /// Switches panes from the sidebar; entering Memory samples immediately and shows the value.
     pub fn select_tab(&mut self, tab: SettingsTab, now: f64) -> bool {
         if !self.model.select_tab(tab) {
+            self.sync_alloc_counting();
             return false;
         }
+        self.sync_alloc_counting();
         if matches!(tab, SettingsTab::MemoryAndPerformance) {
             // Entry uses the cheap gauges so the full procwatch walk does not contend with the
             // switch frame. The full sample stays on the settle deadline (2.5 s), off the
             // interaction critical path.
             self.settled_footprint_bytes = None;
+            // See `select_tab_presampled`: the fresh counting session rebaselines the
+            // unaccounted delta at its first full sample.
+            self.unaccounted_baseline = None;
             self.cancel_telemetry_timers();
             self.measuring_footprint = false;
             if self.light_sampler.is_some() {
@@ -1412,6 +1431,7 @@ impl SettingsSession {
     /// Handles a hide/show transition.
     pub fn handle_visibility(&mut self, visible: bool, now: f64) {
         if self.model.is_visible() == visible {
+            self.sync_alloc_counting();
             return;
         }
         if visible {
@@ -1420,6 +1440,7 @@ impl SettingsSession {
             self.settled_footprint_bytes = None;
         }
         self.model.set_visible(visible);
+        self.sync_alloc_counting();
         if visible {
             self.sample_if_visible(now, true);
         } else {
@@ -1431,6 +1452,7 @@ impl SettingsSession {
     /// Cancels every timer immediately when the window closes.
     pub fn handle_close(&mut self) {
         self.model.set_visible(false);
+        self.sync_alloc_counting();
         self.cancel_telemetry_timers();
         self.measuring_footprint = false;
         self.unaccounted_baseline = None;
@@ -1499,6 +1521,7 @@ impl SettingsSession {
         self.session_peak_bytes = 0;
         self.settled_footprint_bytes = None;
         self.cancel_telemetry_timers();
+        self.sync_alloc_counting();
         if self.model.should_poll_telemetry() {
             self.measuring_footprint = true;
             self.rapid_sample_due = Some(now);
@@ -1511,6 +1534,9 @@ impl SettingsSession {
     /// Which sample is due now, without sampling. The settle/rapid deadlines clear here so a
     /// crash or a cancelled queue cannot re-request them forever.
     pub fn telemetry_due(&mut self, now: f64, allow_auto: bool) -> Option<TelemetryPlan> {
+        // Covers any direct `model_mut()` visibility/tab change that bypassed a session
+        // transition above; the alloc gate must never outlive the Memory pane.
+        self.sync_alloc_counting();
         if !allow_auto {
             self.auto_sample_due = None;
         }
