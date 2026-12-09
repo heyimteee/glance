@@ -404,12 +404,16 @@ mod imp {
                 /// The overlay is purely visual: every pointer event reaches the Rune seek bar.
                 #[unsafe(method(hitTest:))]
                 fn hit_test(&self, _point: NSPoint) -> *mut NSView {
-                    std::ptr::null_mut()
+                    crate::objc_guard::guarded(
+                        "media_time.hit_test",
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut,
+                    )
                 }
 
                 #[unsafe(method(isOpaque))]
                 fn is_opaque(&self) -> bool {
-                    false
+                    crate::objc_guard::guarded("media_time.is_opaque", false, || false)
                 }
 
         }

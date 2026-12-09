@@ -221,7 +221,7 @@ define_class!(
         /// border are plain layer properties and stay on the compositor's vector path.
         #[unsafe(method(wantsUpdateLayer))]
         fn wants_update_layer(&self) -> bool {
-            true
+            crate::objc_guard::guarded("wants_update_layer", true, || true)
         }
 
         #[unsafe(method(updateLayer))]
@@ -331,7 +331,9 @@ define_class!(
         /// Labels are decoration: a click must reach the row/table underneath, not stop here.
         #[unsafe(method(hitTest:))]
         fn hit_test(&self, _point: NSPoint) -> *mut NSView {
-            std::ptr::null_mut()
+            crate::objc_guard::guarded("hit_test", std::ptr::null_mut(), || {
+                std::ptr::null_mut()
+            })
         }
 
         #[unsafe(method(drawRect:))]
@@ -580,7 +582,9 @@ define_class!(
         /// Icons are decoration: a click must reach the control underneath, not stop here.
         #[unsafe(method(hitTest:))]
         fn hit_test(&self, _point: NSPoint) -> *mut NSView {
-            std::ptr::null_mut()
+            crate::objc_guard::guarded("hit_test", std::ptr::null_mut(), || {
+                std::ptr::null_mut()
+            })
         }
 
         #[unsafe(method(viewDidChangeEffectiveAppearance))]
@@ -818,7 +822,7 @@ define_class!(
         /// delivered to this toggle instead of being spent on the window transition (#84).
         #[unsafe(method(acceptsFirstMouse:))]
         fn accepts_first_mouse(&self, _event: *mut objc2_app_kit::NSEvent) -> bool {
-            true
+            crate::objc_guard::guarded("accepts_first_mouse", true, || true)
         }
 
         #[unsafe(method(mouseDown:))]
@@ -948,7 +952,7 @@ define_class!(
         /// delivered to this button instead of being spent on the window transition (#84).
         #[unsafe(method(acceptsFirstMouse:))]
         fn accepts_first_mouse(&self, _event: *mut objc2_app_kit::NSEvent) -> bool {
-            true
+            crate::objc_guard::guarded("accepts_first_mouse", true, || true)
         }
 
         #[unsafe(method(mouseDown:))]
@@ -1147,14 +1151,16 @@ define_class!(
         /// The row is the click target (the cell and its labels are decoration).
         #[unsafe(method(hitTest:))]
         fn hit_test(&self, _point: NSPoint) -> *mut NSView {
-            self as *const Self as *mut NSView
+            crate::objc_guard::guarded("sidebar_row_hit_test", std::ptr::null_mut(), || {
+                self as *const Self as *mut NSView
+            })
         }
 
         /// A non-activating panel is key but not main on first open; a real first click must
         /// reach the row instead of being spent activating the window.
         #[unsafe(method(acceptsFirstMouse:))]
         fn accepts_first_mouse(&self, _event: *mut objc2_app_kit::NSEvent) -> bool {
-            true
+            crate::objc_guard::guarded("accepts_first_mouse", true, || true)
         }
 
         /// Select on mouse-down, like Finder and System Settings, instead of waiting for the
@@ -1331,7 +1337,9 @@ define_class!(
         /// The cell is painted decoration; the enclosing NSTableView owns selection and clicks.
         #[unsafe(method(hitTest:))]
         fn hit_test(&self, _point: NSPoint) -> *mut NSView {
-            std::ptr::null_mut()
+            crate::objc_guard::guarded("hit_test", std::ptr::null_mut(), || {
+                std::ptr::null_mut()
+            })
         }
 
         #[unsafe(method(setSelected:))]
@@ -1713,12 +1721,14 @@ define_class!(
             // when Glance is active, the click handover after its frame, or an explicit Preview
             // re-key. AppKit's mouse-down funnel asks this too, so returning false while
             // `Waiting` is what keeps the key round-trip out of the click's first frame.
-            self.ivars().key_allowed.get()
+            crate::objc_guard::guarded("can_become_key_window", false, || {
+                self.ivars().key_allowed.get()
+            })
         }
 
         #[unsafe(method(canBecomeMainWindow))]
         fn can_become_main(&self) -> bool {
-            true
+            crate::objc_guard::guarded("can_become_main_window", true, || true)
         }
 
         /// The click boundary of a non-key panel. This only *starts* the gate: AppKit's own
@@ -1996,11 +2006,12 @@ impl SettingsWindow {
         else {
             return;
         };
-        let block = block2::RcBlock::new(move |_observer: *mut CFRunLoopObserver, _activity| {
-            crate::objc_guard::guarded_void("settings_handover_commit", || {
+        let block = crate::objc_guard::guarded_block2(
+            "settings_handover_commit",
+            move |_observer: *mut CFRunLoopObserver, _activity: CFRunLoopActivity| {
                 keep_alive.handle_commit_observer();
-            });
-        });
+            },
+        );
         // Core Animation commits its before-waiting transaction at order 2_000_000. Running one
         // step later makes this observer see the commit, not race it.
         const AFTER_CA_COMMIT_OBSERVER: isize = 2_000_001;
@@ -2101,20 +2112,18 @@ impl SettingsWindow {
         else {
             return;
         };
-        let block = block2::RcBlock::new(move || {
-            crate::objc_guard::guarded_void("settings_handover_post_commit", || {
-                super::gate::trace_mark("ho_post_commit_run");
-                let presented =
-                    keep_alive.ivars().key_handover.borrow().phase() == SettingsKeyPhase::Presented;
-                if keep_alive.ivars().key_generation.get() != expected_generation
-                    || !presented
-                    || !keep_alive.isVisible()
-                    || keep_alive.isKeyWindow()
-                {
-                    return;
-                }
-                keep_alive.request_key_after_click();
-            });
+        let block = crate::objc_guard::guarded_block0("settings_handover_post_commit", move || {
+            super::gate::trace_mark("ho_post_commit_run");
+            let presented =
+                keep_alive.ivars().key_handover.borrow().phase() == SettingsKeyPhase::Presented;
+            if keep_alive.ivars().key_generation.get() != expected_generation
+                || !presented
+                || !keep_alive.isVisible()
+                || keep_alive.isKeyWindow()
+            {
+                return;
+            }
+            keep_alive.request_key_after_click();
         });
         let Some(run_loop) = CFRunLoop::main() else {
             return;

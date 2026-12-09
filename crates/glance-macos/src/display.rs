@@ -5,7 +5,6 @@
 mod imp {
     use std::ptr::NonNull;
 
-    use block2::RcBlock;
     use glance_core::display::{DisplayGeometry, NotchGeometry, appkit_rect_to_top_down};
     use objc2::MainThreadMarker;
     use objc2::rc::Retained;
@@ -176,17 +175,14 @@ mod imp {
         ) -> Self {
             let center = NSNotificationCenter::defaultCenter();
             let queue = NSOperationQueue::mainQueue();
-            let block = RcBlock::new(move |_notification: NonNull<NSNotification>| {
-                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let block = crate::objc_guard::guarded_notification_block(
+                "display.screen_parameters",
+                move |_notification: NonNull<NSNotification>| {
                     if let Some(mtm) = MainThreadMarker::new() {
                         on_change(connected_displays(mtm));
                     }
-                }))
-                .is_err()
-                {
-                    // Never allow a Rust panic to unwind across the Objective-C FFI boundary.
-                }
-            });
+                },
+            );
 
             // SAFETY: `NSApplicationDidChangeScreenParametersNotification` is a static AppKit
             // notification name constant, and `addObserverForName_object_queue_usingBlock`

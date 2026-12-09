@@ -65,7 +65,6 @@ mod imp {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
-    use block2::RcBlock;
     use glance_core::battery::BatterySnapshot;
     use glance_core::platform::PlatformEvent;
     use objc2::MainThreadMarker;
@@ -198,7 +197,7 @@ mod imp {
         if context.is_null() {
             return;
         }
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::objc_guard::guarded_void("battery.iops_callback", || {
             // SAFETY: `context` was created with `Box::into_raw` in `BatteryMonitor::new`
             // and remains valid until `BatteryMonitor::drop` removes, invalidates, and drops
             // the `CFRunLoopSource` on the main thread before reclaiming the allocation.
@@ -223,11 +222,7 @@ mod imp {
             if should_emit {
                 (ctx.on_event)(PlatformEvent::BatteryUpdated(next));
             }
-        }))
-        .is_err()
-        {
-            // Never allow a Rust panic to unwind across the C/IOKit FFI boundary.
-        }
+        });
     }
 
     /// Main-thread RAII monitor streaming IOKit battery updates and Low Power Mode changes
@@ -289,8 +284,9 @@ mod imp {
             let lpm_alive = Arc::clone(&alive);
             let lpm_dedupe = Arc::clone(&dedupe);
             let lpm_sink = Arc::clone(&on_event);
-            let block = RcBlock::new(move |_notification: NonNull<NSNotification>| {
-                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let block = crate::objc_guard::guarded_notification_block(
+                "battery.low_power_mode",
+                move |_notification: NonNull<NSNotification>| {
                     if !lpm_alive.load(Ordering::Acquire) {
                         return;
                     }
@@ -312,12 +308,8 @@ mod imp {
                     if should_emit {
                         lpm_sink(PlatformEvent::LowPowerModeChanged { enabled });
                     }
-                }))
-                .is_err()
-                {
-                    // Never allow a Rust panic to unwind across the Objective-C FFI boundary.
-                }
-            });
+                },
+            );
 
             let center = NSNotificationCenter::defaultCenter();
             let queue = NSOperationQueue::mainQueue();

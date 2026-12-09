@@ -63,7 +63,6 @@ mod imp {
     use std::ptr::NonNull;
     use std::sync::Arc;
 
-    use block2::RcBlock;
     use glance_core::platform::PlatformEvent;
     use objc2::MainThreadMarker;
     use objc2::rc::Retained;
@@ -91,23 +90,25 @@ mod imp {
             let queue = NSOperationQueue::mainQueue();
 
             let sleep_sink = Arc::clone(&sink);
-            let will_sleep_block = RcBlock::new(move |_notification: NonNull<NSNotification>| {
-                crate::objc_guard::guarded_void("power.will_sleep", || {
+            let will_sleep_block = crate::objc_guard::guarded_notification_block(
+                "power.will_sleep",
+                move |_notification: NonNull<NSNotification>| {
                     sleep_sink(PlatformEvent::SystemWillSleep {
                         now: current_continuous_secs(),
                     });
-                });
-            });
+                },
+            );
 
             let wake_sink = sink;
-            let did_wake_block = RcBlock::new(move |_notification: NonNull<NSNotification>| {
-                crate::objc_guard::guarded_void("power.did_wake", || {
+            let did_wake_block = crate::objc_guard::guarded_notification_block(
+                "power.did_wake",
+                move |_notification: NonNull<NSNotification>| {
                     wake_sink(PlatformEvent::SystemDidWake {
                         now: current_continuous_secs(),
                         wall_epoch_secs: current_wall_epoch_secs(),
                     });
-                });
-            });
+                },
+            );
 
             // SAFETY: `NSWorkspaceWillSleepNotification` and `NSWorkspaceDidWakeNotification`
             // are static AppKit notification name constants; each

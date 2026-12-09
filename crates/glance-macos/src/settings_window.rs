@@ -4548,9 +4548,9 @@ pub fn close_active() {
 /// Dispatches cross-thread work onto AppKit's main queue, guarded against unwinding.
 fn schedule_main(work: impl FnOnce() + Send + 'static) {
     let work = std::sync::Mutex::new(Some(work));
-    let block = block2::RcBlock::new(move || {
+    let block = crate::objc_guard::guarded_block0("schedule_main", move || {
         if let Some(work) = work.lock().ok().and_then(|mut slot| slot.take()) {
-            crate::objc_guard::guarded_void("schedule_main", work);
+            work();
         }
     });
     // SAFETY: `mainQueue` is thread-safe and copies the block; the block only touches
@@ -5393,9 +5393,9 @@ pub struct PreviewState {
 /// use `unsafe` itself).
 pub fn qa_schedule_main(work: impl FnOnce() + Send + 'static) {
     let work = std::sync::Mutex::new(Some(work));
-    let block = block2::RcBlock::new(move || {
+    let block = crate::objc_guard::guarded_block0("qa_schedule_main", move || {
         if let Some(work) = work.lock().ok().and_then(|mut slot| slot.take()) {
-            crate::objc_guard::guarded_void("qa_schedule_main", work);
+            work();
         }
     });
     // SAFETY: mainQueue is thread-safe and copies the block; the block only touches main-thread

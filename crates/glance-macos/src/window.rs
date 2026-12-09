@@ -34,7 +34,6 @@ mod imp {
     use std::ffi::CString;
     use std::sync::OnceLock;
 
-    use block2::RcBlock;
     use objc2::MainThreadMarker;
     use objc2::rc::Retained;
     use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder};
@@ -300,7 +299,7 @@ mod imp {
         let Some(_mtm) = MainThreadMarker::new() else {
             return;
         };
-        let block = RcBlock::new(move || {
+        let block = crate::objc_guard::guarded_block0("window.schedule_overlay_mouse", move || {
             let _ = send_overlay_mouse(window_number, kind, x, y, clicks);
         });
         // SAFETY: the main NSOperationQueue is process-wide and the block is a valid
@@ -375,7 +374,7 @@ mod imp {
         let Some(_mtm) = MainThreadMarker::new() else {
             return;
         };
-        let block = RcBlock::new(move || {
+        let block = crate::objc_guard::guarded_block0("window.resync_overlay_pointer", move || {
             if should_run() {
                 let _ = resync_overlay_pointer_if_inside(window_number);
             }

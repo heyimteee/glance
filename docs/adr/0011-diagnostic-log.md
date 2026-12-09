@@ -24,7 +24,7 @@ tickets extend it instead of adding another sink.
    `debug`, `info`, `warn`, `error`.
 2. **Stable event codes.** Every event uses an `area.event` code (`settings.open`,
    `calendar.fetch`, `media.selection`, `hover.decision`, `diag.dropped`, `panic`,
-   `ffi.panic_contained`, ...). Codes are part of the interface: rename only with a consumer.
+   `ffi.panic`, ...). Codes are part of the interface: rename only with a consumer.
 3. **Callers never touch the filesystem.** `diag::event(...).field(...).private(...).emit()`
    enqueues to a bounded channel (256). One writer thread (`glance-diag`) owns the file and
    sleeps while idle. A full queue drops the event and counts it; the next successful write
@@ -42,7 +42,9 @@ tickets extend it instead of adding another sink.
 6. **Diagnostics, not tracing.** Log state transitions; never per-frame or sampled data. The
    in-memory ring keeps the most recent 128 lines for a future diagnostics snapshot.
 7. **Panics are evidence.** A panic hook writes `code=panic` with message, location and thread,
-   flushes briefly, then runs the previous hook. Contained panics use `ffi.panic_contained`.
+   flushes briefly, then runs the previous hook. Contained FFI panics use `ffi.panic` with
+   `context`, `location` (`file:line:col`) and the bounded, private `message` (#114, which
+   renamed `ffi.panic_contained`; the contained-panic counter is unchanged).
 8. **One process log.** The first successful `start` wins; a harness cannot retarget a running
    product's log. `flush` and `recent` are the only synchronous affordances.
 

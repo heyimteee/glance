@@ -84,7 +84,6 @@ mod imp {
     use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
     use std::thread;
 
-    use block2::RcBlock;
     use glance_core::diag::{self, Level};
     use glance_core::drop::{DropTarget, DropZone};
     use glance_core::drop_payload::{
@@ -464,7 +463,7 @@ mod imp {
 
             #[unsafe(method(wantsPeriodicDraggingUpdates))]
             fn wants_periodic_dragging_updates(&self) -> Bool {
-                Bool::NO
+                guarded("drop.wants_periodic_dragging_updates", Bool::NO, || Bool::NO)
             }
         }
 
@@ -472,7 +471,7 @@ mod imp {
             /// Pointer events pass through while no drag is in flight.
             #[unsafe(method(isFlipped))]
             fn is_flipped(&self) -> bool {
-                true
+                guarded("drop.is_flipped", true, || true)
             }
 
             #[unsafe(method(hitTest:))]
@@ -661,7 +660,7 @@ mod imp {
         let destination =
             NSURL::fileURLWithPath(&NSString::from_str(&pending_dir.to_string_lossy()));
         let options = NSDictionary::new();
-        let block = RcBlock::new({
+        let block = crate::objc_guard::guarded_block2("drop.promise_file_ready", {
             let batch = Arc::clone(&batch);
             let sink = Arc::clone(sink);
             move |url: std::ptr::NonNull<NSURL>, error: *mut NSError| {

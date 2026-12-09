@@ -67,18 +67,12 @@ mod imp {
                 let ivars = self.ivars();
                 let action = ivars.action;
                 let sink = Arc::clone(&ivars.sink);
-                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    sink(action);
-                }))
-                .is_err()
-                {
-                    // Never allow a Rust panic to unwind across the Objective-C FFI boundary.
-                }
+                crate::objc_guard::guarded_void("tray.on_menu_action", || sink(action));
             }
 
             #[unsafe(method(validateMenuItem:))]
             fn validate(&self, _sender: &NSMenuItem) -> bool {
-                true
+                crate::objc_guard::guarded("tray.validate_menu_item", true, || true)
             }
         }
     );

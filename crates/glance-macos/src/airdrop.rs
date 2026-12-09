@@ -226,7 +226,9 @@ mod imp {
                 _sharing_service: &NSSharingService,
                 _items: &NSArray,
             ) {
-                // Close fence and security-scoped URLs are already active before `performWithItems`.
+                crate::objc_guard::guarded_void("share_will_share_items", || {
+                    // Close fence and security-scoped URLs are already active before `performWithItems`.
+                });
             }
 
             #[unsafe(method(sharingService:didShareItems:))]
@@ -284,7 +286,9 @@ mod imp {
                 _sharing_service_picker: &NSSharingServicePicker,
                 _sharing_service: &NSSharingService,
             ) -> Option<Retained<ProtocolObject<dyn NSSharingServiceDelegate>>> {
-                Some(ProtocolObject::from_retained(self.retain()))
+                crate::objc_guard::guarded("share_picker_delegate", None, || {
+                    Some(ProtocolObject::from_retained(self.retain()))
+                })
             }
 
             #[unsafe(method(sharingServicePicker:didChooseSharingService:))]
@@ -294,7 +298,7 @@ mod imp {
                 service: Option<&NSSharingService>,
             ) {
                 if let Some(svc) = service {
-                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    crate::objc_guard::guarded_void("share_did_choose_service", || {
                         if let Ok(mut guard) = self.ivars().active.try_borrow_mut()
                             && let Some(sess) = guard.as_mut()
                             && sess.session_id == self.ivars().session_id
@@ -307,11 +311,7 @@ mod imp {
                             svc.setDelegate(Some(ProtocolObject::from_ref(self)));
                             sess.service = Some(svc.retain());
                         }
-                    }))
-                    .is_err()
-                    {
-                        // Never unwind across the Objective-C FFI boundary.
-                    }
+                    });
                 } else {
                     // User dismissed the Share picker without selecting a service.
                     self.finish_session(ShareFinish::Cancelled);
@@ -345,7 +345,7 @@ mod imp {
         }
 
         fn finish_session(&self, finish: ShareFinish) {
-            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::objc_guard::guarded_void("share_finish_session", || {
                 let session_id = self.ivars().session_id;
                 let sink = Arc::clone(&self.ivars().sink);
 
@@ -376,11 +376,7 @@ mod imp {
                     }
                 };
                 sink(event);
-            }))
-            .is_err()
-            {
-                // Never unwind across the Objective-C FFI boundary.
-            }
+            });
         }
     }
 

@@ -978,7 +978,9 @@ fn reg_142_store_change_notifications_are_coalesced_and_never_one_shot() {
 }
 
 /// The release profile must unwind so `objc_guard` can contain a panic, and every AppKit
-/// callback must actually run inside a guard (or be a documented pure leaf getter).
+/// callback must actually run inside the one guard: every `#[unsafe(method)]` body crosses
+/// `objc_guard`, and no raw `catch_unwind` or bare block constructor bypasses it outside
+/// `objc_guard.rs` (#114, REG-T114-1).
 // REG-143: see docs/regressions.md
 #[test]
 fn reg_143_release_unwinds_and_every_appkit_callback_is_guarded() {
@@ -1003,21 +1005,6 @@ fn reg_143_release_unwinds_and_every_appkit_callback_is_guarded() {
         "the release profile must unwind for the AppKit guards to contain a panic"
     );
 
-    // Pure leaf getters: no Rust state, no borrow, no allocation, no panic path.
-    const PURE_SELECTORS: &[&str] = &[
-        "wantsPeriodicDraggingUpdates",
-        "isFlipped",
-        "hitTest:",
-        "isOpaque",
-        "sharingService:willShareItems:",
-        "sharingServicePicker:delegateForSharingService:",
-        "validateMenuItem:",
-        "wantsUpdateLayer",
-        "acceptsFirstMouse:",
-        "canBecomeKeyWindow",
-        "canBecomeMainWindow",
-    ];
-
     let mut files = Vec::new();
     walk(
         &workspace_root().join("crates/glance-macos/src"),
@@ -1025,8 +1012,8 @@ fn reg_143_release_unwinds_and_every_appkit_callback_is_guarded() {
         &mut files,
     );
     let mut unguarded = Vec::new();
-    for file in files {
-        let source = std::fs::read_to_string(&file).unwrap_or_default();
+    for file in &files {
+        let source = std::fs::read_to_string(file).unwrap_or_default();
         let lines: Vec<&str> = source.lines().collect();
         for (index, line) in lines.iter().enumerate() {
             let Some(method_at) = line.find("#[unsafe(method") else {
@@ -1059,8 +1046,10 @@ fn reg_143_release_unwinds_and_every_appkit_callback_is_guarded() {
                     break;
                 }
             }
-            let guarded = body.contains("guarded") || body.contains("catch_unwind");
-            if !guarded && !PURE_SELECTORS.contains(&selector.as_str()) {
+            let guarded = body.contains("objc_guard::guard")
+                || body.contains("guarded")
+                || body.contains("ffi_guard::guard");
+            if !guarded {
                 unguarded.push(format!(
                     "{}:{} {selector}",
                     file.file_name()
@@ -1073,7 +1062,40 @@ fn reg_143_release_unwinds_and_every_appkit_callback_is_guarded() {
     }
     assert!(
         unguarded.is_empty(),
-        "AppKit callbacks without a catch_unwind guard: {unguarded:?}"
+        "AppKit callbacks without an objc_guard guard: {unguarded:?}"
+    );
+
+    // The guard is the only way to create an Objective-C block callback, and the only place
+    // a raw `catch_unwind` may appear: `objc_guard.rs` holds both mechanisms (#114).
+    let mut bypasses = Vec::new();
+    for file in &files {
+        if file.file_name().and_then(|name| name.to_str()) == Some("objc_guard.rs") {
+            continue;
+        }
+        let source = std::fs::read_to_string(file).unwrap_or_default();
+        for (index, line) in source.lines().enumerate() {
+            for token in [
+                "catch_unwind",
+                "RcBlock::new",
+                "ConcreteBlock",
+                "StackBlock",
+            ] {
+                if line.contains(token) {
+                    bypasses.push(format!(
+                        "{}:{} {token}",
+                        file.file_name()
+                            .and_then(|name| name.to_str())
+                            .unwrap_or("?"),
+                        index + 1
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        bypasses.is_empty(),
+        "FFI callbacks bypassing objc_guard (raw catch_unwind or bare block constructors \
+         outside objc_guard.rs): {bypasses:?}"
     );
 }
 

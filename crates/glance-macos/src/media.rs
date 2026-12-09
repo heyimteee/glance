@@ -155,7 +155,6 @@ mod imp {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
-    use block2::RcBlock;
     use glance_core::media::{
         ARTWORK_MAX_ENCODED_BYTES, ArtworkDeliveryDedupe, DecodedArtwork, MediaCommand,
         MediaIdentity, MediaProvider, MediaTrack, PlaybackState, RepeatMode,
@@ -550,8 +549,9 @@ mod imp {
         let center = NSDistributedNotificationCenter::defaultCenter();
         let ns_name = NSString::from_str(notif_name);
 
-        let block = RcBlock::new(move |notification: NonNull<NSNotification>| {
-            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let block = crate::objc_guard::guarded_notification_block(
+            "media.distributed_notification",
+            move |notification: NonNull<NSNotification>| {
                 // SAFETY: `NSDistributedNotificationCenter` delivers a valid `NSNotification`
                 // pointer for the duration of the observer block invocation.
                 let notif = unsafe { notification.as_ref() };
@@ -582,12 +582,8 @@ mod imp {
                 {
                     sink(MediaUpdate::Cleared { provider });
                 }
-            }))
-            .is_err()
-            {
-                // Never unwind across Objective-C FFI boundary.
-            }
-        });
+            },
+        );
 
         // SAFETY: `ns_name` is a valid `NSString`; `NSDistributedNotificationCenter` copies
         // `block` until `removeObserver` runs in `DistributedObserver::drop`.

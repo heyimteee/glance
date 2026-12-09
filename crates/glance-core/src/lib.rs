@@ -12,6 +12,7 @@ pub mod diag;
 pub mod display;
 pub mod drop;
 pub mod drop_payload;
+pub mod ffi_guard;
 pub mod focus;
 #[cfg(feature = "harness")]
 pub mod harness;

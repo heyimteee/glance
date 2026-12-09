@@ -361,7 +361,6 @@ mod imp {
     use std::ptr::{self, NonNull};
     use std::rc::Rc;
 
-    use block2::RcBlock;
     use glance_core::display::{DisplayFullscreenState, Rect};
     use glance_core::platform::PlatformEvent;
     use objc2::rc::{Retained, autoreleasepool};
@@ -850,8 +849,9 @@ mod imp {
             let default_center = NSNotificationCenter::defaultCenter();
 
             let make_block = |shared: Rc<RefCell<MonitorInner>>| {
-                RcBlock::new(move |_notif: NonNull<NSNotification>| {
-                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::objc_guard::guarded_notification_block(
+                    "fullscreen.notification",
+                    move |_notif: NonNull<NSNotification>| {
                         if let Some(mtm) = MainThreadMarker::new() {
                             let pending = shared
                                 .try_borrow_mut()
@@ -870,12 +870,8 @@ mod imp {
                                 }
                             }
                         }
-                    }))
-                    .is_err()
-                    {
-                        // Never allow a Rust panic to unwind across the Objective-C FFI boundary.
-                    }
-                })
+                    },
+                )
             };
 
             let space_block = make_block(Rc::clone(&inner));

@@ -47,13 +47,11 @@ mod imp {
     use std::fs::{self, OpenOptions};
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
-    use std::panic::AssertUnwindSafe;
     use std::path::PathBuf;
     use std::ptr::NonNull;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use block2::RcBlock;
     use glance_core::shelf::{ShelfEntry, shelf_text_fits};
     use objc2::rc::Retained;
     use objc2::runtime::{AnyClass, AnyObject, Bool, NSObjectProtocol, ProtocolObject};
@@ -483,10 +481,13 @@ mod imp {
         // panel out, and that notification is where the controller and temp files are released.
         let center = NSNotificationCenter::defaultCenter();
         let queue = NSOperationQueue::mainQueue();
-        let block = RcBlock::new(|_notification: NonNull<NSNotification>| {
-            // Cleanup may drop the Objective-C controller, so keep it outside any method body.
-            drop(std::panic::catch_unwind(AssertUnwindSafe(close_preview)));
-        });
+        let block = crate::objc_guard::guarded_notification_block(
+            "quicklook.resign_key",
+            |_notification: NonNull<NSNotification>| {
+                // Cleanup may drop the Objective-C controller, so keep it outside any method body.
+                let _ = close_preview();
+            },
+        );
         // SAFETY: `NSWindowDidResignKeyNotification` is a static AppKit constant; the observer
         // filters on the live panel and is removed in `close_preview`.
         let token = unsafe {
@@ -502,9 +503,12 @@ mod imp {
         // Remember a real user switch while the panel is open: a native Space/Escape close
         // keeps the app active, so it can hand the Shelf its keys back.
         USER_SWITCHED.with(|flag| flag.set(false));
-        let switched_block = RcBlock::new(|_notification: NonNull<NSNotification>| {
-            USER_SWITCHED.with(|flag| flag.set(true));
-        });
+        let switched_block = crate::objc_guard::guarded_notification_block(
+            "quicklook.user_switched",
+            |_notification: NonNull<NSNotification>| {
+                USER_SWITCHED.with(|flag| flag.set(true));
+            },
+        );
         // SAFETY: `NSApplicationDidResignActiveNotification` is a static AppKit constant; the
         // observer is removed in `close_preview`.
         let switched_token = unsafe {

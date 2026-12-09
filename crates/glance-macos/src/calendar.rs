@@ -211,20 +211,17 @@ mod imp {
         tx: mpsc::Sender<CalendarWorkerMessage>,
     ) -> StoreObserver {
         let center = NSNotificationCenter::defaultCenter();
-        let block = RcBlock::new(move |_notification: NonNull<NSNotification>| {
-            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let block = crate::objc_guard::guarded_notification_block(
+            "calendar.store_changed",
+            move |_notification: NonNull<NSNotification>| {
                 // Every notification is forwarded. `run_calendar_worker` coalesces a burst
                 // within its 50 ms window into one reconcile/fetch, then re-arms for the next
                 // burst; a one-shot latch here would silently drop every later store change.
                 if tx.send(CalendarWorkerMessage::StoreChanged).is_err() {
                     // Worker shutting down.
                 }
-            }))
-            .is_err()
-            {
-                // Never unwind across Objective-C FFI boundary.
-            }
-        });
+            },
+        );
 
         // SAFETY: `EKEventStoreChangedNotification` is a static EventKit constant,
         // `store` stays alive strictly longer than the returned `StoreObserver`, and
@@ -370,8 +367,9 @@ mod imp {
             return;
         }
 
-        let block = RcBlock::new(move |granted: Bool, _err: *mut NSError| {
-            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let block = crate::objc_guard::guarded_block2(
+            "calendar.request_events_access",
+            move |granted: Bool, _err: *mut NSError| {
                 if tx
                     .send(CalendarWorkerMessage::GrantCompleted {
                         kind: GrantKind::Events,
@@ -381,12 +379,8 @@ mod imp {
                 {
                     // Worker shutting down.
                 }
-            }))
-            .is_err()
-            {
-                // Never unwind across Objective-C FFI boundary.
-            }
-        });
+            },
+        );
         // SAFETY: `has_calendar_usage_description()` was verified non-empty. EventKit copies
         // the completion block; the request itself returns immediately.
         unsafe {
@@ -406,8 +400,9 @@ mod imp {
             return;
         }
 
-        let block = RcBlock::new(move |granted: Bool, _err: *mut NSError| {
-            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let block = crate::objc_guard::guarded_block2(
+            "calendar.request_reminders_access",
+            move |granted: Bool, _err: *mut NSError| {
                 if tx
                     .send(CalendarWorkerMessage::GrantCompleted {
                         kind: GrantKind::Reminders,
@@ -417,12 +412,8 @@ mod imp {
                 {
                     // Worker shutting down.
                 }
-            }))
-            .is_err()
-            {
-                // Never unwind across Objective-C FFI boundary.
-            }
-        });
+            },
+        );
         // SAFETY: `has_reminders_usage_description()` was verified non-empty. EventKit copies
         // the completion block; the request itself returns immediately.
         unsafe {
@@ -724,8 +715,9 @@ mod imp {
         let fallback_start = today_start_epoch_secs;
         let time_zone = time_zone.clone();
 
-        let block = RcBlock::new(move |reminders_ptr: *mut NSArray<EKReminder>| {
-            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let block = crate::objc_guard::guarded_block1(
+            "calendar.fetch_reminders",
+            move |reminders_ptr: *mut NSArray<EKReminder>| {
                 let mut parsed = Vec::new();
                 // SAFETY: EventKit passes either null or a valid `NSArray<EKReminder>` for the
                 // duration of the completion callback.
@@ -792,12 +784,8 @@ mod imp {
                     *guard = Some(parsed);
                     result_cb.1.notify_one();
                 }
-            }))
-            .is_err()
-            {
-                // Never unwind across Objective-C FFI boundary.
-            }
-        });
+            },
+        );
 
         // SAFETY: `pred` and `block` are valid; `fetch_token` is cancelled on timeout below.
         let fetch_token =

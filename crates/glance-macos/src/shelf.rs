@@ -19,7 +19,6 @@ mod imp {
     use std::sync::{Arc, Mutex, mpsc};
     use std::thread::{self, JoinHandle};
 
-    use block2::RcBlock;
     use glance_core::platform::PlatformEvent;
     use glance_core::shelf::{
         BookmarkValidation, ShelfEntry, ShelfFile, ShelfPathAvailability, ShelfStore,
@@ -366,27 +365,22 @@ mod imp {
 
         // Hold both callback and RAII security-scoped guard until XPC completion fires.
         let completion_state = Mutex::new(Some((on_done, guard)));
-        let block = RcBlock::new(
+        let block = crate::objc_guard::guarded_block2(
+            "shelf.thumbnail_completion",
             move |rep: *mut QLThumbnailRepresentation, _err: *mut NSError| {
-                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    // SAFETY: QuickLook invokes the completion handler with either null or a valid
-                    // `QLThumbnailRepresentation` pointer for the duration of the callback.
-                    let thumb = unsafe { rep.as_ref() }.and_then(|r| {
-                        // SAFETY: `CGImage` getter returns a retained `CGImage` on live rep.
-                        let cg = unsafe { r.CGImage() };
-                        cg_image_to_thumbnail(&cg)
-                    });
+                // SAFETY: QuickLook invokes the completion handler with either null or a valid
+                // `QLThumbnailRepresentation` pointer for the duration of the callback.
+                let thumb = unsafe { rep.as_ref() }.and_then(|r| {
+                    // SAFETY: `CGImage` getter returns a retained `CGImage` on live rep.
+                    let cg = unsafe { r.CGImage() };
+                    cg_image_to_thumbnail(&cg)
+                });
 
-                    let taken = completion_state.lock().ok().and_then(|mut g| g.take());
-                    if let Some((callback, scoped_guard)) = taken {
-                        // Release security-scoped access strictly before invoking user callback.
-                        drop(scoped_guard);
-                        callback(thumb);
-                    }
-                }))
-                .is_err()
-                {
-                    // Never unwind across Objective-C FFI boundary.
+                let taken = completion_state.lock().ok().and_then(|mut g| g.take());
+                if let Some((callback, scoped_guard)) = taken {
+                    // Release security-scoped access strictly before invoking user callback.
+                    drop(scoped_guard);
+                    callback(thumb);
                 }
             },
         );

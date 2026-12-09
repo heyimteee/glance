@@ -1378,7 +1378,6 @@ pub(crate) fn fetch_artwork_url_async(
     url: String,
     deliver: impl Fn(DecodedArtwork) + Send + 'static,
 ) {
-    use block2::RcBlock;
     use glance_core::media::ARTWORK_MAX_ENCODED_BYTES;
     use glance_core::media_adapter::artwork_url_is_fetchable;
     use objc2::rc::autoreleasepool;
@@ -1401,7 +1400,8 @@ pub(crate) fn fetch_artwork_url_async(
             NSURLRequestCachePolicy::ReloadIgnoringLocalCacheData,
             ARTWORK_FETCH_TIMEOUT,
         );
-        let block = RcBlock::new(
+        let block = crate::objc_guard::guarded_block3(
+            "media_adapter.artwork_fetch",
             move |data: *mut NSData, response: *mut NSURLResponse, error: *mut NSError| {
                 if !error.is_null() || data.is_null() {
                     return;

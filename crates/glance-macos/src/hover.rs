@@ -289,7 +289,6 @@ mod imp {
     use std::ptr::NonNull;
     use std::rc::Rc;
 
-    use block2::RcBlock;
     use glance_core::display::{DisplayGeometry, Rect};
     use objc2::MainThreadMarker;
     use objc2::rc::Retained;
@@ -493,8 +492,9 @@ mod imp {
                 };
 
                 let state = Rc::clone(&self.state);
-                let block = RcBlock::new(move |event: NonNull<NSEvent>| {
-                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let block = crate::objc_guard::guarded_block1(
+                    "hover.global_monitor",
+                    move |event: NonNull<NSEvent>| {
                         // SAFETY: AppKit invokes the global monitor block on the main thread
                         // with a valid, non-null `NSEvent` reference for the call duration.
                         let ev = unsafe { event.as_ref() };
@@ -540,12 +540,8 @@ mod imp {
                         if let (Some(ev), Some(cb)) = (wake_event, callback) {
                             cb(ev);
                         }
-                    }))
-                    .is_err()
-                    {
-                        // Never unwind across the Objective-C FFI boundary.
-                    }
-                });
+                    },
+                );
 
                 let mask = NSEventMask::MouseMoved
                     | NSEventMask::LeftMouseDown
@@ -578,7 +574,10 @@ mod imp {
     /// Test seam: run one pointer delivery on the main queue, after the caller's current Rune
     /// state borrow ends. This mirrors an AppKit monitor callback without moving the cursor.
     pub fn schedule_injected_pointer(deliver: impl Fn(f32, f32) + 'static, x: f32, y: f32) {
-        let block = RcBlock::new(move || deliver(x, y));
+        let block =
+            crate::objc_guard::guarded_block0("hover.schedule_injected_pointer", move || {
+                deliver(x, y)
+            });
         // SAFETY: the main queue is process-wide and the block is a valid `block2` closure;
         // AppKit copies it for the queued operation.
         unsafe { NSOperationQueue::mainQueue().addOperationWithBlock(&block) };

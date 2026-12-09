@@ -527,12 +527,14 @@ unsafe extern "C" fn process_list_changed(
     if client_data.is_null() {
         return 0;
     }
-    // SAFETY: `client_data` is an `Arc<ListenerContext>` pointer registered in `install`;
-    // the context is retained by the monitor for the listener's lifetime.
-    let context = unsafe { &*client_data.cast::<ListenerContext>() };
-    let process_objects = process_object_list();
-    install_process_listeners(&context.inner, &process_objects);
-    recompute_active(&context.inner);
+    crate::objc_guard::guarded_void("audio_activity.process_list_changed", || {
+        // SAFETY: `client_data` is an `Arc<ListenerContext>` pointer registered in `install`;
+        // the context is retained by the monitor for the listener's lifetime.
+        let context = unsafe { &*client_data.cast::<ListenerContext>() };
+        let process_objects = process_object_list();
+        install_process_listeners(&context.inner, &process_objects);
+        recompute_active(&context.inner);
+    });
     0
 }
 
@@ -545,9 +547,11 @@ unsafe extern "C" fn process_output_changed(
     if client_data.is_null() {
         return 0;
     }
-    // SAFETY: `client_data` is a retained `Arc<ListenerContext>` registered with this callback.
-    let context = unsafe { &*client_data.cast::<ListenerContext>() };
-    recompute_active(&context.inner);
+    crate::objc_guard::guarded_void("audio_activity.process_output_changed", || {
+        // SAFETY: `client_data` is a retained `Arc<ListenerContext>` registered with this callback.
+        let context = unsafe { &*client_data.cast::<ListenerContext>() };
+        recompute_active(&context.inner);
+    });
     0
 }
 
@@ -560,10 +564,12 @@ unsafe extern "C" fn default_device_changed(
     if client_data.is_null() {
         return 0;
     }
-    // SAFETY: `client_data` is a retained `Arc<ListenerContext>` registered with this callback.
-    let context = unsafe { &*client_data.cast::<ListenerContext>() };
-    install_device_listener(&context.inner, client_data);
-    recompute_active(&context.inner);
+    crate::objc_guard::guarded_void("audio_activity.default_device_changed", || {
+        // SAFETY: `client_data` is a retained `Arc<ListenerContext>` registered with this callback.
+        let context = unsafe { &*client_data.cast::<ListenerContext>() };
+        install_device_listener(&context.inner, client_data);
+        recompute_active(&context.inner);
+    });
     0
 }
 
@@ -576,8 +582,10 @@ unsafe extern "C" fn device_running_changed(
     if client_data.is_null() {
         return 0;
     }
-    // SAFETY: `client_data` is a retained `Arc<ListenerContext>` registered with this callback.
-    let context = unsafe { &*client_data.cast::<ListenerContext>() };
-    recompute_active(&context.inner);
+    crate::objc_guard::guarded_void("audio_activity.device_running_changed", || {
+        // SAFETY: `client_data` is a retained `Arc<ListenerContext>` registered with this callback.
+        let context = unsafe { &*client_data.cast::<ListenerContext>() };
+        recompute_active(&context.inner);
+    });
     0
 }

@@ -224,33 +224,37 @@ pub fn slider_value(id: &str) -> Option<f64> {
 /// Real-input diagnostic: log every left mouse-down with its window, point and hit view.
 pub fn install_mouse_monitor() {
     use objc2::runtime::AnyObject;
-    let handler = block2::RcBlock::new(|event: *mut NSEvent| -> *mut NSEvent {
-        // SAFETY: AppKit passes a live NSEvent to a local monitor on the main thread.
-        if let Some(event) = unsafe { event.as_ref() } {
-            let window = MainThreadMarker::new().and_then(|mtm| event.window(mtm));
-            let number = window.as_ref().map(|w| w.windowNumber()).unwrap_or(0);
-            let point = event.locationInWindow();
-            let hit = window
-                .as_ref()
-                .and_then(|w| w.contentView())
-                .and_then(|content| content.hitTest(point))
-                .map(|view| {
-                    objc2::runtime::AnyObject::class(&view)
-                        .name()
-                        .to_string_lossy()
-                        .into_owned()
-                })
-                .unwrap_or_else(|| String::from("nil"));
-            glance_core::diag::event(glance_core::diag::Level::Debug, "settings.input")
-                .field("kind", "mouse")
-                .field("win", number)
-                .field("x", format_args!("{:.1}", point.x))
-                .field("y", format_args!("{:.1}", point.y))
-                .field("hit", hit)
-                .emit();
-        }
-        event
-    });
+    let handler = crate::objc_guard::guarded_block1_ret(
+        "settings.gate_mouse_monitor",
+        |event: *mut NSEvent| event,
+        |event: *mut NSEvent| -> *mut NSEvent {
+            // SAFETY: AppKit passes a live NSEvent to a local monitor on the main thread.
+            if let Some(event) = unsafe { event.as_ref() } {
+                let window = MainThreadMarker::new().and_then(|mtm| event.window(mtm));
+                let number = window.as_ref().map(|w| w.windowNumber()).unwrap_or(0);
+                let point = event.locationInWindow();
+                let hit = window
+                    .as_ref()
+                    .and_then(|w| w.contentView())
+                    .and_then(|content| content.hitTest(point))
+                    .map(|view| {
+                        objc2::runtime::AnyObject::class(&view)
+                            .name()
+                            .to_string_lossy()
+                            .into_owned()
+                    })
+                    .unwrap_or_else(|| String::from("nil"));
+                glance_core::diag::event(glance_core::diag::Level::Debug, "settings.input")
+                    .field("kind", "mouse")
+                    .field("win", number)
+                    .field("x", format_args!("{:.1}", point.x))
+                    .field("y", format_args!("{:.1}", point.y))
+                    .field("hit", hit)
+                    .emit();
+            }
+            event
+        },
+    );
     // SAFETY: the monitor is installed on the main thread and the block returns the event.
     let token: Option<Retained<AnyObject>> = unsafe {
         msg_send![
@@ -266,51 +270,55 @@ pub fn install_mouse_monitor() {
 
 /// Real-input diagnostic: log every key-down and the window's first responder.
 pub fn install_key_monitor() {
-    let handler = block2::RcBlock::new(|event: *mut NSEvent| -> *mut NSEvent {
-        // SAFETY: AppKit passes a live NSEvent to a local monitor on the main thread.
-        if let Some(event) = unsafe { event.as_ref() } {
-            let window = MainThreadMarker::new().and_then(|mtm| event.window(mtm));
-            let first = window
-                .as_ref()
-                .and_then(|window| window.firstResponder())
-                .map(|responder| {
-                    objc2::runtime::AnyObject::class(&responder)
-                        .name()
-                        .to_string_lossy()
-                        .into_owned()
-                })
-                .unwrap_or_else(|| String::from("nil"));
-            glance_core::diag::event(glance_core::diag::Level::Debug, "settings.input")
-                .field("kind", "key")
-                .field("keycode", event.keyCode())
-                .field("first", first)
-                .emit();
-            let code = event.keyCode();
-            // Local monitors see the event before AppKit dispatches it. Re-read the first
-            // responder on the main-thread scheduler afterwards so Tab focus moves are observable.
-            crate::scheduler::schedule_after(
-                std::time::Duration::from_millis(40),
-                crate::scheduler::ScheduleScope::GLOBAL,
-                move || {
-                    let first = super::gate_current_window()
-                        .and_then(|window| window.firstResponder())
-                        .map(|responder| {
-                            objc2::runtime::AnyObject::class(&responder)
-                                .name()
-                                .to_string_lossy()
-                                .into_owned()
-                        })
-                        .unwrap_or_else(|| String::from("nil"));
-                    glance_core::diag::event(glance_core::diag::Level::Debug, "settings.input")
-                        .field("kind", "focus_after")
-                        .field("keycode", code)
-                        .field("first", first)
-                        .emit();
-                },
-            );
-        }
-        event
-    });
+    let handler = crate::objc_guard::guarded_block1_ret(
+        "settings.gate_key_monitor",
+        |event: *mut NSEvent| event,
+        |event: *mut NSEvent| -> *mut NSEvent {
+            // SAFETY: AppKit passes a live NSEvent to a local monitor on the main thread.
+            if let Some(event) = unsafe { event.as_ref() } {
+                let window = MainThreadMarker::new().and_then(|mtm| event.window(mtm));
+                let first = window
+                    .as_ref()
+                    .and_then(|window| window.firstResponder())
+                    .map(|responder| {
+                        objc2::runtime::AnyObject::class(&responder)
+                            .name()
+                            .to_string_lossy()
+                            .into_owned()
+                    })
+                    .unwrap_or_else(|| String::from("nil"));
+                glance_core::diag::event(glance_core::diag::Level::Debug, "settings.input")
+                    .field("kind", "key")
+                    .field("keycode", event.keyCode())
+                    .field("first", first)
+                    .emit();
+                let code = event.keyCode();
+                // Local monitors see the event before AppKit dispatches it. Re-read the first
+                // responder on the main-thread scheduler afterwards so Tab focus moves are observable.
+                crate::scheduler::schedule_after(
+                    std::time::Duration::from_millis(40),
+                    crate::scheduler::ScheduleScope::GLOBAL,
+                    move || {
+                        let first = super::gate_current_window()
+                            .and_then(|window| window.firstResponder())
+                            .map(|responder| {
+                                objc2::runtime::AnyObject::class(&responder)
+                                    .name()
+                                    .to_string_lossy()
+                                    .into_owned()
+                            })
+                            .unwrap_or_else(|| String::from("nil"));
+                        glance_core::diag::event(glance_core::diag::Level::Debug, "settings.input")
+                            .field("kind", "focus_after")
+                            .field("keycode", code)
+                            .field("first", first)
+                            .emit();
+                    },
+                );
+            }
+            event
+        },
+    );
     // SAFETY: the monitor is installed on the main thread and returns the event.
     let token: Option<Retained<AnyObject>> = unsafe {
         msg_send![
