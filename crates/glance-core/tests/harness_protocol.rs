@@ -294,6 +294,35 @@ fn requests_round_trip_as_line_delimited_json() {
     let parsed =
         parse_request(&serde_json::to_string(&wait).expect("wait encodes")).expect("wait parses");
     assert_eq!(parsed, wait);
+
+    let wake_default = format!(
+        "{{\"version\":{},\"op\":\"act\",\"action\":{{\"act\":\"simulate_wake\"}}}}",
+        PROTOCOL_VERSION
+    );
+    assert_eq!(
+        parse_request(&wake_default).expect("simulate_wake parses with default sleep_ms"),
+        Request {
+            version: PROTOCOL_VERSION,
+            kind: RequestKind::Act {
+                action: Action::SimulateWake { sleep_ms: 0 },
+            },
+        }
+    );
+    let wake_timed = Request {
+        version: PROTOCOL_VERSION,
+        kind: RequestKind::Act {
+            action: Action::SimulateWake { sleep_ms: 65_000 },
+        },
+    };
+    let line = serde_json::to_string(&wake_timed).expect("simulate_wake encodes");
+    assert!(
+        line.contains("\"act\":\"simulate_wake\""),
+        "wire line: {line}"
+    );
+    assert_eq!(
+        parse_request(&line).expect("simulate_wake parses"),
+        wake_timed
+    );
 }
 
 #[test]

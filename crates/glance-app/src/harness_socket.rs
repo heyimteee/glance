@@ -31,8 +31,13 @@ pub fn requested_path() -> Option<String> {
 }
 
 /// Starts the endpoint. `open_settings` runs the product's normal open path on the main thread
-/// and reports whether the request was accepted.
-pub fn spawn(path: String, open_settings: Arc<dyn Fn() -> bool + Send + Sync + 'static>) {
+/// and reports whether the request was accepted; `simulate_wake` triggers the product's
+/// sleep/wake resync path on the overlay thread and verifies zero overdue timers remain (#118).
+pub fn spawn(
+    path: String,
+    open_settings: Arc<dyn Fn() -> bool + Send + Sync + 'static>,
+    simulate_wake: Arc<dyn Fn(u64) -> Result<(), String> + Send + Sync + 'static>,
+) {
     match std::fs::remove_file(&path) {
         Ok(()) => {}
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -62,7 +67,7 @@ pub fn spawn(path: String, open_settings: Arc<dyn Fn() -> bool + Send + Sync + '
             for connection in listener.incoming() {
                 match connection {
                     Ok(stream) => {
-                        if let Err(err) = serve(stream, &open_settings) {
+                        if let Err(err) = serve(stream, &open_settings, &simulate_wake) {
                             eprintln!("glance: harness connection failed: {err}");
                         }
                     }
@@ -81,6 +86,7 @@ pub fn spawn(path: String, open_settings: Arc<dyn Fn() -> bool + Send + Sync + '
 fn serve(
     stream: UnixStream,
     open_settings: &Arc<dyn Fn() -> bool + Send + Sync>,
+    simulate_wake: &Arc<dyn Fn(u64) -> Result<(), String> + Send + Sync>,
 ) -> std::io::Result<()> {
     let reader = BufReader::new(stream.try_clone()?);
     let mut writer = stream;
@@ -90,7 +96,7 @@ fn serve(
             continue;
         }
         let response = match parse_request(&line) {
-            Ok(request) => handle(request, open_settings),
+            Ok(request) => handle(request, open_settings, simulate_wake),
             Err(error) => Response::error(error),
         };
         let encoded = serde_json::to_string(&response).unwrap_or_else(|error| {
@@ -106,13 +112,17 @@ fn serve(
     Ok(())
 }
 
-fn handle(request: Request, open_settings: &Arc<dyn Fn() -> bool + Send + Sync>) -> Response {
+fn handle(
+    request: Request,
+    open_settings: &Arc<dyn Fn() -> bool + Send + Sync>,
+    simulate_wake: &Arc<dyn Fn(u64) -> Result<(), String> + Send + Sync>,
+) -> Response {
     match request.kind {
         RequestKind::Snapshot => match snapshot_on_main() {
             Ok(snapshot) => Response::snapshot(snapshot),
             Err(error) => Response::error(error),
         },
-        RequestKind::Act { action } => match apply(action, open_settings) {
+        RequestKind::Act { action } => match apply(action, open_settings, simulate_wake) {
             Ok(()) => match snapshot_on_main() {
                 Ok(snapshot) => Response::snapshot(snapshot),
                 Err(error) => Response::error(error),
@@ -129,6 +139,7 @@ fn handle(request: Request, open_settings: &Arc<dyn Fn() -> bool + Send + Sync>)
 fn apply(
     action: Action,
     open_settings: &Arc<dyn Fn() -> bool + Send + Sync>,
+    simulate_wake: &Arc<dyn Fn(u64) -> Result<(), String> + Send + Sync>,
 ) -> Result<(), String> {
     match action {
         Action::Open => {
@@ -160,6 +171,7 @@ fn apply(
             on_main(move || glance_macos::settings_window::harness::act(&action))??;
             wait_for(predicate, Duration::from_secs(10)).map(|_| ())
         }
+        Action::SimulateWake { sleep_ms } => simulate_wake(sleep_ms),
     }
 }
 

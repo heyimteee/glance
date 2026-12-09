@@ -145,6 +145,7 @@ pub fn record_action(command: &PlatformCommand) {
             record.kind = "set-overlay-display";
             record.detail = Some(serde_json::json!({ "display_id": display_id }));
         }
+        PlatformCommand::ReconcileDisplays => record.kind = "reconcile-displays",
         PlatformCommand::SetPassiveEdgeFocus(_) => record.kind = "set-passive-focus",
         PlatformCommand::ScheduleTimer { kind, .. } => {
             record.kind = "schedule-timer";
@@ -345,6 +346,13 @@ enum LiveCommand {
         fenced: bool,
     },
     ForceDeepDormant,
+    SystemWillSleep {
+        now: f64,
+    },
+    SystemDidWake {
+        now: f64,
+        wall_epoch_secs: i64,
+    },
     ShareCompleted {
         id: u64,
     },
@@ -1234,6 +1242,22 @@ fn execute(
         }
         LiveCommand::ForceDeepDormant => {
             dispatch(state, tx, PlatformEvent::ForceDeepDormant);
+        }
+        LiveCommand::SystemWillSleep { now } => {
+            dispatch(state, tx, PlatformEvent::SystemWillSleep { now });
+        }
+        LiveCommand::SystemDidWake {
+            now,
+            wall_epoch_secs,
+        } => {
+            dispatch(
+                state,
+                tx,
+                PlatformEvent::SystemDidWake {
+                    now,
+                    wall_epoch_secs,
+                },
+            );
         }
         LiveCommand::SettingsOpened => {
             dispatch(state, tx, PlatformEvent::SettingsOpened);

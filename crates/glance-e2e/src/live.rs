@@ -507,6 +507,7 @@ fn construct_actions(records: &[LiveAction]) -> Vec<PlatformCommand> {
                 "set-overlay-display" => PlatformCommand::SetOverlayDisplay {
                     display_id: detail["display_id"].as_u64().map(|id| id as u32),
                 },
+                "reconcile-displays" => PlatformCommand::ReconcileDisplays,
                 "write-pasteboard" => {
                     let files = detail["files"].as_u64().unwrap_or(0) as usize;
                     let texts = detail["texts"].as_u64().unwrap_or(0) as usize;
@@ -750,6 +751,17 @@ impl NotchDriver for LiveAppDriver {
                 serde_json::json!({ "cmd": "share-cancelled", "id": session_id })
             }
             PlatformEvent::ForceDeepDormant => serde_json::json!({ "cmd": "force-deep-dormant" }),
+            PlatformEvent::SystemWillSleep { now } => {
+                serde_json::json!({ "cmd": "system-will-sleep", "now": now })
+            }
+            PlatformEvent::SystemDidWake {
+                now,
+                wall_epoch_secs,
+            } => serde_json::json!({
+                "cmd": "system-did-wake",
+                "now": now,
+                "wall_epoch_secs": wall_epoch_secs,
+            }),
             PlatformEvent::SettingsOpened => serde_json::json!({ "cmd": "settings-opened" }),
             PlatformEvent::SettingsClosed => serde_json::json!({ "cmd": "settings-closed" }),
             PlatformEvent::TimerFired { .. } => return,

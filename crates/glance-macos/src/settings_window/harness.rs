@@ -191,7 +191,9 @@ pub fn act(action: &Action) -> Result<(), String> {
             super::qa_resize(f64::from(*width), f64::from(*height));
             Ok(())
         }
-        Action::Open | Action::Reopen => Err(String::from("handled by the app host")),
+        Action::Open | Action::Reopen | Action::SimulateWake { .. } => {
+            Err(String::from("handled by the app host"))
+        }
     }
 }
 

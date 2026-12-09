@@ -7,8 +7,128 @@
 //! when `GLANCE_WAKE_TRACE` is set and a wake settles.
 
 use std::collections::VecDeque;
+use std::time::Duration;
 
 use crate::machine::NotchPhase;
+
+/// Duplicate wake notifications arriving without an intervening `SystemWillSleep` within this
+/// window (in seconds) are coalesced into one resync.
+pub const WAKE_RESYNC_DEDUP_WINDOW_SECS: f64 = 1.0;
+
+/// Why the core notch machine is re-deriving cached world state (displays, calendar, media,
+/// pending deadlines, and retained surfaces).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ResyncReason {
+    /// The host woke from system sleep (`NSWorkspaceDidWakeNotification`).
+    Wake,
+}
+
+impl ResyncReason {
+    /// Stable diagnostic field label for `power.wake_resync`.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Wake => "wake",
+        }
+    }
+}
+
+/// Structured outcome of a single wake resync.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WakeResyncOutcome {
+    pub reason: ResyncReason,
+    pub phase_before: NotchPhase,
+    pub phase_after: NotchPhase,
+    pub cleared_deadlines: u32,
+    pub calendar_refreshed: bool,
+    pub media_probed: bool,
+    pub displays_reconciled: bool,
+    pub deduplicated: bool,
+}
+
+/// Pure sleep/wake lifecycle tracker owned by [`crate::machine::NotchMachine`].
+///
+/// Tracks whether the system is currently asleep, how long it slept, whether a `DeepDormant`
+/// deadline was armed at sleep entry, and when the last wake resync ran so duplicate
+/// back-to-back wake notifications are deduplicated cleanly.
+#[derive(Clone, Debug, Default)]
+pub struct PowerLifecycle {
+    asleep: bool,
+    slept_at: Option<f64>,
+    deep_dormant_pending_at_sleep: bool,
+    last_wake_resync_at: Option<f64>,
+    wake_resync_count: u64,
+    last_outcome: Option<WakeResyncOutcome>,
+}
+
+impl PowerLifecycle {
+    /// Whether the machine last observed `SystemWillSleep` without a matching wake yet.
+    pub const fn is_asleep(&self) -> bool {
+        self.asleep
+    }
+
+    /// Number of non-deduplicated wake resyncs completed in this session.
+    pub const fn wake_resync_count(&self) -> u64 {
+        self.wake_resync_count
+    }
+
+    /// Outcome of the most recent wake resync (including deduplicated wakes), if any.
+    pub const fn last_outcome(&self) -> Option<WakeResyncOutcome> {
+        self.last_outcome
+    }
+
+    /// Records a `SystemWillSleep` notification. Returns `true` if already asleep.
+    pub fn record_will_sleep(&mut self, now: f64, deep_dormant_pending: bool) -> bool {
+        let already_asleep = self.asleep;
+        self.asleep = true;
+        if !already_asleep {
+            self.slept_at = Some(now);
+            self.deep_dormant_pending_at_sleep = deep_dormant_pending;
+        } else {
+            self.deep_dormant_pending_at_sleep |= deep_dormant_pending;
+        }
+        already_asleep
+    }
+
+    /// Returns `true` when a wake notification at `now` is a duplicate of a just-completed
+    /// wake with no intervening `SystemWillSleep`.
+    pub fn should_deduplicate_wake(&self, now: f64) -> bool {
+        if self.asleep {
+            return false;
+        }
+        self.last_wake_resync_at
+            .is_some_and(|last| now >= last && (now - last) < WAKE_RESYNC_DEDUP_WINDOW_SECS)
+    }
+
+    /// Consumes the active sleep interval, returning `(elapsed, deep_dormant_was_pending)` if
+    /// the machine was asleep.
+    pub fn consume_sleep_window(&mut self, now: Option<f64>) -> Option<(Duration, bool)> {
+        if !self.asleep {
+            return None;
+        }
+        self.asleep = false;
+        let slept_at = self.slept_at.take();
+        let deep_dormant_pending = self.deep_dormant_pending_at_sleep;
+        self.deep_dormant_pending_at_sleep = false;
+        let elapsed = match (slept_at, now) {
+            (Some(start), Some(end)) if end.is_finite() && start.is_finite() && end >= start => {
+                Duration::from_secs_f64(end - start)
+            }
+            _ => Duration::ZERO,
+        };
+        Some((elapsed, deep_dormant_pending))
+    }
+
+    /// Records the outcome of a completed (or deduplicated) wake resync.
+    pub fn record_wake_outcome(&mut self, now: Option<f64>, outcome: WakeResyncOutcome) {
+        if !outcome.deduplicated {
+            self.wake_resync_count = self.wake_resync_count.saturating_add(1);
+            if let Some(at) = now.filter(|v| v.is_finite()) {
+                self.last_wake_resync_at = Some(at);
+            }
+        }
+        self.last_outcome = Some(outcome);
+    }
+}
 
 /// Number of wakes retained for diagnostics. Old samples are dropped from the front.
 pub const WAKE_TRACE_CAPACITY: usize = 16;

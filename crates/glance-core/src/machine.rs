@@ -4,7 +4,7 @@ use rune_core::machine::{Attempt, Effects, Seq};
 use serde::{Deserialize, Serialize};
 
 use crate::battery::{BatterySnapshot, BatteryState};
-use crate::calendar::CalendarState;
+use crate::calendar::{CalendarAuthStatus, CalendarState, CalendarWeekRequest};
 use crate::config::{AppConfig, CompactPillLayout};
 use crate::diag::Level;
 use crate::display::{
@@ -14,6 +14,7 @@ use crate::display::{
 use crate::drop::{DropLayout, DropState, DropTarget, DropZone};
 use crate::media::{
     DecodedArtwork, MediaCommand, MediaIdentity, MediaProvider, MediaState, MediaTrack,
+    PlaybackState,
 };
 use crate::platform::{
     OverlayInputMode, PlatformBridge, PlatformCommand, PlatformEvent, SettingsTab,
@@ -21,6 +22,8 @@ use crate::platform::{
 };
 use crate::share::{ShareAnchor, ShareFileSpec, ShareState, ShareTarget};
 use crate::shelf::ShelfState;
+use crate::wake::PowerLifecycle;
+pub use crate::wake::{ResyncReason, WakeResyncOutcome};
 
 /// High-level lifecycle and visual tier of the Glance notch shell.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -48,6 +51,16 @@ impl NotchPhase {
 
     pub const fn is_expanded(self) -> bool {
         matches!(self, Self::ExpandedNotch)
+    }
+
+    /// Stable snake_case diagnostic label for structured logs.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::WarmDormant => "warm_dormant",
+            Self::DeepDormant => "deep_dormant",
+            Self::CompactPill => "compact_pill",
+            Self::ExpandedNotch => "expanded_notch",
+        }
     }
 }
 
@@ -184,6 +197,8 @@ pub struct NotchMachine {
     share: ShareState,
     /// Whether the scoped `Cmd+V` shortcut is currently registered for a hover-expanded notch.
     shelf_paste_shortcut_registered: bool,
+    /// System sleep/wake lifecycle state and wake-resync deduplication.
+    power: PowerLifecycle,
 }
 
 impl NotchMachine {
@@ -250,6 +265,7 @@ impl NotchMachine {
             shelf: ShelfState::new(),
             share: ShareState::new(),
             shelf_paste_shortcut_registered: false,
+            power: PowerLifecycle::default(),
         }
     }
 
@@ -380,6 +396,26 @@ impl NotchMachine {
         self.prewarmed_surface
     }
 
+    /// Whether the overlay GPU surface is currently released/parked.
+    pub const fn is_gpu_released(&self) -> bool {
+        self.gpu_released
+    }
+
+    /// Whether the machine last observed `SystemWillSleep` without a subsequent wake yet.
+    pub const fn is_system_asleep(&self) -> bool {
+        self.power.is_asleep()
+    }
+
+    /// Number of non-deduplicated wake resyncs completed in this session.
+    pub const fn wake_resync_count(&self) -> u64 {
+        self.power.wake_resync_count()
+    }
+
+    /// Outcome of the most recent wake resync (including deduplicated wakes), if any.
+    pub const fn last_wake_resync(&self) -> Option<WakeResyncOutcome> {
+        self.power.last_outcome()
+    }
+
     /// Whether the scoped `Cmd+V` shortcut is claimed for the hover-expanded notch.
     pub const fn is_shelf_paste_shortcut_registered(&self) -> bool {
         self.shelf_paste_shortcut_registered
@@ -391,6 +427,7 @@ impl NotchMachine {
             || self.pending_hover_leave.is_some()
             || self.pending_deep_dormant.is_some()
             || self.pending_gpu_release.is_some()
+            || self.pending_preview.is_some()
             || self.calendar.has_pending_timer()
             || self.media.has_pending_timer()
             || self.battery.has_pending_timer()
@@ -607,6 +644,20 @@ impl NotchMachine {
         // reopening it. It is meaningful only while the machine believes the pointer is inside;
         // if it can be set without that belief, a leave the disabled monitor cannot observe
         // fences hover until an unrelated event (03-F1 / REG-025).
+        debug_assert!(
+            !self.dismissed || self.pointer_inside,
+            "the dismissal fence must never outlive real pointer presence"
+        );
+        self.enforce_hover_wake(effects)
+    }
+
+    /// Re-derives cached world state (calendar day/midnight, media playback clock, displays,
+    /// pending deadlines, and retained surfaces) in one coherent pass.
+    ///
+    /// Routes through [`Self::enforce_hover_wake`] so Settings-open and display-suspended
+    /// invariants stay structural.
+    pub fn resync(&mut self, reason: ResyncReason) -> Effects<PlatformCommand> {
+        let effects = self.execute_resync(reason, None, None);
         debug_assert!(
             !self.dismissed || self.pointer_inside,
             "the dismissal fence must never outlive real pointer presence"
@@ -860,6 +911,11 @@ impl NotchMachine {
             PlatformEvent::MediaTransport { command, now_secs } => {
                 self.on_media_transport(command, now_secs)
             }
+            PlatformEvent::SystemWillSleep { now } => self.on_system_will_sleep(now),
+            PlatformEvent::SystemDidWake {
+                now,
+                wall_epoch_secs,
+            } => self.on_system_did_wake(now, wall_epoch_secs),
         }
     }
 
@@ -1900,6 +1956,311 @@ impl NotchMachine {
         }
     }
 
+    fn on_system_will_sleep(&mut self, now: f64) -> Effects<PlatformCommand> {
+        let phase_before = self.phase;
+        let had_pending_timers = self.has_pending_timers();
+        let deep_dormant_pending =
+            self.pending_deep_dormant.is_some() || self.phase == NotchPhase::ExpandedNotch;
+        let already_asleep = self.power.record_will_sleep(now, deep_dormant_pending);
+        crate::diag::event(Level::Info, "power.will_sleep")
+            .field("phase", phase_before.label())
+            .field("had_pending_timers", had_pending_timers)
+            .field("already_asleep", already_asleep)
+            .emit();
+        if already_asleep {
+            return Effects::none();
+        }
+
+        // Quiesce every pending deadline so nothing misfires mid-sleep.
+        let mut effects = self.cancel_all_timers();
+        effects.extend(self.calendar.cancel_midnight_timer());
+        if self.media.has_pending_timer() {
+            effects.extend(self.media.cancel_pause_grace());
+            if self
+                .media
+                .track()
+                .is_some_and(|track| track.playback_state != PlaybackState::Playing)
+            {
+                self.media_active = false;
+            }
+        }
+        effects.extend(self.battery.dismiss_alert());
+
+        // Clear transient pointer/drag/share holds and disarm passive wake while asleep.
+        self.hovered = false;
+        self.pointer_inside = false;
+        self.dismissed = false;
+        self.drop.clear();
+        self.pending_airdrop_drop = None;
+        self.close_fenced = false;
+        effects.extend(self.share.cancel_active());
+        effects.extend(self.unregister_shelf_paste_shortcut());
+        effects.push(PlatformCommand::ReleaseOverlayKeys);
+        effects.push(PlatformCommand::SetPassiveEdgeFocus(None));
+        effects.push(PlatformCommand::SetPassiveEdgeMonitor { enabled: false });
+
+        match self.phase {
+            NotchPhase::ExpandedNotch => {
+                self.calendar.on_notch_collapsed();
+                self.share.clear_transient_on_collapse();
+                self.prewarmed_surface = false;
+                self.gpu_released = true;
+                effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::None));
+                if self.display_suspended {
+                    self.phase = NotchPhase::DeepDormant;
+                    effects.push(PlatformCommand::ParkGpuSurface);
+                } else {
+                    self.phase = NotchPhase::WarmDormant;
+                    effects.push(PlatformCommand::ReleaseGpuSurface);
+                }
+            }
+            NotchPhase::CompactPill => {
+                self.prewarmed_surface = false;
+                self.gpu_released = true;
+                effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::None));
+                if self.display_suspended {
+                    self.phase = NotchPhase::DeepDormant;
+                    effects.push(PlatformCommand::ParkGpuSurface);
+                } else {
+                    self.phase = NotchPhase::WarmDormant;
+                    effects.push(PlatformCommand::ReleaseGpuSurface);
+                }
+            }
+            NotchPhase::WarmDormant => {
+                self.prewarmed_surface = false;
+                if !self.gpu_released {
+                    self.gpu_released = true;
+                    effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::None));
+                    effects.push(PlatformCommand::ReleaseGpuSurface);
+                }
+            }
+            NotchPhase::DeepDormant => {
+                effects.extend(self.park_prewarmed_surface());
+            }
+        }
+        effects
+    }
+
+    fn on_system_did_wake(&mut self, now: f64, wall_epoch_secs: i64) -> Effects<PlatformCommand> {
+        if self.power.should_deduplicate_wake(now) {
+            let outcome = WakeResyncOutcome {
+                reason: ResyncReason::Wake,
+                phase_before: self.phase,
+                phase_after: self.phase,
+                cleared_deadlines: 0,
+                calendar_refreshed: false,
+                media_probed: false,
+                displays_reconciled: false,
+                deduplicated: true,
+            };
+            self.power.record_wake_outcome(Some(now), outcome);
+            Self::log_wake_resync(outcome);
+            return Effects::none();
+        }
+        self.execute_resync(ResyncReason::Wake, Some(now), Some(wall_epoch_secs))
+    }
+
+    fn execute_resync(
+        &mut self,
+        reason: ResyncReason,
+        now: Option<f64>,
+        _wall_epoch_secs: Option<i64>,
+    ) -> Effects<PlatformCommand> {
+        let phase_before = self.phase;
+        let mut effects = Effects::none();
+        let mut cleared_deadlines: u32 = 0;
+
+        let deep_dormant_pending = self.pending_deep_dormant.is_some();
+        if self.pending_hover_enter.is_some() {
+            cleared_deadlines = cleared_deadlines.saturating_add(1);
+            effects.extend(self.cancel_hover_enter());
+        }
+        if self.pending_synthetic_hover.is_some() {
+            cleared_deadlines = cleared_deadlines.saturating_add(1);
+            effects.extend(self.cancel_synthetic_hover());
+        }
+        if self.pending_hover_leave.is_some() {
+            cleared_deadlines = cleared_deadlines.saturating_add(1);
+            effects.extend(self.cancel_hover_leave());
+        }
+        if deep_dormant_pending {
+            cleared_deadlines = cleared_deadlines.saturating_add(1);
+            effects.extend(self.cancel_deep_dormant());
+        }
+        if self.pending_gpu_release.is_some() {
+            cleared_deadlines = cleared_deadlines.saturating_add(1);
+            effects.extend(self.cancel_gpu_release());
+        }
+        if self.pending_preview.is_some() {
+            cleared_deadlines = cleared_deadlines.saturating_add(1);
+            effects.extend(self.cancel_preview());
+        }
+        if self.calendar.has_pending_timer() {
+            cleared_deadlines = cleared_deadlines.saturating_add(1);
+            effects.extend(self.calendar.cancel_midnight_timer());
+        }
+        if self.media.has_pending_timer() {
+            cleared_deadlines = cleared_deadlines.saturating_add(1);
+            effects.extend(self.media.cancel_pause_grace());
+            if self
+                .media
+                .track()
+                .is_some_and(|track| track.playback_state != PlaybackState::Playing)
+            {
+                self.media_active = false;
+            }
+        }
+        if self.battery.has_pending_timer() || self.battery.has_active_alert() {
+            if self.battery.has_pending_timer() {
+                cleared_deadlines = cleared_deadlines.saturating_add(1);
+            }
+            effects.extend(self.battery.dismiss_alert());
+        }
+
+        // Clear stale pointer/drag/share/prewarm holds from before sleep.
+        self.hovered = false;
+        self.pointer_inside = false;
+        self.dismissed = false;
+        self.drop.clear();
+        self.pending_airdrop_drop = None;
+        self.close_fenced = false;
+        effects.extend(self.share.cancel_active());
+        effects.extend(self.park_prewarmed_surface());
+        effects.extend(self.unregister_shelf_paste_shortcut());
+
+        let sleep_window = self.power.consume_sleep_window(now);
+        let (deep_dormant_due, remaining_deep_dormant) = match sleep_window {
+            Some((elapsed, was_pending)) => {
+                let armed = was_pending || deep_dormant_pending;
+                if !armed {
+                    (false, None)
+                } else if self.config.deep_dormant_timeout.is_zero()
+                    || elapsed >= self.config.deep_dormant_timeout
+                {
+                    (true, None)
+                } else {
+                    (
+                        false,
+                        Some(self.config.deep_dormant_timeout.saturating_sub(elapsed)),
+                    )
+                }
+            }
+            // Without an explicit sleep start timestamp, any pending deep-dormant deadline is
+            // treated as overdue so no stale deadline survives wake.
+            None => (deep_dormant_pending, None),
+        };
+
+        // Reconcile phase and retained surface consistency.
+        if self.display_suspended {
+            if self.phase != NotchPhase::DeepDormant || !self.gpu_released {
+                effects.extend(self.enter_suspended());
+            }
+        } else if self.phase == NotchPhase::ExpandedNotch {
+            effects.extend(self.collapse_from_expanded());
+            if self.phase == NotchPhase::WarmDormant && deep_dormant_due {
+                effects.extend(self.enter_deep_dormant(false));
+            }
+        } else if self.should_show_compact_pill() {
+            effects.extend(self.enter_compact_pill());
+        } else if self.phase == NotchPhase::DeepDormant || deep_dormant_due {
+            if self.phase != NotchPhase::DeepDormant || !self.gpu_released {
+                effects.extend(self.enter_deep_dormant(true));
+            } else {
+                effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::None));
+                effects.push(PlatformCommand::SetPassiveEdgeFocus(None));
+                effects.push(PlatformCommand::SetPassiveEdgeMonitor { enabled: true });
+            }
+        } else {
+            self.phase = NotchPhase::WarmDormant;
+            effects.push(PlatformCommand::ReleaseOverlayKeys);
+            effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::None));
+            if !self.gpu_released {
+                self.gpu_released = true;
+                effects.push(PlatformCommand::ReleaseGpuSurface);
+            }
+            effects.push(PlatformCommand::SetPassiveEdgeFocus(None));
+            effects.push(PlatformCommand::SetPassiveEdgeMonitor { enabled: true });
+            if !self.settings_open {
+                if let Some(remaining) = remaining_deep_dormant {
+                    let attempt = self.deep_dormant_seq.next();
+                    self.pending_deep_dormant = Some(attempt);
+                    effects.push(PlatformCommand::ScheduleTimer {
+                        kind: TimerKind::DeepDormant,
+                        attempt,
+                        delay: remaining,
+                    });
+                } else if self.config.deep_dormant_timeout.is_zero() {
+                    effects.extend(self.enter_deep_dormant(false));
+                }
+            }
+        }
+
+        // 1. Calendar refresh: force day/midnight & current-week recheck if authorized, or
+        //    recheck TCC if initialized without access. Never touch EventKit when disabled.
+        let mut calendar_refreshed = false;
+        if self.calendar.is_enabled() {
+            match self.calendar.auth_status() {
+                CalendarAuthStatus::Authorized => {
+                    self.calendar.on_notch_collapsed();
+                    effects.push(PlatformCommand::RefreshCalendar {
+                        week: CalendarWeekRequest::Today,
+                    });
+                    calendar_refreshed = true;
+                }
+                CalendarAuthStatus::NotDetermined | CalendarAuthStatus::Denied
+                    if self.calendar.is_initialized() =>
+                {
+                    effects.push(PlatformCommand::RecheckCalendarAuth);
+                }
+                CalendarAuthStatus::NotDetermined
+                | CalendarAuthStatus::Denied
+                | CalendarAuthStatus::Disabled => {}
+            }
+        }
+
+        // 2. Media probe: re-anchor playback clock & active source after sleep.
+        effects.push(PlatformCommand::ProbeMediaNowPlaying);
+        let media_probed = true;
+
+        // 3. Display reconciliation: re-pin target display and re-read displays + fullscreen.
+        if let Some(active) = self.active_display.as_ref()
+            && !self.display_suspended
+        {
+            effects.push(PlatformCommand::SetOverlayDisplay {
+                display_id: Some(active.display_id),
+            });
+        }
+        effects.push(PlatformCommand::ReconcileDisplays);
+        let displays_reconciled = true;
+
+        let outcome = WakeResyncOutcome {
+            reason,
+            phase_before,
+            phase_after: self.phase,
+            cleared_deadlines,
+            calendar_refreshed,
+            media_probed,
+            displays_reconciled,
+            deduplicated: false,
+        };
+        self.power.record_wake_outcome(now, outcome);
+        Self::log_wake_resync(outcome);
+        effects
+    }
+
+    fn log_wake_resync(outcome: WakeResyncOutcome) {
+        crate::diag::event(Level::Info, "power.wake_resync")
+            .field("reason", outcome.reason.label())
+            .field("phase_before", outcome.phase_before.label())
+            .field("phase_after", outcome.phase_after.label())
+            .field("cleared_deadlines", outcome.cleared_deadlines)
+            .field("calendar_refreshed", outcome.calendar_refreshed)
+            .field("media_probed", outcome.media_probed)
+            .field("displays_reconciled", outcome.displays_reconciled)
+            .field("deduplicated", outcome.deduplicated)
+            .emit();
+    }
+
     fn on_force_deep_dormant(&mut self) -> Effects<PlatformCommand> {
         self.calendar.on_notch_collapsed();
         self.hovered = false;
@@ -2675,6 +3036,13 @@ impl<P: PlatformBridge> NotchSession<P> {
 
     pub fn dispatch(&mut self, event: PlatformEvent) {
         let effects = self.machine.handle(event);
+        for cmd in effects {
+            self.platform.execute(cmd);
+        }
+    }
+
+    pub fn resync(&mut self, reason: ResyncReason) {
+        let effects = self.machine.resync(reason);
         for cmd in effects {
             self.platform.execute(cmd);
         }

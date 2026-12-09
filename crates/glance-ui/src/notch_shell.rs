@@ -962,13 +962,27 @@ impl NotchShellState {
             &event,
             PlatformEvent::PointerLeftNotch
                 | PlatformEvent::ForceDeepDormant
+                | PlatformEvent::SystemWillSleep { .. }
+                | PlatformEvent::SystemDidWake { .. }
                 | PlatformEvent::PointerWakeArmed {
                     pointer_inside: false
                 }
         );
+        let is_power_transition = matches!(
+            &event,
+            PlatformEvent::SystemWillSleep { .. } | PlatformEvent::SystemDidWake { .. }
+        );
 
-        if let PlatformEvent::CalendarUpdated { now_epoch_secs, .. } = &event {
-            self.calendar_now_epoch_secs = *now_epoch_secs;
+        match &event {
+            PlatformEvent::CalendarUpdated { now_epoch_secs, .. } => {
+                self.calendar_now_epoch_secs = *now_epoch_secs;
+            }
+            PlatformEvent::SystemDidWake {
+                wall_epoch_secs, ..
+            } if *wall_epoch_secs > 0 => {
+                self.calendar_now_epoch_secs = *wall_epoch_secs;
+            }
+            _ => {}
         }
 
         let thumb_upload_id = match &event {
@@ -1007,7 +1021,15 @@ impl NotchShellState {
                 .field("items", items)
                 .emit();
         }
-        let defer_collapse = self.sync_shell_presentation(prev_phase, prev_dims, tx);
+        let defer_collapse = if is_power_transition {
+            self.deferred_collapse.clear();
+            self.park_settle_frames = 0;
+            self.park_settle_dims = None;
+            self.presentation.reset();
+            false
+        } else {
+            self.sync_shell_presentation(prev_phase, prev_dims, tx)
+        };
 
         if self.machine.shelf().revision() != prev_shelf_rev {
             if let Some(id) = thumb_upload_id
@@ -1257,6 +1279,7 @@ impl NotchShellState {
                 }
             }
             other @ (PlatformCommand::SetOverlayDisplay { .. }
+            | PlatformCommand::ReconcileDisplays
             | PlatformCommand::ResizeOverlay { .. }
             | PlatformCommand::SetOverlayInput(_)
             | PlatformCommand::ShowOverlay
@@ -1295,6 +1318,26 @@ impl NotchShellState {
                 }
             }
         }
+    }
+
+    /// Counts pending machine timers whose deadline is already at or before `now`.
+    pub fn overdue_timer_count(&self, now: f64) -> usize {
+        const EPS: f64 = 1e-6;
+        [
+            self.hover_enter,
+            self.synthetic_hover,
+            self.hover_leave,
+            self.deep_dormant,
+            self.gpu_release,
+            self.calendar_midnight,
+            self.media_pause_grace,
+            self.battery_alert_dismiss,
+            self.preview_toggle,
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|timer| now + EPS >= timer.due)
+        .count()
     }
 
     fn timer_slot_mut(&mut self, kind: TimerKind) -> &mut Option<PendingTimer> {

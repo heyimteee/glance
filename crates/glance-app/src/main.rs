@@ -146,6 +146,8 @@ thread_local! {
         const { RefCell::new(None) };
     static FULLSCREEN_MONITOR: RefCell<Option<glance_macos::fullscreen::FullscreenMonitor>> =
         const { RefCell::new(None) };
+    static POWER_OBSERVER: RefCell<Option<glance_macos::power::PowerObserver>> =
+        const { RefCell::new(None) };
     static EDGE_MONITOR: RefCell<Option<glance_macos::hover::GlobalEdgeMonitor>> =
         const { RefCell::new(None) };
     static STATUS_ITEM: RefCell<Option<glance_macos::tray::StatusItemController>> =
@@ -1659,6 +1661,33 @@ fn wire_overlay_command_sink(
             });
             sync_open_settings_from_overlay(&cmd_overlay, &cmd_settings);
         }
+        PlatformCommand::ReconcileDisplays => {
+            #[cfg(target_os = "macos")]
+            if let Some(snapshot) = glance_macos::power::current_display_snapshot() {
+                let updated_displays = snapshot.displays;
+                let active_uuid = snapshot.active_display_uuid;
+                let fullscreen_states = snapshot.fullscreen_states;
+                EDGE_MONITOR.with(|slot| {
+                    if let Ok(mut guard) = slot.try_borrow_mut()
+                        && let Some(monitor) = guard.as_mut()
+                    {
+                        monitor.set_displays(updated_displays.clone());
+                    }
+                });
+                let overlay = cmd_overlay.clone();
+                overlay.update(move |state, tx| {
+                    let _ = state.dispatch(
+                        PlatformEvent::ActiveDisplayChanged {
+                            display_uuid: active_uuid,
+                        },
+                        tx,
+                    );
+                    let _ = state
+                        .dispatch(PlatformEvent::FullscreenStateChanged(fullscreen_states), tx);
+                    let _ = state.set_displays(updated_displays, tx);
+                });
+            }
+        }
         PlatformCommand::ResizeOverlay { width, height } => {
             cmd_overlay.resize((width, height));
         }
@@ -2318,6 +2347,11 @@ fn on_quit(_state: &mut (), _tx: &mut Tx) {
                 let _ = guard.take();
             }
         });
+        POWER_OBSERVER.with(|slot| {
+            if let Ok(mut guard) = slot.try_borrow_mut() {
+                let _ = guard.take();
+            }
+        });
         CALENDAR_ADAPTER.with(|slot| {
             if let Ok(mut guard) = slot.try_borrow_mut()
                 && let Some(cal_slot) = guard.take()
@@ -2590,7 +2624,47 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
             });
             rx.recv_timeout(Duration::from_secs(10)).unwrap_or(false)
         });
-        harness_socket::spawn(path, open);
+        let wake_overlay = overlay.clone();
+        let simulate_wake = Arc::new(move |sleep_ms: u64| {
+            let (tx_reply, rx_reply) = std::sync::mpsc::channel();
+            let overlay = wake_overlay.clone();
+            overlay.update(move |state, tx| {
+                let before = state.machine().wake_resync_count();
+                let now = glance_macos::power::current_continuous_secs();
+                let wall_epoch_secs = glance_macos::power::current_wall_epoch_secs();
+                let sleep_now = (now - (sleep_ms as f64 / 1000.0)).max(0.0);
+                let _ = state.dispatch(PlatformEvent::SystemWillSleep { now: sleep_now }, tx);
+                let _ = state.dispatch(
+                    PlatformEvent::SystemDidWake {
+                        now,
+                        wall_epoch_secs,
+                    },
+                    tx,
+                );
+                let after = state.machine().wake_resync_count();
+                let overdue = state.overdue_timer_count(tx.clock());
+                let result = if after <= before {
+                    Err(String::from(
+                        "simulated wake did not complete a wake resync",
+                    ))
+                } else if overdue > 0 {
+                    Err(format!(
+                        "simulated wake left {overdue} overdue timer(s) pending"
+                    ))
+                } else {
+                    Ok(())
+                };
+                if tx_reply.send(result).is_err() {
+                    // The request thread timed out or disconnected; nothing to observe.
+                }
+            });
+            rx_reply
+                .recv_timeout(Duration::from_secs(10))
+                .map_err(|_| {
+                    String::from("overlay thread did not answer simulated wake within 10 s")
+                })?
+        });
+        harness_socket::spawn(path, open, simulate_wake);
     }
 
     // Real-input certification (opt-in): the app waits for real HID events from the driver.
@@ -3444,6 +3518,21 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
             FULLSCREEN_MONITOR.with(|slot| {
                 *slot.borrow_mut() = Some(monitor);
             });
+        }
+
+        let power_overlay = overlay.clone();
+        if let Some(observer) =
+            glance_macos::power::install_power_observer(Arc::new(move |event| {
+                power_overlay.update(move |state, tx| {
+                    let _ = state.dispatch(event, tx);
+                });
+            }))
+        {
+            POWER_OBSERVER.with(|slot| {
+                *slot.borrow_mut() = Some(observer);
+            });
+        } else {
+            diag::event(Level::Warn, "power.observer_unavailable").emit();
         }
 
         let media_overlay = overlay.clone();

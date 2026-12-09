@@ -56,6 +56,14 @@ pub enum Action {
     ShowPage { tab: SettingsTab },
     /// Resize the Settings window in points.
     Resize { width: f32, height: f32 },
+    /// Simulate a system wake through the product's sleep/wake resync lifecycle (#118).
+    ///
+    /// When `sleep_ms > 0`, dispatches `SystemWillSleep` followed by `SystemDidWake` advanced
+    /// by `sleep_ms`; when `0`, runs an immediate wake resync.
+    SimulateWake {
+        #[serde(default)]
+        sleep_ms: u64,
+    },
 }
 
 /// One wait condition, evaluated against fresh snapshots.
