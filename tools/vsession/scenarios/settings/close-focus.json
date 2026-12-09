@@ -1,0 +1,22 @@
+{
+  "name": "close-focus",
+  "description": "REG-195: open Settings via the gear on the inactive user path, click to key, close with Esc, and request no activation for any app.",
+  "settings_qa": false,
+  "activation_debug": null,
+  "tests_time_itself": false,
+  "required_paths": ["notch-hover", "notch-gear-click", "routed-settings-click"],
+  "steps": [
+    { "kind": "resign" },
+    { "kind": "hover-notch" },
+    { "kind": "wait-for", "predicate": { "kind": "notch-expanded" }, "timeout_ms": 2000, "check_id": "setup_notch_expanded" },
+    { "kind": "click-gear" },
+    { "kind": "wait-for", "predicate": { "kind": "settings-open", "require_key": false }, "timeout_ms": 3000, "check_id": "settings_opens_after_gear" },
+    { "kind": "activate" },
+    { "kind": "wait-for", "predicate": { "kind": "app-active" }, "timeout_ms": 1000, "check_id": "setup_active_for_hidden_route" },
+    { "kind": "click-settings-body" },
+    { "kind": "wait-for", "predicate": { "kind": "settings-key" }, "timeout_ms": 2000, "check_id": "settings_is_key_before_close" },
+    { "kind": "close-settings" },
+    { "kind": "wait-for", "predicate": { "kind": "settings-closed" }, "timeout_ms": 2000, "check_id": "settings_esc_closes" },
+    { "kind": "assert", "check_id": "close_requests_no_activation", "predicate": { "kind": "no-activation-requests" } }
+  ]
+}

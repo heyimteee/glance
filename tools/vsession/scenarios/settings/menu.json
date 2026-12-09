@@ -1,0 +1,15 @@
+{
+  "name": "menu",
+  "description": "Open Settings from the status menu the way a user does, verify it is key, then Esc closes it with no activation request.",
+  "settings_qa": false,
+  "activation_debug": null,
+  "tests_time_itself": false,
+  "required_paths": ["status-item-press", "routed-menu-item-click"],
+  "steps": [
+    { "kind": "open-status-menu" },
+    { "kind": "wait-for", "predicate": { "kind": "settings-key" }, "timeout_ms": 3000, "check_id": "menu_settings_is_key" },
+    { "kind": "close-settings" },
+    { "kind": "wait-for", "predicate": { "kind": "settings-closed" }, "timeout_ms": 2000, "check_id": "menu_settings_esc_closes" },
+    { "kind": "assert", "check_id": "close_requests_no_activation", "predicate": { "kind": "no-activation-requests" } }
+  ]
+}
