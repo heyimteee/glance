@@ -56,7 +56,9 @@ func startSession(appPath: String, id: String, hidden: Bool, dylib: String,
                   activationDebug: String? = nil, tracking: Bool = true,
                   pixelRule: Bool = true, extraEnv: [String: String] = [:],
                   config: [String: String] = [:], appArgs: [String] = [],
-                  shelfText: String? = nil, settingsQa: Bool = true) throws -> VSSession {
+                  shelfText: String? = nil, settingsQa: Bool = true,
+                  slot requestedSlot: Int? = nil) throws -> VSSession {
+    let slot = try resolvedSlot(requestedSlot)
     let identity = try appIdentity(appPath)
     let allowedRoot = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("dev/glance-v13", isDirectory: true)
@@ -80,21 +82,27 @@ func startSession(appPath: String, id: String, hidden: Bool, dylib: String,
             throw fail("visible mode requires --user-approved-away <token>; idle time never authorizes")
         }
     }
-    let lockDir = cacheRoot().appendingPathComponent("lock", isDirectory: true)
+    // ADR 0013: one lock per slot (`slots/<slot>/lock`), claimed atomically by mkdir; the
+    // owner recorded in `lock/id` is "<slot>:<session id>" for stop-time ownership checks.
+    let lockDir = cacheRoot().appendingPathComponent("slots", isDirectory: true)
+        .appendingPathComponent("\(slot)", isDirectory: true)
+        .appendingPathComponent("lock", isDirectory: true)
+    try? FileManager.default.createDirectory(
+        at: lockDir.deletingLastPathComponent(), withIntermediateDirectories: true)
     do {
         try FileManager.default.createDirectory(at: lockDir, withIntermediateDirectories: false)
     } catch {
         let owner = (try? String(contentsOf: lockDir.appendingPathComponent("id"), encoding: .utf8)) ?? "?"
-        throw fail("session \(id) refused: another session is active (\(owner.trimmingCharacters(in: .whitespacesAndNewlines)))")
+        throw fail("session \(id) refused: another session is active in slot \(slot) (\(owner.trimmingCharacters(in: .whitespacesAndNewlines)))")
     }
     let lockID = lockDir.appendingPathComponent("id")
-    try? id.write(to: lockID, atomically: true, encoding: .utf8)
+    try? "\(slot):\(id)".write(to: lockID, atomically: true, encoding: .utf8)
     var keepLock = false
     defer { if !keepLock { try? FileManager.default.removeItem(at: lockDir) } }
     let stamp = ISO8601DateFormatter().string(from: Date())
     let runDir = cacheRoot()
         .appendingPathComponent("runs", isDirectory: true)
-        .appendingPathComponent("\(stamp.replacingOccurrences(of: ":", with: "-"))-\(id)",
+        .appendingPathComponent("slot-\(slot)-\(stamp.replacingOccurrences(of: ":", with: "-"))-\(id)",
                                 isDirectory: true)
     let home = runDir.appendingPathComponent("home", isDirectory: true)
     let dataDir = runDir.appendingPathComponent("data", isDirectory: true)
@@ -130,9 +138,10 @@ func startSession(appPath: String, id: String, hidden: Bool, dylib: String,
 
     var environment = ProcessInfo.processInfo.environment
     for key in environment.keys where key.hasPrefix("GLANCE_") || key.hasPrefix("DYLD_") ||
-        key == "HOME" || key == "VSESSION_DIR" {
+        key == "HOME" || key == "VSESSION_DIR" || key == "VSESSION_SLOT" {
         environment.removeValue(forKey: key)
     }
+    environment["VSESSION_SLOT"] = "\(slot)"
     environment["HOME"] = home.path
     environment["GLANCE_DATA_DIR"] = dataDir.path
     // Harness placement: QA_DIR also keeps the overlay's QA lifecycle (the prototype's working
@@ -162,7 +171,7 @@ func startSession(appPath: String, id: String, hidden: Bool, dylib: String,
     // hidden window level, tracking, monitors, enforcement or the pixel rule. They can only
     // change non-safety diagnostics (VSTATUS/VCAPTURE/VLOG/VROUTE, and explicit canaries).
     let safetyReserved: Set<String> = [
-        "HOME", "DYLD_INSERT_LIBRARIES", "GLANCE_DATA_DIR", "GLANCE_VPOINTER_LOG",
+        "HOME", "VSESSION_SLOT", "DYLD_INSERT_LIBRARIES", "GLANCE_DATA_DIR", "GLANCE_VPOINTER_LOG",
         "GLANCE_VPOINTER_CMD", "GLANCE_VHIDDEN", "GLANCE_VFOCUS", "GLANCE_VTRACK",
         "GLANCE_VMONITORS", "GLANCE_VENFORCE", "GLANCE_VNOPIXEL",
     ]
@@ -187,77 +196,127 @@ func startSession(appPath: String, id: String, hidden: Bool, dylib: String,
         pid: pid, app: identity.app, bin: identity.bin, bundleID: identity.bundleID,
         runDir: runDir.path, home: home.path, dataDir: dataDir.path, qaDir: qaDir.path,
         logPath: logPath, fifoPath: fifoPath, hidden: hidden, startedAt: stamp,
-        startStamp: processStartStamp(pid), id: id)
-    try saveSession(session)
-    keepLock = true
+        startStamp: processStartStamp(pid), id: id, slot: slot)
+    // Every failure after the app process started must release the
+    // slot: the catch below stops our app (best effort) before
+    // rethrowing, so a timeout here can never leak the process, its
+    // slot lock, or its current-<slot> pointer into later runs. The
+    // start must release the slot on failure, not wedge it.
+    do {
+        try saveSession(session)
+        keepLock = true
 
-    let installed = waitUntil(timeout: 15) {
-        let (lines, _) = logLines(logPath, from: 0)
-        return lines.contains { ($0["event"] as? String) == "installed" ||
-                                ($0["event"] as? String) == "install_abort" }
-    }
-    let (installLines, _) = logLines(logPath, from: 0)
-    if installLines.contains(where: { ($0["event"] as? String) == "install_abort" }) {
-        let abort = installLines.last { ($0["event"] as? String) == "install_abort" }!
-        throw fail("dylib refused to install: \(jsonString(abort))")
-    }
-    guard installed else {
-        try? stopSession(session)
-        throw fail("dylib did not install within 15 s; app log: \(tail(appLog.path))")
-    }
-
-    // Wait for the app's first window before preflight (a transient empty app must not fail the
-    // session closed).
-    var sawWindow = false
-    _ = waitUntil(timeout: 12) {
-        if let state = try? sendCommand(session, "state", timeout: 2),
-           let result = state["result"] as? [String: Any],
-           let windows = result["windows"] as? [[String: Any]], !windows.isEmpty {
-            sawWindow = true
-            return true
+        let installed = waitUntil(timeout: 15) {
+            let (lines, _) = logLines(logPath, from: 0)
+            return lines.contains { ($0["event"] as? String) == "installed" ||
+                                    ($0["event"] as? String) == "install_abort" }
         }
-        return false
-    }
-    guard sawWindow else {
+        let (installLines, _) = logLines(logPath, from: 0)
+        if installLines.contains(where: { ($0["event"] as? String) == "install_abort" }) {
+            let abort = installLines.last { ($0["event"] as? String) == "install_abort" }!
+            throw fail("dylib refused to install: \(jsonString(abort))")
+        }
+        guard installed else {
+            throw fail("dylib did not install within 15 s; app log: \(tail(appLog.path))")
+        }
+
+        // Wait for the app's first window before preflight (a transient empty app must not fail the
+        // session closed).
+        var sawWindow = false
+        _ = waitUntil(timeout: 12) {
+            if let state = try? sendCommand(session, "state", timeout: 2),
+               let result = state["result"] as? [String: Any],
+               let windows = result["windows"] as? [[String: Any]], !windows.isEmpty {
+                sawWindow = true
+                return true
+            }
+            return false
+        }
+        guard sawWindow else {
+            throw fail("app has no window after 12 s")
+        }
+        let preflight = try sendCommand(session, "preflight", timeout: 10)
+        guard let result = preflight["result"] as? [String: Any],
+              (result["ok"] as? Bool) == true else {
+            throw fail("preflight failed: \(jsonString(preflight))")
+        }
+        // Liveness gate: a slot1 app can answer preflight and then
+        // stop polling its command FIFO (round-3 parallel slot1 went
+        // silent after diag.session_start while slot0 worked; no
+        // product single-instance lock was found — parallel lanes may
+        // need a product-side fix). Fail fast here with a clear error
+        // instead of hanging every later runner command: the catch
+        // above stops the app and releases the slot.
+        do {
+            _ = try sendCommand(session, "state", timeout: 3)
+        } catch {
+            // Distinguish the two failure shapes: round-5 slot1 evidence
+            // is a pid that is GONE (app exited after preflight, no
+            // crash report) rather than a hung main thread. Either way
+            // the catch above stops/releases the slot; the message
+            // must say which one the Mac actually did.
+            if processAlive(session.pid) {
+                throw fail("app unresponsive after preflight on slot \(slot) "
+                    + "(pid alive but state command timed out; parallel slot "
+                    + "unavailable, session stopped and slot released): \(error)")
+            }
+            throw fail("app exited after preflight on slot \(slot) "
+                + "(pid \(session.pid) gone, FIFO without reader; parallel "
+                + "slot unavailable, slot released): \(error)")
+        }
+        return session
+    } catch {
         try? stopSession(session)
-        throw fail("app has no window after 12 s")
+        throw error
     }
-    let preflight = try sendCommand(session, "preflight", timeout: 10)
-    guard let result = preflight["result"] as? [String: Any],
-          (result["ok"] as? Bool) == true else {
-        try? stopSession(session)
-        throw fail("preflight failed: \(jsonString(preflight))")
-    }
-    return session
 }
 
 @discardableResult
 func stopSession(_ session: VSSession, quiet: Bool = false) throws -> [String: Any] {
     _ = quiet  // kept for the scenario runner's call site; the caller prints the answer
+    var identityError: String?
     if processAlive(session.pid) {
         let path = processPath(session.pid)
         let stamp = processStartStamp(session.pid)
-        guard path == session.bin && stamp == session.startStamp else {
-            throw fail("refusing to stop pid \(session.pid): identity changed (path=\(path), stamp=\(stamp))")
-        }
-        kill(session.pid, SIGTERM)
-        let exited = waitUntil(timeout: 5) { !processAlive(session.pid) }
-        if !exited {
-            kill(session.pid, SIGKILL)
-            _ = waitUntil(timeout: 2) { !processAlive(session.pid) }
+        if path == session.bin && stamp == session.startStamp {
+            kill(session.pid, SIGTERM)
+            let exited = waitUntil(timeout: 5) { !processAlive(session.pid) }
+            if !exited {
+                kill(session.pid, SIGKILL)
+                _ = waitUntil(timeout: 2) { !processAlive(session.pid) }
+            }
+        } else {
+            // Refuse to kill a pid that is no longer our app, but still
+            // release this session's slot lock and pointers below: they
+            // name our runDir, and skipping them wedges the slot forever
+            // (a timed-out start must fail closed, not leak the slot).
+            identityError = "refusing to stop pid \(session.pid): "
+                + "identity changed (path=\(path), stamp=\(stamp))"
         }
     }
     let stopped = URL(fileURLWithPath: session.runDir).appendingPathComponent("stopped")
     try? "\(Date())\n".write(to: stopped, atomically: true, encoding: .utf8)
-    if let current = try? String(contentsOf: currentFile(), encoding: .utf8),
-       current.trimmingCharacters(in: .whitespacesAndNewlines) == session.runDir {
+    // Remove only pointers that still name this run, so stopping a stale session can never
+    // detach a newer sibling that reused the slot or id after this one died.
+    for pointer in [currentSlotFile(session.slot), currentFile(for: session.id)] {
+        if pointerTarget(pointer) == session.runDir {
+            try? FileManager.default.removeItem(at: pointer)
+        }
+    }
+    if pointerTarget(currentFile()) == session.runDir {
         try? FileManager.default.removeItem(at: currentFile())
     }
-    try? FileManager.default.removeItem(at: currentFile(for: session.id))
-    let lockDir = cacheRoot().appendingPathComponent("lock", isDirectory: true)
-    if let owner = try? String(contentsOf: lockDir.appendingPathComponent("id"), encoding: .utf8),
-       owner.trimmingCharacters(in: .whitespacesAndNewlines) == session.id {
-        try? FileManager.default.removeItem(at: lockDir)
+    let lockDir = cacheRoot().appendingPathComponent("slots", isDirectory: true)
+        .appendingPathComponent("\(session.slot)", isDirectory: true)
+        .appendingPathComponent("lock", isDirectory: true)
+    if let owner = try? String(contentsOf: lockDir.appendingPathComponent("id"), encoding: .utf8) {
+        let recorded = owner.trimmingCharacters(in: .whitespacesAndNewlines)
+        if recorded == "\(session.slot):\(session.id)" || recorded == session.id {
+            try? FileManager.default.removeItem(at: lockDir)
+        }
+    }
+    if let identityError {
+        throw fail(identityError)
     }
     return ["ok": true, "stopped": session.pid, "run_dir": session.runDir]
 }

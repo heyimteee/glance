@@ -6,7 +6,8 @@ mod support;
 use std::path::PathBuf;
 
 use glance_gate::away::{
-    AwayFacts, AwayRequest, AwaySettings, REAL_CURSOR_ROUNDS, diagnostic_plan, plan_away,
+    AwayFacts, AwayRequest, AwaySettings, REAL_CURSOR_MIN_ROUNDS, REAL_CURSOR_ROUND_MS,
+    REAL_CURSOR_ROUNDS, diagnostic_plan, plan_away,
 };
 use glance_gate::plan::{AwayApproval, HostOs, Mode, PlanError, Request, StageTable, plan};
 use glance_gate::stage::{Exclusivity, Phase, Tier};
@@ -151,15 +152,96 @@ fn the_real_cursor_keeps_ten_rounds_and_the_dry_run_says_so() {
         "the report path is explicit, not a /tmp copy: {args:?}"
     );
 
+    // The default write carries its rounds explicitly to the calibration record.
+    let record = away
+        .plan
+        .stage("away.record.calibration")
+        .expect("calibration record stage");
+    let record_args = record.stage.action.command_args();
+    assert!(
+        record_args
+            .windows(2)
+            .any(|pair| pair == ["--real-cursor-rounds", "10"]),
+        "{record_args:?}"
+    );
+
     let mut fewer = request();
-    fewer.settings.real_cursor_rounds = 3;
+    fewer.settings.real_cursor_rounds = 2;
     assert!(matches!(
         plan_away(&host(HostOs::MacOs), &fewer).expect_err("fewer rounds"),
         PlanError::RealCursorRoundsTooFew {
-            rounds: 3,
-            minimum: 10
+            rounds: 2,
+            minimum: 3
         }
     ));
+    assert_eq!(REAL_CURSOR_MIN_ROUNDS, 3);
+}
+
+#[test]
+fn three_rounds_is_an_explicit_switch_that_flows_to_the_record() {
+    // #164: default strictly 10; --real-cursor-rounds 3 is the explicit switch and
+    // flows to both the real-cursor stage and the calibration write.
+    assert_eq!(REAL_CURSOR_ROUNDS, 10);
+    assert_eq!(AwaySettings::default().real_cursor_rounds, 10);
+
+    let mut req = request();
+    req.settings.real_cursor_rounds = 3;
+    let away = plan_away(&host(HostOs::MacOs), &req).expect("three-round plan");
+    assert_eq!(away.settings.real_cursor_rounds, 3);
+
+    let real = away
+        .plan
+        .stage("away.real.current")
+        .expect("real-cursor stage");
+    let args = real.stage.action.command_args();
+    assert!(
+        args.windows(2).any(|pair| pair == ["--runs", "3"]),
+        "{args:?}"
+    );
+    assert_eq!(real.stage.cost_ms, 3 * REAL_CURSOR_ROUND_MS);
+
+    let record = away
+        .plan
+        .stage("away.record.calibration")
+        .expect("calibration record stage");
+    let record_args = record.stage.action.command_args();
+    assert!(
+        record_args
+            .windows(2)
+            .any(|pair| pair == ["--real-cursor-rounds", "3"]),
+        "{record_args:?}"
+    );
+    assert!(
+        record_args
+            .iter()
+            .any(|arg| arg.ends_with("vsession-calibration.py")),
+        "{record_args:?}"
+    );
+
+    let evidence = away
+        .plan
+        .stage("away.evidence")
+        .expect("calibration evidence stage");
+    let evidence_args = evidence.stage.action.command_args();
+    assert!(
+        evidence_args
+            .windows(2)
+            .any(|pair| pair == ["--real-cursor-rounds", "3"]),
+        "{evidence_args:?}"
+    );
+
+    let final_stage = away
+        .plan
+        .stage("away.final")
+        .expect("final release-gate stage");
+    let final_cmd = final_stage.stage.action.command().expect("final command");
+    assert_eq!(
+        final_cmd
+            .env
+            .get("GLANCE_REAL_CURSOR_ROUNDS")
+            .map(String::as_str),
+        Some("3")
+    );
 }
 
 #[test]

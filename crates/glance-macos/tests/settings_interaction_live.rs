@@ -48,10 +48,13 @@ fn main() {
     use objc2::runtime::{NSObjectProtocol, ProtocolObject};
     use objc2_app_kit::{
         NSApplication, NSApplicationActivationPolicy, NSEvent, NSEventMask, NSEventModifierFlags,
-        NSEventType, NSUserInterfaceItemIdentification, NSView, NSWindow, NSWindowStyleMask,
-        NSWorkspace,
+        NSEventType, NSPopUpButton, NSUserInterfaceItemIdentification, NSView, NSWindow,
+        NSWindowStyleMask, NSWorkspace,
     };
-    use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSPoint, NSRect, NSSize, NSString};
+    use objc2_foundation::{
+        NSDate, NSDefaultRunLoopMode, NSNotificationCenter, NSPoint, NSRect, NSRunLoop,
+        NSRunLoopCommonModes, NSSize, NSString, NSTimer,
+    };
 
     #[derive(Clone, Default)]
     struct Recorder {
@@ -305,6 +308,10 @@ fn main() {
         );
     }
 
+    /// Posts one driver key-down. Key-up is deliberately never posted: the opening Down's up
+    /// would otherwise stay queued and be consumed by the menu tracking loop the Down opened,
+    /// which never sees an up for a physical key it handles inside that loop. NSMenu acts on the
+    /// keyDown events themselves.
     fn post_driver_key(key_code: u16) {
         use objc2_core_graphics::{CGEvent, CGEventField};
         let source = driver_source();
@@ -708,19 +715,357 @@ fn main() {
         );
     }
 
-    /// Sends a key sequence to a focused control through the application's event path. Every key
-    /// is queued before the first is dispatched because a popup's menu tracking loop consumes the
-    /// remaining keys itself, exactly as it does for a physical keyboard.
-    fn press_keys_on(id: &str, keys: &[(&str, u16)]) {
+    /// Chooses the item after the current one in a focused popup's menu, then commits it.
+    ///
+    /// The first Down opens the menu. The menu's tracking loop owns the main thread inside
+    /// `sendEvent:`, so every later key is posted from a repeating timer registered in
+    /// `NSRunLoopCommonModes` and explicitly in `NSEventTrackingRunLoopMode`. Common modes
+    /// include `NSDefaultRunLoopMode`, so that registration alone would let the timer fire
+    /// after tracking ends; the timer is therefore invalidated by a scope guard immediately
+    /// when `sendEvent:` returns (before any default-mode spin), and the tick also returns
+    /// without mutating state once tracking has ended. Every beat is a condition, never a
+    /// sleep:
+    ///
+    /// - the second Down is posted only after the initial highlight is readable, equals the
+    ///   popup's current selection, has stayed there for `STABLE_TICKS` ticks, and those ticks
+    ///   ran in `NSEventTrackingRunLoopMode` while the menu was tracking (the begin-tracking
+    ///   notification fired, or `highlightedItem` was readable on that menu). Tick counters
+    ///   advance only under both conditions. The tracking notification alone is too early: on
+    ///   the Mac at nice 19 the Down posted there was lost, and the current item was
+    ///   highlighted only afterwards (#177);
+    /// - Return is posted only after the expected next item has been the highlighted item for
+    ///   `STABLE_TICKS` ticks under the same conditions;
+    /// - after Return the popup's own action must run: the helper waits (2 s cap, run loop
+    ///   spinning) for `action_count` to grow before the caller reads the config.
+    ///
+    /// A 3 s key cap posts Escape, but only while the menu is still tracking, so a menu that
+    /// never opens, never highlights or never closes cannot hang the run and cannot leak an
+    /// Escape into the window afterwards. The panic puts a short reason and a concise
+    /// timeline first (well under 160 chars) before verbose details, so a truncating log
+    /// still shows the root cause. `post_driver_key` posts key-down only; a key-up for the
+    /// opening Down would be left for the menu's tracking loop to consume and is deliberately
+    /// not generated.
+    fn press_popup_keys_on(id: &str, action_count: impl Fn() -> usize) {
+        use std::ptr::NonNull;
+        use std::time::{Duration, Instant};
+
+        const KEY_CAP: Duration = Duration::from_secs(3);
+        const ACTION_CAP: Duration = Duration::from_secs(2);
+        // Four ticks at the 10 ms repeat; timers coalesce, so this is a few tens of milliseconds.
+        const STABLE_TICKS: u32 = 4;
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Stage {
+            WaitingForMenu,
+            DownPosted,
+            ReturnPosted,
+        }
+
+        struct Drive {
+            stage: Stage,
+            initial: String,
+            expected: String,
+            started: Instant,
+            tracking_seen: bool,
+            tracking_source: &'static str,
+            tracking_at: Option<Duration>,
+            tracking_mode_seen: bool,
+            initial_ticks: u32,
+            initial_first_at: Option<Duration>,
+            initial_stable_at: Option<Duration>,
+            down_at: Option<Duration>,
+            expected_ticks: u32,
+            next_first_at: Option<Duration>,
+            next_stable_at: Option<Duration>,
+            return_at: Option<Duration>,
+            tracking_ended: Option<Duration>,
+            tracking_end_source: &'static str,
+            action_at: Option<Duration>,
+            escape_posted: bool,
+            highlight_samples: u64,
+            last_highlighted: Option<String>,
+            last_mode: String,
+            failure: Option<String>,
+        }
+
+        /// Invalidates the driver timer and removes its observers exactly once, on drop.
+        /// `drop(guard)` runs immediately after `sendEvent:` returns, and unwinding a panic
+        /// (missing/wrong opening key) runs the same cleanup, so the timer can never fire in
+        /// `NSDefaultRunLoopMode` after tracking or mutate the drive state afterwards.
+        struct PopupTimerGuard {
+            timer: Retained<NSTimer>,
+            center: Retained<NSNotificationCenter>,
+            begin_observer: Retained<ProtocolObject<dyn NSObjectProtocol>>,
+            end_observer: Retained<ProtocolObject<dyn NSObjectProtocol>>,
+        }
+
+        impl PopupTimerGuard {
+            fn invalidate(&self) {
+                self.timer.invalidate();
+            }
+        }
+
+        impl Drop for PopupTimerGuard {
+            fn drop(&mut self) {
+                self.timer.invalidate();
+                // SAFETY: both observers were created from `center` in this helper, are
+                // removed exactly once here (Drop runs once), and the popup menu outlives
+                // this guard: the guard is declared after `menu` and is also dropped
+                // explicitly before the helper returns.
+                unsafe {
+                    self.center.removeObserver(self.begin_observer.as_ref());
+                    self.center.removeObserver(self.end_observer.as_ref());
+                }
+            }
+        }
+
+        let actions_before = action_count();
+        let started = Instant::now();
         let object = control_with_id(id).unwrap_or_else(|| panic!("missing control {id}"));
         let view: &NSView = &object;
         let window = settings_window_handle();
         window.makeFirstResponder(Some(view));
         let mtm = MainThreadMarker::new().expect("main thread");
         let app = NSApplication::sharedApplication(mtm);
-        for (_characters, key_code) in keys {
-            post_driver_key(*key_code);
+        let popup = object
+            .downcast::<NSPopUpButton>()
+            .unwrap_or_else(|_| panic!("control {id} must be an NSPopUpButton"));
+        let count = popup.numberOfItems();
+        assert!(
+            count >= 2,
+            "{id}: the popup must have a next item to choose"
+        );
+        let selected = popup.indexOfSelectedItem();
+        assert!(
+            selected >= 0,
+            "{id}: the popup must have a selected item to open on"
+        );
+        let initial = popup.itemTitleAtIndex(selected).to_string();
+        let expected = popup.itemTitleAtIndex((selected + 1) % count).to_string();
+
+        let drive = Arc::new(Mutex::new(Drive {
+            stage: Stage::WaitingForMenu,
+            initial: initial.clone(),
+            expected: expected.clone(),
+            started,
+            tracking_seen: false,
+            tracking_source: "none",
+            tracking_at: None,
+            tracking_mode_seen: false,
+            initial_ticks: 0,
+            initial_first_at: None,
+            initial_stable_at: None,
+            down_at: None,
+            expected_ticks: 0,
+            next_first_at: None,
+            next_stable_at: None,
+            return_at: None,
+            tracking_ended: None,
+            tracking_end_source: "none",
+            action_at: None,
+            escape_posted: false,
+            highlight_samples: 0,
+            last_highlighted: None,
+            last_mode: String::from("none"),
+            failure: None,
+        }));
+
+        let center = NSNotificationCenter::defaultCenter();
+        let menu = popup
+            .menu()
+            .unwrap_or_else(|| panic!("control {id} has no popup menu"));
+        let menu_object: &objc2::runtime::AnyObject = &menu;
+
+        let begun_drive = Arc::clone(&drive);
+        let begun = block2::RcBlock::new(
+            move |_notification: std::ptr::NonNull<objc2_foundation::NSNotification>| {
+                let mut state = begun_drive.lock().expect("popup drive lock");
+                if state.tracking_seen || state.tracking_ended.is_some() {
+                    return;
+                }
+                state.tracking_seen = true;
+                state.tracking_source = "NSMenuDidBeginTracking";
+                state.tracking_at = Some(state.started.elapsed());
+            },
+        );
+        // SAFETY: `NSMenuDidBeginTrackingNotification` is an AppKit constant, `menu_object` is
+        // this live popup's menu, and a nil queue runs the block on the posting (main) thread.
+        let begin_observer = unsafe {
+            center.addObserverForName_object_queue_usingBlock(
+                Some(objc2_app_kit::NSMenuDidBeginTrackingNotification),
+                Some(menu_object),
+                None,
+                &begun,
+            )
+        };
+
+        let ended_drive = Arc::clone(&drive);
+        let ended = block2::RcBlock::new(
+            move |_notification: std::ptr::NonNull<objc2_foundation::NSNotification>| {
+                let mut state = ended_drive.lock().expect("popup drive lock");
+                if state.tracking_ended.is_none() {
+                    state.tracking_ended = Some(state.started.elapsed());
+                    state.tracking_end_source = "NSMenuDidEndTracking";
+                }
+            },
+        );
+        // SAFETY: `NSMenuDidEndTrackingNotification` is an AppKit constant, `menu_object` is this
+        // live popup's menu, and a nil queue runs the block on the posting (main) thread.
+        let end_observer = unsafe {
+            center.addObserverForName_object_queue_usingBlock(
+                Some(objc2_app_kit::NSMenuDidEndTrackingNotification),
+                Some(menu_object),
+                None,
+                &ended,
+            )
+        };
+
+        let tick_drive = Arc::clone(&drive);
+        let tick_id = id.to_string();
+        let tick = block2::RcBlock::new(move |_timer: NonNull<NSTimer>| {
+            // Once tracking has ended this tick must be a no-op: do not touch `last_mode`,
+            // the stability counters, the samples, or the stage. The guard also invalidates
+            // the timer as soon as `sendEvent:` returns, so this is defence in depth for a
+            // tick already in flight on the (single) main thread.
+            {
+                let state = tick_drive.lock().expect("popup drive lock");
+                if state.tracking_ended.is_some() {
+                    return;
+                }
+            }
+            let Some(object) = control_with_id(&tick_id) else {
+                return;
+            };
+            let Ok(popup) = object.downcast::<NSPopUpButton>() else {
+                return;
+            };
+            let Some(menu) = popup.menu() else {
+                return;
+            };
+            let highlighted = menu.highlightedItem().map(|item| item.title().to_string());
+            let current_mode = NSRunLoop::currentRunLoop().currentMode();
+            let mode = current_mode
+                .as_ref()
+                .map_or_else(|| String::from("none"), |mode| mode.to_string());
+            // SAFETY: `NSEventTrackingRunLoopMode` is an immutable AppKit constant. Comparing
+            // the `NSString` value (not only its printed name) identifies the tracking mode
+            // whatever string the constant carries.
+            let tracking_mode_const = unsafe { objc2_app_kit::NSEventTrackingRunLoopMode };
+            let in_tracking_mode = current_mode.as_ref().is_some_and(|mode| {
+                mode.isEqualToString(tracking_mode_const)
+                    || mode.to_string() == "NSEventTrackingRunLoopMode"
+            });
+            let mut state = tick_drive.lock().expect("popup drive lock");
+            if state.tracking_ended.is_some() {
+                return;
+            }
+            // Menu tracking is either the begin-tracking notification for this menu or a
+            // readable highlighted item on this menu. Counters may advance only on ticks
+            // where both this and `in_tracking_mode` hold.
+            let menu_tracking = state.tracking_seen || highlighted.is_some();
+            if in_tracking_mode {
+                state.tracking_mode_seen = true;
+                state.last_mode = mode;
+            }
+            if let Some(title) = &highlighted {
+                state.last_highlighted = Some(title.clone());
+                state.highlight_samples += 1;
+                if !state.tracking_seen {
+                    state.tracking_seen = true;
+                    state.tracking_source = "highlightedItem";
+                    state.tracking_at = Some(state.started.elapsed());
+                }
+                if title == &state.initial && state.initial_first_at.is_none() {
+                    state.initial_first_at = Some(state.started.elapsed());
+                }
+                if title == &state.expected && state.next_first_at.is_none() {
+                    state.next_first_at = Some(state.started.elapsed());
+                }
+                if in_tracking_mode && menu_tracking {
+                    if title == &state.initial {
+                        state.initial_ticks += 1;
+                        if state.initial_ticks == STABLE_TICKS {
+                            state.initial_stable_at = Some(state.started.elapsed());
+                        }
+                    } else {
+                        state.initial_ticks = 0;
+                    }
+                    if title == &state.expected {
+                        state.expected_ticks += 1;
+                        if state.expected_ticks == STABLE_TICKS {
+                            state.next_stable_at = Some(state.started.elapsed());
+                        }
+                    } else {
+                        state.expected_ticks = 0;
+                    }
+                }
+            } else if in_tracking_mode && menu_tracking {
+                state.initial_ticks = 0;
+                state.expected_ticks = 0;
+            }
+            if state.started.elapsed() >= KEY_CAP {
+                if state.failure.is_none() {
+                    state.failure = Some(match state.stage {
+                        Stage::WaitingForMenu => {
+                            String::from("menu never reached stable initial highlight")
+                        }
+                        Stage::DownPosted => {
+                            String::from("next item never stable after second Down")
+                        }
+                        Stage::ReturnPosted => String::from("menu did not close after Return"),
+                    });
+                }
+                // Escape only helps while the tracking loop is still running: posting it
+                // after tracking ended would leak a key into the settings window.
+                if !state.escape_posted && state.tracking_ended.is_none() && menu_tracking {
+                    state.escape_posted = true;
+                    drop(state);
+                    post_driver_key(53);
+                }
+                return;
+            }
+            match state.stage {
+                Stage::ReturnPosted => {}
+                Stage::WaitingForMenu => {
+                    if state.tracking_mode_seen && state.initial_ticks >= STABLE_TICKS {
+                        state.stage = Stage::DownPosted;
+                        state.expected_ticks = 0;
+                        state.down_at = Some(state.started.elapsed());
+                        drop(state);
+                        post_driver_key(125);
+                    }
+                }
+                Stage::DownPosted => {
+                    if state.expected_ticks >= STABLE_TICKS {
+                        state.stage = Stage::ReturnPosted;
+                        state.return_at = Some(state.started.elapsed());
+                        drop(state);
+                        post_driver_key(36);
+                    }
+                }
+            }
+        });
+        // SAFETY: the timer block is live while the timer is scheduled, and the run loop keeps
+        // the timer. Both modes are valid run-loop mode constants.
+        let timer = unsafe { NSTimer::timerWithTimeInterval_repeats_block(0.01, true, &tick) };
+        let guard = PopupTimerGuard {
+            timer,
+            center,
+            begin_observer,
+            end_observer,
+        };
+        // SAFETY: `guard.timer` is live. Common modes include the default and event-tracking
+        // modes; registering the tracking mode explicitly means the tick still runs if the
+        // app ever removes event tracking from its common modes. The guard invalidates the
+        // timer immediately after `sendEvent:` returns, so the common-mode registration can
+        // never fire in `NSDefaultRunLoopMode` afterwards.
+        unsafe {
+            let run_loop = NSRunLoop::mainRunLoop();
+            run_loop.addTimer_forMode(&guard.timer, NSRunLoopCommonModes);
+            run_loop.addTimer_forMode(&guard.timer, objc2_app_kit::NSEventTrackingRunLoopMode);
         }
+
+        post_driver_key(125);
         let deadline = NSDate::dateWithTimeIntervalSinceNow(1.0);
         // SAFETY: `NSDefaultRunLoopMode` is an immutable Foundation constant.
         let mode = unsafe { NSDefaultRunLoopMode };
@@ -730,15 +1075,156 @@ fn main() {
             mode,
             true,
         ) else {
+            // The guard's Drop invalidates the timer and removes both observers.
             panic!(
-                "missing key event for {id}: isKey={} app_active={} key_window={} hidden={}",
+                "popup {id}: missing opening Down; verbose isKey={} app_active={} \
+                 key_window={} hidden={}",
                 window.isKeyWindow(),
                 app.isActive(),
                 app.keyWindow().map(|key| key.windowNumber()).unwrap_or(0),
                 hidden_session_installed(),
             );
         };
+        if event.keyCode() != 125 {
+            // The guard's Drop invalidates the timer and removes both observers.
+            panic!(
+                "popup {id}: first driver key was not Down; verbose keyCode={}",
+                event.keyCode()
+            );
+        }
         app.sendEvent(&event);
+        // Tracking has ended: `sendEvent:` only returns after the menu's nested tracking
+        // loop exits. Invalidate and drop the guard now, before any default-mode spin, so
+        // the timer can never fire in `NSDefaultRunLoopMode` afterwards or mutate counters
+        // or `last_mode` during the action wait below. The main thread has not spun a run
+        // loop since `sendEvent:` returned, so no tick can slip in between.
+        guard.invalidate();
+        drop(guard);
+
+        // `sendEvent:` returning is itself proof tracking ended, covering a missing end
+        // notification; a still-open stage here means the menu closed before Return, or
+        // never tracked, not that it is still waiting for keys.
+        let mut failure: Option<String> = {
+            let mut state = drive.lock().expect("popup drive lock");
+            if state.tracking_ended.is_none() {
+                state.tracking_ended = Some(state.started.elapsed());
+                state.tracking_end_source = "tracking-loop-returned";
+            }
+            if state.failure.is_some() {
+                state.failure.clone()
+            } else {
+                match state.stage {
+                    Stage::WaitingForMenu => Some(if state.tracking_seen {
+                        String::from("menu closed before stable initial highlight")
+                    } else {
+                        String::from("menu never began tracking")
+                    }),
+                    Stage::DownPosted => Some(String::from("menu closed before next item stable")),
+                    Stage::ReturnPosted if state.escape_posted => {
+                        Some(String::from("menu did not close after Return"))
+                    }
+                    Stage::ReturnPosted => None,
+                }
+            }
+        };
+
+        // The popup's action runs on the main thread after Return; the caller must not read
+        // the config until it has. Poll a monotonic action count, not a fixed delay. The
+        // timer guard is already gone, so this spin cannot service a stale popup tick.
+        let mut action_at = None;
+        if failure.is_none() {
+            let action_deadline = Instant::now() + ACTION_CAP;
+            loop {
+                if action_count() > actions_before {
+                    action_at = Some(started.elapsed());
+                    break;
+                }
+                if Instant::now() >= action_deadline {
+                    break;
+                }
+                spin(0.02);
+            }
+        }
+        let actions_now = action_count();
+        if failure.is_none() && action_at.is_none() {
+            failure = Some(String::from("popup action did not run after menu closed"));
+        }
+
+        let mut state = drive.lock().expect("popup drive lock");
+        state.action_at = action_at;
+        let initial = state.initial.clone();
+        let expected = state.expected.clone();
+        let tracking_source = state.tracking_source;
+        let tracking_end_source = state.tracking_end_source;
+        let tracking_mode_seen = state.tracking_mode_seen;
+        let initial_ticks = state.initial_ticks;
+        let expected_ticks = state.expected_ticks;
+        let tracking_at = state.tracking_at;
+        let initial_first_at = state.initial_first_at;
+        let initial_stable_at = state.initial_stable_at;
+        let down_at = state.down_at;
+        let next_first_at = state.next_first_at;
+        let next_stable_at = state.next_stable_at;
+        let return_at = state.return_at;
+        let tracking_ended_at = state.tracking_ended;
+        let last_highlighted = state.last_highlighted.clone();
+        let last_mode = state.last_mode.clone();
+        let highlight_samples = state.highlight_samples;
+        let escape_posted = state.escape_posted;
+        let elapsed = state.started.elapsed();
+        drop(state);
+
+        let fmt_ms = |value: Option<Duration>, none: &str| {
+            value.map_or_else(
+                || String::from(none),
+                |value| format!("{:.1}", value.as_secs_f64() * 1000.0),
+            )
+        };
+        // Concise timeline for the front of the panic: reason + this stays well under 160
+        // chars for the longest control id, so a truncating log still shows the root cause.
+        let timeline = format!(
+            "trk={} ini={} dwn={} nxt={} ret={} end={} act={}",
+            fmt_ms(tracking_at, "-"),
+            fmt_ms(initial_first_at, "-"),
+            fmt_ms(down_at, "-"),
+            fmt_ms(next_first_at, "-"),
+            fmt_ms(return_at, "-"),
+            fmt_ms(tracking_ended_at, "-"),
+            fmt_ms(action_at, "-"),
+        );
+        let full_timeline = format!(
+            "tracking_ms={} initial_first_ms={} initial_stable_ms={} down_ms={} \
+             next_first_ms={} next_stable_ms={} return_ms={} tracking_end_ms={} ({}) \
+             action_ms={} mode={} mode_seen={} samples={}",
+            fmt_ms(tracking_at, "none"),
+            fmt_ms(initial_first_at, "none"),
+            fmt_ms(initial_stable_at, "none"),
+            fmt_ms(down_at, "none"),
+            fmt_ms(next_first_at, "none"),
+            fmt_ms(next_stable_at, "none"),
+            fmt_ms(return_at, "none"),
+            fmt_ms(tracking_ended_at, "none"),
+            tracking_end_source,
+            fmt_ms(action_at, "none"),
+            last_mode,
+            tracking_mode_seen,
+            highlight_samples,
+        );
+        if let Some(reason) = failure {
+            panic!(
+                "popup {id}: {reason}; tl {timeline}; verbose initial={initial:?} \
+                 expected={expected:?} tracking={tracking_source}/{tracking_end_source} \
+                 last_highlighted={last_highlighted:?} ticks={initial_ticks}/{expected_ticks} \
+                 escape_posted={escape_posted} actions={actions_before}->{actions_now} \
+                 elapsed_ms={:.1} {full_timeline}",
+                elapsed.as_secs_f64() * 1000.0,
+            );
+        }
+        eprintln!(
+            "POPUP_KEYS id={id} initial={initial:?} expected={expected:?} \
+             tracking={tracking_source} elapsed_ms={:.1} {full_timeline}",
+            elapsed.as_secs_f64() * 1000.0,
+        );
         spin(0.1);
     }
 
@@ -1278,13 +1764,10 @@ fn main() {
                 settings_window::qa_display_titles()
             );
             focus_window_for_keyboard();
-            // A popup's first Down opens its menu on the current item; a second Down moves the
-            // highlight to the next item and Return commits it. All three keys are queued before
-            // the first is dispatched, because the menu tracking loop consumes the rest.
-            press_keys_on(
-                "display",
-                &[("\u{F701}", 125), ("\u{F701}", 125), ("\r", 36)],
-            );
+            // The helper opens the menu with Down, waits for its initial highlight to settle,
+            // moves the highlight, commits only after the next item has been stable, and does
+            // not return until the popup's own action has run.
+            press_popup_keys_on("display", || sink.snapshot().actions.len());
             let recorded = sink.snapshot();
             eprintln!(
                 "popup after display down: actions={:?} config={:?}",
@@ -1302,10 +1785,7 @@ fn main() {
                 Some("UUID-MBP-14"),
                 "arrowing the display popup must choose the next connected display"
             );
-            press_keys_on(
-                "dormant-timeout",
-                &[("\u{F701}", 125), ("\u{F701}", 125), ("\r", 36)],
-            );
+            press_popup_keys_on("dormant-timeout", || sink.snapshot().actions.len());
             let recorded = sink.snapshot();
             eprintln!(
                 "popup after dormant down: deep={:?}",
@@ -1540,12 +2020,9 @@ fn main() {
                 glance_core::config::FullscreenAutoHide::Never
             );
             // A click on a closed popup only opens its menu on the current item; choose the next
-            // display with the keyboard flow a popup uses (down to open, down to move, return).
+            // display with the same condition-gated key flow as the popup scenario.
             focus_window_for_keyboard();
-            press_keys_on(
-                "display",
-                &[("\u{F701}", 125), ("\u{F701}", 125), ("\r", 36)],
-            );
+            press_popup_keys_on("display", || sink.snapshot().actions.len());
             exercised.push("display");
             assert_eq!(
                 config(&sink).preferred_display_uuid.as_deref(),
@@ -1562,10 +2039,7 @@ fn main() {
             click_control_at("hover-slider", 0.75);
             exercised.push("hover-slider");
             assert_eq!(config(&sink).hover_delay_ms, 450);
-            press_keys_on(
-                "dormant-timeout",
-                &[("\u{F701}", 125), ("\u{F701}", 125), ("\r", 36)],
-            );
+            press_popup_keys_on("dormant-timeout", || sink.snapshot().actions.len());
             exercised.push("dormant-timeout");
             assert_eq!(config(&sink).deep_dormant_secs, 120);
 

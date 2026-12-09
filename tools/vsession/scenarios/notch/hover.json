@@ -1,0 +1,21 @@
+{
+  "name": "hover",
+  "description": "Hover the notch edge: it expands with regions ready and stays unroutable below wallpaper, captures settled, then parking collapses it and the collapsed capture settles.",
+  "settings_qa": false,
+  "activation_debug": null,
+  "tests_time_itself": false,
+  "required_paths": ["notch-hover"],
+  "steps": [
+    { "kind": "hover-edge", "x": 900, "y": 8 },
+    { "kind": "wait-for", "predicate": { "kind": "notch-expanded" }, "timeout_ms": 2000, "check_id": "hover_expands_notch" },
+    { "kind": "wait-for", "predicate": { "kind": "expanded-regions-ready" }, "timeout_ms": 2000, "check_id": "expanded_regions_ready" },
+    { "kind": "check-unroutable", "check_id": "expanded_notch_unroutable" },
+    { "kind": "check-below-wallpaper", "check_id": "expanded_notch_below_wallpaper" },
+    { "kind": "capture-notch", "label": "expanded" },
+    { "kind": "assert", "check_id": "hidden_notch_expanded_captured", "predicate": { "kind": "notch-capture-has-content" } },
+    { "kind": "park-pointer" },
+    { "kind": "wait-for", "predicate": { "kind": "notch-collapsed" }, "timeout_ms": 3000, "check_id": "notch_collapses_after_park" },
+    { "kind": "capture-notch", "label": "collapsed" },
+    { "kind": "assert", "check_id": "hidden_notch_collapsed_captured", "predicate": { "kind": "notch-capture-has-content" } }
+  ]
+}

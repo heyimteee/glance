@@ -18,7 +18,7 @@ LIVE_APP_COMMIT=""
 LIVE_APP_SHA=""
 
 usage() {
-    echo "usage: $0 [--root DIR] [--macos-build BUILD] [--hw-model MODEL] [--display-json JSON] [--protocol N] [--require-live-app --app-commit COMMIT --app-code-sha256 SHA256]" >&2
+    echo "usage: $0 [--root DIR] [--macos-build BUILD] [--hw-model MODEL] [--display-json JSON] [--protocol N] [--real-cursor-rounds N] [--require-live-app --app-commit COMMIT --app-code-sha256 SHA256]" >&2
     exit 2
 }
 
@@ -29,6 +29,15 @@ while [[ $# -gt 0 ]]; do
         --hw-model) [[ $# -ge 2 ]] || usage; CAL_ARGS+=(--hw-model "$2"); shift 2 ;;
         --display-json) [[ $# -ge 2 ]] || usage; CAL_ARGS+=(--display-json "$2"); shift 2 ;;
         --protocol) [[ $# -ge 2 ]] || usage; CAL_ARGS+=(--protocol "$2"); shift 2 ;;
+        --real-cursor-rounds)
+            [[ $# -ge 2 ]] || usage
+            # Default strictly 10 (no argument forwards nothing); an explicit switch
+            # below 3 is refused here and again in the calibration check itself.
+            if [[ ! "$2" =~ ^[0-9]+$ ]] || [[ $((10#$2)) -lt 3 ]]; then
+                echo "RELEASE RECORD REFUSED: --real-cursor-rounds needs at least 3 (default 10)" >&2
+                exit 64
+            fi
+            CAL_ARGS+=(--real-cursor-rounds "$2"); shift 2 ;;
         --require-live-app) REQUIRE_LIVE_APP=1; shift ;;
         --app-commit) [[ $# -ge 2 ]] || usage; LIVE_APP_COMMIT="$2"; shift 2 ;;
         --app-code-sha256) [[ $# -ge 2 ]] || usage; LIVE_APP_SHA="$2"; shift 2 ;;

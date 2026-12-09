@@ -219,6 +219,7 @@ func safetySelfTest() -> Bool {
 final class VSRunner {
     let session: VSSession
     let driver: VSDriver
+    let settingsQa: Bool
     var checks: [VSCheck] = []
     var logOffset: UInt64 = 0
     var paths: Set<ScenarioPath> = []
@@ -233,9 +234,10 @@ final class VSRunner {
 
     func record(_ path: ScenarioPath) { paths.insert(path) }
 
-    init(session: VSSession) {
+    init(session: VSSession, settingsQa: Bool = true) {
         self.session = session
         self.driver = VSDriver(session: session)
+        self.settingsQa = settingsQa
         let focus = focusObject()
         let environment = ProcessInfo.processInfo.environment
         self.startRealCursor = CGEvent(source: nil)?.location
@@ -411,6 +413,10 @@ final class VSRunner {
     func unroutable() -> (Bool, [String: Any]) {
         var leaks: [[String: Any]] = []
         var samples = 0
+        // ADR 0013: with parallel sibling slots, WindowServer answering with ANY hidden-band
+        // window (any owner pid) at our points is a leak; the old own-pid check let a sibling
+        // at the same point mask a real leak. Record the owner pid and layer either way.
+        let hiddenBase = Int(CGWindowLevelForKey(.minimumWindow))
         // Use the app's in-process frames: hidden windows are absent from the WindowServer
         // on-screen list by construction.
         for entry in stateWindows() {
@@ -427,8 +433,10 @@ final class VSRunner {
                 for fy in [0.1, 0.5, 0.9] {
                     let point = CGPoint(x: x + w * fx, y: top + h * fy)
                     samples += 1
-                    if let route = driver.route(point), route.pid == session.pid {
-                        leaks.append(["window": windowNumber, "x": point.x, "y": point.y])
+                    if let route = driver.route(point),
+                       route.pid == session.pid || (route.layer >= hiddenBase && route.layer < hiddenBase + 32) {
+                        leaks.append(["window": windowNumber, "x": point.x, "y": point.y,
+                                      "owner": route.pid, "layer": route.layer])
                     }
                 }
             }
@@ -487,14 +495,79 @@ final class VSRunner {
         return waitFor(3.0) { self.settingsOpen(requireKey: requireKey) }
     }
 
+    func ensureInactiveForUserOpen() -> Bool {
+        _ = command("resign")
+        return waitFor(1.0) {
+            (self.state()["active"] as? Bool) == false
+        }
+    }
+
+    func activateForHiddenRoute() -> Bool {
+        _ = command("activate")
+        return waitFor(1.0) {
+            (self.state()["active"] as? Bool) == true
+        }
+    }
+
+    /// Click harmless page header chrome inside Settings so the product's non-key click handover
+    /// (#155) grants key focus without changing any control value or dragging the titlebar.
+    func clickSettingsBodyToKey(recordPath: Bool = true) -> Bool {
+        guard let frame = settingsWindowFrame(), frame.count == 4 else { return false }
+        let top = screenPointSize().height - (frame[1].doubleValue + frame[3].doubleValue)
+        let point = CGPoint(x: frame[0].doubleValue + frame[2].doubleValue * 0.5, y: top + 44)
+        if recordPath { record(.routedSettingsClick) }
+        _ = try? driver.click(point, steps: 4, right: false, clicks: 1)
+        return true
+    }
+
+    /// Assert the shipped #155 non-key open rule: opening Settings while another app is in front
+    /// must neither activate Glance nor make any Glance window key (even after `makeKeyDeferred:`).
+    func verifyNonKeySettingsOpen() -> Int {
+        sleep(0.35)
+        let openState = state()
+        let openActive = openState["active"] as? Bool ?? true
+        let openKey = (openState["key_window"] as? NSNumber)?.intValue ?? 0
+        let settingsWindow = (settingsWindowEntry()?["window"] as? NSNumber)?.intValue ?? 0
+        check("settings_open_stays_non_key",
+              !openActive && openKey == 0 && settingsWindow != 0,
+              ["active": openActive, "key_window": openKey, "settings_window": settingsWindow])
+        return settingsWindow
+    }
+
+    func prepareForNextChainedScenario() {
+        if settingsOpen(requireKey: false) {
+            let keyWindow = (state()["key_window"] as? NSNumber)?.intValue ?? 0
+            if keyWindow == 0 {
+                _ = activateForHiddenRoute()
+                _ = clickSettingsBodyToKey(recordPath: false)
+                _ = waitFor(1.5) {
+                    ((self.state()["key_window"] as? NSNumber)?.intValue ?? 0) != 0
+                }
+            }
+            _ = try? driver.key(53, flags: [])
+            _ = waitFor(1.5) { !self.settingsOpen(requireKey: false) }
+        } else {
+            _ = try? driver.key(53, flags: [])
+        }
+        _ = try? driver.move(to: CGPoint(x: 900, y: 600), steps: 8)
+        if !settingsQa {
+            _ = ensureInactiveForUserOpen()
+        }
+        sleep(0.35)
+    }
+
     /// Capture the notch only after two consecutive own-window captures are byte-identical,
-    /// so a mid-animation frame can never enter the audit set.
+    /// so a mid-animation frame can never enter the audit set. The pair is
+    /// captured close in time (0.1 s) so a per-second clock tick or synth
+    /// animation phase does not straddle nearly every pair, and the retry
+    /// cap is wide enough for the pair to land in a settled phase; the
+    /// byte-identical requirement itself is unchanged.
     func captureSettledNotch(_ finalDir: String) -> [[String: Any]] {
-        for attempt in 0..<6 {
+        for attempt in 0..<16 {
             let aDir = finalDir + "-a\(attempt)"
             let bDir = finalDir + "-b\(attempt)"
             let a = (try? driver.capture(aDir)) ?? [:]
-            sleep(0.35)
+            sleep(0.1)
             let b = (try? driver.capture(bDir)) ?? [:]
             let aCaps = a["captures"] as? [[String: Any]] ?? []
             let bCaps = b["captures"] as? [[String: Any]] ?? []
@@ -845,7 +918,10 @@ func scenarioHiddenFlow(_ runner: VSRunner) {
     runner.check("hidden_notch_expanded_captured", notchExpandedOk,
                  ["captures": notchExpandedCaptures.count])
 
-    let settings = runner.openSettingsViaGear()
+    if !runner.settingsQa {
+        _ = runner.ensureInactiveForUserOpen()
+    }
+    let settings = runner.openSettingsViaGear(requireKey: runner.settingsQa)
     runner.check("gear_opens_settings", settings,
                  ["windows": runner.windows().map { $0.object }])
 
@@ -855,14 +931,22 @@ func scenarioHiddenFlow(_ runner: VSRunner) {
         let (settingsBelow, settingsBelowDetail) = runner.belowWallpaper()
         runner.check("settings_below_wallpaper", settingsBelow, settingsBelowDetail)
 
-        // The Settings window is built in stages; wait until the toggle exists and the window is
-        // key before reading or clicking it.
+        // The Settings window is built in stages; wait until the toggle exists (and in QA mode,
+        // until the window is key) before reading or clicking it.
         _ = runner.waitFor(2.0) {
             let info = runner.toggleInfo()
             let frame = info["frame"] as? [NSNumber] ?? []
-            return (info["found"] as? NSNumber)?.boolValue == true && frame.count == 4 &&
-                   frame[2].doubleValue > 0 &&
-                   ((runner.state()["key_window"] as? NSNumber)?.intValue ?? 0) != 0
+            let ready = (info["found"] as? NSNumber)?.boolValue == true && frame.count == 4 &&
+                frame[2].doubleValue > 0
+            if runner.settingsQa {
+                return ready && ((runner.state()["key_window"] as? NSNumber)?.intValue ?? 0) != 0
+            }
+            return ready
+        }
+        var expectedKeyWindow = 0
+        if !runner.settingsQa {
+            expectedKeyWindow = runner.verifyNonKeySettingsOpen()
+            _ = runner.activateForHiddenRoute()
         }
         let before = runner.toggleValue()
         let beforeConfig = runner.configValue("auto_switch_display") ?? "true"
@@ -874,6 +958,17 @@ func scenarioHiddenFlow(_ runner: VSRunner) {
                      afterConfig != nil && afterConfig != beforeConfig,
                      ["before": before ?? "?", "after": after ?? "?", "config_before": beforeConfig,
                       "config_after": afterConfig ?? "?"])
+        if !runner.settingsQa {
+            let keyedAfterClick = runner.waitFor(2.0) {
+                expectedKeyWindow != 0 &&
+                ((runner.state()["key_window"] as? NSNumber)?.intValue ?? 0) == expectedKeyWindow
+            }
+            let keyState = runner.state()
+            runner.check("click_makes_settings_key", keyedAfterClick,
+                         ["key_window": keyState["key_window"] ?? 0,
+                          "settings_window": expectedKeyWindow,
+                          "active": keyState["active"] ?? false])
+        }
 
         // Wait for the final placement; the staged Settings build starts smaller. Accept any
         // designed height (the default grew from 500 to 620 in #92) so this scenario also runs
@@ -950,16 +1045,20 @@ func scenarioHiddenFlow(_ runner: VSRunner) {
             ])
 
         _ = try? runner.driver.key(53, flags: [])
-        let closed = runner.waitFor(2.0) { !runner.settingsOpen() }
+        let closed = runner.waitFor(2.0) { !runner.settingsOpen(requireKey: false) }
         runner.check("esc_closes_settings", closed, ["windows": runner.windows().map { $0.object }])
 
         let rehover = runner.hoverUntilExpanded()
         runner.check("hover_works_after_escape", rehover,
                      ["windows": runner.windows().map { $0.object }])
     } else {
-        for id in ["settings_unroutable", "settings_below_wallpaper", "toggle_click_persisted",
-                   "settings_sidebar_row_present", "tab_moves_focus", "hidden_settings_captured",
-                   "esc_closes_settings", "hover_works_after_escape"] {
+        var missing = ["settings_unroutable", "settings_below_wallpaper", "toggle_click_persisted",
+                       "settings_sidebar_row_present", "tab_moves_focus", "hidden_settings_captured",
+                       "esc_closes_settings", "hover_works_after_escape"]
+        if !runner.settingsQa {
+            missing.append(contentsOf: ["settings_open_stays_non_key", "click_makes_settings_key"])
+        }
+        for id in missing {
             runner.check(id, false, ["reason": "settings_not_open"])
         }
     }
@@ -1202,18 +1301,38 @@ func scenarioGearRightAfterWakeNegative(_ runner: VSRunner) {
 }
 
 func scenarioReg027(_ runner: VSRunner) {
+    if !runner.settingsQa {
+        _ = runner.ensureInactiveForUserOpen()
+    }
     let firstExpand = runner.hoverUntilExpanded()
     runner.check("setup_hover_expands", firstExpand, [:])
-    let settings = runner.openSettingsViaGear()
+    let settings = runner.openSettingsViaGear(requireKey: runner.settingsQa)
     runner.check("setup_gear_opens_settings", settings, [:])
-    let keyed = runner.waitFor(2.0) {
-        let state = runner.state()
-        return ((state["key_window"] as? NSNumber)?.intValue ?? 0) != 0
-    }
-    runner.check("setup_settings_key", keyed, [:])
-    guard settings && keyed else {
-        runner.check("hover_opens_with_settings_behind_another_app", false, ["reason": "setup"])
-        return
+    if settings && !runner.settingsQa {
+        let expectedKeyWindow = runner.verifyNonKeySettingsOpen()
+        _ = runner.activateForHiddenRoute()
+        _ = runner.clickSettingsBodyToKey()
+        let keyed = runner.waitFor(2.0) {
+            expectedKeyWindow != 0 &&
+            ((runner.state()["key_window"] as? NSNumber)?.intValue ?? 0) == expectedKeyWindow
+        }
+        runner.check("setup_settings_key", keyed,
+                     ["key_window": runner.state()["key_window"] ?? 0,
+                      "settings_window": expectedKeyWindow])
+        guard keyed else {
+            runner.check("hover_opens_with_settings_behind_another_app", false, ["reason": "setup"])
+            return
+        }
+    } else {
+        let keyed = runner.waitFor(2.0) {
+            let state = runner.state()
+            return ((state["key_window"] as? NSNumber)?.intValue ?? 0) != 0
+        }
+        runner.check("setup_settings_key", keyed, [:])
+        guard settings && keyed else {
+            runner.check("hover_opens_with_settings_behind_another_app", false, ["reason": "setup"])
+            return
+        }
     }
     _ = runner.command("resign")
     runner.sleep(0.25)
@@ -1228,13 +1347,27 @@ func scenarioReg027(_ runner: VSRunner) {
 }
 
 func scenarioReg076(_ runner: VSRunner) {
-    let settingsOk = runner.openSettingsViaGear()
+    if !runner.settingsQa {
+        _ = runner.ensureInactiveForUserOpen()
+    }
+    let settingsOk = runner.openSettingsViaGear(requireKey: runner.settingsQa)
     runner.check("setup_gear_opens_settings", settingsOk, [:])
     let settings = settingsOk
     runner.check("setup_settings_open", settings, [:])
     guard settings else {
         runner.check("routed_click_changes_toggle", false, ["reason": "setup"])
         return
+    }
+    var expectedKeyWindow = 0
+    if !runner.settingsQa {
+        _ = runner.waitFor(2.0) {
+            let info = runner.toggleInfo()
+            let frame = info["frame"] as? [NSNumber] ?? []
+            return (info["found"] as? NSNumber)?.boolValue == true && frame.count == 4 &&
+                frame[2].doubleValue > 0
+        }
+        expectedKeyWindow = runner.verifyNonKeySettingsOpen()
+        _ = runner.activateForHiddenRoute()
     }
     runner.sleep(0.4)
     let before = runner.toggleValue()
@@ -1243,6 +1376,17 @@ func scenarioReg076(_ runner: VSRunner) {
     let after = runner.toggleValue()
     runner.check("routed_click_changes_toggle", clicked && before != nil && after != before,
                  ["before": before ?? "?", "after": after ?? "?"])
+    if !runner.settingsQa {
+        let keyedAfterClick = runner.waitFor(2.0) {
+            expectedKeyWindow != 0 &&
+            ((runner.state()["key_window"] as? NSNumber)?.intValue ?? 0) == expectedKeyWindow
+        }
+        let keyState = runner.state()
+        runner.check("click_makes_settings_key", keyedAfterClick,
+                     ["key_window": keyState["key_window"] ?? 0,
+                      "settings_window": expectedKeyWindow,
+                      "active": keyState["active"] ?? false])
+    }
 }
 
 func scenarioMenuSettings(_ runner: VSRunner) {
@@ -1259,7 +1403,7 @@ func scenarioMenuSettings(_ runner: VSRunner) {
                      ["key_window": key, "active": state["active"] ?? false])
         runner.markLog()
         _ = try? runner.driver.key(53, flags: [])
-        let closed = runner.waitFor(2.0) { !runner.settingsOpen() }
+        let closed = runner.waitFor(2.0) { !runner.settingsOpen(requireKey: false) }
         runner.check("menu_settings_esc_closes", closed, [:])
     } else {
         runner.check("menu_settings_is_key", false, ["reason": "not_open"])

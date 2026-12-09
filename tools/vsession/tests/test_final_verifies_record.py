@@ -89,6 +89,73 @@ class FinalVerifiesRecordTest(unittest.TestCase):
             self.assertIn("hidden=deferred", output.stdout)
             self.assertIn("certified_hidden=false", output.stdout)
 
+    def test_three_round_record_needs_the_explicit_switch_at_final(self):
+        # #164: the default stays strictly 10 at --final; a 3-round record verifies
+        # only when the switch is passed explicitly to check-release.sh.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fixture(root)
+            run_dir = root / "run"
+            evidence(run_dir, current_runs=3)
+            written = write_record(str(root), run_dir, "--real-cursor-rounds", "3")
+            self.assertEqual(written.returncode, 0, written.stderr)
+
+            refused = check(root)
+            self.assertEqual(refused.returncode, 65, refused.stderr)
+            self.assertIn("requires 10", refused.stderr)
+
+            switched = check(root, "--real-cursor-rounds", "3")
+            self.assertEqual(switched.returncode, 0, switched.stderr)
+            self.assertIn("RELEASE RECORD VERIFIED", switched.stdout)
+
+            too_few = check(root, "--real-cursor-rounds", "2")
+            self.assertEqual(too_few.returncode, 64, too_few.stderr)
+            self.assertIn("--real-cursor-rounds", too_few.stderr)
+
+    def test_away_bundle_refuses_fewer_than_three_rounds_before_starting(self):
+        # The bundle refuses GLANCE_AWAY_RUNS < 3 before building or starting anything.
+        for value in ("2", "abc"):
+            merged = dict(os.environ)
+            merged["GLANCE_AWAY_RUNS"] = value
+            output = subprocess.run(
+                ["sh", str(ROOT / "scripts/vsession-away-bundle.sh"),
+                 "--user-approved-away", "test"],
+                capture_output=True, text=True, cwd=str(ROOT), env=merged, check=False,
+            )
+            self.assertEqual(output.returncode, 64, value)
+            self.assertIn("GLANCE_AWAY_RUNS", output.stderr)
+
+    def test_verify_release_gate_refuses_real_cursor_rounds_below_three(self):
+        # #164 final link: GLANCE_REAL_CURSOR_ROUNDS < 3 (or non-numeric) is refused
+        # with exit 64 before the macOS stage, like the ceiling-override refusals.
+        for value in ("2", "0", "abc"):
+            output = gate(
+                "--final", "--hidden", env={"GLANCE_REAL_CURSOR_ROUNDS": value}
+            )
+            self.assertEqual(output.returncode, 64, (value, output.stderr))
+            self.assertIn("GLANCE_REAL_CURSOR_ROUNDS", output.stderr)
+
+    def test_verify_release_gate_explicit_three_rounds_reaches_macos_refusal(self):
+        # Explicit 3 passes the rounds refusal and reaches the platform stop on
+        # Linux; the check-release.sh end-to-end verification of a 3-round record
+        # is test_three_round_record_needs_the_explicit_switch_at_final above.
+        output = gate(
+            "--final", "--hidden", env={"GLANCE_REAL_CURSOR_ROUNDS": "3"}
+        )
+        self.assertEqual(output.returncode, 1, output.stderr)
+        self.assertIn("must run on macOS", output.stderr)
+        self.assertNotIn("GLANCE_REAL_CURSOR_ROUNDS", output.stderr)
+
+    def test_verify_release_gate_forwards_real_cursor_rounds_to_check_release(self):
+        # #164 final link: both check-release.sh call sites in --final forward the
+        # rounds switch (default 10), so a 3-round record can verify at --final
+        # only when GLANCE_REAL_CURSOR_ROUNDS=3 is set explicitly.
+        script = GATE.read_text(encoding="utf-8")
+        self.assertGreaterEqual(
+            script.count('--real-cursor-rounds "${REAL_CURSOR_ROUNDS}"'), 2, script
+        )
+        self.assertIn('REAL_CURSOR_ROUNDS="${GLANCE_REAL_CURSOR_ROUNDS:-10}"', script)
+
     def test_missing_record_fails_with_a_clear_reason(self):
         with tempfile.TemporaryDirectory() as tmp:
             fixture(Path(tmp))

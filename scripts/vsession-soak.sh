@@ -32,10 +32,17 @@ BID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info
 [ "$BID" != "com.heyimteee.glance" ] || { echo "refusing production bundle id" >&2; exit 64; }
 case "$APP" in /Applications/*) echo "refusing production path" >&2; exit 64;; esac
 [ -x "$V" ] && [ -x "$S" ] || { echo "missing harness binaries" >&2; exit 1; }
-if [ -s "$HOME/Library/Caches/glance-vsession/current" ]; then
-    echo "refusing to soak with a current session; stop it first" >&2
-    exit 1
+# ADR 0013: the soak owns one session slot (VSESSION_SLOT, default 0). Sessions in other
+# slots are untouched; this slot's pointer at startup is the baseline a leaked run is
+# judged against, so cleanup can never stop a session that predates the soak.
+SLOT=${VSESSION_SLOT:-0}
+case "$SLOT" in 0|1|2|3) ;; *) echo "invalid VSESSION_SLOT $SLOT; expected 0...3" >&2; exit 64 ;; esac
+SLOT_POINTER="$HOME/Library/Caches/glance-vsession/current-$SLOT"
+SOAK_BASELINE_TARGET=""
+if [ -s "$SLOT_POINTER" ]; then
+    SOAK_BASELINE_TARGET=$(cat "$SLOT_POINTER")
 fi
+export VSESSION_SLOT="$SLOT"
 if [ -n "${VSESSION_SOAK_OUT:-}" ]; then
     OUT=$VSESSION_SOAK_OUT
 else
@@ -55,7 +62,12 @@ if [ -n "${GLANCE_USER_INPUT_WATCH:-}" ] && [ -f "${GLANCE_USER_INPUT_WATCH}" ];
 fi
 
 cleanup() {
-    "$V" stop >/dev/null 2>&1 || true
+    if [ -s "$SLOT_POINTER" ]; then
+        target=$(cat "$SLOT_POINTER")
+        if [ -n "$target" ] && [ "$target" != "$SOAK_BASELINE_TARGET" ]; then
+            "$V" stop --session "$target" >/dev/null 2>&1 || true
+        fi
+    fi
 }
 trap cleanup EXIT INT TERM
 RUN_LEAK=0
@@ -90,11 +102,37 @@ run_one() {
     if [ ! -s "$OUT/$tag.txt" ]; then
         echo "run $tag produced empty output" | tee -a "$OUT/progress.log"
     fi
-    "$V" stop >/dev/null 2>&1 || true
-    if [ -s "$HOME/Library/Caches/glance-vsession/current" ]; then
-        RUN_LEAK=1
-        echo "run $tag left a current session" | tee -a "$OUT/progress.log"
-        "$V" stop >/dev/null 2>&1 || true
+    # Stop only the session this run started (its run dir is in the scenario JSON), and
+    # judge leaks against this soak's own slot pointer, never the shared slot-0 pointer.
+    RUN_DIR=$(python3 - "$OUT/$tag.txt" 2>/dev/null <<'PY' || true
+import json, sys
+from pathlib import Path
+text = Path(sys.argv[1]).read_text(errors="ignore")
+at = text.find("\n{\n")
+if at < 0:
+    at = text.find("{\n")
+session = ""
+if at >= 0:
+    try:
+        data = json.loads(text[at:])
+        if isinstance(data, dict):
+            session = data.get("session") or ""
+    except Exception:
+        session = ""
+print(session)
+PY
+)
+    if [ -n "$RUN_DIR" ]; then
+        "$V" stop --session "$RUN_DIR" >/dev/null 2>&1 || true
+    fi
+    if [ -s "$SLOT_POINTER" ]; then
+        POINTEE=$(cat "$SLOT_POINTER")
+        if { [ -n "$RUN_DIR" ] && [ "$POINTEE" = "$RUN_DIR" ]; } || \
+           { [ -z "$RUN_DIR" ] && [ "$POINTEE" != "$SOAK_BASELINE_TARGET" ]; }; then
+            RUN_LEAK=1
+            echo "run $tag left a slot-$SLOT session" | tee -a "$OUT/progress.log"
+            "$V" stop --session "$POINTEE" >/dev/null 2>&1 || true
+        fi
     fi
     return "$rc"
 }
@@ -200,7 +238,7 @@ while [ "$valid_runs" -lt "$RUNS" ]; do
     fi
     if [ "$shape" = "chained" ]; then
         tag="$next_run-chain"
-        if run_one "$tag" "$S" chain --app "$APP" --activation-debug immediate \
+        if run_one "$tag" "$S" chain --app "$APP" --no-settings-qa \
             --id "soak-$tag"; then rc=0; else rc=$?; fi
         kind=$(classify_run "$OUT/$tag.txt" "$rc")
         case "$kind" in
@@ -220,7 +258,7 @@ while [ "$valid_runs" -lt "$RUNS" ]; do
     else
         for sc in hidden-flow reg027 reg076 menu-settings; do
             tag="$next_run-fresh-$sc"
-            if run_one "$tag" "$S" "$sc" --app "$APP" --activation-debug immediate \
+            if run_one "$tag" "$S" "$sc" --app "$APP" --no-settings-qa \
                 --id "soak-$tag"; then rc=0; else rc=$?; fi
             kind=$(classify_run "$OUT/$tag.txt" "$rc")
             case "$kind" in

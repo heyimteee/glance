@@ -37,9 +37,12 @@ use crate::verdict::{FailureClass, StageOutcome, Verdict};
 pub const QUIET_FLOOR_SECONDS: u64 = 30;
 /// The new default, replacing the old ten minutes.
 pub const DEFAULT_QUIET_SECONDS: u64 = 30;
-/// The real cursor keeps ten rounds: a 10 % failure is caught with 65 % probability in ten
-/// rounds and only 27 % in three. Faster rounds are allowed; fewer are not.
+/// The real cursor keeps ten rounds by default: a 10 % failure is caught with 65 % probability
+/// in ten rounds and only 27 % in three. Three rounds is an explicit switch (#164), never the
+/// default, and fewer than three are refused everywhere.
 pub const REAL_CURSOR_ROUNDS: u32 = 10;
+/// The floor for the explicit `--real-cursor-rounds` switch. Below this is refused.
+pub const REAL_CURSOR_MIN_ROUNDS: u32 = 3;
 /// The measured cost of one real-cursor round (238 s / 10) on the reference Mac.
 pub const REAL_CURSOR_ROUND_MS: u64 = 23_800;
 
@@ -90,10 +93,10 @@ impl AwaySettings {
                 minimum: QUIET_FLOOR_SECONDS,
             });
         }
-        if self.real_cursor_rounds < REAL_CURSOR_ROUNDS {
+        if self.real_cursor_rounds < REAL_CURSOR_MIN_ROUNDS {
             return Err(PlanError::RealCursorRoundsTooFew {
                 rounds: self.real_cursor_rounds,
-                minimum: REAL_CURSOR_ROUNDS,
+                minimum: REAL_CURSOR_MIN_ROUNDS,
             });
         }
         Ok(())
@@ -847,6 +850,8 @@ fn away_stages(host: &Host, request: &AwayRequest, facts: &AwayFacts, out: &str)
                     out,
                     "--build-id",
                     &facts.app_code_sha256,
+                    "--real-cursor-rounds",
+                    &rounds,
                 ],
                 &exported,
             ),
@@ -938,6 +943,8 @@ fn away_stages(host: &Host, request: &AwayRequest, facts: &AwayFacts, out: &str)
                     &facts.app_commit,
                     "--app-code-sha256",
                     &facts.app_code_sha256,
+                    "--real-cursor-rounds",
+                    &rounds,
                 ],
                 &exported,
             ),
@@ -977,7 +984,10 @@ fn away_stages(host: &Host, request: &AwayRequest, facts: &AwayFacts, out: &str)
                     .join("scripts/verify-release-gate.sh")
                     .to_string_lossy(),
                 &["--final", "--visible-only", "--user-approved-away", words],
-                &final_stage_env(host, words),
+                &merged(
+                    &final_stage_env(host, words),
+                    &[("GLANCE_REAL_CURSOR_ROUNDS", rounds.clone())],
+                ),
             ),
         )
         .inputs(vec![

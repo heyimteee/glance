@@ -13,9 +13,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_calibration import evidence  # noqa: E402
 
 
-def run(run_dir: Path, build=("a" * 64)):
+def run(run_dir: Path, build=("a" * 64), *extra):
     return subprocess.run(
-        [sys.executable, str(SCRIPT), "--out", str(run_dir), "--build-id", build],
+        [sys.executable, str(SCRIPT), "--out", str(run_dir), "--build-id", build, *extra],
         capture_output=True,
         text=True,
         check=False,
@@ -57,6 +57,48 @@ class CalibrationEvidenceTest(unittest.TestCase):
             payload = json.loads((run_dir / "calibration-evidence.json").read_text())
             self.assertFalse(payload["calibration"]["hover_gear"])
             self.assertFalse(payload["calibration"]["tab_esc"])
+
+    def test_default_refuses_three_rounds(self):
+        # #164: the default stays strictly 10 in the evidence script too.
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / "run"
+            evidence(run_dir, current_runs=3)
+            result = run(run_dir)
+            self.assertNotEqual(result.returncode, 0)
+            payload = json.loads((run_dir / "calibration-evidence.json").read_text())
+            self.assertFalse(payload["calibration"]["real_cursor"])
+            self.assertEqual(payload["runs"], 3)
+
+    def test_explicit_three_rounds_passes_end_to_end(self):
+        # #164: --real-cursor-rounds 3 is the explicit switch; a 3-round fixture
+        # then passes every flag of the evidence step.
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / "run"
+            evidence(run_dir, current_runs=3)
+            result = run(run_dir, "a" * 64, "--real-cursor-rounds", "3")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            payload = json.loads((run_dir / "calibration-evidence.json").read_text())
+            self.assertTrue(all(payload["calibration"].values()))
+            self.assertEqual(payload["runs"], 3)
+            self.assertEqual(payload["required_real_cursor_rounds"], 3)
+
+    def test_explicit_three_rounds_still_requires_three_passing_rounds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / "run"
+            evidence(run_dir, current_runs=2)
+            result = run(run_dir, "a" * 64, "--real-cursor-rounds", "3")
+            self.assertNotEqual(result.returncode, 0)
+            payload = json.loads((run_dir / "calibration-evidence.json").read_text())
+            self.assertFalse(payload["calibration"]["real_cursor"])
+
+    def test_fewer_than_three_rounds_is_refused_exit_64(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / "run"
+            evidence(run_dir, current_runs=3)
+            for value in ("2", "0"):
+                result = run(run_dir, "a" * 64, "--real-cursor-rounds", value)
+                self.assertEqual(result.returncode, 64, value)
+                self.assertIn("--real-cursor-rounds", result.stderr)
 
     def test_missing_real_summary_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:

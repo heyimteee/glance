@@ -1,10 +1,97 @@
 import Foundation
 import AppKit
 
+// The synthetic MediaRemote adapter stub, generated per launch for a
+// data scenario that declares GLANCE_MEDIAREMOTE_ADAPTER_DIR. Verbatim
+// from scripts/vsession-compact-time-hidden.sh: it reports a short
+// 0:28 / 4:09 track until the GLANCE_COMPACT_TIME_ADVANCE marker exists,
+// then the long 33:34 / 1:00:09 track the compact-time probe captures.
+let syntheticMediaAdapterScript = #"""
+#!/usr/bin/perl
+use strict;
+use warnings;
+$| = 1;
+my $framework = shift @ARGV;
+my $command = shift @ARGV;
+if (!defined $command) { exit 2; }
+if ($command =~ /TestClient/) {
+    shift @ARGV;
+    exit 0;
+}
+if ($command eq 'test') { exit 0; }
+my $advance = $ENV{GLANCE_COMPACT_TIME_ADVANCE} // '';
+my $long = $advance ne '' && -e $advance;
+my $payload = $long
+  ? '{"bundleIdentifier":"test.browser","title":"Long compact probe","artist":"Synthetic",' .
+    '"durationMicros":3609000000,"elapsedTimeMicros":2014000000,"playbackRate":1,"playing":true}'
+  : '{"bundleIdentifier":"test.browser","title":"Short compact probe","artist":"Synthetic",' .
+    '"durationMicros":249000000,"elapsedTimeMicros":28000000,"playbackRate":1,"playing":true}';
+if ($command eq 'get') { print $payload, "\n"; exit 0; }
+if ($command eq 'stream') {
+    while (1) {
+        my $advanced = $advance ne '' && -e $advance;
+        my $now = $advanced
+          ? '{"bundleIdentifier":"test.browser","title":"Long compact probe","artist":"Synthetic",' .
+            '"durationMicros":3609000000,"elapsedTimeMicros":2014000000,"playbackRate":1,"playing":true}'
+          : '{"bundleIdentifier":"test.browser","title":"Short compact probe","artist":"Synthetic",' .
+            '"durationMicros":249000000,"elapsedTimeMicros":28000000,"playbackRate":1,"playing":true}';
+        print '{"type":"data","diff":false,"payload":', $now, '}', "\n";
+        select undef, undef, undef, 0.25;
+    }
+}
+exit 0;
+"""#
+
+/// Writes the synthetic adapter layout the product's AdapterPaths
+/// completeness check expects (media_adapter.rs):
+/// `<dir>/mediaremote-adapter.pl`, `<dir>/MediaRemoteAdapter.framework/
+/// MediaRemoteAdapter`, `<dir>/MediaRemoteAdapterTestClient`.
+func generateSyntheticMediaAdapter(at dir: String) throws {
+    let fm = FileManager.default
+    let framework = URL(fileURLWithPath: dir)
+        .appendingPathComponent("MediaRemoteAdapter.framework", isDirectory: true)
+    try fm.createDirectory(at: framework, withIntermediateDirectories: true)
+    try Data().write(to: framework.appendingPathComponent("MediaRemoteAdapter"))
+    try Data().write(to: URL(fileURLWithPath: dir)
+        .appendingPathComponent("MediaRemoteAdapterTestClient"))
+    let scriptURL = URL(fileURLWithPath: dir)
+        .appendingPathComponent("mediaremote-adapter.pl")
+    try syntheticMediaAdapterScript.write(to: scriptURL, atomically: true, encoding: .utf8)
+    try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
+}
+
+/// Expands the data-scenario launch-env "{tmp}" token into a fresh
+/// per-run temp root (created here, removed by the caller after the
+/// session stops). When the expanded env declares a media adapter dir
+/// under that root, the synthetic stub is generated there; an adapter
+/// dir outside the root is refused rather than written to.
+func prepareDataLaunchEnv(_ env: [String: String]) throws
+    -> (env: [String: String], tempRoot: String?) {
+    guard env.values.contains(where: { $0.contains("{tmp}") }) else {
+        return (env, nil)
+    }
+    let root = URL(fileURLWithPath: NSTemporaryDirectory())
+        .appendingPathComponent("glance-data-launch-\(UUID().uuidString)",
+                                  isDirectory: true).path
+    try FileManager.default.createDirectory(atPath: root,
+                                             withIntermediateDirectories: true)
+    var expanded: [String: String] = [:]
+    for (key, value) in env {
+        expanded[key] = value.replacingOccurrences(of: "{tmp}", with: root)
+    }
+    if let adapterDir = expanded["GLANCE_MEDIAREMOTE_ADAPTER_DIR"] {
+        guard adapterDir.hasPrefix(root + "/") else {
+            throw fail("generated media adapter dir must live under the {tmp} root: \(adapterDir)")
+        }
+        try generateSyntheticMediaAdapter(at: adapterDir)
+    }
+    return (expanded, root)
+}
+
 func scenarioCLI() throws {
     var arguments = Array(CommandLine.arguments.dropFirst())
     guard let name = arguments.first else {
-        throw fail("usage: vsession-scenario <hidden-flow|reg027|reg076|menu-settings|settings-close-focus|settings-scroll|settings-size|reg-t155|shelf-hotkey|activation|preflight|gear-click-right-after-wake-negative> [--app path] [--session dir] [--activation-debug immediate] [--no-settings-qa] [--expect-fail=check[,check]]")
+        throw fail("usage: vsession-scenario <hidden-flow|reg027|reg076|menu-settings|settings-close-focus|settings-scroll|settings-size|reg-t155|shelf-hotkey|activation|preflight|gear-click-right-after-wake-negative|data> [--data-scenario path] [--app path] [--session dir] [--slot 0...3] [--activation-debug immediate] [--no-settings-qa] [--expect-fail=check[,check]]")
     }
     arguments.removeFirst()
     if name == "safety-self-test" {
@@ -39,7 +126,49 @@ func scenarioCLI() throws {
     let expectFail = !expectFailTargets.isEmpty
     let app = option("--app")
     let sessionPath = option("--session")
-    let activationDebug = option("--activation-debug")
+    var activationDebug = option("--activation-debug")
+    var settingsQa = !arguments.contains("--no-settings-qa")
+    // #167/#168 data scenarios: pre-parse the spec before any session starts
+    // so startSession and the VSRunner use the spec's exact settingsQa and
+    // activationDebug. An explicit CLI flag that contradicts the spec is
+    // refused; with no explicit flag the spec alone decides.
+    var dataSpec: DataScenarioSpec?
+    var dataScenarioPath: String?
+    if name == "data" {
+        guard let path = option("--data-scenario"), !path.isEmpty,
+              !path.hasPrefix("--") else {
+            throw fail("usage: vsession-scenario data --data-scenario <path> --app <app> [--session dir] [--slot 0...3] [--id <id>] [--expect-fail=check[,check]]")
+        }
+        dataScenarioPath = path
+        let spec = try loadDataScenarioSpec(atPath: path)
+        dataSpec = spec
+        if arguments.contains("--no-settings-qa") && spec.settingsQa {
+            throw fail("--no-settings-qa contradicts data scenario settings_qa=true")
+        }
+        if let cliActivationDebug = activationDebug, cliActivationDebug != spec.activationDebug {
+            throw fail("--activation-debug \(cliActivationDebug) contradicts data scenario activation_debug \(spec.activationDebug ?? "null")")
+        }
+        settingsQa = spec.settingsQa
+        activationDebug = spec.activationDebug
+        if sessionPath != nil,
+           !(spec.appArgs?.isEmpty ?? true) || !(spec.env?.isEmpty ?? true)
+               || !(spec.config?.isEmpty ?? true) {
+            throw fail("data scenario app_args/env/config require launching with --app; "
+                + "a loaded session cannot be relaunched with them")
+        }
+    } else if arguments.contains("--data-scenario") {
+        throw fail("--data-scenario requires the data scenario (vsession-scenario data --data-scenario <path>)")
+    }
+    if !settingsQa && activationDebug != nil {
+        throw fail("--no-settings-qa cannot be combined with --activation-debug")
+    }
+    var slot: Int?
+    if arguments.contains("--slot") {
+        guard let rawSlot = option("--slot") else {
+            throw fail("invalid slot: --slot needs a value 0...3")
+        }
+        slot = try parseSlotValue(rawSlot)
+    }
     let visible = arguments.contains("--visible")
     if visible {
         guard let approval = option("--user-approved-away"), !approval.isEmpty,
@@ -51,8 +180,9 @@ func scenarioCLI() throws {
 
     var session: VSSession?
     var started = false
+    var dataLaunchTempRoot: String?
     if let sessionPath {
-        session = try loadSession(sessionPath)
+        session = try loadSession(sessionPath, slot: slot)
     } else if let app {
         let id = option("--id") ?? name
         let defaultDylib = URL(fileURLWithPath: CommandLine.arguments[0])
@@ -69,31 +199,102 @@ func scenarioCLI() throws {
             }
             index += 1
         }
+        // Data-scenario launch contract: spec app_args/env apply at this
+        // launch (compact-time's harness arg + probe env). CLI --env wins
+        // over spec env on conflict; "{tmp}" expands per run and a
+        // declared adapter dir is generated under it.
+        var launchEnv = extraEnv
+        var launchArgs: [String] = []
+        if let spec = dataSpec {
+            launchArgs = spec.appArgs ?? []
+            for (key, value) in spec.env ?? [:] where launchEnv[key] == nil {
+                launchEnv[key] = value
+            }
+        }
+        let launchPrep = try prepareDataLaunchEnv(launchEnv)
+        launchEnv = launchPrep.env
+        dataLaunchTempRoot = launchPrep.tempRoot
         session = try startSession(appPath: app, id: id,
                                    hidden: !visible,
                                    dylib: dylib,
                                    activationDebug: activationDebug,
                                    tracking: !arguments.contains("--no-track"),
                                    pixelRule: !arguments.contains("--no-pixel"),
-                                   extraEnv: extraEnv,
+                                   extraEnv: launchEnv,
+                                   config: dataSpec?.config ?? [:],
+                                   appArgs: launchArgs,
                                    shelfText: option("--shelf-text"),
-                                   settingsQa: !arguments.contains("--no-settings-qa"))
+                                   settingsQa: settingsQa,
+                                   slot: slot)
         started = true
+    } else if slot != nil {
+        session = try loadSession(nil, slot: slot)
     } else {
         throw fail("scenario needs --app or --session")
     }
     guard let session else { throw fail("no session") }
+
+    // Fail closed on every throw path after a session exists: a
+    // timed-out command must release the app and its slot lock instead
+    // of leaking the session into later runs. Success paths exit()
+    // below after their explicit stopSession, bypassing this defer.
+    defer {
+        if started { try? stopSession(session, quiet: true) }
+        if let root = dataLaunchTempRoot {
+            try? FileManager.default.removeItem(atPath: root)
+        }
+    }
+
+    if name == "data" {
+        guard let dataPath = dataScenarioPath, let spec = dataSpec else {
+            throw fail("data scenario needs --data-scenario <path>")
+        }
+        let dataRunner = VSRunner(session: session, settingsQa: spec.settingsQa)
+        _ = try runDataScenario(atPath: dataPath, runner: dataRunner)
+        let pass = dataRunner.checks.filter { $0.ok }.count
+        let failCount = dataRunner.checks.count - pass
+        let ok = failCount == 0 && !dataRunner.checks.isEmpty
+        let summary: [String: Any] = [
+            "ok": ok,
+            "scenario": spec.name,
+            "session": session.runDir,
+            "slot": session.slot,
+            "pid": session.pid,
+            "pass": pass,
+            "fail": failCount,
+            "checks": dataRunner.checks.map { $0.object },
+            "setup_direct": scenarioSetupDirect[spec.name] ?? [],
+        ]
+        printJSON(summary)
+        if started { try? stopSession(session, quiet: true) }
+        if let root = dataLaunchTempRoot {
+            try? FileManager.default.removeItem(atPath: root)
+        }
+        if expectFail {
+            let failed = dataRunner.checks.filter { !$0.ok }.map { $0.id }
+            let missing = expectFailTargets.filter { !failed.contains($0) }
+            let unexpected = failed.filter { !expectFailTargets.contains($0) }
+            if !missing.isEmpty || !unexpected.isEmpty {
+                printJSON(["ok": false, "error": "expect-fail mismatch",
+                           "targets": expectFailTargets, "failed": failed,
+                           "missing": missing, "unexpected": unexpected,
+                           "session": session.runDir])
+                exit(2)
+            }
+            exit(0)
+        }
+        exit(ok ? 0 : 1)
+    }
 
     if name == "chain" {
         let order = ["hidden-flow", "reg027", "reg076", "menu-settings"]
         var summaries: [[String: Any]] = []
         var totalPass = 0, totalFail = 0
         for scenario in order {
-            let runner = VSRunner(session: session)
-            // Close Settings and park the virtual pointer before the next real-path scenario.
-            _ = try? runner.driver.key(53, flags: [])
-            _ = try? runner.driver.move(to: CGPoint(x: 900, y: 600), steps: 8)
-            runner.sleep(0.35)
+            let runner = VSRunner(session: session, settingsQa: settingsQa)
+            // Close Settings, park the virtual pointer, and (on the shipped non-QA path) put
+            // another app back in front before the next real-path scenario.
+            runner.prepareForNextChainedScenario()
             _ = scenarioNamed(scenario, runner)
             let required = scenarioPaths[scenario] ?? []
             let missing = required.subtracting(runner.paths)
@@ -108,6 +309,7 @@ func scenarioCLI() throws {
                               "checks": runner.checks.map { $0.object }])
         }
         printJSON(["ok": totalFail == 0, "scenario": "chain", "session": session.runDir,
+                   "slot": session.slot,
                    "pass": totalPass, "fail": totalFail, "scenarios": summaries,
                    "setup_direct": scenarioSetupDirect])
         if started { try? stopSession(session, quiet: true) }
@@ -115,7 +317,7 @@ func scenarioCLI() throws {
         exit(totalFail == 0 ? 0 : 1)
     }
 
-    let runner = VSRunner(session: session)
+    let runner = VSRunner(session: session, settingsQa: settingsQa)
     let known = scenarioNamed(name, runner)
     if !known { throw fail("unknown scenario: \(name)") }
 
@@ -131,6 +333,7 @@ func scenarioCLI() throws {
         "ok": ok,
         "scenario": name,
         "session": session.runDir,
+        "slot": session.slot,
         "pid": session.pid,
         "pass": pass,
         "fail": failCount,

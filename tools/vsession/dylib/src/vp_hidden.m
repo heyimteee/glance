@@ -129,24 +129,37 @@ static NSInteger vp_raised_level(NSWindow *window, NSArray *sorted) {
     return intended;
 }
 
+// ADR 0013: parallel hidden sessions each place their windows in their own 8-level sub-band
+// of the 32-level hidden band. A missing/invalid VSESSION_SLOT means the single-session slot 0.
+static int vp_hidden_slot(void) {
+    const char *slotEnv = getenv("VSESSION_SLOT");
+    int slot = slotEnv ? atoi(slotEnv) : 0;
+    if (slot < 0 || slot > 3) slot = 0;
+    return slot;
+}
+
 static NSInteger vp_hidden_level(NSWindow *window, NSArray *sorted) {
-    NSInteger base = vp_route_hidden_base();
+    int base = vp_route_hidden_base();
     NSInteger rank = [sorted indexOfObject:@(vp_intended_level(window))];
     if (rank == NSNotFound) rank = 0;
+    int slot = vp_hidden_slot();
+    int level = vp_route_hidden_slot_level(base, slot, (int)rank);
     int lowest = vp_lowest_wallpaper_layer();
-    if (lowest != INT_MIN && base + rank >= lowest) {
+    if (lowest != INT_MIN && level >= lowest) {
         if (!gBandExhaustedLogged) {
             gBandExhaustedLogged = YES;
             gVP.routing_enabled = NO;
             vp_log_event(@"hidden_band_exhausted", @{
                 @"base": @(base),
+                @"slot": @(slot),
                 @"rank": @(rank),
+                @"level": @(level),
                 @"lowest_wallpaper": @(lowest),
             });
         }
         return lowest - 1;   // never above the wallpaper, even while failing closed
     }
-    return base + rank;
+    return level;
 }
 
 static void vp_enforce_hidden(void) {
@@ -335,9 +348,11 @@ BOOL vp_hidden_band_fits(int *hiddenBase, int *lowestWallpaper) {
     if (hiddenBase) *hiddenBase = base;
     if (lowestWallpaper) *lowestWallpaper = lowest;
     if (lowest == INT_MIN) return NO;
-    // The app uses few distinct levels; require the whole rank window used by preflight/session
-    // (8 ranks) to stay strictly below the wallpaper stack.
-    return base < lowest && base + 7 < lowest;
+    // The app uses few distinct levels; require this slot's whole 8-rank sub-band to stay
+    // strictly below the wallpaper stack. On the measured stack (lowest = base+17) slots 2-3
+    // fail this check and preflight fails closed until the band is re-measured on the Mac.
+    int top = vp_route_hidden_slot_level(base, vp_hidden_slot(), 7);
+    return base < lowest && top < lowest;
 }
 
 BOOL vp_hidden_levels_ok(NSMutableArray *details) {

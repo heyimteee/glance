@@ -111,6 +111,10 @@ vp_route_decision vp_route_decide(const vp_candidate *candidates, size_t count, 
 int vp_route_in_hidden_band(int level, int hidden_base);
 int vp_route_hidden_base(void);
 int vp_route_hidden_level(int hidden_base, int rank);
+// ADR 0013: each parallel session slot owns an 8-level sub-band of the 32-level hidden band
+// (base + slot*8 + rank, slots 0..3, ranks 0..7). Out-of-range slot/rank values clamp to the
+// nearest valid edge so the result always stays inside [base, base + VP_HIDDEN_BAND).
+int vp_route_hidden_slot_level(int hidden_base, int slot, int rank);
 int vp_route_intended_level(int appkit_level, int hidden_base, int has_recorded, int recorded);
 int vp_route_raised_level(int intended, int rank, int raised_base, int highest_user,
                           int lowest_kept, int system_cap);
