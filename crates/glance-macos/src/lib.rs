@@ -5,6 +5,7 @@ pub mod alloc_gate;
 pub mod app_identity;
 pub mod artwork;
 pub mod audio_activity;
+pub mod autofill;
 pub mod battery;
 pub mod calendar;
 pub mod calendar_auth;

@@ -80,6 +80,7 @@ objc2-app-kit = { workspace = true, features = [
     "NSTableColumn",
     "NSTableRowView",
     "NSTableView",
+    "NSTextContent",
     "NSTextField",
     "NSTrackingArea",
     "NSView",
@@ -165,6 +166,7 @@ objc2-foundation = { workspace = true, features = [
     "NSURLRequest",
     "NSURLResponse",
     "NSURLSession",
+    "NSUserDefaults",
     "NSValue",
     "NSRunLoop",
 ] }
