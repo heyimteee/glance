@@ -12,8 +12,8 @@ use glance_core::media_time::{
     COMPACT_SYNTH_BARS, COMPACT_SYNTH_KEYFRAMES, CompactMediaGeometry, CompactMediaTimeStyle,
     CompactSynth, MediaTimeFrame, MediaTimeGeometry, MediaTimeStyle,
     NATIVE_MEDIA_TIME_MIN_DELAY_SECS, NATIVE_MEDIA_TIME_SCRUB_TICK_SECS,
-    NATIVE_MEDIA_TIME_TICK_SECS, clamp_playback_rate, next_compact_tick, next_label_second,
-    next_update_due,
+    NATIVE_MEDIA_TIME_TICK_SECS, UNKNOWN_MEDIA_TIME_TEXT, clamp_playback_rate, next_compact_tick,
+    next_label_second, next_update_due,
 };
 
 fn track(state: PlaybackState, position_secs: f64) -> MediaTrack {
@@ -424,38 +424,57 @@ fn style_defaults_are_plain_theme_data_not_a_glance_ui_import() {
 }
 
 #[test]
-fn compact_geometry_spans_the_bars_and_both_time_labels() {
+fn compact_geometry_spans_the_bars_and_the_whole_time_run() {
     // Compact pill after #53: 448 pt core centred in the 680 pt canvas, 202 pt housing.
-    // The left wing starts 12 pt inside the core; the time cluster ends 12 pt before the
-    // housing. Both labels are fixed 30 pt boxes, so their laid-out rects are exact.
+    // The left wing starts 12 pt inside the core; the time run ends 12 pt before the housing.
     let spectrum = Rect::new(128.0, 12.5, 11.5, 13.0);
-    let elapsed = Rect::new(158.7, 13.06, 30.0, 11.88);
-    let duration = Rect::new(197.0, 13.06, 30.0, 11.88);
+    let time = glance_core::media_time::compact_time_row_layout(
+        227.0,
+        13.06,
+        11.88,
+        "0:28",
+        Some("4:09"),
+        249.0,
+        75.5,
+    );
+    let elapsed = time.elapsed;
+    let slash = time.slash.expect("slash box");
+    let duration = time.duration.expect("duration box");
 
-    let geometry = CompactMediaGeometry::from_pill_parts(spectrum, elapsed, Some(duration));
+    let geometry = CompactMediaGeometry::from_pill_parts(spectrum, time);
     assert_eq!(geometry.spectrum, spectrum);
     assert_eq!(geometry.elapsed, elapsed);
+    assert_eq!(geometry.slash, Some(slash));
     assert_eq!(geometry.duration, Some(duration));
+    assert_eq!(geometry.time, time.cluster);
 
     let frame = geometry.native_frame();
-    assert_eq!(frame.x, spectrum.x);
+    assert!((frame.x - spectrum.x).abs() < 1e-6);
     assert_eq!(frame.y, spectrum.y);
     assert!((frame.x + frame.width - (duration.x + duration.width)).abs() < 1e-6);
     assert!((frame.y + frame.height - (spectrum.y + spectrum.height)).abs() < 1e-6);
 
     // A duration-less track (radio/stream) spans only the bars and the elapsed box.
-    let unknown = CompactMediaGeometry::from_pill_parts(spectrum, elapsed, None);
+    let unknown_time = glance_core::media_time::compact_time_row_layout(
+        227.0,
+        13.06,
+        11.88,
+        UNKNOWN_MEDIA_TIME_TEXT,
+        None,
+        0.0,
+        75.5,
+    );
+    let unknown = CompactMediaGeometry::from_pill_parts(spectrum, unknown_time);
     let frame = unknown.native_frame();
-    assert!((frame.x + frame.width - (elapsed.x + elapsed.width)).abs() < 1e-6);
+    assert!((frame.x + frame.width - (unknown.elapsed.x + unknown.elapsed.width)).abs() < 1e-6);
     assert_eq!(frame.y, spectrum.y);
     assert_eq!(unknown.duration, None);
+    assert_eq!(unknown.slash, None);
 
     // Degenerate rects never produce a negative native frame.
-    let empty = CompactMediaGeometry::from_pill_parts(
-        Rect::new(0.0, 0.0, 0.0, 0.0),
-        Rect::new(-4.0, 0.0, 0.0, 0.0),
-        None,
-    );
+    let empty_time =
+        glance_core::media_time::compact_time_row_layout(0.0, 0.0, 0.0, "", None, 0.0, 0.0);
+    let empty = CompactMediaGeometry::from_pill_parts(Rect::new(0.0, 0.0, 0.0, 0.0), empty_time);
     let frame = empty.native_frame();
     assert!(frame.width >= 0.0);
     assert!(frame.height >= 0.0);

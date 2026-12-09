@@ -376,6 +376,7 @@ pub fn compact_media_time_style() -> CompactMediaTimeStyle {
         font_weight: 500.0,
         elapsed_color: to_srgb(notch::ink_secondary()),
         duration_color: to_srgb(notch::ink_tertiary()),
+        slash_color: to_srgb(notch::ink_tertiary()),
         bar_color: to_srgb(notch::accent()),
         paused_bar_color: to_srgb(notch::ink_tertiary().alpha(notch::PAUSED_BAR_ALPHA)),
         bar_width: 2.5,

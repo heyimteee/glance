@@ -38,6 +38,7 @@ let scenarioPaths: [String: Set<ScenarioPath>] = [
     "settings-close-focus": [.notchHover, .notchGearClick],
     "settings-scroll": [.notchHover, .notchGearClick, .settingsScroll],
     "settings-size": [.notchHover, .notchGearClick],
+    "reg-t155": [.notchHover, .notchGearClick, .routedSettingsClick, .keyboard, .activationRequest],
     "cursor-authority": [],
     "shelf-hotkey": [.notchHover, .shelfPasteHotkey],
     "activation": [.notchHover, .notchGearClick, .activationRequest],
@@ -66,8 +67,99 @@ func attributeCursorChange(moved: Bool, idleReset: Bool) -> SafetyChange {
     return idleReset ? .user : .harness
 }
 
+/// The listen-only detector is authoritative when it is running. Only a hardware HID event
+/// (`eventSourceUnixProcessID == 0`) can prove the user acted; any process-posted event
+/// (`pid != 0`) is a harness bug, even when hardware input also arrived. A cursor move needs a
+/// hardware movement event that ends within 3 px of the new position.
+func attributeCursorWithDetector(moved: Bool, movementMatches: Bool,
+                                 processPosted: Bool) -> SafetyChange {
+    if processPosted { return .harness }
+    if !moved { return .none }
+    return movementMatches ? .user : .harness
+}
+
+func attributeFrontWithDetector(changed: Bool, foreignInput: Bool,
+                                processPosted: Bool) -> SafetyChange {
+    if !changed { return .none }
+    if processPosted { return .harness }
+    return foreignInput ? .user : .harness
+}
+
+struct DetectorEvent {
+    let ts: Double
+    let x: Double
+    let y: Double
+    let type: Int
+    let pid: Int32
+}
+
+let movementTypes: Set<Int> = [5, 6, 7, 27] // moved, left/right/other dragged
+let frontInputTypes: Set<Int> = [1, 2, 3, 4, 10, 11, 12, 25, 26]
+
+/// Cursor attribution from the detector's events, plus the number of real hardware events.
+/// Process-posted events (`pid != 0`) are never proof and make the attempt a harness violation;
+/// only `pid == 0` hardware movement that ends within 3 px of the new cursor counts.
+func attributeCursorFromEvents(events: [DetectorEvent], moved: Bool,
+                               cursorNow: CGPoint?) -> (SafetyChange, Int) {
+    let hardware = events.filter { $0.pid == 0 }
+    let processPosted = events.contains { $0.pid != 0 }
+    let movementMatches: Bool = {
+        guard let cursorNow else { return false }
+        return hardware.contains { event in
+            movementTypes.contains(event.type)
+                && hypot(event.x - cursorNow.x, event.y - cursorNow.y) <= 3.0
+        }
+    }()
+    return (attributeCursorWithDetector(moved: moved, movementMatches: movementMatches,
+                                        processPosted: processPosted), hardware.count)
+}
+
+/// Front-app attribution from the detector's events, plus the number of hardware events.
+/// A bare movement cannot change the front app; only a hardware click/key counts as proof.
+func attributeFrontFromEvents(events: [DetectorEvent], changed: Bool) -> (SafetyChange, Int) {
+    let hardware = events.filter { $0.pid == 0 }
+    let processPosted = events.contains { $0.pid != 0 }
+    let input = hardware.contains { frontInputTypes.contains($0.type) }
+    return (attributeFrontWithDetector(changed: changed, foreignInput: input,
+                                       processPosted: processPosted), hardware.count)
+}
+
+func readDetectorEvents(_ path: String) -> [DetectorEvent] {
+    guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return [] }
+    return text.split(separator: "\n").compactMap { line in
+        guard let data = String(line).data(using: .utf8),
+              let raw = try? JSONSerialization.jsonObject(with: data),
+              let object = raw as? [String: Any],
+              let ts = object["ts"] as? NSNumber,
+              let x = object["x"] as? NSNumber,
+              let y = object["y"] as? NSNumber,
+              let type = object["type"] as? NSNumber,
+              let pid = object["pid"] as? NSNumber else { return nil }
+        return DetectorEvent(ts: ts.doubleValue, x: x.doubleValue, y: y.doubleValue,
+                             type: type.intValue, pid: pid.int32Value)
+    }
+}
+
 func safetySelfTest() -> Bool {
     let testPID: Int32 = 42
+    let cursorNow = CGPoint(x: 100, y: 200)
+    let hardwareMove = DetectorEvent(ts: 10, x: 100, y: 200, type: 5, pid: 0)
+    let hardwareFar = DetectorEvent(ts: 10, x: 140, y: 200, type: 5, pid: 0)
+    let syntheticMove = DetectorEvent(ts: 10, x: 100, y: 200, type: 5, pid: 77)
+    let hardwareClick = DetectorEvent(ts: 10, x: 10, y: 10, type: 1, pid: 0)
+    let syntheticClick = DetectorEvent(ts: 10, x: 10, y: 10, type: 1, pid: 77)
+    let processMove = attributeCursorFromEvents(events: [syntheticMove], moved: true,
+                                                cursorNow: cursorNow)
+    let processAndHardware = attributeCursorFromEvents(
+        events: [syntheticMove, hardwareMove], moved: true, cursorNow: cursorNow)
+    let hardwareMoveResult = attributeCursorFromEvents(events: [hardwareMove], moved: true,
+                                                       cursorNow: cursorNow)
+    let hardwareFarResult = attributeCursorFromEvents(events: [hardwareFar], moved: true,
+                                                      cursorNow: cursorNow)
+    let processNoMove = attributeCursorFromEvents(events: [syntheticClick], moved: false,
+                                                  cursorNow: nil)
+    let frontProcess = attributeFrontFromEvents(events: [syntheticClick], changed: true)
+    let frontHardware = attributeFrontFromEvents(events: [hardwareClick], changed: true)
     let cases: [(String, SafetyChange)] = [
         ("none", attributeFrontChange(beforePID: 1, beforeBundle: "com.apple.finder",
                                       afterPID: 1, afterBundle: "com.apple.finder",
@@ -86,10 +178,38 @@ func safetySelfTest() -> Bool {
                                                testPIDs: [testPID], idleReset: false)),
         ("user-cursor", attributeCursorChange(moved: true, idleReset: true)),
         ("harness-cursor", attributeCursorChange(moved: true, idleReset: false)),
+        ("detector-user", attributeCursorWithDetector(moved: true, movementMatches: true,
+                                                      processPosted: false)),
+        ("detector-move-no-match", attributeCursorWithDetector(moved: true,
+                                                               movementMatches: false,
+                                                               processPosted: false)),
+        ("detector-process-posted", attributeCursorWithDetector(moved: true,
+                                                                movementMatches: true,
+                                                                processPosted: true)),
+        ("detector-front-user", attributeFrontWithDetector(changed: true, foreignInput: true,
+                                                           processPosted: false)),
+        ("detector-front-none", attributeFrontWithDetector(changed: true, foreignInput: false,
+                                                           processPosted: false)),
+        ("detector-process-move", processMove.0),
+        ("detector-process-and-hardware", processAndHardware.0),
+        ("detector-hardware-move", hardwareMoveResult.0),
+        ("detector-hardware-far", hardwareFarResult.0),
+        ("detector-process-posted-no-move", processNoMove.0),
+        ("detector-front-process", frontProcess.0),
+        ("detector-front-hardware", frontHardware.0),
     ]
-    let expected: [SafetyChange] = [.none, .harness, .harness, .user, .harness, .user, .harness]
+    let expected: [SafetyChange] = [.none, .harness, .harness, .user, .harness, .user, .harness,
+                                    .user, .harness, .harness, .user, .harness,
+                                    .harness, .harness, .user, .harness, .harness, .harness, .user]
     for (index, item) in cases.enumerated() where item.1 != expected[index] {
         print("FAIL safety_self_test case=\(item.0) got=\(item.1.rawValue)")
+        return false
+    }
+    if processMove.1 != 0 || processAndHardware.1 != 1 || hardwareMoveResult.1 != 1
+        || hardwareFarResult.1 != 1 || frontHardware.1 != 1 {
+        print("FAIL safety_self_test case=hardware-count process=\(processMove.1) "
+            + "mixed=\(processAndHardware.1) hardware=\(hardwareMoveResult.1) "
+            + "far=\(hardwareFarResult.1) front=\(frontHardware.1)")
         return false
     }
     print("PASS safety_self_test cases=\(cases.count)")
@@ -108,6 +228,8 @@ final class VSRunner {
     let startFrontBundle: String
     let startHIDIdle: Double
     let safetyLogOffset: UInt64
+    let startWall: Date
+    let detectorPath: String?
 
     func record(_ path: ScenarioPath) { paths.insert(path) }
 
@@ -123,29 +245,54 @@ final class VSRunner {
         self.startFrontBundle = environment["VSESSION_BASELINE_FRONT_BUNDLE"]
             ?? focus["front_bundle"] as? String ?? "?"
         self.startHIDIdle = (focus["hid_idle_seconds"] as? NSNumber)?.doubleValue ?? 0
+        self.startWall = environment["GLANCE_STAGE_STARTED_MS"]
+            .flatMap(Double.init)
+            .map { Date(timeIntervalSince1970: $0 / 1000.0) } ?? Date()
+        self.detectorPath = environment["GLANCE_USER_INPUT_WATCH"]
         self.safetyLogOffset = ((try? FileManager.default.attributesOfItem(atPath: session.logPath))?[.size] as? NSNumber)?.uint64Value ?? 0
         logOffset = ((try? FileManager.default.attributesOfItem(atPath: session.logPath))?[.size] as? NSNumber)?.uint64Value ?? 0
     }
 
-    /// Attribute changes inside this scenario to the user or the harness. A real cursor/front
-    /// change with a HID input reset is user activity (record it, do not fail); without HID
-    /// input it is a harness violation. Any activation of the test build/peer is always a
-    /// harness violation, even if the user also moved.
+    /// Attribute changes inside this scenario. Only an unchanged real cursor and front app may
+    /// pass. A change is the user's only with `pid == 0` hardware detector proof; any
+    /// process-posted event (`pid != 0`) is a harness violation, even when hardware input also
+    /// arrived. Without the detector, the old strict HIDIdleTime attribution stays in place and
+    /// the runner/soak never accept it as an excuse.
     func finishSafetyChecks() {
         let focus = focusObject()
         let idleNow = (focus["hid_idle_seconds"] as? NSNumber)?.doubleValue ?? 0
-        // Synthetic postToPid events also reset HIDIdleTime. Real user input is the untagged
-        // event log (the dylib drops and logs it); that is the authoritative signal.
-        let realEvents = userInputCountSinceStart()
-        let idleReset = realEvents > 0
+        // HIDIdleTime is reset by our own synthetic events, so it cannot attribute a change.
+        // The listen-only detector is the authoritative source; without it the old strict
+        // attribution stays in place.
+        let dylibEvents = userInputCountSinceStart()
+        let detectorAvailable = detectorPath.map { FileManager.default.fileExists(atPath: $0) } ?? false
+        let detectorEvents: [DetectorEvent] = {
+            guard let path = detectorPath else { return [] }
+            let now = Date().timeIntervalSince1970
+            return readDetectorEvents(path).filter {
+                $0.ts >= startWall.timeIntervalSince1970 && $0.ts <= now
+            }
+        }()
         let cursorNow = CGEvent(source: nil)?.location
         let cursorMoved = cursorNow != startRealCursor
-        let cursorChange = attributeCursorChange(moved: cursorMoved, idleReset: idleReset)
-        check("real_cursor_unchanged", cursorChange != .harness,
+        let cursorChange: SafetyChange
+        let hardwareEvents: Int
+        if detectorAvailable {
+            let result = attributeCursorFromEvents(events: detectorEvents, moved: cursorMoved,
+                                                   cursorNow: cursorNow)
+            cursorChange = result.0
+            hardwareEvents = result.1
+        } else {
+            cursorChange = attributeCursorChange(moved: cursorMoved, idleReset: dylibEvents > 0)
+            hardwareEvents = dylibEvents
+        }
+        let realEvents = hardwareEvents
+        check("real_cursor_unchanged", cursorChange == .none,
               ["before": startRealCursor.map { [$0.x, $0.y] } ?? [],
                "after": cursorNow.map { [$0.x, $0.y] } ?? [],
                "attribution": cursorChange.rawValue, "hid_idle": idleNow,
-               "real_events": realEvents])
+               "real_events": realEvents,
+               "user_input_source": detectorAvailable ? "detector" : "dylib"])
         if cursorChange == .user {
             check("user_activity_attributed", true,
                   ["kind": "real_cursor", "before": startRealCursor.map { [$0.x, $0.y] } ?? [],
@@ -154,20 +301,37 @@ final class VSRunner {
         }
         let frontPID = (focus["front_pid"] as? NSNumber)?.int32Value ?? 0
         let frontBundle = focus["front_bundle"] as? String ?? "?"
-        let frontChange = attributeFrontChange(beforePID: startFrontPID,
+        let frontChanged = !(frontPID == startFrontPID && frontBundle == startFrontBundle)
+        let frontChange: SafetyChange
+        let frontRealEvents: Int
+        if !frontChanged {
+            frontChange = .none
+            frontRealEvents = realEvents
+        } else if [session.pid].contains(frontPID) || frontBundle.hasPrefix("com.heyimteee.glance.dev") {
+            frontChange = .harness
+            frontRealEvents = realEvents
+        } else if detectorAvailable {
+            let result = attributeFrontFromEvents(events: detectorEvents, changed: true)
+            frontChange = result.0
+            frontRealEvents = result.1
+        } else {
+            frontChange = attributeFrontChange(beforePID: startFrontPID,
                                                beforeBundle: startFrontBundle,
                                                afterPID: frontPID, afterBundle: frontBundle,
-                                               testPIDs: [session.pid], idleReset: idleReset)
-        check("front_app_unchanged", frontChange != .harness,
+                                               testPIDs: [session.pid], idleReset: dylibEvents > 0)
+            frontRealEvents = realEvents
+        }
+        check("front_app_unchanged", frontChange == .none,
               ["before": startFront ?? "?", "after": focus["front"] as? String ?? "?",
                "before_pid": startFrontPID, "after_pid": frontPID,
                "before_bundle": startFrontBundle, "after_bundle": frontBundle,
                "attribution": frontChange.rawValue, "hid_idle": idleNow,
-               "real_events": realEvents])
+               "real_events": frontRealEvents,
+               "user_input_source": detectorAvailable ? "detector" : "dylib"])
         if frontChange == .user {
             check("user_activity_attributed", true,
                   ["kind": "front_app", "before": startFrontBundle,
-                   "after": frontBundle, "hid_idle": idleNow, "real_events": realEvents])
+                   "after": frontBundle, "hid_idle": idleNow, "real_events": frontRealEvents])
         }
     }
 
@@ -1128,6 +1292,159 @@ func scenarioSettingsCloseFocus(_ runner: VSRunner) {
     runner.check("close_requests_no_activation", requests.isEmpty, ["requests": requests])
 }
 
+// REG-T155-1: see docs/regressions.md
+// REG-T155-2: see docs/regressions.md
+func scenarioRegT155(_ runner: VSRunner) {
+    // The shipped contract: another app owns the keyboard. The hidden session's virtual focus
+    // starts inactive; resign explicitly so a leaked prior scenario cannot make this vacuous.
+    _ = runner.command("resign")
+    runner.check("setup_app_inactive", runner.waitFor(1.0) {
+        (runner.state()["active"] as? Bool) == false
+    }, ["active": runner.state()["active"] ?? "?"])
+
+    // Open the way a real user does: hover the notch and click the gear. The open is a user
+    // open (no background/activation debug mode), so the product must not take the keyboard.
+    let opened = runner.openSettingsViaGear(requireKey: false)
+    let state = runner.state()
+    let active = state["active"] as? Bool ?? true
+    let key = (state["key_window"] as? NSNumber)?.intValue ?? 0
+    let settingsWindow = (runner.settingsWindowEntry()?["window"] as? NSNumber)?.intValue ?? 0
+    runner.check("settings_opens_while_inactive", opened && !active,
+                 ["opened": opened, "active": active, "key_window": key])
+    runner.check("settings_not_key_while_inactive",
+                 opened && !active && settingsWindow != 0 && key != settingsWindow,
+                 ["key_window": key, "settings_window": settingsWindow, "active": active])
+    // No Glance window may own the keyboard while another app is active: the notch released its
+    // keys when Settings opened, and Settings stayed non-key.
+    let no_key_window = runner.waitFor(1.0) {
+        ((runner.state()["key_window"] as? NSNumber)?.intValue ?? 0) == 0
+    }
+    runner.check("no_glance_key_window_while_inactive", opened && no_key_window,
+                 ["key_window": runner.state()["key_window"] ?? 0,
+                  "settings_window": settingsWindow])
+
+    // A keystroke while the user's app owns the keyboard must not be consumed by Glance.
+    let keyOffset = runner.logNext()
+    runner.record(.keyboard)
+    _ = try? runner.driver.key(0, flags: [])
+    runner.sleep(0.25)
+    let keyEvents = runner.events(after: keyOffset)
+    let dropped = keyEvents.contains {
+        ($0["event"] as? String) == "key_dropped" &&
+        (($0["reason"] as? String) == "no_key_window")
+    }
+    runner.check("inactive_keystroke_not_consumed", dropped,
+                 ["events": keyEvents.map { $0["event"] ?? "?" }])
+
+    // The hidden route model compares window levels and cannot tell an equal-level window that
+    // was ordered in front from the user's window. With the shipped normal-level open the routed
+    // click would be attributed to the user's app. Activate the test app after the non-key open
+    // so the routed click reaches the panel; the shipped inactive ordering is covered by
+    // gate-settings' direct click and by the visible order script.
+    _ = runner.command("activate")
+    runner.record(.activationRequest)
+    let activatedBeforeClick = runner.waitFor(1.0) {
+        (runner.state()["active"] as? Bool) == true
+    }
+    runner.check("setup_active_for_hidden_route", activatedBeforeClick,
+                 ["active": runner.state()["active"] ?? "?"])
+
+    // The first click must be delivered to a sidebar row and change the page BEFORE any key
+    // transition starts (#84, #155). The page-first order is asserted from the product log:
+    // `settings.sidebar_select ... key=false` must precede `settings.key stage=handover`.
+    let rowInfo = runner.command("ax-find GlanceSettingsSidebarRow")["result"] as? [String: Any]
+    var rowPoint: CGPoint?
+    if let numbers = rowInfo?["frame"] as? [NSNumber], numbers.count == 4,
+       numbers[2].doubleValue > 0 {
+        // The first row's frame; row 1 is one 30 pt row below its centre.
+        rowPoint = CGPoint(x: numbers[0].doubleValue + numbers[2].doubleValue / 2,
+                           y: numbers[1].doubleValue + numbers[3].doubleValue * 1.5)
+    } else if let frame = runner.settingsWindowFrame() {
+        let top = screenPointSize().height - (frame[1].doubleValue + frame[3].doubleValue)
+        rowPoint = CGPoint(x: frame[0].doubleValue + 100, y: top + 157)
+    }
+    let logPath = runner.session.dataDir + "/Logs/Glance.log"
+    let logMark = ((try? String(contentsOfFile: logPath, encoding: .utf8)) ?? "")
+        .split(separator: "\n").count
+    var clicked = false
+    if let rowPoint {
+        runner.record(.routedSettingsClick)
+        _ = try? runner.driver.click(rowPoint, steps: 6, right: false, clicks: 1)
+        clicked = true
+    }
+    runner.sleep(1.2)
+    let logLines = ((try? String(contentsOfFile: logPath, encoding: .utf8)) ?? "")
+        .split(separator: "\n").map(String.init)
+    let afterClick = Array(logLines.dropFirst(logMark))
+    let selectIndex = afterClick.lastIndex {
+        $0.contains("code=settings.sidebar_select") && $0.contains("row=1")
+    }
+    let commitIndex = afterClick.firstIndex {
+        $0.contains("code=settings.key") && $0.contains("stage=commit")
+    }
+    let handoverIndex = afterClick.firstIndex {
+        $0.contains("code=settings.key") && $0.contains("stage=handover")
+    }
+    let pageFirst = selectIndex != nil && commitIndex != nil && handoverIndex != nil
+        && selectIndex! < commitIndex!
+        && commitIndex! < handoverIndex!
+        && afterClick[selectIndex!].contains("key=false")
+    runner.check("first_click_changes_page_before_key",
+                 clicked && pageFirst,
+                 ["log": Array(afterClick.suffix(12))])
+    let afterState = runner.state()
+    let afterActive = afterState["active"] as? Bool ?? true
+    let afterKey = (afterState["key_window"] as? NSNumber)?.intValue ?? 0
+    // The hidden setup activated the test app so the routed click could reach the normal-level
+    // panel; what matters here is that the click did not change activation.
+    runner.check("first_click_does_not_change_activation",
+                 activatedBeforeClick && afterActive,
+                 ["active_before": activatedBeforeClick, "active_after": afterActive])
+    runner.check("first_click_may_key_settings",
+                 settingsWindow != 0 && afterKey == settingsWindow,
+                 ["key_window": afterKey, "settings_window": settingsWindow])
+
+    // After the handover the keyboard is Settings': Tab moves to a control, Esc closes.
+    runner.record(.keyboard)
+    _ = try? runner.driver.key(48, flags: [])
+    runner.sleep(0.35)
+    let first = runner.state()["first_responder"] as? String ?? ""
+    let tab_moved = !first.isEmpty && first != "-" && first != "GlanceSettingsSidebarTable"
+    runner.check("tab_after_handover_moves_focus", tab_moved,
+                 ["first_responder": first])
+
+    // Close must request no activation (REG-195).
+    let closeOffset = runner.logNext()
+    _ = try? runner.driver.key(53, flags: [])
+    let closed = runner.waitFor(2.0) { !runner.settingsOpen(requireKey: false) }
+    runner.sleep(0.25)
+    let closeEvents = runner.events(after: closeOffset)
+    let activations = closeEvents.filter {
+        let event = $0["event"] as? String ?? ""
+        return event == "activate_called" || event == "yield_activation" ||
+               event == "model_activate_other"
+    }
+    runner.check("page_first_esc_closes", closed, [:])
+    runner.check("close_requests_no_activation", closed && activations.isEmpty,
+                 ["closed": closed, "requests": activations])
+
+    // Active half: Glance is already the user's app, so the panel keeps the delivered key-on-open
+    // behaviour. The hidden session models activation without touching the user's front app.
+    _ = runner.command("activate")
+    runner.record(.activationRequest)
+    let activeAgain = runner.waitFor(1.0) { (runner.state()["active"] as? Bool) == true }
+    runner.check("setup_app_active", activeAgain, ["active": runner.state()["active"] ?? "?"])
+    let reopened = runner.openSettingsViaGear()
+    let finalState = runner.state()
+    let finalActive = finalState["active"] as? Bool ?? false
+    let finalKey = (finalState["key_window"] as? NSNumber)?.intValue ?? 0
+    runner.check("settings_key_when_glance_active",
+                 reopened && finalActive && finalKey != 0,
+                 ["opened": reopened, "active": finalActive, "key_window": finalKey])
+    _ = try? runner.driver.key(53, flags: [])
+    _ = runner.waitFor(2.0) { !runner.settingsOpen(requireKey: false) }
+}
+
 func scenarioActivation(_ runner: VSRunner) {
     let expanded = runner.hoverUntilExpanded()
     runner.check("setup_hover_expands", expanded, [:])
@@ -1188,6 +1505,7 @@ func scenarioNamed(_ name: String, _ runner: VSRunner) -> Bool {
     case "settings-close-focus": scenarioSettingsCloseFocus(runner)
     case "settings-scroll": scenarioSettingsScroll(runner)
     case "settings-size": scenarioSettingsSize(runner)
+    case "reg-t155": scenarioRegT155(runner)
     case "shelf-hotkey": scenarioShelfHotkey(runner)
     case "activation": scenarioActivation(runner)
     case "preflight": scenarioPreflight(runner)

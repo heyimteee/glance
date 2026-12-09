@@ -117,6 +117,7 @@ pub fn record_action(command: &PlatformCommand) {
             guard.keyboard_owned = false;
             record.kind = "release-overlay-keys";
         }
+        PlatformCommand::ResyncOverlayPointer => record.kind = "resync-overlay-pointer",
         PlatformCommand::SetShelfPasteShortcut { enabled } => {
             guard.paste_shortcut = *enabled;
             record.kind = "set-paste-shortcut";
@@ -415,6 +416,10 @@ struct LiveNativeMediaTime {
     duration: String,
     elapsed_frame: [f32; 4],
     duration_frame: [f32; 4],
+    slash_frame: [f32; 4],
+    slash_hidden: bool,
+    slash_color: [f32; 4],
+    slash_string: String,
     font_size: f32,
     active: bool,
     elapsed_alignment: String,
@@ -542,6 +547,10 @@ fn observe(state: &NotchShellState, tx: &Tx) -> LiveObservation {
             duration: snap.duration,
             elapsed_frame: snap.elapsed_frame,
             duration_frame: snap.duration_frame,
+            slash_frame: snap.slash_frame,
+            slash_hidden: snap.slash_hidden,
+            slash_color: snap.slash_color,
+            slash_string: snap.slash_string,
             font_size: snap.font_size,
             active: state.native_media_time_active(),
             elapsed_alignment: snap.elapsed_alignment,

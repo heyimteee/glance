@@ -2,6 +2,7 @@ mod common;
 
 use std::time::Duration;
 
+use glance_core::config::{AppConfig, CompactPillLayout};
 use glance_core::display::{DisplayGeometry, NotchDimensions, Rect};
 use glance_core::machine::{NotchConfig, NotchPhase, NotchSession, NotchTab};
 use glance_core::media::{MediaProvider, MediaTrack, PlaybackState, RepeatMode};
@@ -1314,5 +1315,176 @@ fn preview_reveals_then_collapses_on_its_timer_and_every_user_action_cancels_it(
         session.machine().phase(),
         NotchPhase::WarmDormant,
         "ending the preview must collapse the notch instead of leaving it expanded"
+    );
+}
+
+#[test]
+fn compact_pill_layout_none_keeps_music_dormant_but_battery_alerts_still_show() {
+    let config = AppConfig {
+        compact_pill_layout: CompactPillLayout::None,
+        ..AppConfig::default()
+    };
+    let mut session =
+        NotchSession::start_with_config(config, FakePlatform::new(vec![macbook_display()]));
+    assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
+
+    // Music alone must never wake the automatic pill.
+    session.dispatch(PlatformEvent::MediaActivityChanged { active: true });
+    assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
+    assert!(!session.platform().overlay_visible());
+
+    // A battery alert is a different live activity and keeps working.
+    session.dispatch(PlatformEvent::BatteryAlertChanged { active: true });
+    assert_eq!(session.machine().phase(), NotchPhase::CompactPill);
+    assert!(session.platform().overlay_visible());
+    assert_eq!(
+        session.machine().dimensions(),
+        NotchDimensions::compact_battery_pill(session.machine().geometry())
+    );
+
+    // Clearing the alert with music still active returns to dormancy, not the music pill.
+    session.dispatch(PlatformEvent::BatteryAlertChanged { active: false });
+    assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
+    assert!(!session.platform().overlay_visible());
+}
+
+#[test]
+fn compact_pill_layout_minimal_sizes_tight_wings_and_follows_live_config_changes() {
+    let config = AppConfig {
+        compact_pill_layout: CompactPillLayout::Minimal,
+        ..AppConfig::default()
+    };
+    let mut session =
+        NotchSession::start_with_config(config.clone(), FakePlatform::new(vec![macbook_display()]));
+    session.dispatch(PlatformEvent::MediaActivityChanged { active: true });
+    assert_eq!(session.machine().phase(), NotchPhase::CompactPill);
+
+    let geometry = session.machine().geometry();
+    let minimal = NotchDimensions::compact_pill_for_layout(geometry, CompactPillLayout::Minimal);
+    let full = NotchDimensions::compact_pill(geometry);
+    assert_eq!(session.machine().dimensions(), minimal);
+    assert_eq!(
+        minimal.core_width,
+        geometry.width + 2.0 * NotchDimensions::COMPACT_MINIMAL_WING_WIDTH
+    );
+    assert!(minimal.total_width() < full.total_width());
+    let focus = session.platform().passive_edge_focus().expect("pill focus");
+    assert!((focus.width - minimal.total_width()).abs() < 0.01);
+
+    // None while the pill is live drops it to WarmDormant without a music wake.
+    let mut none = config.clone();
+    none.compact_pill_layout = CompactPillLayout::None;
+    session.dispatch(PlatformEvent::ConfigUpdated(Box::new(none)));
+    assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
+
+    // Back to Full with music active restores the shipped pill.
+    let mut full_config = config.clone();
+    full_config.compact_pill_layout = CompactPillLayout::Full;
+    session.dispatch(PlatformEvent::ConfigUpdated(Box::new(full_config)));
+    assert_eq!(session.machine().phase(), NotchPhase::CompactPill);
+    assert_eq!(
+        session.machine().dimensions(),
+        NotchDimensions::compact_pill(geometry)
+    );
+    let full_focus = session
+        .platform()
+        .passive_edge_focus()
+        .expect("full pill focus");
+    assert!((full_focus.width - full.total_width()).abs() < 0.01);
+}
+
+#[test]
+fn overlay_focus_loss_while_expanded_requests_pointer_resync_and_stays_open_when_inside() {
+    let config = NotchConfig {
+        hover_delay: Duration::ZERO,
+        leave_delay: Duration::from_millis(300),
+        deep_dormant_timeout: Duration::from_secs(60),
+        hover_wake_in_fullscreen: true,
+    };
+    let mut session = NotchSession::start(config, FakePlatform::new(vec![macbook_display()]));
+    session.dispatch(PlatformEvent::PointerEnteredNotch);
+    assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
+
+    // Switch Now -> Shelf -> Now: returning to Home emits ReleaseOverlayKeys.
+    session.dispatch(PlatformEvent::SelectTab(NotchTab::Shelf));
+    session.platform_mut().clear_commands();
+    session.dispatch(PlatformEvent::SelectTab(NotchTab::Home));
+    assert!(
+        session
+            .platform()
+            .commands()
+            .contains(&PlatformCommand::ReleaseOverlayKeys)
+    );
+
+    // AppKit delivers resignKey -> Rune cancels pointer (PointerLeftNotch) then delivers
+    // OverlayFocusLost in the same frame. The machine asks the host to re-sync the live pointer.
+    session.platform_mut().clear_commands();
+    session.dispatch(PlatformEvent::PointerLeftNotch);
+    session.dispatch(PlatformEvent::OverlayFocusLost);
+    assert!(
+        session
+            .platform()
+            .commands()
+            .contains(&PlatformCommand::ResyncOverlayPointer),
+        "focus loss while expanded must ask the host to re-sync the live pointer"
+    );
+
+    // Host sees cursor still over Now and re-delivers hover entry, canceling HoverLeave.
+    session.dispatch(PlatformEvent::PointerEnteredNotch);
+    assert!(
+        session
+            .platform_mut()
+            .fire_timer(TimerKind::HoverLeave)
+            .is_none(),
+        "re-synced pointer entry must cancel the pending HoverLeave timer"
+    );
+    assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
+    assert_eq!(session.machine().active_tab(), NotchTab::Home);
+}
+
+#[test]
+fn overlay_focus_loss_outside_expanded_or_when_settings_open_emits_no_pointer_resync() {
+    let config = NotchConfig {
+        hover_delay: Duration::ZERO,
+        leave_delay: Duration::from_millis(300),
+        deep_dormant_timeout: Duration::from_secs(60),
+        hover_wake_in_fullscreen: true,
+    };
+    let mut session = NotchSession::start(config, FakePlatform::new(vec![macbook_display()]));
+
+    // WarmDormant: no resync.
+    session.platform_mut().clear_commands();
+    session.dispatch(PlatformEvent::OverlayFocusLost);
+    assert!(
+        !session
+            .platform()
+            .commands()
+            .contains(&PlatformCommand::ResyncOverlayPointer)
+    );
+
+    // CompactPill: no resync.
+    session.dispatch(PlatformEvent::MediaActivityChanged { active: true });
+    assert_eq!(session.machine().phase(), NotchPhase::CompactPill);
+    session.platform_mut().clear_commands();
+    session.dispatch(PlatformEvent::OverlayFocusLost);
+    assert!(
+        !session
+            .platform()
+            .commands()
+            .contains(&PlatformCommand::ResyncOverlayPointer)
+    );
+
+    // After Escape collapses from Shelf: already collapsed, so resignKey emits no resync.
+    session.dispatch(PlatformEvent::PointerEnteredNotch);
+    session.dispatch(PlatformEvent::SelectTab(NotchTab::Shelf));
+    session.dispatch(PlatformEvent::EscapePressed);
+    assert_ne!(session.machine().phase(), NotchPhase::ExpandedNotch);
+    session.platform_mut().clear_commands();
+    session.dispatch(PlatformEvent::OverlayFocusLost);
+    assert!(
+        !session
+            .platform()
+            .commands()
+            .contains(&PlatformCommand::ResyncOverlayPointer)
     );
 }

@@ -27,6 +27,24 @@ pub enum FullscreenAutoHide {
     AnyApp,
 }
 
+/// How the closed notch presents live music.
+///
+/// `Full` is the shipped compact pill: synth bars plus the elapsed/duration clock on the left
+/// wing and album art with title/artist on the right. `Minimal` keeps only the synth bars and
+/// the album art in tighter wings. `None` never shows an automatic music pill; a battery alert
+/// is unaffected.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactPillLayout {
+    /// The full compact pill (bars + clock + artwork + title/artist).
+    #[default]
+    Full,
+    /// Tight symmetric wings: bars on the left, album cover on the right.
+    Minimal,
+    /// No automatic music pill.
+    None,
+}
+
 /// Errors returned when loading, parsing, serializing, or persisting Glance configuration.
 #[derive(Debug)]
 pub enum ConfigError {
@@ -122,6 +140,9 @@ pub struct AppConfig {
     pub universal_media_remote: bool,
     /// Animation-speed multiplier shared by every Glance surface (`0.5×`–`2.0×`).
     pub motion_speed: MotionSpeed,
+    /// How the closed notch presents live music.
+    #[serde(default)]
+    pub compact_pill_layout: CompactPillLayout,
 }
 
 impl Default for AppConfig {
@@ -139,6 +160,7 @@ impl Default for AppConfig {
             selected_calendar_ids: Vec::new(),
             universal_media_remote: true,
             motion_speed: MotionSpeed::DEFAULT,
+            compact_pill_layout: CompactPillLayout::Full,
         }
     }
 }

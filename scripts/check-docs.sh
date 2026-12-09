@@ -292,29 +292,41 @@ fi
 # 6. Approved ceilings come from release.toml. ADR 0006 records the approval; the README links
 # to it and must not state a different current Settings ceiling.
 open_mb="$(toml_number settings.memory open_mb)"
+open_floor_mb="$(toml_number settings.memory open_floor_mb)"
 closed_mb="$(toml_number settings.memory closed_mb)"
+closed_floor_mb="$(toml_number settings.memory closed_floor_mb)"
 graphics_mb="$(toml_number settings.memory graphics_mb)"
 first_switch_ms="$(toml_number settings.latency first_switch_ms)"
 first_switch_drops="$(toml_number settings.latency first_switch_drops)"
 preview_ms="$(toml_number settings.latency preview_ms)"
 preview_drops="$(toml_number settings.latency preview_drops)"
 deep_mb="$(toml_number notch.memory deep_dormant_mb)"
+deep_floor_mb="$(toml_number notch.memory deep_dormant_floor_mb)"
 warm_mb="$(toml_number notch.memory warm_dormant_mb)"
+warm_floor_mb="$(toml_number notch.memory warm_dormant_floor_mb)"
 compact_mb="$(toml_number notch.memory compact_mb)"
+compact_floor_mb="$(toml_number notch.memory compact_floor_mb)"
 expanded_mb="$(toml_number notch.memory expanded_mb)"
+expanded_floor_mb="$(toml_number notch.memory expanded_floor_mb)"
 missing_release=""
 for pair in \
     "settings.memory.open_mb:${open_mb}" \
+    "settings.memory.open_floor_mb:${open_floor_mb}" \
     "settings.memory.closed_mb:${closed_mb}" \
+    "settings.memory.closed_floor_mb:${closed_floor_mb}" \
     "settings.memory.graphics_mb:${graphics_mb}" \
     "settings.latency.first_switch_ms:${first_switch_ms}" \
     "settings.latency.first_switch_drops:${first_switch_drops}" \
     "settings.latency.preview_ms:${preview_ms}" \
     "settings.latency.preview_drops:${preview_drops}" \
     "notch.memory.deep_dormant_mb:${deep_mb}" \
+    "notch.memory.deep_dormant_floor_mb:${deep_floor_mb}" \
     "notch.memory.warm_dormant_mb:${warm_mb}" \
+    "notch.memory.warm_dormant_floor_mb:${warm_floor_mb}" \
     "notch.memory.compact_mb:${compact_mb}" \
-    "notch.memory.expanded_mb:${expanded_mb}"; do
+    "notch.memory.compact_floor_mb:${compact_floor_mb}" \
+    "notch.memory.expanded_mb:${expanded_mb}" \
+    "notch.memory.expanded_floor_mb:${expanded_floor_mb}"; do
     case "${pair}" in
         *:) missing_release="${missing_release} ${pair%:}" ;;
     esac
@@ -325,16 +337,22 @@ elif [ -n "${missing_release}" ]; then
     fail "release.toml: missing ceiling value(s):${missing_release}"
 else
     open_f="$(format_number "${open_mb}")"
+    open_floor_f="$(format_number "${open_floor_mb}")"
     closed_f="$(format_number "${closed_mb}")"
+    closed_floor_f="$(format_number "${closed_floor_mb}")"
     graphics_f="$(format_number "${graphics_mb}")"
     first_ms_f="$(format_number "${first_switch_ms}")"
     first_drops_f="$(format_number "${first_switch_drops}")"
     preview_ms_f="$(format_number "${preview_ms}")"
     preview_drops_f="$(format_number "${preview_drops}")"
     deep_f="$(format_number "${deep_mb}")"
+    deep_floor_f="$(format_number "${deep_floor_mb}")"
     warm_f="$(format_number "${warm_mb}")"
+    warm_floor_f="$(format_number "${warm_floor_mb}")"
     compact_f="$(format_number "${compact_mb}")"
+    compact_floor_f="$(format_number "${compact_floor_mb}")"
     expanded_f="$(format_number "${expanded_mb}")"
+    expanded_floor_f="$(format_number "${expanded_floor_mb}")"
 
     adr=docs/adr/0006-ceilings-policy.md
     if [ ! -f "${adr}" ]; then
@@ -348,10 +366,10 @@ else
                 adr_ok=0
             fi
         }
-        expect_adr "Settings memory: **${open_f} MB open / ${closed_f} MB closed / ${graphics_f} MB graphics**"
+        expect_adr "Settings memory: **${open_floor_f}-${open_f} MB open / ${closed_floor_f}-${closed_f} MB closed / ${graphics_f} MB graphics**"
         expect_adr "Settings media first switch: **≤ ${first_ms_f} ms and ≤ ${first_drops_f} dropped frame"
         expect_adr "Settings Preview: **≤ ${preview_ms_f} ms and ≤ ${preview_drops_f} dropped frames**"
-        expect_adr "Deep Dormant ${deep_f} MB / Warm Dormant ${warm_f} MB / Compact Pill ${compact_f} MB / Expanded Notch ${expanded_f} MB"
+        expect_adr "Deep Dormant ${deep_floor_f}-${deep_f} MB / Warm Dormant ${warm_floor_f}-${warm_f} MB / Compact Pill ${compact_floor_f}-${compact_f} MB / Expanded Notch ${expanded_floor_f}-${expanded_f} MB"
         [ "${adr_ok}" -eq 1 ] && ok "ADR 0006 approved values match release.toml"
     fi
 

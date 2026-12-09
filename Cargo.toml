@@ -5,11 +5,12 @@ members = [
     "crates/glance-ui",
     "crates/glance-app",
     "crates/glance-e2e",
+    "crates/glance-gate",
 ]
 resolver = "3"
 
 [workspace.package]
-version = "1.3.4"
+version = "1.3.5"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
@@ -48,6 +49,13 @@ winit = { git = "https://github.com/heyimteee/rune", rev = "81a476506c1b367ae6b2
 debug = "line-tables-only"
 
 [profile.dev.package."*"]
+debug = false
+
+# The fast test app for `glance-gate quick`. It inherits dev so behavior is the same as the
+# development build, but emits no debug info: the measured-fastest incremental setting for a
+# one-line edit. It is never shipped and never measured for memory, latency or release.
+[profile.quick-app]
+inherits = "dev"
 debug = false
 
 [profile.release]

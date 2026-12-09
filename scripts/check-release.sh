@@ -13,9 +13,12 @@ set -euo pipefail
 SCRIPT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DATA_ROOT="${SCRIPT_ROOT}"
 CAL_ARGS=()
+REQUIRE_LIVE_APP=0
+LIVE_APP_COMMIT=""
+LIVE_APP_SHA=""
 
 usage() {
-    echo "usage: $0 [--root DIR] [--macos-build BUILD] [--hw-model MODEL] [--display-json JSON] [--protocol N]" >&2
+    echo "usage: $0 [--root DIR] [--macos-build BUILD] [--hw-model MODEL] [--display-json JSON] [--protocol N] [--require-live-app --app-commit COMMIT --app-code-sha256 SHA256]" >&2
     exit 2
 }
 
@@ -26,9 +29,20 @@ while [[ $# -gt 0 ]]; do
         --hw-model) [[ $# -ge 2 ]] || usage; CAL_ARGS+=(--hw-model "$2"); shift 2 ;;
         --display-json) [[ $# -ge 2 ]] || usage; CAL_ARGS+=(--display-json "$2"); shift 2 ;;
         --protocol) [[ $# -ge 2 ]] || usage; CAL_ARGS+=(--protocol "$2"); shift 2 ;;
+        --require-live-app) REQUIRE_LIVE_APP=1; shift ;;
+        --app-commit) [[ $# -ge 2 ]] || usage; LIVE_APP_COMMIT="$2"; shift 2 ;;
+        --app-code-sha256) [[ $# -ge 2 ]] || usage; LIVE_APP_SHA="$2"; shift 2 ;;
         *) usage ;;
     esac
 done
+
+if [[ "${REQUIRE_LIVE_APP}" -eq 1 ]]; then
+    if [[ -z "${LIVE_APP_COMMIT}" || -z "${LIVE_APP_SHA}" ]]; then
+        echo "RELEASE RECORD REFUSED: --require-live-app needs --app-commit and --app-code-sha256" >&2
+        exit 64
+    fi
+    CAL_ARGS+=(--require-live-app --app-commit "${LIVE_APP_COMMIT}" --app-code-sha256 "${LIVE_APP_SHA}")
+fi
 
 # A final certification has one ceiling owner. Receiving an override here is a refusal, not a
 # warning: the run would otherwise be able to raise its own limit.
@@ -48,7 +62,9 @@ if ! python3 "${SCRIPT_ROOT}/scripts/release_ceilings.py" --root "${DATA_ROOT}" 
 fi
 for key in \
     settings.memory.open_mb \
+    settings.memory.open_floor_mb \
     settings.memory.closed_mb \
+    settings.memory.closed_floor_mb \
     settings.memory.graphics_mb \
     settings.latency.first_switch_ms \
     settings.latency.first_switch_drops \

@@ -32,10 +32,13 @@ for name in ["scenarioHiddenFlow", "scenarioReg027", "scenarioReg076", "scenario
         raise SystemExit(f"{name} uses a direct action for a declared user path")
 PY
 
-FIXED=${VSESSION_FIXED:-"$HOME/dev/glance-v13/t84/dist/Glance.app"}
-CANARY027=${VSESSION_CANARY027:-"$HOME/dev/glance-v13/canary027/dist/GlanceCanary027.app"}
-PRE076=${VSESSION_PRE076:-"$HOME/dev/glance-v13/e2e-pre076/dist/GlanceE2EPre076.app"}
-CANARY_ACT=${VSESSION_CANARY_ACT:-"$HOME/dev/glance-v13/t85-canary-activation/GlanceActivationCanary.app"}
+FIXED=${VSESSION_FIXED:?VSESSION_FIXED is required (the fixed .dev test app path)}
+# The canaries are pinned by bundle id and binary hash in tools/vsession/canaries/identity.json.
+# A guessed `$HOME/dev/glance-v13/...` path would compare whatever an old checkout happens to
+# hold, so each one is required and refused by name when unset or empty.
+CANARY027=${VSESSION_CANARY027:?VSESSION_CANARY027 is required (the REG-027 canary .app path)}
+PRE076=${VSESSION_PRE076:?VSESSION_PRE076 is required (the REG-076 canary .app path)}
+CANARY_ACT=${VSESSION_CANARY_ACT:?VSESSION_CANARY_ACT is required (the activation canary .app path)}
 
 case "$FIXED" in /Applications/*) echo "refusing production app path" >&2; exit 64;; esac
 [ -d "$FIXED" ] || { echo "missing app: $FIXED" >&2; exit 1; }
@@ -77,6 +80,9 @@ run "reg027 canary" "$S" reg027 --app "$CANARY027" --activation-debug immediate 
 run "reg076 fixed" "$S" reg076 --app "$FIXED" --activation-debug immediate --id gate-reg076-fixed
 run "reg076 canary" "$S" reg076 --app "$PRE076" --activation-debug immediate --id gate-reg076-canary --expect-fail=routed_click_changes_toggle
 run "menu to Settings" "$S" menu-settings --app "$FIXED" --activation-debug immediate --id gate-menu
+# REG-T155-1: with another app frontmost, a user-open Settings must not take the keyboard; the
+# first click is still delivered, only then may the panel key, and closing activates nothing.
+run "settings inactive keys" "$S" reg-t155 --app "$FIXED" --no-settings-qa --id gate-reg-t155
 # REG-195: the shipped non-activating panel must request no activation on close.
 run "settings close focus" "$S" settings-close-focus --app "$FIXED" --id gate-settings-close-focus
 run "activation fixed" "$S" activation --app "$FIXED" --activation-debug immediate --id gate-act-fixed

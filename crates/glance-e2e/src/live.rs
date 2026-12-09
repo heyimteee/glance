@@ -88,6 +88,10 @@ pub struct LiveNativeMediaTime {
     pub duration: String,
     pub elapsed_frame: [f32; 4],
     pub duration_frame: [f32; 4],
+    pub slash_frame: [f32; 4],
+    pub slash_hidden: bool,
+    pub slash_color: [f32; 4],
+    pub slash_string: String,
     pub font_size: f32,
     pub active: bool,
     pub elapsed_alignment: String,
@@ -481,6 +485,7 @@ fn construct_actions(records: &[LiveAction]) -> Vec<PlatformCommand> {
                 "probe-media" => PlatformCommand::ProbeMediaNowPlaying,
                 "request-overlay-keys" => PlatformCommand::RequestOverlayKeys,
                 "release-overlay-keys" => PlatformCommand::ReleaseOverlayKeys,
+                "resync-overlay-pointer" => PlatformCommand::ResyncOverlayPointer,
                 "read-pasteboard" => PlatformCommand::ReadShelfPasteboard,
                 "set-paste-shortcut" => PlatformCommand::SetShelfPasteShortcut {
                     enabled: detail["enabled"].as_bool().unwrap_or(false),

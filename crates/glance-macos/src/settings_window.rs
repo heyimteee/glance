@@ -41,16 +41,17 @@ use objc2_foundation::{
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 
 use glance_core::calendar::CalendarAuthStatus;
-use glance_core::config::{AppConfig, FullscreenAutoHide};
+use glance_core::config::{AppConfig, CompactPillLayout, FullscreenAutoHide};
 use glance_core::diag::{self, Level};
 use glance_core::display::DisplayGeometry;
 use glance_core::machine::NotchPhase;
 use glance_core::media_adapter::MediaHelperInfo;
 use glance_core::platform::SettingsTab;
 use glance_core::settings::{
-    APP_VERSION_LABEL, SettingsActionSink, SettingsLightSampler, SettingsSession,
-    SettingsTelemetrySampler, TelemetryPlan, display_selection, memory_presentation,
-    motion_presentation, preview_progress, tab_from_index, tab_index,
+    APP_VERSION_LABEL, SettingsActionSink, SettingsKeyPhase, SettingsKeyTrigger,
+    SettingsLightSampler, SettingsOpenMode, SettingsSession, SettingsTelemetrySampler,
+    TelemetryPlan, display_selection, memory_presentation, motion_presentation, preview_progress,
+    settings_may_take_keys, tab_from_index, tab_index,
 };
 use glance_core::settings_page_build::{PageBuild, PageBuildPhase, PageBuildTurn};
 use glance_core::telemetry::phase_label;
@@ -322,25 +323,38 @@ pub fn set_activation_mode(mode: ActivationMode) {
     ACTIVATION_MODE.store(value, Ordering::Relaxed);
 }
 
-/// Float only while the panel is key: it must not be occluded on open, but it must not float
-/// over other apps after the user clicks elsewhere either.
+/// Float only while the panel is key. A non-key open is a normal-level window ordered front; it
+/// must not keep floating over the app the user returns to.
 fn apply_panel_level(window: &NSWindow, key: bool) {
     if activation_mode() != ActivationMode::NonactivatingPanel {
         return;
     }
-    let level = if std::env::var_os("GLANCE_SETTINGS_ABOVE_DISCORD").is_some() {
+    gate::trace_mark("pl_enter");
+    let above_discord = std::env::var_os("GLANCE_SETTINGS_ABOVE_DISCORD").is_some();
+    let level = match glance_core::settings::settings_panel_level(key, above_discord) {
+        glance_core::settings::SettingsPanelLevel::Normal => objc2_app_kit::NSNormalWindowLevel,
+        glance_core::settings::SettingsPanelLevel::Floating => objc2_app_kit::NSFloatingWindowLevel,
         // Harness calibration: keep the test window above a full-screen user call window even
         // while it is not key. The WS owner is still re-verified before every real event.
-        objc2_app_kit::NSFloatingWindowLevel + 1
-    } else if key {
-        objc2_app_kit::NSFloatingWindowLevel
-    } else {
-        objc2_app_kit::NSNormalWindowLevel
+        glance_core::settings::SettingsPanelLevel::FloatingAbove => {
+            objc2_app_kit::NSFloatingWindowLevel + 1
+        }
     };
+    gate::trace_mark("pl_set_begin");
+    if !glance_core::settings::settings_level_change_needed(window.level(), level) {
+        // The panel is already at the level this state asks for. `setLevel:` is a real
+        // WindowServer call even for the same value; make the redundant one a no-op (#155).
+        gate::trace_mark("pl_same");
+        gate::trace_mark("pl_set_end");
+        gate::trace_mark("pl_exit");
+        return;
+    }
     window.setLevel(level);
+    gate::trace_mark("pl_set_end");
     diag::event(Level::Debug, "settings.level")
         .field("level", level)
         .emit();
+    gate::trace_mark("pl_exit");
 }
 
 fn activation_mode() -> ActivationMode {
@@ -354,6 +368,16 @@ fn activation_mode() -> ActivationMode {
         };
     }
     ActivationMode::NonactivatingPanel
+}
+
+/// The focus mode of one open, from the public `focused` flag `open_or_focus` receives.
+fn open_mode_from_focused(focused: bool) -> SettingsOpenMode {
+    SettingsOpenMode::from_background(!focused)
+}
+
+/// Whether Glance is the active app right now: the input to [`settings_may_take_keys`].
+fn app_is_active() -> bool {
+    MainThreadMarker::new().is_some_and(|mtm| NSApplication::sharedApplication(mtm).isActive())
 }
 
 /// Real-input gate mode: write target rects and content hashes to the session log.
@@ -529,6 +553,7 @@ enum BuildStage {
     Window,
     Content,
     SidebarHeader,
+    SidebarHeaderLayout,
     SidebarTable,
     TableRows,
     TableLayout,
@@ -537,7 +562,10 @@ enum BuildStage {
     SidebarLayoutTail,
     Detail,
     Ui,
-    InitialPane,
+    InitialPaneStart,
+    InitialPaneFinish,
+    InitialPaneInstall,
+    InitialPaneLayout,
     OrderFront,
     Present,
     Done,
@@ -549,6 +577,7 @@ impl BuildStage {
             Self::Window => "window",
             Self::Content => "content",
             Self::SidebarHeader => "sidebar_header",
+            Self::SidebarHeaderLayout => "sidebar_header_layout",
             Self::SidebarTable => "sidebar_table",
             Self::TableRows => "table_rows",
             Self::TableLayout => "table_layout",
@@ -557,7 +586,9 @@ impl BuildStage {
             Self::SidebarLayoutTail => "sidebar_layout_tail",
             Self::Detail => "detail",
             Self::Ui => "ui",
-            Self::InitialPane => "initial_pane",
+            Self::InitialPaneStart | Self::InitialPaneFinish => "pane_build",
+            Self::InitialPaneInstall => "pane_layout",
+            Self::InitialPaneLayout => "initial_pane",
             Self::OrderFront => "order_front",
             Self::Present => "present",
             Self::Done => "done",
@@ -582,6 +613,8 @@ struct BuildState {
     bar_separator: Option<Retained<views::Panel>>,
     footer_phase: Option<Retained<views::ThemedLabel>>,
     footer_dot: Option<Retained<NSBox>>,
+    initial_general_draft: Option<pages::GeneralDraft>,
+    initial_work: Option<PageWork>,
 }
 
 /// Live native Settings controllers. The gate asserts this returns to zero after a close.
@@ -595,6 +628,9 @@ pub fn live_controllers() -> u64 {
 struct ControllerIvars {
     id: u64,
     qa_force_active: Cell<bool>,
+    /// Focus policy of the current open: a user open may key the panel, a background/gate
+    /// open is show-only. Click handling asks [`settings_may_take_keys`] with this mode.
+    open_mode: Cell<SettingsOpenMode>,
     qa_menu: RefCell<Option<Retained<NSMenu>>>,
     qa_menu_path: RefCell<Option<String>>,
     status: SettingsWindowStatus,
@@ -615,6 +651,9 @@ struct ControllerIvars {
     /// The one post-show page build in flight, and the generation that owns it.
     page_build: RefCell<Option<PageBuildJob>>,
     build_generation: Cell<u64>,
+    /// Which open/reopen the Settings click-to-key gate belongs to (#155). A frame callback
+    /// from an older open is ignored.
+    key_generation: Cell<u64>,
     telemetry_queue: RefCell<Option<telemetry::TelemetryQueue>>,
     telemetry_samplers: RefCell<Option<(SettingsTelemetrySampler, SettingsLightSampler)>>,
     telemetry_in_flight: Cell<bool>,
@@ -658,13 +697,20 @@ define_class!(
         #[unsafe(method(windowDidBecomeKey:))]
         fn window_did_become_key(&self, _notification: &NSNotification) {
             crate::objc_guard::guarded_void("window_did_become_key", || {
+            gate::trace_mark("wk_enter");
+            if let Some(window) = self.ivars().ui.borrow().as_ref().map(|ui| ui.window.clone()) {
+                window.note_keyed();
+            }
             diag::event(Level::Info, "settings.focus")
                 .field("key_window", 1)
                 .emit();
+            gate::trace_mark("wk_log");
             // Settings is frontmost-modal again: hover must yield behind it. The machine treats
             // this exactly like the initial open (idempotent while already suspended).
             if let Some(on_focus_change) = self.ivars().on_focus_change.as_ref() {
+                gate::trace_mark("wk_notch_begin");
                 on_focus_change(true);
+                gate::trace_mark("wk_notch_end");
             }
             if real_input()
                 && let Some(window) = self.ivars().ui.borrow().as_ref().map(|ui| ui.window.clone())
@@ -680,16 +726,25 @@ define_class!(
                     .field("real", 1)
                     .emit();
             }
+            gate::trace_mark("wk_level_begin");
             if let Some(window) = self.ivars().ui.borrow().as_ref().map(|ui| ui.window.clone()) {
                 apply_panel_level(&window, true);
             }
+            gate::trace_mark("wk_level_end");
+            gate::trace_mark("wk_wbk_begin");
             self.window_became_key();
+            gate::trace_mark("wk_wbk_end");
+            gate::trace_mark("wk_exit");
             });
         }
 
         #[unsafe(method(windowDidResignKey:))]
         fn window_did_resign_key(&self, _notification: &NSNotification) {
             crate::objc_guard::guarded_void("window_did_resign_key", || {
+                gate::trace_mark("wr_enter");
+                if let Some(window) = self.ivars().ui.borrow().as_ref().map(|ui| ui.window.clone()) {
+                    window.note_resigned();
+                }
                 diag::event(Level::Info, "settings.focus")
                     .field("key_window", 0)
                     .emit();
@@ -946,6 +1001,22 @@ define_class!(
             });
         }
 
+        #[unsafe(method(compactPillLayoutChanged:))]
+        fn compact_pill_layout_changed(&self, sender: &objc2_app_kit::NSSegmentedControl) {
+            crate::objc_guard::guarded_void("compact_pill_layout_changed", || {
+            let layout = match sender.selectedSegment() {
+                1 => CompactPillLayout::Minimal,
+                2 => CompactPillLayout::None,
+                _ => CompactPillLayout::Full,
+            };
+            self.ivars()
+                .session
+                .borrow_mut()
+                .set_compact_pill_layout(layout);
+            self.refresh_after_change();
+            });
+        }
+
         #[unsafe(method(calendarChanged:))]
         fn calendar_changed(&self, sender: &objc2_app_kit::NSButton) {
             crate::objc_guard::guarded_void("calendar_changed", || {
@@ -1078,7 +1149,24 @@ define_class!(
         #[unsafe(method(makeKeyDeferred:))]
         fn make_key_deferred(&self, _sender: Option<&AnyObject>) {
             crate::objc_guard::guarded_void("make_key_deferred", || {
+                gate::trace_mark("dk_enter");
                 if !self.ivars().status.is_open() {
+                    gate::trace_mark("dk_closed");
+                    return;
+                }
+                let mode = self.ivars().open_mode.get();
+                gate::trace_mark("dk_checked");
+                let active = app_is_active();
+                // The one focus rule (#155): with another app active, the non-activating panel
+                // must stay non-key. Re-check here, not only when `show` scheduled the turn: the
+                // user may have switched apps between ordering the panel front and this turn.
+                if !settings_may_take_keys(mode, SettingsKeyTrigger::Open, active) {
+                    gate::trace_mark("dk_declined");
+                    diag::event(Level::Info, "settings.key")
+                        .field("stage", "open")
+                        .field("active", active)
+                        .field("decision", "keys_stay_with_user_app")
+                        .emit();
                     return;
                 }
                 if let Some(window) = self
@@ -1090,8 +1178,12 @@ define_class!(
                 {
                     gate::trace_mark("make_key_begin");
                     let started = Instant::now();
+                    window.allow_key_request();
                     window.makeKeyWindow();
                     let us = started.elapsed().as_micros() as u64;
+                    if !window.isKeyWindow() {
+                        window.deny_key_request();
+                    }
                     gate::note_build_stage("make_key", us);
                     gate::trace_mark("make_key_done");
                     // Activation is a WindowServer round-trip after the window is already
@@ -1099,6 +1191,7 @@ define_class!(
                     // interaction gap window.
                     gate::reset_tick_window_if_armed();
                 }
+                gate::trace_mark("dk_exit");
             });
         }
 
@@ -1217,8 +1310,21 @@ define_class!(
                     && pointer.x <= frame.origin.x + frame.size.width
                     && pointer.y >= frame.origin.y
                     && pointer.y <= frame.origin.y + frame.size.height;
-                if window.isVisible() && !window.isKeyWindow() && over_panel {
+                if window.isVisible()
+                    && !window.isKeyWindow()
+                    && over_panel
+                    && settings_may_take_keys(
+                        self.ivars().open_mode.get(),
+                        SettingsKeyTrigger::Click,
+                        app_is_active(),
+                    )
+                {
+                    window.allow_key_request();
                     window.makeKeyWindow();
+                    if !window.isKeyWindow() {
+                        window.deny_key_request();
+                        return;
+                    }
                     diag::event(Level::Info, "settings.preview")
                         .field("action", "rekey")
                         .emit();
@@ -1270,6 +1376,7 @@ define_class!(
         #[unsafe(method(windowDidResize:))]
         fn window_did_resize(&self, _notification: &NSNotification) {
             crate::objc_guard::guarded_void("window_did_resize", || {
+            self.sync_page_layout_modes();
             if let Some(ui) = self.ivars().ui.borrow().as_ref() {
                 sync_page_frames(ui);
             }
@@ -1291,6 +1398,7 @@ impl SettingsWindowController {
         let this = mtm.alloc().set_ivars(ControllerIvars {
             id,
             qa_force_active: Cell::new(false),
+            open_mode: Cell::new(SettingsOpenMode::Background),
             qa_menu: RefCell::new(None),
             qa_menu_path: RefCell::new(None),
             status: status.clone(),
@@ -1310,6 +1418,7 @@ impl SettingsWindowController {
             build: RefCell::new(None),
             page_build: RefCell::new(None),
             build_generation: Cell::new(0),
+            key_generation: Cell::new(0),
             telemetry_queue: RefCell::new(None),
             telemetry_samplers: RefCell::new(None),
             telemetry_in_flight: Cell::new(false),
@@ -1391,6 +1500,8 @@ impl SettingsWindowController {
             bar_separator: None,
             footer_phase: None,
             footer_dot: None,
+            initial_general_draft: None,
+            initial_work: None,
         });
         self.advance_build();
         Ok(())
@@ -1477,6 +1588,7 @@ impl SettingsWindowController {
             BuildStage::Window => Some(self.build_window()),
             BuildStage::Content => Some(self.build_content()),
             BuildStage::SidebarHeader => Some(self.build_sidebar_header()),
+            BuildStage::SidebarHeaderLayout => Some(self.build_sidebar_header_layout()),
             BuildStage::SidebarTable => Some(self.build_sidebar_table()),
             BuildStage::TableRows => Some(self.build_table_rows()),
             BuildStage::TableLayout => Some(self.build_table_layout()),
@@ -1485,7 +1597,10 @@ impl SettingsWindowController {
             BuildStage::SidebarLayoutTail => Some(self.build_sidebar_layout_tail()),
             BuildStage::Detail => Some(self.build_detail()),
             BuildStage::Ui => Some(self.build_ui()),
-            BuildStage::InitialPane => Some(self.build_initial_pane()),
+            BuildStage::InitialPaneStart => Some(self.build_initial_pane()),
+            BuildStage::InitialPaneFinish => Some(self.build_initial_pane_finish()),
+            BuildStage::InitialPaneInstall => Some(self.build_initial_pane_install()),
+            BuildStage::InitialPaneLayout => Some(self.build_initial_pane_layout()),
             BuildStage::OrderFront => Some(self.build_order_front()),
             BuildStage::Present => Some(self.build_present()),
             BuildStage::Done => None,
@@ -1669,14 +1784,25 @@ impl SettingsWindowController {
         sidebar_stack.setCustomSpacing_afterView(12.0, &nav_rule);
 
         if let Some(build) = self.ivars().build.borrow_mut().as_mut() {
-            build.sidebar_stack = Some(sidebar_stack.clone());
+            build.sidebar_stack = Some(sidebar_stack);
         }
+        gate::trace_mark("header_done");
+        Ok(BuildStage::SidebarHeaderLayout)
+    }
+
+    fn build_sidebar_header_layout(&self) -> Result<BuildStage, String> {
+        let sidebar_stack = {
+            let build = self.ivars().build.borrow();
+            build
+                .as_ref()
+                .and_then(|build| build.sidebar_stack.clone())
+                .ok_or_else(|| String::from("no sidebar stack"))?
+        };
         // The first sidebar layout was a 29 ms implicit turn when left to the run loop. Do it
-        // here as a measured stage; if it is over budget the stage trace says which part.
+        // here in its own bounded stage so header construction and layout each stay under 4 ms.
         gate::trace_mark("header_layout_begin");
         sidebar_stack.layoutSubtreeIfNeeded();
         gate::trace_mark("header_layout_done");
-        gate::trace_mark("header_done");
         Ok(BuildStage::SidebarTable)
     }
 
@@ -2029,14 +2155,15 @@ impl SettingsWindowController {
         views::install_restyle_hook(Box::new(move || controller.appearance_restyle()));
         views::install_reduce_motion_observer(self, sel!(reduceMotionChanged:));
         self.ivars().observer_count.set(2);
-        Ok(BuildStage::InitialPane)
+        Ok(BuildStage::InitialPaneStart)
     }
 
-    /// Builds, lays out and attaches the pane the window opens on while the window is still
-    /// hidden. This is an accepted pre-show stage (ceil 20 ms); after `present` no pane work
-    /// remains that can exceed the 8 ms interaction budget.
+    /// Starts building the pane the window opens on while the window is still hidden, splitting
+    /// view construction, scroll installation and the subtree layout solve into bounded turns so
+    /// no pre-show turn rides the 28 ms ceiling even on battery.
     fn build_initial_pane(&self) -> Result<BuildStage, String> {
         gate::trace_mark("initial_pane_begin");
+        let mtm = MainThreadMarker::new().ok_or_else(|| String::from("not main thread"))?;
         let index = self.ivars().initial_pane.get();
         // Pin the designed size before the initial pane is built. AppKit fits a staged window
         // to its content between build turns; a pane laid out while the window is mid-fit
@@ -2051,7 +2178,84 @@ impl SettingsWindowController {
         {
             window.setContentSize(NSSize::new(WINDOW_MIN_W, WINDOW_DEFAULT_H));
         }
-        if !self.ensure_page(index) {
+        if index == 0 {
+            gate::trace_mark("pane_build_begin");
+            let draft = {
+                let session = self.ivars().session.borrow();
+                pages::start_general(mtm, self, &session)
+            };
+            if let Some(build) = self.ivars().build.borrow_mut().as_mut() {
+                build.initial_general_draft = Some(draft);
+            }
+            return Ok(BuildStage::InitialPaneFinish);
+        }
+        let Some(work) = self.construct_page_work(index) else {
+            return Ok(BuildStage::OrderFront);
+        };
+        if let Some(build) = self.ivars().build.borrow_mut().as_mut() {
+            build.initial_work = Some(work);
+        }
+        Ok(BuildStage::InitialPaneInstall)
+    }
+
+    fn build_initial_pane_finish(&self) -> Result<BuildStage, String> {
+        let mtm = MainThreadMarker::new().ok_or_else(|| String::from("not main thread"))?;
+        let draft = self
+            .ivars()
+            .build
+            .borrow_mut()
+            .as_mut()
+            .and_then(|build| build.initial_general_draft.take())
+            .ok_or_else(|| String::from("missing initial general draft"))?;
+        let (view, handles) = {
+            let session = self.ivars().session.borrow();
+            pages::finish_general(draft, mtm, self, &session)
+        };
+        gate::trace_mark("pane_built");
+        let Some(work) = self.wrap_page_work(mtm, 0, view, Some(handles), None, None) else {
+            return Ok(BuildStage::OrderFront);
+        };
+        if let Some(build) = self.ivars().build.borrow_mut().as_mut() {
+            build.initial_work = Some(work);
+        }
+        Ok(BuildStage::InitialPaneInstall)
+    }
+
+    fn build_initial_pane_install(&self) -> Result<BuildStage, String> {
+        let work = self
+            .ivars()
+            .build
+            .borrow_mut()
+            .as_mut()
+            .and_then(|build| build.initial_work.take())
+            .ok_or_else(|| String::from("missing initial pane work"))?;
+        let ok = self.layout_page_work(&work, true);
+        if !ok {
+            self.unobserve_scroll_edge(&work.scroll);
+            work.scroll.removeFromSuperview();
+            return Ok(BuildStage::OrderFront);
+        }
+        if let Some(build) = self.ivars().build.borrow_mut().as_mut() {
+            build.initial_work = Some(work);
+        }
+        Ok(BuildStage::InitialPaneLayout)
+    }
+
+    fn build_initial_pane_layout(&self) -> Result<BuildStage, String> {
+        let index = self.ivars().initial_pane.get();
+        let work = self
+            .ivars()
+            .build
+            .borrow_mut()
+            .as_mut()
+            .and_then(|build| build.initial_work.take())
+            .ok_or_else(|| String::from("missing initial pane work"))?;
+        if !self.layout_page_work(&work, false) {
+            self.unobserve_scroll_edge(&work.scroll);
+            work.scroll.removeFromSuperview();
+            return Ok(BuildStage::OrderFront);
+        }
+        if !self.commit_page_work(work) {
             return Ok(BuildStage::OrderFront);
         }
         self.attach_page(index);
@@ -2119,8 +2323,17 @@ impl SettingsWindowController {
             .borrow()
             .as_ref()
             .map(|ui| ui.window.clone())
+            && settings_may_take_keys(
+                open_mode_from_focused(true),
+                SettingsKeyTrigger::Open,
+                app_is_active(),
+            )
         {
+            window.allow_key_request();
             window.makeKeyWindow();
+            if !window.isKeyWindow() {
+                window.deny_key_request();
+            }
         }
         std::thread::Builder::new()
             .name("glance-settings-activate-retry".into())
@@ -2528,6 +2741,44 @@ impl SettingsWindowController {
         geometry::emit(&geometry, reason, started.elapsed().as_micros() as u64);
     }
 
+    /// The responsive page policy for the live detail width. Called when a page is built and on
+    /// every resize; `PageLayout::set_mode` itself is a no-op unless the breakpoint was crossed.
+    fn page_layout_mode(&self) -> glance_core::settings_geometry::SettingsLayoutMode {
+        let detail_width = self
+            .ivars()
+            .ui
+            .borrow()
+            .as_ref()
+            .map_or((WINDOW_MIN_W - SIDEBAR_WIDTH) as f32, |ui| {
+                ui.detail.frame().size.width as f32
+            });
+        glance_core::settings_geometry::page_layout_metrics(detail_width)
+    }
+
+    /// Keeps every built page's arrangement in step with the window width. The comparison in
+    /// `PageLayout::set_mode` is cheap, so this runs on every resize and only mutates constraints
+    /// when the page crosses the breakpoint.
+    fn sync_page_layout_modes(&self) {
+        let mode = self.page_layout_mode();
+        let guard = self.ivars().ui.borrow();
+        let Some(ui) = guard.as_ref() else {
+            return;
+        };
+        let mut changed = false;
+        if let Some(general) = ui.general.as_ref() {
+            changed |= general.layout.set_mode(mode);
+        }
+        if let Some(media) = ui.media.as_ref() {
+            changed |= media.layout.set_mode(mode);
+        }
+        if let Some(memory) = ui.memory.as_ref() {
+            changed |= memory.layout.set_mode(mode);
+        }
+        if changed && let Some(scroll) = ui.page_scroll.as_ref() {
+            scroll.layoutSubtreeIfNeeded();
+        }
+    }
+
     /// Coalesces a resize gesture into one trailing geometry record.
     fn schedule_geometry_resize(&self) {
         if let Some(timer) = self.ivars().geometry_resize_timer.borrow_mut().take() {
@@ -2700,8 +2951,8 @@ impl SettingsWindowController {
     }
 
     /// Runs one phase on the owned work. Construct is normally done by `start_page_build`, but
-    /// the synchronous attach path can ask for it too; layout and raster need the work. Memory's
-    /// layout is the one phase split across two owned turns: install, then lay out.
+    /// the synchronous attach path can ask for it too; layout and raster need the work. Media and
+    /// Memory split layout across two owned turns (install, then lay out) to stay under 8 ms.
     fn run_page_build_phase(
         &self,
         phase: PageBuildPhase,
@@ -2723,7 +2974,7 @@ impl SettingsWindowController {
                     .work
                     .as_ref()
                     .ok_or_else(|| String::from("layout without a page"))?;
-                let split = job.build.pane() == 2;
+                let split = job.build.splits_layout();
                 if split && job.layout_step == 0 {
                     if !self.layout_page_work(work, true) {
                         return Err(String::from("layout install lost its window"));
@@ -2844,6 +3095,18 @@ impl SettingsWindowController {
             }
         };
         gate::trace_mark("pane_built");
+        self.wrap_page_work(mtm, index, view, general, media, memory)
+    }
+
+    fn wrap_page_work(
+        &self,
+        mtm: MainThreadMarker,
+        index: usize,
+        view: Retained<NSView>,
+        general: Option<pages::GeneralPane>,
+        media: Option<pages::MediaPane>,
+        memory: Option<pages::MemoryPane>,
+    ) -> Option<PageWork> {
         let mut guard = self.ivars().ui.borrow_mut();
         let ui = guard.as_mut()?;
         // Each pane keeps its own scroll view; switching is an isHidden toggle, not a document
@@ -2888,10 +3151,10 @@ impl SettingsWindowController {
     }
 
     /// Installs and/or lays the page out at the pane width. `install_only` is the first half of
-    /// Memory's one permitted layout split: add the prepared scroll and set the one pane rect,
-    /// leaving the page layout for the next turn. A post-show page is unhidden below the active
-    /// page for the layout pass so AppKit tiles it, then hidden again; the initial page is laid
-    /// out while the window is still off-screen.
+    /// a split layout phase (Media and Memory): add the prepared scroll and set the one pane
+    /// rect, leaving the page layout for the next turn. A post-show page is unhidden below the
+    /// active page for the layout pass so AppKit tiles it, then hidden again; the initial page is
+    /// laid out while the window is still off-screen.
     fn layout_page_work(&self, work: &PageWork, install_only: bool) -> bool {
         {
             let guard = self.ivars().ui.borrow();
@@ -3007,6 +3270,24 @@ impl SettingsWindowController {
         if let Some(memory) = memory {
             ui.focus_chains[2] = memory.focus_chain.clone();
             ui.memory = Some(memory);
+        }
+        // A resize may have crossed the breakpoint while this page was in its build turns; the
+        // committed page adopts the live mode before its first visible pass.
+        let mode = glance_core::settings_geometry::page_layout_metrics(
+            ui.detail.frame().size.width as f32,
+        );
+        let mut remode = false;
+        if let Some(general) = ui.general.as_ref() {
+            remode |= general.layout.set_mode(mode);
+        }
+        if let Some(media) = ui.media.as_ref() {
+            remode |= media.layout.set_mode(mode);
+        }
+        if let Some(memory) = ui.memory.as_ref() {
+            remode |= memory.layout.set_mode(mode);
+        }
+        if remode && let Some(page) = ui.pages[index].clone() {
+            page.layoutSubtreeIfNeeded();
         }
         gate::trace_mark("pane_hidden");
         drop(guard);
@@ -3366,17 +3647,28 @@ impl SettingsWindowController {
     }
 
     fn window_became_key(&self) {
+        gate::trace_mark("wbk_enter");
         if let Some(recheck) = self.ivars().on_recheck_calendar.borrow().as_ref() {
+            gate::trace_mark("wbk_recheck_begin");
             recheck();
+            gate::trace_mark("wbk_recheck_end");
         }
+        gate::trace_mark("wbk_flash_begin");
         self.flash_scroller();
+        gate::trace_mark("wbk_flash_end");
+        gate::trace_mark("wbk_edge_begin");
         self.update_scroll_edge();
+        gate::trace_mark("wbk_edge_end");
         if !self.window_is_active() {
+            gate::trace_mark("wbk_inactive");
+            gate::trace_mark("wbk_exit");
             return;
         }
+        gate::trace_mark("wbk_active");
         let tab = self.ivars().session.borrow().model().active_tab();
         let now = self.now();
         self.ivars().session.borrow_mut().enable_auto_refresh(now);
+        gate::trace_mark("wbk_refresh_begin");
         if tab == SettingsTab::MemoryAndPerformance && !self.ivars().session.borrow().is_measuring()
         {
             self.ivars().session.borrow_mut().refresh_telemetry();
@@ -3384,6 +3676,8 @@ impl SettingsWindowController {
             self.publish_status();
             self.schedule_timer();
         }
+        gate::trace_mark("wbk_refresh_end");
+        gate::trace_mark("wbk_exit");
     }
 
     fn show(&self, focused: bool) {
@@ -3398,6 +3692,13 @@ impl SettingsWindowController {
             return;
         };
         let qa = std::env::var_os("GLANCE_SETTINGS_QA_DIR").is_some();
+        // The focus mode belongs to this open; click handling reads it later.
+        self.ivars().open_mode.set(open_mode_from_focused(focused));
+        // A fresh click gate for this open: not key, AppKit may not key it from a click until
+        // the product's handover boundary (#155).
+        let key_generation = self.ivars().key_generation.get().wrapping_add(1);
+        self.ivars().key_generation.set(key_generation);
+        window.configure_key_gate(key_generation, focused);
         // Harness/gate/live paths place Settings at the screen's bottom-left (inside the
         // visible frame, so the Dock and menu bar are respected) before ordering it front.
         if harness_bottom_left() {
@@ -3422,8 +3723,10 @@ impl SettingsWindowController {
         if focused {
             match activation_mode() {
                 ActivationMode::NonactivatingPanel => {
-                    // A non-activating panel is key without activating the app; the user's app
-                    // keeps focus and the panel behaves like a normal titled window.
+                    // A non-activating panel may become key without activating the app. On a
+                    // user open we only allow that when Glance is already active; the deferred
+                    // `makeKeyDeferred:` turn re-checks the one focus rule, and when another app
+                    // is frontmost the panel is ordered front and stays non-key until a click.
                     window.orderFrontRegardless();
                     gate::trace_mark("show_ordered");
                 }
@@ -3464,6 +3767,9 @@ impl SettingsWindowController {
                 }
             }
             if qa {
+                // QA-only: the capture harness explicitly activates this process and needs a
+                // keyed window. This is never the shipped path, so it may skip the focus rule.
+                window.allow_key_request();
                 window.makeKeyWindow();
                 qa_activate_app();
             }
@@ -3476,7 +3782,8 @@ impl SettingsWindowController {
         if focused && !qa {
             // Making the panel key is a WindowServer round-trip (~5 ms measured). Order it
             // front and display first, then key it on the next run-loop turn so the visible
-            // frame is not blocked by that round-trip.
+            // frame is not blocked by that round-trip. `makeKeyDeferred:` asks the one focus
+            // rule and keeps the keyboard with the user's app when Glance is inactive.
             // SAFETY: schedules a selector defined on this live controller.
             unsafe {
                 let _: () = msg_send![
@@ -3489,10 +3796,16 @@ impl SettingsWindowController {
         }
         let mtm = MainThreadMarker::new();
         let active = mtm.is_some_and(|mtm| NSApplication::sharedApplication(mtm).isActive());
+        let keys = settings_may_take_keys(
+            open_mode_from_focused(focused),
+            SettingsKeyTrigger::Open,
+            active,
+        );
         diag::event(Level::Info, "settings.show")
             .field("active", active)
             .field("key", window.isKeyWindow())
             .field("panel", window.isVisible())
+            .field("keys", keys)
             .emit();
         gate::note_shown(&window);
         if real_input() {
@@ -3643,6 +3956,8 @@ impl SettingsWindowController {
             .as_ref()
             .map(|ui| ui.window.clone());
         if let Some(window) = window {
+            window.cancel_key_handover();
+            window.remove_workspace_observer();
             let frame = window.frame();
             LAST_POSITION.with(|position| {
                 *position.borrow_mut() = Some((frame.origin.x, frame.origin.y));
@@ -4079,10 +4394,13 @@ fn make_settings_window(mtm: MainThreadMarker) -> Retained<views::SettingsWindow
         window.setFloatingPanel(false);
         window.setHidesOnDeactivate(false);
         window.setWorksWhenModal(true);
+        // A non-key open is a normal window: `orderFrontRegardless` brings it in front of the
+        // user's normal-level window, and clicking another window puts it behind exactly like a
+        // normal window. Only a keyed panel floats. The harness override keeps its level.
         let level = if std::env::var_os("GLANCE_SETTINGS_ABOVE_DISCORD").is_some() {
             objc2_app_kit::NSFloatingWindowLevel + 1
         } else {
-            objc2_app_kit::NSFloatingWindowLevel
+            objc2_app_kit::NSNormalWindowLevel
         };
         window.setLevel(level);
     }
@@ -5306,6 +5624,41 @@ pub fn qa_status() -> Option<QaStatus> {
             )
         })
     })
+}
+
+/// QA-only: the current Settings click-to-key gate phase (#155).
+pub fn qa_key_handover_phase() -> Option<SettingsKeyPhase> {
+    WINDOW.with(|slot| {
+        let slot = slot.borrow();
+        let open = slot.as_ref()?;
+        let ui = open.controller.ivars().ui.borrow();
+        ui.as_ref().map(|ui| ui.window.key_handover_phase())
+    })
+}
+
+/// QA-only: take the keyboard for a hidden interaction-matrix keyboard scenario.
+///
+/// The matrix opens Settings in background mode on purpose; its keyboard scenarios need a key
+/// window without activating the test process. This is the explicit virtual-focus entry the
+/// test used before the #155 click gate existed. It is never reachable from product code and
+/// does not change `settings_may_take_keys`.
+pub fn qa_take_keyboard() -> bool {
+    let window = WINDOW.with(|slot| {
+        slot.borrow().as_ref().and_then(|open| {
+            open.controller
+                .ivars()
+                .ui
+                .borrow()
+                .as_ref()
+                .map(|ui| ui.window.clone())
+        })
+    });
+    let Some(window) = window else {
+        return false;
+    };
+    window.allow_key_request();
+    window.makeKeyWindow();
+    window.isKeyWindow()
 }
 
 /// QA-only: exercise the key-window path without activating the application.

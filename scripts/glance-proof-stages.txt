@@ -1,0 +1,46 @@
+# The hidden gate stages `glance-gate proved` must prove, one per line.
+#
+# This file is the script's positive allow-list. `scripts/vsession-proof-check.py` refuses a
+# proof that omits a stage here or names a stage that is not here, so a dropped hidden stage
+# fails on both sides. A `glance-gate` test keeps this list equal to the hidden catalog's stage
+# ids (including soak.chained-10 and the journal-only checks).
+hidden.consistency
+scenario.preflight.fixed
+scenario.reg-t155.fixed
+scenario.hidden-flow.fixed
+scenario.reg027.fixed
+scenario.reg076.fixed
+scenario.activation.fixed
+scenario.menu-settings.fixed
+scenario.settings-close-focus.fixed
+scenario.settings-size.fixed
+scenario.reg157.cold-first-hover
+scenario.settings-scroll.fixed.1
+scenario.settings-scroll.fixed.2
+scenario.settings-scroll.fixed.3
+scenario.shelf-hotkey.fixed.1
+scenario.shelf-hotkey.fixed.2
+scenario.shelf-hotkey.fixed.3
+scenario.activation.canary
+scenario.reg027.canary
+scenario.reg076.canary
+scenario.reg157.negative.1
+scenario.reg157.negative.2
+scenario.reg157.negative.3
+scenario.settings-scroll.canary.1
+scenario.settings-scroll.canary.2
+scenario.settings-scroll.canary.3
+scenario.shelf-hotkey.leak-canary.1
+scenario.shelf-hotkey.leak-canary.2
+scenario.shelf-hotkey.leak-canary.3
+scenario.shelf-hotkey.off-canary.1
+scenario.shelf-hotkey.off-canary.2
+scenario.shelf-hotkey.off-canary.3
+script.settings-seam
+script.settings-clipping
+script.settings-matrix
+settings.hidden
+soak.chained-10
+settings.hidden.check
+probe.focus.end
+release-gate.hidden-memory

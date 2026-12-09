@@ -5,7 +5,7 @@ name: CI
 # what is not, and why. #143 adds the docs job: one source per checkable fact.
 on:
   push:
-    branches: [main, renewal/integration]
+    branches: [main, renewal/integration, gates/integration]
   pull_request:
   workflow_dispatch:
 
@@ -40,12 +40,18 @@ jobs:
         run: ./scripts/check-docs.sh
 
   rust:
-    name: fmt, clippy and core tests (Linux)
+    name: fmt, clippy and pure tests (Linux)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - name: Check out
         uses: actions/checkout@v4
+
+      # The local logic command is a shell contract: named targets, one timed verdict, failing
+      # test names kept visible, the live driver switch cleared. A fake cargo proves each rule
+      # without compiling.
+      - name: Exercise the logic command against fixtures
+        run: bash scripts/tests/check-logic.test.sh
 
       - name: Install the pinned toolchain from rust-toolchain.toml
         run: |
@@ -77,7 +83,19 @@ jobs:
       - name: cargo clippy -p glance-core --all-targets (warnings are errors)
         run: cargo clippy -p glance-core --all-targets --locked -- -D warnings
 
+      - name: cargo clippy -p glance-e2e --all-targets (warnings are errors)
+        run: cargo clippy -p glance-e2e --all-targets --locked -- -D warnings
+
       # The three randomised state-machine walks replay the fixed seed set in
       # crates/glance-core/tests/common/mod.rs. GLANCE_WALK_SEEDS overrides it locally.
       - name: cargo test -p glance-core
         run: cargo test -p glance-core --locked
+
+      # The 45 whole-notch scenarios drive CoreNotchDriver over FakePlatform: no app, no window,
+      # no real input. The target is named explicitly, and the driver switch is pinned to `core`,
+      # so neither a future `--all-targets` nor an inherited GLANCE_E2E_DRIVER=live can select a
+      # live suite. scripts/check-logic.sh runs the same three commands locally.
+      - name: cargo test -p glance-e2e --test notch_e2e (pure notch scenarios)
+        env:
+          GLANCE_E2E_DRIVER: core
+        run: cargo test -p glance-e2e --test notch_e2e --locked

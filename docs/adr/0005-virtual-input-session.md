@@ -1,7 +1,9 @@
 # ADR 0005 — Virtual input session for background UI certification
 
-- Status: Accepted for the #85 virtual-session tooling
-- Date: 2026-12-04
+- Status: Accepted for the #85 virtual-session tooling; amended 2026-12-08 (FAST-135, the
+  away run keeps ten real-cursor rounds and the hidden Settings gate/old-build REG-154
+  confirmation leave it; the hidden gate and soak are proved from stored verdicts)
+- Date: 2026-12-04 (amended 2026-12-08)
 - Ticket: #85
 - Related: [ADR 0003](0003-focus-safety.md), [ADR 0004](0004-data-root-isolation.md)
 
@@ -57,9 +59,14 @@ approved away window.
   measurable. The old "ambiguous tag bits" note is superseded.
 - The notch→gear click is certified in hidden mode (REG-157 occlusion override); Settings also
   opens through the real status-menu path. The hidden tier includes the scroll, Shelf ⌘V
-  emulation, 100-run soak and release gate; visible fidelity and real-cursor calibration are
+  emulation, ten-run soak and release gate; visible fidelity and real-cursor calibration are
   mandatory in the away bundle for a final release and require an explicit user-approved
 `--user-approved-away` token; they are never auto-started, not claimed by this hidden-mode ADR.
+- FAST-135 (user approval 2026-12-08): the away run keeps **ten** real-cursor rounds, all
+  passing. The old-build REG-154 confirmation and the duplicate hidden Settings gate leave the
+  away run; the hidden gate and ten-run soak are proved from stored verdicts by
+  `glance-gate proved`, and `--final --visible-only` still runs the visible Settings memory
+  stage. The fallback `vsession-away-bundle.sh` keeps working for re-recording.
 - No harness script launches, activates or focuses a user app. A run records the front app that
   is already present as its baseline and per-scenario checks fail if it changes; the old idle
   loop that activated Discord is forbidden and guarded by REG-170. The only permitted launch is

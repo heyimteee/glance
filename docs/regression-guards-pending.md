@@ -46,6 +46,7 @@ fails if a new source guard appears without an entry, or if an entry outlives it
 | `reg_148_real_input_certifies_the_built_binary_and_places_settings_bottom_left` | REG-148 | The real-input driver hashes the built bundle and checks bottom-left placement. | move to gate: the gate asserts build-id equality and the placement result in its parsed evidence. | #104, #108 |
 | `reg_151_missing_override_leaf_under_a_symlinked_production_ancestor_is_refused` | REG-151 | The data-root source uses `canonicalize_nearest_existing` instead of canonicalizing both paths. | replace: the existing `data_root_isolation.rs` behaviour test covers this; delete the source copy. | #117 |
 | `reg_152_bundle_defaults_to_dev_and_production_needs_an_explicit_flag` | REG-152 | `bundle-macos.sh` defaults to the dev id and requires `--production`; the DMG requests it. | keep (structural): bundle identity policy. | unassigned |
+| `reg_158_gate_tier_steps_are_executable_not_comments` | REG-158 | The release gate's hidden, recalibrate and visible-only steps are executable lines, not comments. | keep (structural): the executable-line policy; `scripts/tests/test_visible_only.py` covers the visible-only stages on Linux. | FAST-135 |
 | `reg_170_scripts_never_launch_or_activate_other_apps` | REG-170 | No harness script uses `open -a/-b`, `osascript` activation, or a non-test `.activate(`. | keep (structural): the hard safety rule; it cannot be proven by running the forbidden path. | unassigned |
 | `reg_172_away_tier_requires_explicit_approval` | REG-172 | Every away entry point requires `--user-approved-away`; no idle wait loop exists. | keep (structural): safety policy, backed by `test_away_approval.sh`. | unassigned |
 | `reg_179_switch_and_preview_ceilings_stay_user_approved` | REG-179 | The exact Media/Preview ceiling tuples appear in the gate. | keep (structural): policy; #108 replaces the literals with the committed ceilings file. | #108 |
@@ -63,5 +64,6 @@ fails if a new source guard appears without an entry, or if an entry outlives it
 | `reg_191_hidden_enforcer_is_throttled` | REG-191 | The hidden enforcer has a dirty flag and a 250 ms idle throttle. | replace: sample the enforcer's window-list calls over an idle interval in the dylib test. | #103, #142 |
 | `reg_000_every_ledger_entry_has_a_resolvable_tagged_test` | REG-T102-1 | The ledger schema, red-proof status, ticket id format, guard link and admission snapshot. | keep (structural): this is the ledger's own meta-check. | #102 |
 
-The pure decision guards (reg_158, reg_174, reg_175, reg_176, reg_178) are already behavioural
-fixtures of pure functions and are not part of this list.
+The pure decision guards (reg_174, reg_175, reg_176, reg_178) are already behavioural
+fixtures of pure functions and are not part of this list. reg_158 also reads
+`verify-release-gate.sh` to assert the executable visible-only/proof lines, so it is listed.

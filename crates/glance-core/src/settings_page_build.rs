@@ -1,10 +1,10 @@
 //! One owned, generation-fenced build of a Settings page.
 //!
 //! A page built after the window is shown is realised in three bounded phases: construct,
-//! layout and raster. The layout phase may take two owned turns for the Memory page (install,
-//! then lay out) when the combined pass would exceed the interaction budget; that is the one
-//! permitted split. This value owns the pane, the window's build generation and the phase; the
-//! macOS window owns the AppKit views that go with it.
+//! layout and raster. The layout phase takes two owned turns (install, then lay out) for pages
+//! whose combined attach + subtree solve exceeds the 8 ms interaction budget (Media and Memory).
+//! This value owns the pane, the window's build generation and the phase; the macOS window owns
+//! the AppKit views that go with it.
 //!
 //! The value is pure so the rule is testable on Linux: a turn is dropped when the window is
 //! closing or its generation changed, and the attach path can finish every phase still owed
@@ -16,8 +16,9 @@ pub enum PageBuildPhase {
     /// Create the page view and its scroll shell, add it below the active page and apply the
     /// pane rectangle. The page is not laid out yet.
     Construct,
-    /// Install the scroll and lay the page out at the pane width. The Memory page runs this
-    /// phase in two turns (install, then layout); every other page uses one turn.
+    /// Install the scroll and lay the page out at the pane width. Media and Memory run this
+    /// phase in two turns (install, then layout) so neither turn crosses the 8 ms budget;
+    /// General uses one turn.
     Layout,
     /// Rasterise the page's visible rect once so the first unhide is a visibility toggle.
     Raster,
@@ -87,6 +88,12 @@ impl PageBuild {
 
     pub const fn is_done(&self) -> bool {
         self.done
+    }
+
+    /// Whether this pane splits `Layout` into two bounded turns: subview install + pane frame,
+    /// followed by the AppKit subtree layout pass.
+    pub const fn splits_layout(&self) -> bool {
+        matches!(self.pane, 1 | 2)
     }
 
     /// Claims the next turn. `closing` is the live window's close state; `generation` is its

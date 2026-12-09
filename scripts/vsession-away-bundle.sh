@@ -8,7 +8,7 @@
 # steered; only the repo test build and repo peer are activated.
 #
 # Env overrides:
-#   VSESSION_FIXED       fixed test app (default ~/dev/glance-v13/t84/dist/Glance.app)
+#   VSESSION_FIXED       fixed test app (required; no default app is guessed)
 #   GLANCE_453E07B_APP   prebuilt pre-fix app; otherwise the script clones/builds 453e07b
 #   GLANCE_453E07B_BID   its bundle id (default com.heyimteee.glance.dev)
 #   GLANCE_REPO          clone URL for the 453e07b build (default SSH origin)
@@ -50,7 +50,8 @@ DETECT="$ROOT/tools/vsession/user-input/build/user-input-detect"
 export GLANCE_REAL_INPUT_DYLIB="$ROOT/tools/vsession/build/vpointer.dylib"
 V=${VSESSION_CTL:-"$ROOT/tools/vsession/build/vsessionctl"}
 S=${VSESSION_SCENARIO:-"$ROOT/tools/vsession/build/vsession-scenario"}
-FIXED=${VSESSION_FIXED:-"$HOME/dev/glance-v13/t84/dist/Glance.app"}
+FIXED=${VSESSION_FIXED:?VSESSION_FIXED is required (the fixed .dev test app path)}
+export VSESSION_FIXED="$FIXED"
 PEER=${GLANCE_PEER_APP:-"$ROOT/tools/vsession/peer/dist/GlancePeer.app"}
 RUNS=${GLANCE_AWAY_RUNS:-10}
 REG154_RUNS=${GLANCE_AWAY_REG154_RUNS:-6}
@@ -126,8 +127,10 @@ stamp "3/9 visible reference vs hidden fidelity"
 tail -12 "$OUT/fidelity.txt" | tee -a "$LOG"
 
 stamp "4/9 hidden chained matrix (functional reference for the real runs)"
+CHAIN_RC=0
 "$S" chain --app "$FIXED" --activation-debug immediate --id "away-hidden-chain" \
-    > "$OUT/hidden-chain.json" 2>&1 || true
+    > "$OUT/hidden-chain.json" 2>&1 || CHAIN_RC=$?
+echo "HIDDEN_CHAIN rc=$CHAIN_RC" | tee -a "$LOG"
 grep -E '"pass" :|"fail" :' "$OUT/hidden-chain.json" | tail -4 | tee -a "$LOG"
 
 stamp "5/9 real-cursor current build ($RUNS runs)"
@@ -239,16 +242,22 @@ out = Path(sys.argv[1])
 chain_text = (out / "hidden-chain.json").read_text(errors="ignore")
 at = chain_text.find("\n{\n")
 data = json.loads(chain_text[at:]) if at >= 0 else {}
+if not data.get("scenarios"):
+    # A chain that failed to start writes an error and no JSON. Without this guard the five
+    # checks below read `None` and the table reports five product failures instead of the
+    # harness failure that actually happened (#155).
+    print("COMPARE missing hidden-chain (no scenario JSON; see hidden-chain.json)")
+    raise SystemExit(1)
 checks = {}
 for scenario in data.get("scenarios", []):
     for check in scenario.get("checks", []):
         checks[check.get("id")] = check.get("ok")
 real = (out / "real-current.txt").read_text(errors="ignore")
-m = re.search(r"REAL_SUMMARY runs=(\d+) key=(\d+) click=(\d+) row2=(\d+) row0=(\d+) "
+m = re.search(r"REAL_SUMMARY runs=(\d+) keeps=(\d+) takes=(\d+) click=(\d+) row2=(\d+) row0=(\d+) "
               r".*? tab=(\d+) esc=(\d+) gear=(\d+) menu=(\d+)", real)
 if not m:
     print("COMPARE missing REAL_SUMMARY"); raise SystemExit(1)
-runs, key, click, row2, row0, tab, esc, gear, menu = map(int, m.groups())
+runs, keeps, takes, click, row2, row0, tab, esc, gear, menu = map(int, m.groups())
 rows = [
     ("hover→gear", checks.get("gear_opens_settings"), gear, runs),
     ("menu→Settings", checks.get("menu_opens_settings"), menu, runs),
@@ -262,6 +271,12 @@ for name, hidden, real_count, total in rows:
     ok = bool(hidden) and real_count == total
     fail += 0 if ok else 1
     print(f"{name:16} {str(bool(hidden)):>7} {real_count}/{total:>3} {'PASS' if ok else 'FAIL'}")
+# #155: the keyboard contract is per-run real evidence; the hidden chain has no peer key
+# sink, so these rows are deliberately real-only.
+for name, real_count in [("keeps", keeps), ("takes", takes)]:
+    ok = real_count == runs
+    fail += 0 if ok else 1
+    print(f"{name:16} {'-':>7} {real_count}/{runs:>3} {'PASS' if ok else 'FAIL'}")
 fidelity = (out / "fidelity.txt").read_text(errors="ignore")
 for line in fidelity.splitlines():
     if line.startswith(("TIMING", "rss_mb", "pacing_")):
@@ -283,7 +298,7 @@ fi
 stamp "8/9 Settings perf: hidden vs visible (same build)"
 mkdir -p "$OUT/settings-hidden"
 HIDDEN_GATE_RC=0; VISIBLE_GATE_RC=0
-env GLANCE_GATE_APP="$FIXED" GLANCE_HIDDEN_APP="$FIXED" \
+env -u GLANCE_SETTINGS_ABOVE_DISCORD -u GLANCE_PEER_LEVEL GLANCE_GATE_APP="$FIXED" GLANCE_HIDDEN_APP="$FIXED" \
     GLANCE_GATE_ARTIFACTS="$OUT/settings-hidden" \
     ${GLANCE_AB_EVIDENCE:+GLANCE_AB_EVIDENCE="$GLANCE_AB_EVIDENCE"} \
     GLANCE_GATE_OUT="$OUT/settings-hidden/gate.log" \
@@ -297,7 +312,7 @@ if [ "$HIDDEN_GATE_RC" -ne 0 ]; then
     echo "HIDDEN settings timing INCONCLUSIVE rc=$HIDDEN_GATE_RC; memory deferred to visible" | tee -a "$LOG"
 fi
 tail -5 "$OUT/settings-hidden.txt" | tee -a "$LOG"
-env GLANCE_GATE_APP="$FIXED" GLANCE_GATE_OUT="$OUT/settings-visible.log" \
+env -u GLANCE_SETTINGS_ABOVE_DISCORD -u GLANCE_PEER_LEVEL GLANCE_GATE_APP="$FIXED" GLANCE_GATE_OUT="$OUT/settings-visible.log" \
     "$ROOT/scripts/gate-settings.sh" --user-approved-away "$APPROVAL" \
     --idle-floor "$IDLE_FLOOR_SEC" \
     > "$OUT/settings-visible.txt" 2>&1 || VISIBLE_GATE_RC=$?
@@ -392,11 +407,11 @@ for scenario in chain.get("scenarios", []):
     for check in scenario.get("checks", []):
         checks[check.get("id")] = bool(check.get("ok"))
 real = (out / "real-current.txt").read_text(errors="ignore")
-m = re.search(r"REAL_SUMMARY runs=(\d+) key=(\d+) click=(\d+) row2=(\d+) row0=(\d+) "
+m = re.search(r"REAL_SUMMARY runs=(\d+) keeps=(\d+) takes=(\d+) click=(\d+) row2=(\d+) row0=(\d+) "
               r".*? tab=(\d+) esc=(\d+) gear=(\d+) menu=(\d+)", real)
 if not m:
     raise SystemExit("calibration: missing REAL_SUMMARY")
-runs, key, click, row2, row0, tab, esc, gear, menu = map(int, m.groups())
+runs, keeps, takes, click, row2, row0, tab, esc, gear, menu = map(int, m.groups())
 reg = (out / "real-reg154.txt").read_text(errors="ignore")
 rm = re.search(r"REAL_SUMMARY runs=(\d+).*? click=(\d+).*? switch=(\d+)", reg)
 reg_runs, reg_click, reg_switch = (
@@ -408,6 +423,8 @@ except (OSError, ValueError):
     reg_app = {}
 flags = {
     "real_cursor": True,
+    "keeps": keeps == runs,
+    "takes": takes == runs,
     "hover_gear": checks.get("gear_opens_settings") and gear == runs,
     "menu_settings": checks.get("menu_opens_settings") and menu == runs,
     "tab_esc": checks.get("tab_moves_focus") and checks.get("esc_closes_settings") and tab == runs and esc == runs,

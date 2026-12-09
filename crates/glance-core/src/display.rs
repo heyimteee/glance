@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::config::FullscreenAutoHide;
+use crate::config::{CompactPillLayout, FullscreenAutoHide};
 
 /// Logical axis-aligned rectangle in top-down screen or overlay points.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -109,11 +109,24 @@ impl DisplayGeometry {
 
     /// Exact visible compact-pill shape in top-down global screen points.
     ///
-    /// The 680 pt overlay canvas is mostly transparent; only the centered 460 x 52 pt pill
-    /// (both wings plus the notch core) takes pointer input. The passive hover band and the
-    /// click-through boundary both use this rect, never the canvas.
+    /// The 680 pt overlay canvas is mostly transparent; only the centered pill (both wings
+    /// plus the notch core) takes pointer input. The passive hover band and the click-through
+    /// boundary both use this rect, never the canvas. This is the shipped `Full` layout; use
+    /// [`Self::compact_pill_rect_for_layout`] for the user's preference.
     pub fn compact_pill_rect(&self, geometry: NotchGeometry) -> Rect {
-        let dimensions = NotchDimensions::compact_pill(geometry);
+        self.compact_pill_rect_for_layout(geometry, CompactPillLayout::Full)
+    }
+
+    /// Exact visible shape of the compact music pill for one layout preference.
+    ///
+    /// The minimal layout has tighter wings, so the passive hover and click-through boundary
+    /// must follow that width instead of keeping the full pill's 460 pt rect.
+    pub fn compact_pill_rect_for_layout(
+        &self,
+        geometry: NotchGeometry,
+        layout: CompactPillLayout,
+    ) -> Rect {
+        let dimensions = NotchDimensions::compact_pill_for_layout(geometry, layout);
         let width = dimensions.total_width().min(self.frame.width);
         let height = NotchDimensions::COMPACT_PILL_CANVAS_HEIGHT.min(self.frame.height);
         let x = self.frame.x + (self.frame.width - width) * 0.5;
@@ -238,6 +251,13 @@ impl NotchDimensions {
     /// `202 + 246 = 448 pt` core (`460 pt` total with the two 6 pt shoulders).
     pub const COMPACT_PILL_WING_EXTRA: f32 = 246.0;
 
+    /// Core width each wing adds in the minimal compact layout.
+    ///
+    /// 48 pt per wing holds the 24 x 24 pt album cover and the 11.5 pt synth column with
+    /// their inner padding, so the minimal pill is `geometry.width + 96 pt` of core instead of
+    /// the full layout's `+246 pt`.
+    pub const COMPACT_MINIMAL_WING_WIDTH: f32 = 48.0;
+
     /// Minimum total width of the Tier 1 compact battery alert pill (including shoulders),
     /// giving ~97 pt per wing outside a 202 pt MacBook hardware notch so status text on the
     /// left and percentage + gauge + bolt on the right never collide with the camera housing.
@@ -325,6 +345,34 @@ impl NotchDimensions {
             height: geometry.height,
             top_corner_radius: Self::CLOSED_TOP_RADIUS,
             bottom_corner_radius: Self::CLOSED_BOTTOM_RADIUS,
+        }
+    }
+
+    /// Compact music-pill dimensions for one layout preference.
+    ///
+    /// `Full` is the shipped 460 pt pill. `Minimal` adds
+    /// [`Self::COMPACT_MINIMAL_WING_WIDTH`] per wing (`geometry.width + 96 pt` of core, plus
+    /// the two shoulders), capped at the full pill's maximum total width. `None` never enters
+    /// the compact-music phase; it keeps the full dimensions so a battery alert's shared
+    /// canvas math is unchanged.
+    pub const fn compact_pill_for_layout(
+        geometry: NotchGeometry,
+        layout: CompactPillLayout,
+    ) -> Self {
+        match layout {
+            CompactPillLayout::Full | CompactPillLayout::None => Self::compact_pill(geometry),
+            CompactPillLayout::Minimal => {
+                let max_core = Self::COMPACT_PILL_MAX_TOTAL_WIDTH - 2.0 * Self::CLOSED_TOP_RADIUS;
+                let core_width = (geometry.width + 2.0 * Self::COMPACT_MINIMAL_WING_WIDTH)
+                    .min(max_core)
+                    .max(geometry.width);
+                Self {
+                    core_width,
+                    height: geometry.height,
+                    top_corner_radius: Self::CLOSED_TOP_RADIUS,
+                    bottom_corner_radius: Self::CLOSED_BOTTOM_RADIUS,
+                }
+            }
         }
     }
 

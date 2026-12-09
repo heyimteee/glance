@@ -90,6 +90,13 @@ pub enum PlatformEvent {
     PointerEnteredNotch,
     /// Pointer left the notch silhouette or top-center passive wake zone.
     PointerLeftNotch,
+    /// The overlay window resigned key focus (`NSWindowDidResignKeyNotification` /
+    /// `WindowEvent::Focused(false)`).
+    ///
+    /// Rune cancels pointer hover state when a window loses focus; if the notch is still
+    /// expanded (for example, switching from Shelf back to Now), the host must re-sync the
+    /// live pointer position so a stationary cursor over the notch does not trigger collapse.
+    OverlayFocusLost,
     /// The passive edge monitor just re-armed; `pointer_inside` reports whether the cursor is
     /// already within the wake band (used to debounce a synthetic entry).
     PointerWakeArmed { pointer_inside: bool },
@@ -349,6 +356,10 @@ pub enum PlatformCommand {
     /// Leave the overlay's explicit keyboard mode and resign the panel key. The previous app
     /// was never activated, so its key window returns without a click.
     ReleaseOverlayKeys,
+    /// Re-deliver the current live pointer position to the overlay view if the cursor is still
+    /// inside its frame, restoring Rune's hover state after a key-window resignation without
+    /// moving the OS cursor.
+    ResyncOverlayPointer,
     /// Claim (`true`) or release (`false`) the temporary system-wide `Cmd+V` shortcut that
     /// belongs to a hover-expanded notch. Registration never takes keyboard focus; it only
     /// routes the chord to the Shelf while the pointer is over the open notch.
@@ -726,6 +737,7 @@ impl PlatformBridge for FakePlatform {
             }
             PlatformCommand::RequestOverlayKeys
             | PlatformCommand::ReleaseOverlayKeys
+            | PlatformCommand::ResyncOverlayPointer
             | PlatformCommand::ReadShelfPasteboard
             | PlatformCommand::WritePasteboardSelection { .. }
             | PlatformCommand::PreviewShelfItems { .. }

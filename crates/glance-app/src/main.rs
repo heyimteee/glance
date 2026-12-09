@@ -57,7 +57,7 @@ use glance_core::media::{
 use glance_core::platform::{
     OverlayInputMode, PlatformCommand, PlatformEvent, SettingsTab, TrayAction,
 };
-use glance_core::settings::{SettingsAction, SettingsOpenMode};
+use glance_core::settings::{SettingsAction, SettingsKeyTrigger, SettingsOpenMode};
 use glance_core::share::{ActiveShareSession, ShareTarget};
 #[cfg(target_os = "macos")]
 use glance_core::shelf::decode_base64;
@@ -1275,12 +1275,14 @@ fn open_or_focus_settings_from_overlay(
         });
     let recheck_slot = Arc::clone(calendar_slot);
     let on_recheck_calendar: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        glance_macos::settings_window::gate::trace_mark("cal_begin");
         CALENDAR_RECHECKS.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut guard) = recheck_slot.lock()
             && let Some(adapter) = guard.as_mut()
         {
             adapter.recheck_auth();
         }
+        glance_macos::settings_window::gate::trace_mark("cal_end");
     });
     let slot = Arc::clone(settings_slot);
     let slot_for_close = Arc::clone(settings_slot);
@@ -1403,14 +1405,18 @@ fn open_or_focus_settings_from_overlay(
             // Frontmost-modal is the hover invariant: keyed Settings suspends the notch wake;
             // losing key (another app, the menu bar, a sheet closing) re-arms it without
             // waiting for the window to close.
+            glance_macos::settings_window::gate::trace_mark("notch_focus_enter");
             focus_overlay.update(move |state, tx| {
+                glance_macos::settings_window::gate::trace_mark("notch_focus_dispatch");
                 let event = if frontmost {
                     PlatformEvent::SettingsOpened
                 } else {
                     PlatformEvent::SettingsClosed
                 };
                 let _ = state.dispatch(event, tx);
+                glance_macos::settings_window::gate::trace_mark("notch_focus_dispatched");
             });
+            glance_macos::settings_window::gate::trace_mark("notch_focus_exit");
         });
 
         let is_new_window = settings_status(&slot).is_none();
@@ -1734,6 +1740,18 @@ fn wire_overlay_command_sink(
             glance_macos::quicklook::close_preview();
             cmd_overlay.release_keys();
             sync_open_settings_from_overlay(&cmd_overlay, &cmd_settings);
+        }
+        PlatformCommand::ResyncOverlayPointer => {
+            #[cfg(target_os = "macos")]
+            if cmd_phase.load(Ordering::Relaxed) == encode_phase(NotchPhase::ExpandedNotch) {
+                let phase = Arc::clone(&cmd_phase);
+                glance_macos::window::schedule_resync_overlay_pointer(
+                    cmd_overlay.window_number(),
+                    move || {
+                        phase.load(Ordering::Relaxed) == encode_phase(NotchPhase::ExpandedNotch)
+                    },
+                );
+            }
         }
         PlatformCommand::SetShelfPasteShortcut { enabled } => {
             #[cfg(target_os = "macos")]
@@ -2588,7 +2606,11 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
     // `scripts/gate-settings.sh`; measurement only, no behaviour changes.
     #[cfg(target_os = "macos")]
     if harness_active("gate-settings") {
-        spawn_gate_settings_harness(Arc::clone(&settings_slot), app_handle.clone());
+        spawn_gate_settings_harness(
+            overlay.clone(),
+            Arc::clone(&settings_slot),
+            app_handle.clone(),
+        );
     }
 
     // Measurement-only close-memory probe: one cold open/close per process, 30 s settle.
@@ -3516,6 +3538,10 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
         && std::env::var_os("GLANCE_COMPACT_LIVE_PROBE").is_some()
     {
         spawn_compact_live_probe(overlay);
+    } else if harness_active("compact-time")
+        && std::env::var_os("GLANCE_COMPACT_TIME_PROBE").is_some()
+    {
+        spawn_compact_time_probe(overlay, app_handle);
     } else if harness_active("media-time") && std::env::var_os("GLANCE_MEDIA_TIME_PROBE").is_some()
     {
         spawn_media_time_probe(overlay, app_handle);
@@ -4055,6 +4081,320 @@ fn spawn_compact_live_probe(overlay: OverlayHandle<NotchShellState>) {
     {
         eprintln!("failed to spawn compact live probe thread: {err}");
     }
+}
+
+/// Hidden proof for ticket #154 (`GLANCE_COMPACT_TIME_PROBE=1`).
+///
+/// The app is launched by `vsessionctl` in the hidden tier with
+/// `GLANCE_MEDIAREMOTE_ADAPTER_DIR` pointing at a stub adapter that reports a short track, then
+/// (after `GLANCE_COMPACT_TIME_ADVANCE` exists) an hour-long one. The probe captures the native
+/// compact time row at both durations, proves the pill stayed compact across the change, and
+/// asserts the slash layer sits between the two values on one baseline, both geometrically and
+/// in the captured pixels. It never touches the user's players, cursor or front app.
+fn spawn_compact_time_probe(overlay: OverlayHandle<NotchShellState>, app_handle: AppHandle<()>) {
+    use std::path::PathBuf;
+    use std::time::Instant;
+
+    if let Err(err) = std::thread::Builder::new()
+        .name("glance-compact-time-probe".into())
+        .spawn(move || {
+            let stats = || glance_macos::media_time::media_time_overlay_stats();
+            let out_dir = std::env::var_os("GLANCE_COMPACT_TIME_OUT")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| std::env::temp_dir().join("glance-compact-time-probe"));
+            if let Err(err) = std::fs::create_dir_all(&out_dir) {
+                println!("COMPACT_TIME_PROBE result ok=false reason=out_dir {err}");
+                app_handle.quit();
+                return;
+            }
+            let advance = std::env::var_os("GLANCE_COMPACT_TIME_ADVANCE").map(PathBuf::from);
+
+            // The hidden session never receives a real CoreAudio start. Ask the product's
+            // system-media supervisor for the same bounded now-playing probe a notch wake
+            // sends; the stub adapter answers it.
+            overlay.update_if(|_state, _tx| {
+                #[cfg(target_os = "macos")]
+                MEDIA_MONITOR.with(|slot| {
+                    if let Ok(guard) = slot.try_borrow()
+                        && let Some(monitor) = guard.as_ref()
+                    {
+                        monitor.probe_now_playing();
+                    }
+                });
+                false
+            });
+
+            let wait_start = Instant::now();
+            while wait_start.elapsed() < Duration::from_secs(30) {
+                if stats().compact {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if !stats().compact {
+                println!(
+                    "COMPACT_TIME_PROBE result ok=false reason=no_compact_pill compact={} visible={}",
+                    stats().compact,
+                    stats().visible
+                );
+                app_handle.quit();
+                return;
+            }
+
+            let short_path = out_dir.join("compact-time-short.png");
+            let long_path = out_dir.join("compact-time-long.png");
+            let Some(short) = wait_for_compact_shot(
+                &overlay,
+                &short_path,
+                "4:09",
+                Duration::from_secs(20),
+            ) else {
+                println!("COMPACT_TIME_PROBE result ok=false reason=short_shot");
+                app_handle.quit();
+                return;
+            };
+            println!("{}", compact_shot_line("short", &short));
+
+            // Flip the stub to the hour-long track only after the short capture is complete.
+            if let Some(advance) = advance
+                && let Err(err) = std::fs::write(&advance, b"long\n")
+            {
+                println!("COMPACT_TIME_PROBE result ok=false reason=advance_write {err}");
+                app_handle.quit();
+                return;
+            }
+            let Some(long) = wait_for_compact_shot(
+                &overlay,
+                &long_path,
+                "1:00:09",
+                Duration::from_secs(30),
+            ) else {
+                println!("COMPACT_TIME_PROBE result ok=false reason=long_shot");
+                app_handle.quit();
+                return;
+            };
+            println!("{}", compact_shot_line("long", &long));
+
+            let (short_ok, short_reason) = compact_shot_check(&short);
+            let (long_ok, long_reason) = compact_shot_check(&long);
+            let stayed_compact = short.snapshot.compact && long.snapshot.compact;
+            let ok = short_ok && long_ok && stayed_compact;
+            let reason = [short_reason, long_reason]
+                .into_iter()
+                .filter(|reason| !reason.is_empty())
+                .collect::<Vec<_>>()
+                .join(";");
+            println!(
+                "COMPACT_TIME_PROBE result ok={ok} compact_short={} compact_long={} \
+                 short_duration={} long_duration={} short_font={:.2} long_font={:.2} \
+                 short_png={} long_png={} reason={reason}",
+                short.snapshot.compact,
+                long.snapshot.compact,
+                short.snapshot.duration,
+                long.snapshot.duration,
+                short.snapshot.font_size,
+                long.snapshot.font_size,
+                short_path.display(),
+                long_path.display(),
+            );
+            app_handle.quit();
+        })
+    {
+        eprintln!("failed to spawn compact time probe thread: {err}");
+    }
+}
+
+/// One native compact-row capture plus the ink boxes of its three text pieces.
+struct CompactTimeProbeShot {
+    snapshot: glance_macos::media_time::MediaTimeOverlaySnapshot,
+    view_size: [f32; 2],
+    elapsed_ink: Option<[u32; 4]>,
+    slash_ink: Option<[u32; 4]>,
+    duration_ink: Option<[u32; 4]>,
+}
+
+/// Captures and ink-analyses the native compact row on the AppKit main thread.
+fn compact_time_probe_shot(
+    overlay: &OverlayHandle<NotchShellState>,
+    path: &std::path::Path,
+) -> Option<CompactTimeProbeShot> {
+    let slot = Arc::new(Mutex::new(None));
+    let write = Arc::clone(&slot);
+    let path = path.to_path_buf();
+    overlay.update_if(move |_state, _tx| {
+        let snapshot = glance_macos::media_time::media_time_overlay_snapshot();
+        let view = glance_macos::media_time::media_time_overlay_frame();
+        let captured = glance_macos::media_time::capture_media_time_overlay_png(
+            path.to_str().unwrap_or_default(),
+        );
+        let rgba = glance_macos::media_time::capture_media_time_overlay_rgba();
+        let shot = match (snapshot, view, captured, rgba) {
+            (Some(snapshot), Some(view), true, Some(rgba)) => {
+                let view_size = [view.size.width as f32, view.size.height as f32];
+                let elapsed_ink = compact_probe_ink(&rgba, view_size, snapshot.elapsed_frame);
+                let slash_ink = compact_probe_ink(&rgba, view_size, snapshot.slash_frame);
+                let duration_ink = compact_probe_ink(&rgba, view_size, snapshot.duration_frame);
+                Some(CompactTimeProbeShot {
+                    snapshot,
+                    view_size,
+                    elapsed_ink,
+                    slash_ink,
+                    duration_ink,
+                })
+            }
+            _ => None,
+        };
+        if let Ok(mut guard) = write.lock() {
+            *guard = shot;
+        }
+        false
+    });
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(1) {
+        if let Ok(guard) = slot.lock()
+            && let Some(shot) = guard.as_ref()
+        {
+            return Some(CompactTimeProbeShot {
+                snapshot: shot.snapshot.clone(),
+                view_size: shot.view_size,
+                elapsed_ink: shot.elapsed_ink,
+                slash_ink: shot.slash_ink,
+                duration_ink: shot.duration_ink,
+            });
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    None
+}
+
+/// Waits for a compact capture whose duration label already matches and whose ink check passes.
+fn wait_for_compact_shot(
+    overlay: &OverlayHandle<NotchShellState>,
+    path: &std::path::Path,
+    duration: &str,
+    timeout: Duration,
+) -> Option<CompactTimeProbeShot> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Some(shot) = compact_time_probe_shot(overlay, path)
+            && shot.snapshot.duration == duration
+        {
+            let (ok, _) = compact_shot_check(&shot);
+            if ok {
+                return Some(shot);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    // Keep the last matching frame for diagnostics even if the pixel check never settled.
+    compact_time_probe_shot(overlay, path).filter(|shot| shot.snapshot.duration == duration)
+}
+
+/// Ink box `[x0, y0, x1, y1]` inside one native layer box, in captured pixels.
+fn compact_probe_ink(
+    rgba: &(u32, u32, Vec<u8>),
+    view_size: [f32; 2],
+    frame: [f32; 4],
+) -> Option<[u32; 4]> {
+    let (width, height, data) = rgba;
+    let (width, height) = (*width, *height);
+    if data.len() < width as usize * height as usize * 4 {
+        return None;
+    }
+    let scale = width as f32 / view_size[0].max(1.0);
+    let x0 = (frame[0] * scale).floor().max(0.0) as u32;
+    let x1 = ((frame[0] + frame[2]) * scale).ceil().min(width as f32) as u32;
+    let top = view_size[1] - frame[1] - frame[3];
+    let y0 = (top * scale).floor().max(0.0) as u32;
+    let y1 = ((top + frame[3]) * scale).ceil().min(height as f32) as u32;
+    let mut bbox: Option<[u32; 4]> = None;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let offset = (y as usize * width as usize + x as usize) * 4;
+            let pixel = &data[offset..offset + 4];
+            let ink = pixel[3] > 16 && pixel[0].max(pixel[1]).max(pixel[2]) > 8;
+            if !ink {
+                continue;
+            }
+            bbox = Some(match bbox {
+                None => [x, y, x, y],
+                Some([ax, ay, bx, by]) => [ax.min(x), ay.min(y), bx.max(x), by.max(y)],
+            });
+        }
+    }
+    bbox
+}
+
+/// The #154 rule, checked in layer geometry and in the captured pixels.
+fn compact_shot_check(shot: &CompactTimeProbeShot) -> (bool, String) {
+    let snapshot = &shot.snapshot;
+    let mut failures: Vec<String> = Vec::new();
+    if !snapshot.visible || snapshot.hidden || !snapshot.compact {
+        failures.push(String::from("pill_not_native_compact"));
+    }
+    if snapshot.slash_hidden {
+        failures.push(String::from("slash_hidden"));
+    }
+    if snapshot.slash_string != "/" {
+        failures.push(format!("slash_string={:?}", snapshot.slash_string));
+    }
+    let elapsed = snapshot.elapsed_frame;
+    let slash = snapshot.slash_frame;
+    let duration = snapshot.duration_frame;
+    if slash[0] < elapsed[0] + elapsed[2] - 0.01 {
+        failures.push(String::from("slash_before_elapsed_end"));
+    }
+    if slash[0] + slash[2] > duration[0] + 0.01 {
+        failures.push(String::from("slash_after_duration_start"));
+    }
+    if (slash[1] - duration[1]).abs() > 0.01 || (slash[3] - duration[3]).abs() > 0.01 {
+        failures.push(String::from("slash_off_baseline"));
+    }
+    let (Some(elapsed_ink), Some(slash_ink), Some(duration_ink)) =
+        (shot.elapsed_ink, shot.slash_ink, shot.duration_ink)
+    else {
+        failures.push(String::from("missing_ink"));
+        return (false, failures.join(","));
+    };
+    if elapsed_ink[2] >= slash_ink[0] {
+        failures.push(String::from("ink_slash_not_after_elapsed"));
+    }
+    if slash_ink[2] >= duration_ink[0] {
+        failures.push(String::from("ink_slash_after_duration"));
+    }
+    let overlap = |a: [u32; 4], b: [u32; 4]| a[1] <= b[3] && b[1] <= a[3];
+    if !overlap(slash_ink, elapsed_ink) || !overlap(slash_ink, duration_ink) {
+        failures.push(String::from("ink_second_line"));
+    }
+    let top_delta = elapsed_ink[1].abs_diff(duration_ink[1]);
+    let bottom_delta = elapsed_ink[3].abs_diff(duration_ink[3]);
+    if top_delta > 1 || bottom_delta > 1 {
+        failures.push(format!(
+            "ink_vertical_misaligned(top={top_delta},bottom={bottom_delta})"
+        ));
+    }
+    (failures.is_empty(), failures.join(","))
+}
+
+fn compact_shot_line(label: &str, shot: &CompactTimeProbeShot) -> String {
+    let snapshot = &shot.snapshot;
+    format!(
+        "COMPACT_TIME_PROBE shot={label} compact={} visible={} duration={} elapsed={} \
+         font={:.2} view={:?} elapsed_frame={:?} slash_frame={:?} duration_frame={:?} \
+         elapsed_ink={:?} slash_ink={:?} duration_ink={:?}",
+        snapshot.compact,
+        snapshot.visible,
+        snapshot.duration,
+        snapshot.elapsed,
+        snapshot.font_size,
+        shot.view_size,
+        snapshot.elapsed_frame,
+        snapshot.slash_frame,
+        snapshot.duration_frame,
+        shot.elapsed_ink,
+        shot.slash_ink,
+        shot.duration_ink,
+    )
 }
 
 /// Targeted live probe for ticket #30 (`GLANCE_MEDIA_TIME_PROBE=1`).
@@ -5894,6 +6234,9 @@ fn spawn_release_gate(
                 .settings_displayed_mb
                 .map_or_else(|| String::from("measuring"), |mb| format!("{mb:.2}"));
             println!("\n{}", result.to_markdown_table_for(gate_mode));
+            for line in result.range_lines() {
+                println!("{line}");
+            }
             println!(
                 "GATE_SUMMARY passed={passed} certified={certified} mode={} deep_mb={:.2} deep_init_mb={:.2} deep_final_mb={:.2} warm_mb={:.2} compact_mb={:.2} expanded_mb={:.2} settings_open_mb={:.2} settings_displayed_mb={} settings_open_warm_mb={:.2} settings_pending_timer={} settings_host_released={} settings_close_count={} settings_generation={} settings_cpu={:.4} deep_cpu={:.4} warm_cpu={:.4} churn_delta_mb={:+.2} settings_first_delta_mb={:+.2} settings_delta_mb={:+.2} fd_delta={:+} art_peak_b={} shelf_peak_b={} focus_unchanged={} key_requests_ok={}",
                 gate_mode.label(),
@@ -5959,6 +6302,17 @@ fn spawn_release_gate(
                     .map_or_else(|| String::from("n/a"), |spread| format!("{spread:.2}")),
                 metrics.expanded_settlement.presented_frames,
             );
+            // Final range block: every row above its floor is listed with its number. Above the
+            // floor is reported, not failed; below the floor is the development goal.
+            let above_floor = result.above_floor_rows();
+            println!(
+                "GATE_RANGE_SUMMARY rows={} above_floor={}",
+                result.ranges.len(),
+                above_floor.len()
+            );
+            for evidence in above_floor {
+                println!("{}", evidence.gate_line());
+            }
 
             if !passed {
                 RELEASE_GATE_FAILED.store(true, Ordering::Relaxed);
@@ -6146,7 +6500,11 @@ fn spawn_shell_probe(app: rune::AppHandle<()>) {
 /// `/tmp/glance-gate-settings.log`) and exits the app when done.
 #[cfg(target_os = "macos")]
 #[allow(clippy::let_underscore_must_use)]
-fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::AppHandle<()>) {
+fn spawn_gate_settings_harness(
+    overlay: OverlayHandle<NotchShellState>,
+    settings_slot: SettingsWindowSlot,
+    app: rune::AppHandle<()>,
+) {
     use std::io::Write;
     use std::sync::mpsc;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -6205,6 +6563,18 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
             let cpu_seconds =
                 || glance_macos::memory::current_process_metrics().map(|m| m.cpu_seconds);
             let thread_cpu = glance_macos::memory::per_thread_cpu;
+            // Notch presents/redraws at each Settings stage: a non-key open must not wake the
+            // overlay, and becoming key must not present a frame (#155 attribution).
+            let notch_stats = |tag: &str| {
+                let stats = overlay.surface_stats();
+                log(format!(
+                    "GATE notch tag={tag} presents={} redraws={} wakes={} pace={}",
+                    stats.totals.presents,
+                    stats.totals.redraws,
+                    stats.totals.wakes,
+                    stats.pacing
+                ));
+            };
             let thread_delta = |before: &[glance_macos::memory::ThreadCpu],
                                 after: &[glance_macos::memory::ThreadCpu]|
              -> Vec<(String, f64)> {
@@ -6375,7 +6745,9 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                 let _ = state_tx.send(glance_macos::settings_window::gate::stats());
             });
             let open_stats = state_rx.recv_timeout(Duration::from_secs(5)).unwrap_or_default();
+            notch_stats("open_ready");
             std::thread::sleep(Duration::from_millis(300));
+            notch_stats("open_settled");
             let mut active_after = false;
             let mut key_after = false;
             let (state_tx, state_rx) = mpsc::channel();
@@ -6429,6 +6801,7 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                     .map(|(gap, us)| format!("{gap}ms@{us}"))
                     .collect();
                 log(format!("GATE ticks {tag} {}", gaps.join(",")));
+                marks
             };
             if glance_macos::settings_window::ca_trace::enabled() {
                 log(format!("GATE ca_open {}", ca_report("open")));
@@ -6629,6 +7002,30 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
             // vmmap suspends the task; let the main queue drain before measuring a click,
             // otherwise the first switch inherits a 10 ms pre-handler stall that is not ours.
             std::thread::sleep(Duration::from_millis(1000));
+            // target4: a non-key open is a normal-level window. The harness calibration keeps
+            // its floating+1 override in every state.
+            let open_level = {
+                let (tx, rx) = mpsc::channel();
+                glance_macos::settings_window::qa_schedule_main(move || {
+                    let _ = tx.send(glance_macos::settings_window::gate::current_level());
+                });
+                rx.recv_timeout(Duration::from_secs(5)).unwrap_or(None)
+            };
+            let expected_open_level = if std::env::var_os("GLANCE_SETTINGS_ABOVE_DISCORD").is_some() {
+                4
+            } else {
+                0
+            };
+            log(format!(
+                "GATE level_open level={open_level:?} expected={expected_open_level}"
+            ));
+            if open_level != Some(expected_open_level) {
+                failures.push(format!(
+                    "target4 level_open={open_level:?} expected={expected_open_level}"
+                ));
+            }
+            notch_stats("idle_before_switch");
+            let idle_notch_presents = overlay.surface_stats().totals.presents;
             let mut switches: Vec<(usize, u64, u64, u64, u64)> = Vec::new();
             if let Some(ms) = std::env::var("GLANCE_GATE_SWITCH_DELAY_MS")
                 .ok()
@@ -6749,11 +7146,48 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                     select_ms.saturating_sub(send_start),
                     frame_at.saturating_sub(send_end)
                 ));
-                trace_dump(match tab {
+                let switch_marks = trace_dump(match tab {
                     1 => "switch1",
                     2 => "switch2",
                     _ => "switch0",
                 });
+                if tab == 1 {
+                    // Load-independent order: the transaction commit must precede the key
+                    // handover. A display tick before the commit is not a presentation boundary.
+                    let commit = switch_marks
+                        .iter()
+                        .position(|(name, _)| *name == "ho_commit");
+                    let key = switch_marks
+                        .iter()
+                        .position(|(name, _)| *name == "ho_key_begin");
+                    let ordered = commit.is_some() && key.is_some() && commit < key;
+                    log(format!(
+                        "GATE handover_order commit={commit:?} key={key:?} ok={ordered}"
+                    ));
+                    if !ordered {
+                        failures.push(format!(
+                            "target2 handover_order commit={commit:?} key={key:?}"
+                        ));
+                    }
+                }
+                notch_stats(match tab {
+                    1 => "switch1",
+                    2 => "switch2",
+                    _ => "switch0",
+                });
+                if tab == 1 {
+                    // REG-T155-2: the first click must not present a notch frame.
+                    let switch_notch_presents = overlay.surface_stats().totals.presents;
+                    log(format!(
+                        "GATE notch_first_click before={idle_notch_presents} after={switch_notch_presents} delta={}",
+                        switch_notch_presents.saturating_sub(idle_notch_presents)
+                    ));
+                    if switch_notch_presents != idle_notch_presents {
+                        failures.push(format!(
+                            "target2 notch_presents before={idle_notch_presents} after={switch_notch_presents}"
+                        ));
+                    }
+                }
                 if let Some(mut child) = switch_sample {
                     let _ = child.wait();
                     log(String::from("GATE switch_sample=/tmp/glance-switch-sample.txt"));
@@ -7095,8 +7529,26 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
             if !(first_ms > 0 && first_ms < 150) {
                 failures.push(format!("target1 first_frame_ms={first_ms}"));
             }
-            if !key_after {
-                failures.push(format!("target1 key={key_after} active={active_after}"));
+            // REG-T155-1: see docs/regressions.md
+            // The one focus rule: with another app frontmost, opening Settings must not make the
+            // non-activating panel key (the user's keystrokes would land in Settings). When the
+            // test app is active, keeping the panel key on open is the delivered behaviour.
+            // This is the real hidden gate path: the peer owns virtual frontmost focus when the
+            // status-menu open runs, so the old unconditional makeKeyWindow showed up here as
+            // key=true while active=false.
+            let keys_expected = glance_core::settings::settings_may_take_keys(
+                settings_open_mode(),
+                SettingsKeyTrigger::Open,
+                active_after,
+            );
+            log(format!(
+                "GATE open_keys expected={keys_expected} key={key_after} active={active_after} mode={:?}",
+                settings_open_mode()
+            ));
+            if key_after != keys_expected {
+                failures.push(format!(
+                    "target1 key={key_after} expected={keys_expected} active={active_after}"
+                ));
             }
             if !frontmost_ok {
                 failures.push(String::from("target1 frontmost-not-peer"));
@@ -7156,11 +7608,18 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                 }
             }
 
+            let expected_key_level = if std::env::var_os("GLANCE_SETTINGS_ABOVE_DISCORD").is_some() {
+                4
+            } else {
+                3
+            };
             if let Some((initial, normal, restored)) = level
-                && (initial != 3 || normal != 0 || restored != 3)
+                && (initial != expected_key_level
+                    || normal != 0
+                    || restored != expected_key_level)
             {
                 failures.push(format!(
-                    "target4 level_initial={initial} normal={normal} restored={restored}"
+                    "target4 level_initial={initial} normal={normal} restored={restored} expected={expected_key_level}/0/{expected_key_level}"
                 ));
             }
             let moves = toggle_stats.window_moves;
@@ -7193,21 +7652,47 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
             if rechecks == 0 {
                 failures.push(String::from("target6 calendar_rechecks=0"));
             }
-            // Memory ceilings. The first native window permanently warms ~11 MB of AppKit /
+            // Memory ranges. The first native window permanently warms ~11 MB of AppKit /
             // SwiftUI / CoreUI caches in any app on macOS 27 (measured with an empty window
             // and a plain Swift probe); that is the platform floor, not Glance state. The
-            // settled open ceiling covers the retained panes; the graphics ceiling is the
+            // settled open range covers the retained panes; the graphics limit is the
             // residual Core Animation pool (a Rune device would be ~50 MB). Both come from
-            // release.toml; a final run refuses to read them from the environment.
-            let (ceiling, close_ceiling) = match &memory_ceilings {
-                Ok(memory) => (memory.open_mb, memory.closed_mb),
+            // release.toml; a final run refuses to read them from the environment. The floor
+            // is the development goal; only a reading above the maximum fails.
+            let (open_range, close_range) = match &memory_ceilings {
+                Ok(memory) => (memory.open_range(), memory.closed_range()),
                 Err(error) => {
                     failures.push(format!("target7 {error}"));
-                    (ceilings.settings_open_mb, ceilings.settings_closed_mb)
+                    (
+                        glance_core::ceilings::MemoryRange::new(
+                            ceilings.settings_open_floor_mb,
+                            ceilings.settings_open_mb,
+                        ),
+                        glance_core::ceilings::MemoryRange::new(
+                            ceilings.settings_closed_floor_mb,
+                            ceilings.settings_closed_mb,
+                        ),
+                    )
                 }
             };
-            if open_mb > ceiling {
-                failures.push(format!("target7 open_mb={open_mb:.2} ceiling={ceiling:.2}"));
+            let mut range_lines = Vec::new();
+            let mut above_floor_lines = Vec::new();
+            for (name, range, measured) in [
+                ("settings_open_mb", open_range, open_mb),
+                ("settings_closed_mb", close_range, after_mb),
+            ] {
+                let verdict = range.classify(measured);
+                let line = range.gate_line(name, measured);
+                if verdict == glance_core::ceilings::MemoryVerdict::AboveFloor {
+                    above_floor_lines.push(line.clone());
+                }
+                range_lines.push(line);
+            }
+            if !open_range.classify(open_mb).passed() {
+                failures.push(format!(
+                    "target7 open_mb={open_mb:.2} ceiling={:.2}",
+                    open_range.max_mb
+                ));
             }
             if open_graphics_mb > ceilings.settings_graphics_mb {
                 failures.push(format!(
@@ -7215,10 +7700,14 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                     ceilings.settings_graphics_mb
                 ));
             }
-            if after_mb > close_ceiling {
+            if !close_range.classify(after_mb).passed() {
                 failures.push(format!(
-                    "target7 after_mb={after_mb:.2} ceiling={close_ceiling:.2} baseline={baseline:.2}"
+                    "target7 after_mb={after_mb:.2} ceiling={:.2} baseline={baseline:.2}",
+                    close_range.max_mb
                 ));
+            }
+            for line in &range_lines {
+                log(line.clone());
             }
             if controllers_after != 0 {
                 failures.push(format!("target7 controllers_after_close={controllers_after}"));
@@ -7251,6 +7740,16 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                 log(String::from("GATE PASS"));
             } else {
                 log(format!("GATE FAIL count={}", failures.len()));
+            }
+            // Final range block: every row above its floor is listed with its number. Above the
+            // floor is reported, not failed; below the floor is the development goal.
+            log(format!(
+                "GATE_RANGE_SUMMARY rows={} above_floor={}",
+                range_lines.len(),
+                above_floor_lines.len()
+            ));
+            for line in &above_floor_lines {
+                log(line.clone());
             }
             log(String::from("GATE done"));
             app.quit();

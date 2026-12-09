@@ -1,10 +1,17 @@
 # ADR 0003 — Focus safety: explicit keys, explicit Shelf, non-activating Settings
 
 - Status: Accepted for Glance v1.2; amended for Glance v1.3 (#60, clipboard shape);
-  amended 2026-12-06 (#97, non-activating Settings with no focus restore; spec #88 decision 11)
-- Date: 2026-11-27 (Settings contract amended 2026-12-06)
+  amended 2026-12-06 (#97, non-activating Settings with no focus restore; spec #88 decision 11);
+  amended 2026-12-07 (#155, Settings keys on open only while Glance is already active);
+  amended 2026-12-08 (#155, page first then keyboard: the click handover waits for the click to
+  end, the page transaction to commit and a post-click display tick; the later of the commit and
+  the tick hands over, and a key request settled by the commit observer is posted to the next
+  normal run-loop turn so Core Animation flushes it in one turn);
+  amended 2026-12-08 (FAST-135, final visible-only verifies the proved hidden tier and runs the
+  same visible memory stages)
+- Date: 2026-11-27 (Settings contract amended 2026-12-06, 2026-12-07 and 2026-12-08)
 - Tickets: #45, #48 (completion #47); #60 hover-scoped paste; #97 Settings focus restore;
-  v1.3 review clipboard note
+  #155 inactive Settings must not take the keyboard; v1.3 review clipboard note
 - Related: [ADR 0002](0002-media-session-truth.md)
 
 ## Context
@@ -59,17 +66,67 @@ keyboard input (Space, Cmd+C/V), but only when the user has deliberately selecte
   text payload.
 
 ### Settings is a non-activating panel with no focus restore
-- A user-initiated Settings open orders the panel front and makes it key without activating
-  Glance or taking activation from the user's frontmost app. The shipped window is a
-  non-activating `NSPanel`: `orderFrontRegardless` followed by a deferred `makeKeyWindow`.
+- A user-initiated Settings open orders the panel front. It makes the panel key **only when
+  Glance is already the active app**; the single rule is
+  `glance_core::settings::settings_may_take_keys` (ADR 0003 amendment for #155).
+- When another app is active, the panel stays non-key: opening it never takes the keyboard from
+  the user's app. The shipped window is a non-activating `NSPanel`:
+  `orderFrontRegardless` and no `makeKeyWindow`.
+- A non-key panel is a **normal-level** window. It is ordered in front when it opens, and the
+  user clicking another window — in the same app or a different one — puts it behind exactly like
+  a normal window, whether or not Settings was ever key. Only a keyed panel floats; losing key
+  returns it to normal. The level decision is one pure function,
+  `glance_core::settings::settings_panel_level`. `GLANCE_SETTINGS_ABOVE_DISCORD` keeps its
+  floating+1 calibration override in every state. A workspace activation no longer changes the
+  level; it only cancels a pending click handover.
+- The first click inside Settings is still delivered to the control under the pointer: the custom
+  controls implement `acceptsFirstMouse:`, and a left click on a user-opened panel is acted on
+  while the panel is not key. The page change and its first frame happen first; only then does
+  the product hand the keyboard over. `SettingsKeyHandover` is the one owner of that sequence
+  (`Waiting -> ClickInFlight -> HandoverDue -> Committed -> Presented -> Key`):
+  `canBecomeKeyWindow` declines AppKit's click-to-key funnel while waiting; the mouse-up or the
+  end of a control's tracking loop ends the click; a run-loop observer ordered after Core
+  Animation's commit observer records the page transaction commit; and a one-shot display link
+  consumes the first post-click display tick. The three conditions are orthogonal — click ended,
+  transaction committed, frame ticked — and the later of the commit and the tick hands over, so
+  a tick that lands 44–52 µs before the commit is remembered instead of waiting a full frame for
+  the next one. A tick alone never requests the key before the commit, so it cannot advance the
+  state. When the commit observer is the second boundary, order `2_000_001` is already after
+  Core Animation's own `2_000_000` commit observer for that turn, so the key request is posted to
+  the run loop's next wakeup (`CFRunLoopPerformBlock`, no timer and no delay). That moves the key
+  transition into the next turn instead of adding it behind an already-flushed one. `Presented` —
+  the window between the commit observer asking for the key and the block acting on it — is part
+  of the pending handover, so an app switch there cancels the queued request. In the wave-3 hidden
+  trace the block ran 30–52 µs after `ho_commit` and `ho_key_begin` followed 58–86 µs after it,
+  but 2 of the 3 tick-first runs still split the switch into two 14–17 ms gaps; the remaining
+  gaps are the notch focus dispatch after `windowDidBecomeKey:`, not the commit ordering. One
+  tick-first run coalesced to a single 30 ms gap. Once `makeKeyWindow()` has keyed the panel,
+  the handover finishes the key-window redraw and its Core Animation commit in that same normal
+  run-loop turn with `displayIfNeeded()` and `CATransaction::flush()`, so a display tick cannot
+  land between the key call and the commit and split the transition across two late frames.
+  This is still not a delay, timer or retry: it only performs the flush the run loop would do at
+  `BeforeWaiting` before another tick can interleave. The wave-4 hidden runs (5, binary sha256
+  `9f052f7c…`) measured one late gap on every first switch — 33.4, 31.3, 41.7, 31.8 and 33.3 ms —
+  against wave 3's 41.7, 28.5, 33.3, 30.2 and 31.7 ms. The 1-drop ceiling was met 5/5 instead of
+  3/5, but total stall did not fall (mean 34.3 vs 33.1 ms): the two 14–17 ms gaps were merged into
+  one 30–42 ms gap, not removed. The key transition itself stayed 13.6–15.0 ms;
+  `displayIfNeeded()` took 11.1–13.1 ms and the flush 3.0–7.1 ms in the same turn, so the work was
+  serialized rather than shortened. The handover re-checks
+  `settings_may_take_keys`, the open generation, the phase and visibility; closing, resigning,
+  an app switch or a new open cancels it. There are no delays, timers or retries in the path.
+- A click into Settings therefore costs one keyboard transition after its frame. In the hidden
+  trace that is one long inter-frame gap after the click's frame, not a late page change; the
+  handover is reported and never moved outside the gate's measured window.
 - Closing Settings activates nothing. There is no captured "previous app", no restore session
   and no activation request on close. A user who switched apps while Settings was open stays
   where they are, and a user who never left their app stays there too.
 - Background/gate opens use `show()` only: the window is created hidden and ordered in
-  without activation, key capture or a restore target.
+  without activation, key capture or a restore target. A synthetic gate click must not key a
+  background window either.
 - `GLANCE_SETTINGS_ACTIVATION_DEBUG=after-menu|immediate` keeps the two legacy activating
   experiments for the gate/A-B harness only. They activate on open; they do not restore on
-  close, and the shipped default never selects them.
+  close, and the shipped default never selects them. Even there, keying is declined when the
+  activation did not actually make Glance active.
 - Closing Settings releases the Rune host/runtime; the next open recreates it lazily.
 
 ### The release gate is background-safe and split by mode
@@ -83,12 +140,19 @@ keyboard input (Space, Cmd+C/V), but only when the user has deliberately selecte
 - `--functional` runs every stage on a busy host and reports memory evidence without
   certifying ceilings. `--final` is the quiet-host certification; both require the focus,
   cursor, key, Settings timer/host-release and FD invariants.
+- `--final --visible-only` (FAST-135, user approval 2026-12-08) verifies the same bound
+  calibration record, focus strings and production identity, proves that the proved app,
+  the measured `dist/Glance.app` and the production app are the same code, then requires
+  `glance-gate proved --app` for exactly that app before starting anything visible. It then
+  runs the same visible memory stages and prints the same final verdict plus the proving run.
+  Plain `--final` keeps its hidden tier.
 
 ## Consequences
 
 - Glance does not need Accessibility permission for its core notch/Shelf interaction.
-- Opening or closing Settings never changes the frontmost app. Settings is reachable and key
-  while the user keeps working, and a close cannot pull a previous app forward.
+- Opening Settings never changes the frontmost app and never takes the keyboard from it. The
+  panel is reachable while the user keeps working; it becomes key only when the user clicks into
+  it, and a close cannot activate or restore an app.
 - A background gate or live test can exercise the notch, Settings and Shelf while the user
   keeps working in another app; it cannot take keys or move the cursor.
 - The Shelf's keyboard affordances are deliberately narrower: Space/Cmd+C/Cmd+V work only

@@ -42,16 +42,32 @@ func positional(_ arguments: [String]) -> [String] {
     return result
 }
 
-func runCLI() throws {
-    var arguments = Array(CommandLine.arguments.dropFirst())
-    var explicitSession: String?
-    if let index = arguments.firstIndex(of: "--session"), arguments.count > index + 1 {
-        explicitSession = arguments[index + 1]
-        arguments.removeSubrange(index...(index + 1))
+let usage = "usage: vsessionctl start|stop|move|click|key|type|scroll|rightclick|route|cmd|capture|menu|windows|stack|focus|ax|preflight|state|stats|grant|resign|activate|hide|enforce|peer-stop|peer-activate|peer-list|batch"
+
+/// One command's answer plus the session the next command in a batch must use.
+///
+/// A single invocation discards `session` and `sessionGone`; a batch keeps them so every line
+/// goes through the same handlers and the same session. `start` replaces the session, `stop`
+/// ends it.
+struct VSCommandResult {
+    let object: [String: Any]
+    let session: VSSession?
+    let sessionGone: Bool
+
+    init(_ object: [String: Any], session: VSSession? = nil, sessionGone: Bool = false) {
+        self.object = object
+        self.session = session
+        self.sessionGone = sessionGone
     }
+}
+
+/// Resolves the session for one command. Single mode loads it from disk (today's behaviour,
+/// including the `route`/`windows` fallbacks); batch mode returns the session it loaded once.
+typealias VSSessionSource = () throws -> VSSession
+
+func runCommand(_ arguments: [String], sessionSource: VSSessionSource) throws -> VSCommandResult {
     guard let command = arguments.first else {
-        printJSON(["ok": false, "error": "usage: vsessionctl start|stop|move|click|key|type|scroll|rightclick|route|cmd|capture|menu|windows|stack|focus|ax|preflight|state|stats|grant|resign|activate|hide|enforce"])
-        return
+        return VSCommandResult(["ok": false, "error": usage])
     }
     let rest = Array(arguments.dropFirst())
 
@@ -109,34 +125,37 @@ func runCLI() throws {
         let shelfText = option(rest, "--shelf-text")
         let session = try startSession(appPath: app, id: id, hidden: hidden, dylib: dylib,
                                       activationDebug: activationDebug, extraEnv: extraEnv,
-                                      config: config, appArgs: appArgs, shelfText: shelfText)
+                                      config: config, appArgs: appArgs, shelfText: shelfText,
+                                      settingsQa: !flag(rest, "--no-settings-qa"))
         let preflight = try sendCommand(session, "preflight", timeout: 10)
-        printJSON(["ok": true, "session": sessionObject(session), "preflight": preflight])
+        return VSCommandResult(["ok": true, "session": sessionObject(session), "preflight": preflight],
+                               session: session)
 
     case "stop":
-        let session = try loadSession(explicitSession)
-        try stopSession(session)
+        let session = try sessionSource()
+        let object = try stopSession(session)
+        return VSCommandResult(object, sessionGone: true)
 
     case "move":
-        let session = try loadSession(explicitSession)
+        let session = try sessionSource()
         let driver = VSDriver(session: session)
         let point = try parsePoint(rest, 0)
         let steps = rest.count > 2 ? Int(rest[2]) ?? 1 : 1
         if flag(rest, "--raw") { driver.routeMode = .raw }
-        printJSON(try driver.move(to: point, steps: steps))
+        return VSCommandResult(try driver.move(to: point, steps: steps))
 
     case "click", "rightclick":
-        let session = try loadSession(explicitSession)
+        let session = try sessionSource()
         let driver = VSDriver(session: session)
         let point = try parsePoint(rest, 0)
         let steps = rest.count > 2 && Int(rest[2]) != nil ? Int(rest[2])! : 1
         let clicks = flag(rest, "--double") ? 2 : 1
         if flag(rest, "--raw") { driver.routeMode = .raw }
-        printJSON(try driver.click(point, steps: steps, right: command == "rightclick",
-                                   clicks: clicks, skipMove: flag(rest, "--still")))
+        return VSCommandResult(try driver.click(point, steps: steps, right: command == "rightclick",
+                                               clicks: clicks, skipMove: flag(rest, "--still")))
 
     case "key":
-        let session = try loadSession(explicitSession)
+        let session = try sessionSource()
         let driver = VSDriver(session: session)
         guard let code = rest.first.flatMap({ UInt16($0) }) else { throw fail("key needs a virtual key code") }
         var flags: CGEventFlags = []
@@ -144,15 +163,15 @@ func runCLI() throws {
         if flag(rest, "--cmd") { flags.insert(.maskCommand) }
         if flag(rest, "--option") { flags.insert(.maskAlternate) }
         if flag(rest, "--control") { flags.insert(.maskControl) }
-        printJSON(try driver.key(code, flags: flags))
+        return VSCommandResult(try driver.key(code, flags: flags))
 
     case "type":
-        let session = try loadSession(explicitSession)
+        let session = try sessionSource()
         let driver = VSDriver(session: session)
-        printJSON(try driver.type(rest.joined(separator: " ")))
+        return VSCommandResult(try driver.type(rest.joined(separator: " ")))
 
     case "scroll":
-        let session = try loadSession(explicitSession)
+        let session = try sessionSource()
         let driver = VSDriver(session: session)
         guard rest.count >= 2, let dx = Int32(rest[0]), let dy = Int32(rest[1]) else {
             throw fail("scroll needs dx dy")
@@ -163,54 +182,54 @@ func runCLI() throws {
             let parts = at.split(separator: ",").compactMap { Double($0) }
             if parts.count == 2 { point = CGPoint(x: parts[0], y: parts[1]) }
         }
-        printJSON(try driver.scroll(dx: dx, dy: dy, at: point))
+        return VSCommandResult(try driver.scroll(dx: dx, dy: dy, at: point))
 
     case "nudge":
-        let session = try loadSession(explicitSession)
+        let session = try sessionSource()
         let driver = VSDriver(session: session)
         let point = rest.count >= 2 ? try parsePoint(rest, 0) : CGPoint(x: 900, y: 8)
-        printJSON(try driver.nudgeGlobal(point))
+        return VSCommandResult(try driver.nudgeGlobal(point))
 
     case "route":
         let point = try parsePoint(rest, 0)
-        if let session = try? loadSession(explicitSession) {
-            printJSON(VSDriver(session: session).routeObject(point))
-        } else {
-            printJSON(["point": [point.x, point.y]])
+        if let session = try? sessionSource() {
+            return VSCommandResult(VSDriver(session: session).routeObject(point))
         }
+        return VSCommandResult(["point": [point.x, point.y]])
 
     case "cmd":
-        let session = try loadSession(explicitSession)
+        let session = try sessionSource()
         let line = rest.joined(separator: " ")
-        printJSON(try sendCommand(session, line, timeout: 10))
+        return VSCommandResult(try sendCommand(session, line, timeout: 10))
 
     case "capture":
-        let session = try loadSession(explicitSession)
+        let session = try sessionSource()
         let driver = VSDriver(session: session)
         let directory = rest.first ?? URL(fileURLWithPath: session.runDir)
             .appendingPathComponent("captures").path
-        printJSON(try driver.capture(directory))
+        return VSCommandResult(try driver.capture(directory))
 
     case "menu":
-        let session = try loadSession(explicitSession)
-        printJSON(try sendCommand(session, "menu-action " + rest.joined(separator: " "), timeout: 5))
+        let session = try sessionSource()
+        return VSCommandResult(try sendCommand(session, "menu-action " + rest.joined(separator: " "),
+                                               timeout: 5))
 
     case "windows":
         let pid = option(rest, "--pid").flatMap { Int32($0) }
         let all = flag(rest, "--all")
-        let session = all ? nil : (try? loadSession(explicitSession))
+        let session: VSSession? = all ? nil : (try? sessionSource())
         let target = pid ?? session?.pid
         let windows = windowList(pid: target, onscreenOnly: !all)
-        printJSON(["ok": true, "windows": windows.map { $0.object }])
+        return VSCommandResult(["ok": true, "windows": windows.map { $0.object }])
 
     case "stack":
-        printJSON(stackObject())
+        return VSCommandResult(stackObject())
 
     case "focus", "focusprobe":
-        printJSON(focusObject())
+        return VSCommandResult(focusObject())
 
     case "ax":
-        let session = try loadSession(explicitSession)
+        let session = try sessionSource()
         guard let sub = rest.first else { throw fail("ax needs dump|press|hit|menu|extras|pressmenu|focused") }
         switch sub {
         case "dump":
@@ -235,28 +254,28 @@ func runCLI() throws {
                     return false
                 }
             }
-            printJSON(["ok": true, "windows": axWindows(session.pid).count,
-                       "elements": elements, "summary": summary])
+            return VSCommandResult(["ok": true, "windows": axWindows(session.pid).count,
+                                    "elements": elements, "summary": summary])
         case "press":
-            printJSON(axPress(session.pid, needle: rest.dropFirst().joined(separator: " ")))
+            return VSCommandResult(axPress(session.pid, needle: rest.dropFirst().joined(separator: " ")))
         case "hit":
             guard let at = option(rest, "--at") ?? rest.dropFirst().first else {
                 throw fail("ax hit needs --at x,y")
             }
             let parts = at.split(separator: ",").compactMap { Double($0) }
             guard parts.count == 2 else { throw fail("bad --at") }
-            printJSON(axHitTest(session.pid, point: CGPoint(x: parts[0], y: parts[1])))
+            return VSCommandResult(axHitTest(session.pid, point: CGPoint(x: parts[0], y: parts[1])))
         case "extras":
             let item = axExtrasItem(session.pid).map { axDescribe($0) } ?? [:]
-            printJSON(["ok": !item.isEmpty, "item": item])
+            return VSCommandResult(["ok": !item.isEmpty, "item": item])
         case "pressextra":
-            printJSON(axPressExtras(session.pid))
+            return VSCommandResult(axPressExtras(session.pid))
         case "menu":
-            printJSON(["ok": true, "item": axExtrasItem(session.pid).map { axDescribe($0) } ?? [:]])
+            return VSCommandResult(["ok": true,
+                                    "item": axExtrasItem(session.pid).map { axDescribe($0) } ?? [:]])
         case "menutree":
             guard let bar = axExtrasMenuBar(session.pid) else {
-                printJSON(["ok": false, "error": "no extras bar"])
-                return
+                return VSCommandResult(["ok": false, "error": "no extras bar"])
             }
             var elements: [[String: Any]] = []
             _ = axWalk(bar) { element, depth in
@@ -265,70 +284,103 @@ func runCLI() throws {
                 elements.append(object)
                 return false
             }
-            printJSON(["ok": true, "elements": elements])
+            return VSCommandResult(["ok": true, "elements": elements])
         case "pressmenu":
-            printJSON(axPressMenuItem(session.pid, item: rest.dropFirst().joined(separator: " ")))
+            return VSCommandResult(axPressMenuItem(session.pid, item: rest.dropFirst().joined(separator: " ")))
         case "focused":
-            printJSON(axFocused(session.pid))
+            return VSCommandResult(axFocused(session.pid))
         default:
             throw fail("unknown ax subcommand")
         }
 
     case "preflight":
-        let session = try loadSession(explicitSession)
-        printJSON(try sendCommand(session, "preflight", timeout: 10))
+        let session = try sessionSource()
+        return VSCommandResult(try sendCommand(session, "preflight", timeout: 10))
 
     case "peer-stop":
         let peers = NSRunningApplication.runningApplications(
             withBundleIdentifier: "com.heyimteee.glance.dev.peer")
         let pids = peers.map { $0.processIdentifier }
         for peer in peers { peer.terminate() }
-        printJSON(["ok": true, "pids": pids])
+        return VSCommandResult(["ok": true, "pids": pids])
 
     case "peer-activate":
         let peerRunning = NSRunningApplication.runningApplications(
             withBundleIdentifier: "com.heyimteee.glance.dev.peer").first
         let ok = peerRunning?.activate(options: [.activateAllWindows]) ?? false
-        printJSON(["ok": ok, "pid": peerRunning?.processIdentifier ?? 0])
+        return VSCommandResult(["ok": ok, "pid": peerRunning?.processIdentifier ?? 0])
 
+    case "peer-list":
+        let pids = NSRunningApplication.runningApplications(
+            withBundleIdentifier: "com.heyimteee.glance.dev.peer").map { $0.processIdentifier }
+        return VSCommandResult(["ok": true, "pids": pids])
 
     case "state":
-        let session = try loadSession(explicitSession)
-        printJSON(try sendCommand(session, "state", timeout: 5))
+        let session = try sessionSource()
+        return VSCommandResult(try sendCommand(session, "state", timeout: 5))
 
     case "stats":
-        let session = try loadSession(explicitSession)
-        printJSON(try sendCommand(session, "stats", timeout: 5))
+        let session = try sessionSource()
+        return VSCommandResult(try sendCommand(session, "stats", timeout: 5))
 
     case "grant":
-        let session = try loadSession(explicitSession)
-        printJSON(try sendCommand(session, "grant-activation", timeout: 5))
+        let session = try sessionSource()
+        return VSCommandResult(try sendCommand(session, "grant-activation", timeout: 5))
 
     case "resign":
-        let session = try loadSession(explicitSession)
-        printJSON(try sendCommand(session, "resign", timeout: 5))
+        let session = try sessionSource()
+        return VSCommandResult(try sendCommand(session, "resign", timeout: 5))
 
     case "activate":
-        let session = try loadSession(explicitSession)
-        printJSON(try sendCommand(session, "activate", timeout: 5))
+        let session = try sessionSource()
+        return VSCommandResult(try sendCommand(session, "activate", timeout: 5))
 
     case "hide":
-        let session = try loadSession(explicitSession)
-        printJSON(try sendCommand(session, "hide \(rest.first ?? "on")", timeout: 5))
+        let session = try sessionSource()
+        return VSCommandResult(try sendCommand(session, "hide \(rest.first ?? "on")", timeout: 5))
 
     case "enforce":
-        let session = try loadSession(explicitSession)
-        printJSON(try sendCommand(session, "enforce", timeout: 5))
+        let session = try sessionSource()
+        return VSCommandResult(try sendCommand(session, "enforce", timeout: 5))
 
     case "status":
-        let session = try loadSession(explicitSession)
+        let session = try sessionSource()
         let stats = try? sendCommand(session, "stats", timeout: 5)
-        printJSON(["ok": true, "session": sessionObject(session), "focus": focusObject(),
-                   "windows": appWindows(session.pid).map { $0.object },
-                   "stats": stats?["result"] ?? [:]])
+        return VSCommandResult(["ok": true, "session": sessionObject(session), "focus": focusObject(),
+                                "windows": appWindows(session.pid).map { $0.object },
+                                "stats": stats?["result"] ?? [:]])
+    case "batch":
+        throw fail("batch is not a line command; start vsessionctl batch instead")
 
     default:
         throw fail("unknown command: \(command)")
+    }
+}
+
+func runCLI() throws {
+    var arguments = Array(CommandLine.arguments.dropFirst())
+    var explicitSession: String?
+    if let index = arguments.firstIndex(of: "--session"), arguments.count > index + 1 {
+        explicitSession = arguments[index + 1]
+        arguments.removeSubrange(index...(index + 1))
+    }
+    guard let command = arguments.first else {
+        printJSON(["ok": false, "error": usage])
+        return
+    }
+    if command == "batch" {
+        let code = try runBatch(explicit: explicitSession)
+        if code != 0 { exit(code) }
+        return
+    }
+    let started = Date()
+    let outcome = try runCommand(arguments, sessionSource: { try loadSession(explicitSession) })
+    printJSON(outcome.object)
+    if ProcessInfo.processInfo.environment["VSESSION_TIMING"] != nil {
+        let milliseconds = Date().timeIntervalSince(started) * 1000
+        let line = "vsession timing command=\(command) dispatch_ms="
+            + String(format: "%.1f", milliseconds) + "\n"
+        FileHandle.standardError.write(Data(line.utf8))
     }
 }
 

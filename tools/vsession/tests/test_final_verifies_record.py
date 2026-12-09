@@ -113,7 +113,7 @@ class FinalVerifiesRecordTest(unittest.TestCase):
             release = root / "release.toml"
             release.write_text(
                 release.read_text(encoding="utf-8").replace(
-                    "open_mb = 28.0", "open_mb = 29.0"
+                    "open_mb = 33.0", "open_mb = 34.0"
                 ),
                 encoding="utf-8",
             )
@@ -154,6 +154,36 @@ class FinalVerifiesRecordTest(unittest.TestCase):
         output = gate("--final", "--recalibrate")
         self.assertEqual(output.returncode, 2, output.stderr)
         self.assertIn("mutually exclusive", output.stderr)
+
+    def test_visible_only_requires_final(self):
+        output = gate("--visible-only")
+        self.assertEqual(output.returncode, 2, output.stderr)
+        self.assertIn("only valid with --final", output.stderr)
+
+    def test_visible_only_refuses_hidden_and_recalibrate(self):
+        hidden = gate("--final", "--hidden", "--visible-only")
+        self.assertEqual(hidden.returncode, 2, hidden.stderr)
+        self.assertIn("--visible-only and --hidden", hidden.stderr)
+        recalibrate = gate("--final", "--recalibrate", "--visible-only")
+        self.assertEqual(recalibrate.returncode, 2, recalibrate.stderr)
+        self.assertIn("mutually exclusive", recalibrate.stderr)
+
+    def test_visible_only_requires_the_gate_binary(self):
+        output = gate("--final", "--visible-only", "--user-approved-away", "token")
+        self.assertEqual(output.returncode, 64, output.stderr)
+        self.assertIn("GLANCE_GATE_BIN", output.stderr)
+
+    def test_visible_only_reaches_the_macos_refusal_with_a_gate_binary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gate_bin = Path(tmp) / "glance-gate"
+            gate_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            gate_bin.chmod(0o755)
+            output = gate(
+                "--final", "--visible-only", "--user-approved-away", "token",
+                env={"GLANCE_GATE_BIN": str(gate_bin)},
+            )
+        self.assertEqual(output.returncode, 1, output.stderr)
+        self.assertIn("must run on macOS", output.stderr)
 
     def test_recalibrate_requires_explicit_away_approval(self):
         output = gate("--recalibrate")

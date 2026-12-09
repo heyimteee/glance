@@ -686,7 +686,7 @@ fn main() {
             // dylib's virtual-focus entry (the same method the product's focused open uses):
             // for a nonactivating panel it sets the virtual key window without activating the
             // app. The hidden guard fails the run if this ever becomes real activation.
-            window.makeKeyWindow();
+            let _ = settings_window::qa_take_keyboard();
             spin(0.05);
         }
         let window = settings_window_handle();
@@ -1476,6 +1476,7 @@ fn main() {
                 "auto-switch",
                 "calendar-enabled",
                 "calendar-cta",
+                "compact-pill-layout",
                 "display",
                 "dormant-timeout",
                 "exclude-capture",
@@ -1600,6 +1601,13 @@ fn main() {
             click_control("media-remote");
             exercised.push("media-remote");
             assert!(!config(&sink).universal_media_remote);
+            click_control("compact-pill-layout");
+            exercised.push("compact-pill-layout");
+            assert_eq!(
+                config(&sink).compact_pill_layout,
+                glance_core::config::CompactPillLayout::Minimal,
+                "the Compact Pill segment persists the minimal layout"
+            );
             click_control("calendar-enabled");
             exercised.push("calendar-enabled");
             assert!(config(&sink).calendar_enabled);
@@ -1637,6 +1645,7 @@ fn main() {
                 "auto-switch",
                 "calendar-enabled",
                 "calendar-cta",
+                "compact-pill-layout",
                 "display",
                 "dormant-timeout",
                 "exclude-capture",
@@ -1762,7 +1771,12 @@ fn main() {
                     "exclude-capture",
                     "menu-bar-icon",
                 ],
-                &["media-remote", "calendar-enabled", "calendar-cta"],
+                &[
+                    "media-remote",
+                    "compact-pill-layout",
+                    "calendar-enabled",
+                    "calendar-cta",
+                ],
                 &["refresh-memory", "trim-park"],
             ];
             let (sink, _config) =
@@ -2194,7 +2208,15 @@ fn main() {
                         "menu-bar-icon",
                     ],
                 ),
-                (1, vec!["media-remote", "calendar-enabled", "calendar-cta"]),
+                (
+                    1,
+                    vec![
+                        "media-remote",
+                        "compact-pill-layout",
+                        "calendar-enabled",
+                        "calendar-cta",
+                    ],
+                ),
                 (2, vec!["refresh-memory", "trim-park"]),
             ] {
                 click_sidebar(pane);

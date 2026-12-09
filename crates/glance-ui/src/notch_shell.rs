@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use glance_core::battery::{BatteryAlertKind, BatterySnapshot};
 use glance_core::calendar::{CalendarAuthStatus, CalendarWeekSnapshot};
-use glance_core::config::AppConfig;
+use glance_core::config::{AppConfig, CompactPillLayout};
 use glance_core::display::{DisplayGeometry, NotchDimensions, NotchGeometry, Rect};
 use glance_core::drop::{DropLayout, DropTarget, DropZone};
 use glance_core::machine::{NotchConfig, NotchMachine, NotchPhase, NotchTab};
@@ -34,7 +34,8 @@ use crate::music::{
 };
 use crate::{battery, calendar_strip, icons, music, shelf, theme};
 use glance_core::media_time::{
-    SEEK_TIME_FONT_SIZE, compact_time_font_for_width, media_time_label_width,
+    COMPACT_TIME_MIN_SPACER, SEEK_TIME_FONT_SIZE, compact_time_line_height,
+    compact_time_row_layout, media_time_label_width,
 };
 
 pub const KEY_NOTCH_ROOT: &str = "notch-root";
@@ -101,11 +102,16 @@ pub struct NotchShellState {
     /// Compact left-wing native layer: theme style, laid-out parts and ownership.
     native_compact_style: CompactMediaTimeStyle,
     native_compact_spectrum: Option<Rect>,
-    native_compact_elapsed: Option<Rect>,
-    native_compact_duration: Option<Rect>,
+    /// The Rune time cluster's laid-out box; its right edge anchors the native run.
+    native_compact_time: Option<Rect>,
     native_compact_active: bool,
     /// Two-frame shell presentation: previous geometry first, then the unified grow spring.
     presentation: ShellPresentation,
+    /// Every `view` pass that Rune builds (commits only: updates are latched, not rendered).
+    /// The priming gate reads this to prove `from` was actually rendered before retargeting.
+    frames_built: Cell<u64>,
+    /// `frames_built` at `begin_expand`; a later count is the rendered priming frame.
+    prime_frame_mark: u64,
     /// Last Reduce Motion value observed by `view`; read by dispatch/collapse/spectrum paths.
     reduced_motion: Cell<bool>,
     /// Collapse commands held until the shell has shrunk into its target shape.
@@ -148,10 +154,11 @@ impl NotchShellState {
             native_media_time_last: None,
             native_compact_style: theme::compact_media_time_style(),
             native_compact_spectrum: None,
-            native_compact_elapsed: None,
-            native_compact_duration: None,
+            native_compact_time: None,
             native_compact_active: false,
             presentation: ShellPresentation::default(),
+            frames_built: Cell::new(0),
+            prime_frame_mark: 0,
             reduced_motion: Cell::new(false),
             deferred_collapse: Vec::new(),
             park_settle_frames: 0,
@@ -190,10 +197,11 @@ impl NotchShellState {
             native_media_time_last: None,
             native_compact_style: theme::compact_media_time_style(),
             native_compact_spectrum: None,
-            native_compact_elapsed: None,
-            native_compact_duration: None,
+            native_compact_time: None,
             native_compact_active: false,
             presentation: ShellPresentation::default(),
+            frames_built: Cell::new(0),
+            prime_frame_mark: 0,
             reduced_motion: Cell::new(false),
             deferred_collapse: Vec::new(),
             park_settle_frames: 0,
@@ -300,6 +308,7 @@ impl NotchShellState {
     pub fn native_compact_media_visible(&self) -> bool {
         self.native_media_time_sink.is_some()
             && self.machine.is_compact_pill()
+            && self.machine.automatic_music_pill_enabled()
             && !self.machine.battery().has_active_alert()
             && !self.machine.is_fullscreen_auto_hidden()
             && !self.presentation.is_visible()
@@ -311,23 +320,48 @@ impl NotchShellState {
         self.native_compact_active
     }
 
-    /// The compact left-wing geometry last laid out by Rune.
-    pub fn compact_media_geometry(&self) -> Option<CompactMediaGeometry> {
-        let spectrum = self.native_compact_spectrum?;
-        let elapsed = self.native_compact_elapsed?;
-        let duration_known = self
-            .machine
-            .media()
-            .track()
-            .is_some_and(|track| track.duration_secs.is_finite() && track.duration_secs > 0.0);
-        let duration = if duration_known {
-            Some(self.native_compact_duration?)
-        } else {
-            None
-        };
-        Some(CompactMediaGeometry::from_pill_parts(
-            spectrum, elapsed, duration,
-        ))
+    /// The compact time-row geometry derived from the Rune cluster's laid-out right edge.
+    ///
+    /// One module (the core `compact_time_row_layout` rule) owns every piece of the row. The
+    /// Rune cluster only reports where the wing's inset lands and how tall the line is; its
+    /// child boxes are never used as a second source of truth.
+    pub fn compact_media_geometry(&self, frame: &MediaTimeFrame) -> Option<CompactMediaGeometry> {
+        let mut spectrum = self.native_compact_spectrum?;
+        // Anchor both the synth bars and the clock row to the pill's authoritative vertical centre
+        // (`dims.height * 0.5`) rather than Rune's transient `on_layout_tx` y (which can report a
+        // stale ceiling/floor offset during a track change or collapse/resize frame).
+        let pill_centre = self.machine.dimensions().height * 0.5;
+        spectrum.y = pill_centre - spectrum.height * 0.5;
+        if self.machine.app_config().compact_pill_layout == CompactPillLayout::Minimal {
+            return Some(CompactMediaGeometry::synth_only(spectrum));
+        }
+        let time = self.native_compact_time?;
+        let available_width =
+            (time.x + time.width - (spectrum.x + spectrum.width) - COMPACT_TIME_MIN_SPACER)
+                .max(0.0);
+        let duration_text = frame.duration_known.then_some(frame.duration_text.as_str());
+        // The row's font is derived from the available width, so probe once for it and then
+        // place the authoritative line on the pill's centre.
+        let probe = compact_time_row_layout(
+            time.x + time.width,
+            0.0,
+            0.0,
+            &frame.elapsed_text,
+            duration_text,
+            frame.duration_secs,
+            available_width,
+        );
+        let line_height = compact_time_line_height(probe.font_size);
+        let layout = compact_time_row_layout(
+            time.x + time.width,
+            pill_centre - line_height * 0.5,
+            line_height,
+            &frame.elapsed_text,
+            duration_text,
+            frame.duration_secs,
+            available_width,
+        );
+        Some(CompactMediaGeometry::from_pill_parts(spectrum, layout))
     }
 
     pub fn set_compact_spectrum_layout(&mut self, rect: [f32; 4], tx: &mut Tx) {
@@ -335,13 +369,8 @@ impl NotchShellState {
         self.on_compact_layout_changed(tx);
     }
 
-    pub fn set_compact_elapsed_layout(&mut self, rect: [f32; 4], tx: &mut Tx) {
-        self.native_compact_elapsed = Some(Rect::new(rect[0], rect[1], rect[2], rect[3]));
-        self.on_compact_layout_changed(tx);
-    }
-
-    pub fn set_compact_duration_layout(&mut self, rect: [f32; 4], tx: &mut Tx) {
-        self.native_compact_duration = Some(Rect::new(rect[0], rect[1], rect[2], rect[3]));
+    pub fn set_compact_time_layout(&mut self, rect: [f32; 4], tx: &mut Tx) {
+        self.native_compact_time = Some(Rect::new(rect[0], rect[1], rect[2], rect[3]));
         self.on_compact_layout_changed(tx);
     }
 
@@ -491,34 +520,27 @@ impl NotchShellState {
         self.native_media_time_active = false;
         self.music_visuals.set_native_seek_visible(false);
 
-        let duration_known = self
-            .machine
-            .media()
-            .track()
-            .is_some_and(|track| track.duration_secs.is_finite() && track.duration_secs > 0.0);
-        if !duration_known {
-            self.native_compact_duration = None;
-        }
-
-        let Some(geometry) = self.compact_media_geometry() else {
-            self.await_compact_layout(&sink);
-            return;
-        };
         let Some(track) = self.machine.media().track() else {
             self.await_compact_layout(&sink);
             return;
         };
         let frame = MediaTimeFrame::at(track, self.machine.media().clock(), now);
+        let Some(geometry) = self.compact_media_geometry(&frame) else {
+            self.await_compact_layout(&sink);
+            return;
+        };
         let track_id = track.track_id.clone();
         let playing = frame.playing;
         let synth = CompactSynth::for_track(&track_id, playing, self.reduced_motion.get());
         let mut style = self.native_compact_style.clone();
-        style.font_size = compact_time_font_for_width(geometry.elapsed.width, frame.duration_secs);
+        style.font_size = geometry.font_size;
         let update = MediaTimeUpdate::ShowCompact {
             style,
             geometry,
             frame,
             synth,
+            time_visible: self.machine.app_config().compact_pill_layout
+                != CompactPillLayout::Minimal,
         };
         if force || self.native_media_time_last.as_ref() != Some(&update) {
             let accepted = sink(update.clone());
@@ -731,8 +753,7 @@ impl NotchShellState {
         self.native_media_time_last = None;
         self.native_media_time_active = false;
         self.native_compact_spectrum = None;
-        self.native_compact_elapsed = None;
-        self.native_compact_duration = None;
+        self.native_compact_time = None;
         self.native_compact_active = false;
         self.music_visuals.set_native_seek_visible(false);
         self.music_visuals.set_native_compact_visible(false);
@@ -817,8 +838,7 @@ impl NotchShellState {
         self.native_media_time_last = None;
         self.native_media_time_active = false;
         self.native_compact_spectrum = None;
-        self.native_compact_elapsed = None;
-        self.native_compact_duration = None;
+        self.native_compact_time = None;
         self.native_compact_active = false;
         self.music_visuals.set_native_seek_visible(false);
         self.music_visuals.set_native_compact_visible(false);
@@ -834,9 +854,13 @@ impl NotchShellState {
     /// with the body mounted and clipped. Used by headless pixel evidence for #31.
     pub fn set_scene_wake_priming(&mut self) {
         self.set_scene_phase(NotchPhase::ExpandedNotch);
-        let from = NotchDimensions::compact_pill(self.machine.geometry());
+        let from = NotchDimensions::compact_pill_for_layout(
+            self.machine.geometry(),
+            self.machine.app_config().compact_pill_layout,
+        );
         self.presentation
             .begin_expand(from, NotchDimensions::expanded(), 0.0);
+        self.prime_frame_mark = self.frames_built.get();
     }
 
     /// Deterministic mid-collapse frame: expanded body kept fixed while the shell has already
@@ -1080,6 +1104,11 @@ impl NotchShellState {
             self.wake_trace.begin_if_idle(prev_phase, now);
             self.presentation
                 .begin_expand(prev_dims, self.machine.dimensions(), now);
+            if self.presentation.is_priming() {
+                // A poll may run before Rune renders this commit; the mark proves the frame
+                // that renders `from` happened before `advance` may retarget to the grow.
+                self.prime_frame_mark = self.frames_built.get();
+            }
             if let Some(due) = self.presentation.next_deadline() {
                 tx.wake_at(due);
             }
@@ -1141,13 +1170,7 @@ impl NotchShellState {
 
     /// Commands that must not run until the shell has shrunk into its target shape.
     fn defer_during_collapse(cmd: &PlatformCommand) -> bool {
-        matches!(
-            cmd,
-            PlatformCommand::ResizeOverlay { .. }
-                | PlatformCommand::ShowOverlay
-                | PlatformCommand::EnterWarmDormant
-                | PlatformCommand::SetPassiveEdgeMonitor { enabled: true }
-        )
+        glance_core::presentation::defer_until_collapse_lands(cmd)
     }
 
     fn flush_deferred_collapse(&mut self, tx: &mut Tx) {
@@ -1240,6 +1263,7 @@ impl NotchShellState {
             | PlatformCommand::SetPassiveEdgeMonitor { .. }
             | PlatformCommand::SetPassiveEdgeFocus(_)
             | PlatformCommand::RequestOverlayKeys
+            | PlatformCommand::ResyncOverlayPointer
             | PlatformCommand::SetShelfPasteShortcut { .. }
             | PlatformCommand::InitCalendar
             | PlatformCommand::RequestCalendarAccess
@@ -1317,10 +1341,11 @@ impl NotchShellState {
             changed = true;
         }
 
-        let tick = self.presentation.advance(now);
-        if tick.priming_committed {
-            // The first visible frame is committed at the old geometry. Ask for exactly one
-            // more frame so the retarget starts the spring instead of waiting for content.
+        let priming_rendered = self.frames_built.get() > self.prime_frame_mark;
+        let tick = self.presentation.advance(now, priming_rendered);
+        if tick.prime_pending {
+            // The priming commit is still owed a rendered frame. Ask for exactly one more so
+            // the poll that retargets can see it; never retarget before the frame exists.
             tx.wake_at(now + glance_core::presentation::PRIME_RETARGET_SECS);
             changed = true;
         }
@@ -1377,8 +1402,12 @@ impl NotchShellState {
 
         // Wake evidence for this frame, after any timer above started the expand. These marks
         // only read state the animation already advances; they never schedule an extra wake or
-        // allocate on the idle path.
-        if self.wake_trace.is_pending() && self.presentation.is_visible() {
+        // allocate on the idle path. `FirstFrame` waits for the priming commit to be rendered so
+        // a poll that ran before the first paint cannot claim a frame that never existed.
+        if self.wake_trace.is_pending()
+            && self.presentation.is_visible()
+            && (!self.presentation.is_priming() || priming_rendered)
+        {
             self.wake_trace.mark(WakeStage::FirstFrame, now);
             if self.presentation.shows_content(false) {
                 self.wake_trace.mark(WakeStage::Content, now);
@@ -1574,6 +1603,11 @@ pub fn on_key(state: &mut NotchShellState, event: &KeyEvent, tx: &mut Tx) -> boo
 /// When visible (`CompactPill` or `ExpandedNotch`), only `"notch-silhouette"` carries `.hit()`,
 /// leaving all surrounding transparent space 100% click-through under `OverlayInput::Regions`.
 pub fn view(state: &NotchShellState, cx: &mut Cx<NotchShellState>) -> El {
+    // Every `view` pass belongs to a commit that goes on to the screen; the priming gate reads
+    // this count to prove the frame at `from` exists before the next poll retargets to `to`.
+    state
+        .frames_built
+        .set(state.frames_built.get().saturating_add(1));
     let reduced_motion = cx.is_reduced_motion();
     // Dispatch, collapse deadlines and the music spectrum all run outside `view`, so record
     // the frame's preference for them here. This is one `Cell` store: no timer, thread or wake.
@@ -1690,13 +1724,21 @@ pub fn view(state: &NotchShellState, cx: &mut Cx<NotchShellState>) -> El {
         .child(core)
         .child(right_shoulder);
 
-    col()
+    let mut root = col()
         .key(KEY_NOTCH_ROOT)
         .w_full()
         .h_full()
         .items_center()
         .justify_start()
-        .child(silhouette)
+        .child(silhouette);
+    if expanded {
+        root = root.on_window_focus(|s: &mut NotchShellState, focused, tx| {
+            if !focused {
+                s.dispatch(PlatformEvent::OverlayFocusLost, tx);
+            }
+        });
+    }
+    root
 }
 
 /// One plain Home/Shelf nav slot. The active slot mounts one matched 1 px glacier underline,

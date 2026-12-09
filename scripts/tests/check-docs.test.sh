@@ -88,8 +88,10 @@ TOML
 schema = 1
 
 [settings.memory]
-open_mb = 28.0
-closed_mb = 24.4
+open_mb = 33.0
+open_floor_mb = 28.0
+closed_mb = 29.4
+closed_floor_mb = 24.4
 graphics_mb = 0.0
 
 [settings.latency]
@@ -99,10 +101,14 @@ preview_ms = 18
 preview_drops = 3
 
 [notch.memory]
-deep_dormant_mb = 18.0
-warm_dormant_mb = 22.0
-compact_mb = 30.0
-expanded_mb = 46.0
+deep_dormant_mb = 23.0
+deep_dormant_floor_mb = 18.0
+warm_dormant_mb = 27.0
+warm_dormant_floor_mb = 22.0
+compact_mb = 35.0
+compact_floor_mb = 30.0
+expanded_mb = 51.0
+expanded_floor_mb = 46.0
 TOML
 
     cat >"${root}/README.md" <<'MD'
@@ -112,7 +118,7 @@ Glance is a two-crate Rust workspace. See [architecture](docs/architecture.md) a
 [Rune](https://github.com/heyimteee/rune).
 
 The release profile uses `panic = "unwind"` so AppKit guards stay active.
-The 28 MB Settings ceiling is approved in [ADR 0006](docs/adr/0006-ceilings-policy.md).
+The 33 MB Settings ceiling is approved in [ADR 0006](docs/adr/0006-ceilings-policy.md).
 MD
 
     cat >"${root}/CHANGELOG.md" <<'MD'
@@ -178,11 +184,11 @@ MD
 ## Decision
 
 4. **The approved values are**:
-   - Settings memory: **28 MB open / 24.4 MB closed / 0 MB graphics**.
+   - Settings memory: **28-33 MB open / 24.4-29.4 MB closed / 0 MB graphics**.
    - Settings media first switch: **≤ 17 ms and ≤ 1 dropped frame**.
    - Settings Preview: **≤ 18 ms and ≤ 3 dropped frames**.
-   - Notch memory: **Deep Dormant 18 MB / Warm Dormant 22 MB / Compact Pill 30 MB /
-     Expanded Notch 46 MB**.
+   - Notch memory: **Deep Dormant 18-23 MB / Warm Dormant 22-27 MB / Compact Pill 30-35 MB /
+     Expanded Notch 46-51 MB**.
 MD
 
     cat >"${root}/docs/agents/domain.md" <<'MD'
@@ -295,7 +301,7 @@ expect_red "${case_root}" "panic abort fails" "panic"
 # A current README Settings ceiling must match release.toml.
 case_root="${WORK}/ceiling-readme"
 fresh "${case_root}"
-sed -i.bak 's/The 28 MB Settings ceiling/The 55 MB Settings ceiling/' \
+sed -i.bak 's/The 33 MB Settings ceiling/The 55 MB Settings ceiling/' \
     "${case_root}/README.md"
 rm -f "${case_root}/README.md.bak"
 expect_red "${case_root}" "README ceiling mismatch fails" "release.toml"
@@ -303,14 +309,14 @@ expect_red "${case_root}" "README ceiling mismatch fails" "release.toml"
 # A README that neither states nor links the ceiling source is not authoritative.
 case_root="${WORK}/ceiling-readme-link"
 fresh "${case_root}"
-sed -i.bak '/28 MB Settings ceiling/d' "${case_root}/README.md"
+sed -i.bak '/33 MB Settings ceiling/d' "${case_root}/README.md"
 rm -f "${case_root}/README.md.bak"
 expect_red "${case_root}" "missing README ceiling link fails" "no link"
 
 # ADR 0006's approved values must match release.toml.
 case_root="${WORK}/ceiling-adr"
 fresh "${case_root}"
-sed -i.bak 's/Settings memory: \*\*28 MB open/Settings memory: **55 MB open/' \
+sed -i.bak 's/Settings memory: \*\*28-33 MB open/Settings memory: **55-33 MB open/' \
     "${case_root}/docs/adr/0006-ceilings-policy.md"
 rm -f "${case_root}/docs/adr/0006-ceilings-policy.md.bak"
 expect_red "${case_root}" "ADR ceiling mismatch fails" "ADR 0006"

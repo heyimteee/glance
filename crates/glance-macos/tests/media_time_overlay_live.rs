@@ -1,7 +1,7 @@
 //! Live macOS proof that the native elapsed/seek layer is a tiny pass-through layer.
 //!
 //! `harness = false`, main thread, a throwaway transparent window. No Glance app is launched and
-//! no real overlay panel is touched. Proves: install, twelve plain sublayers (no Metal), `hitTest:`
+//! no real overlay panel is touched. Proves: install, sixteen plain sublayers (no Metal), `hitTest:`
 //! transparent, text/progress updates, hide/show, bounded memory across repeated updates, and
 //! that a flipped content view (winit's `WinitView`) places the row at `row.y` while an
 //! unflipped parent keeps the bottom-up conversion.
@@ -47,8 +47,9 @@ mod flipped_parent {
 fn main() {
     use glance_core::display::Rect;
     use glance_core::media_time::{
-        MediaTimeFrame, MediaTimeGeometry, MediaTimeStyle, MediaTimeUpdate, RgbaSrgb,
-        UNKNOWN_MEDIA_TIME_TEXT,
+        CompactMediaGeometry, CompactMediaTimeStyle, CompactSynth, MediaTimeFrame,
+        MediaTimeGeometry, MediaTimeStyle, MediaTimeUpdate, RgbaSrgb, UNKNOWN_MEDIA_TIME_TEXT,
+        compact_time_row_layout,
     };
     use glance_macos::media_time::{
         apply_media_time_update, capture_media_time_overlay_png, clear_media_time_overlay,
@@ -65,6 +66,23 @@ fn main() {
     const PARENT_H: f64 = 220.0;
     const ROW_Y: f32 = 120.0;
     const ROW_H: f32 = 14.0;
+
+    fn compact_time_geometry(
+        elapsed: &str,
+        duration: &str,
+        duration_secs: f64,
+    ) -> CompactMediaGeometry {
+        let time = compact_time_row_layout(
+            227.0,
+            13.06,
+            11.88,
+            elapsed,
+            Some(duration),
+            duration_secs,
+            75.5,
+        );
+        CompactMediaGeometry::from_pill_parts(Rect::new(128.0, 12.5, 11.5, 13.0), time)
+    }
 
     fn assert_rgba(actual: [f32; 4], expected: [f32; 4], label: &str) {
         for (index, (got, want)) in actual.iter().zip(expected.iter()).enumerate() {
@@ -91,8 +109,9 @@ fn main() {
     );
     assert_eq!(
         media_time_overlay_sublayer_count(),
-        15,
-        "native layer is two text layers, eight elapsed glyph slots, a fill, a thumb and three synth bars"
+        16,
+        "native layer is three text layers (elapsed, compact slash, duration), eight elapsed \
+         glyph slots, a fill, a thumb and three synth bars"
     );
     assert!(
         media_time_overlay_hit_test_is_transparent(),
@@ -129,7 +148,11 @@ fn main() {
     assert!(snapshot.visible && !snapshot.hidden);
     assert_eq!(snapshot.elapsed, "0:09");
     assert_eq!(snapshot.duration, "4:03");
-    assert_eq!(snapshot.sublayers, 15);
+    assert!(
+        snapshot.slash_hidden,
+        "expanded mode never draws the compact slash"
+    );
+    assert_eq!(snapshot.sublayers, 16);
     let native_png = std::env::temp_dir().join("glance-native-media-time-qa.png");
     assert!(
         capture_media_time_overlay_png(native_png.to_str().expect("utf8 native png path")),
@@ -237,13 +260,10 @@ fn main() {
     let expanded_elapsed_color = style.elapsed_color;
     assert!(apply_media_time_update(MediaTimeUpdate::ShowCompact {
         style: compact_swatch.clone(),
-        geometry: CompactMediaGeometry::from_pill_parts(
-            Rect::new(128.0, 12.5, 11.5, 13.0),
-            Rect::new(158.7, 13.06, 30.0, 11.88),
-            Some(Rect::new(197.0, 13.06, 30.0, 11.88)),
-        ),
+        geometry: compact_time_geometry("0:36", "4:03", 243.0),
         frame: frame(36.0, 36.0 / 243.0),
         synth: CompactSynth::for_track("am-42", true, false),
+        time_visible: true,
     }));
     let snapshot = media_time_overlay_snapshot().expect("compact swatch snapshot");
     assert_eq!(snapshot.font_size, 8.5);
@@ -298,13 +318,10 @@ fn main() {
     };
     assert!(apply_media_time_update(MediaTimeUpdate::ShowCompact {
         style: CompactMediaTimeStyle::default(),
-        geometry: CompactMediaGeometry::from_pill_parts(
-            Rect::new(128.0, 12.5, 11.5, 13.0),
-            Rect::new(133.0, 13.06, 40.0, 11.88),
-            Some(Rect::new(188.0, 13.06, 40.0, 11.88)),
-        ),
+        geometry: compact_time_geometry("1:06:40", "1:28:36", 5_316.0),
         frame: hour_frame.clone(),
         synth: CompactSynth::for_track("am-42", true, false),
+        time_visible: true,
     }));
     let compact_hour = media_time_overlay_snapshot().expect("compact hour frame");
     assert!(compact_hour.elapsed_hidden, "compact glyphs own the clock");
@@ -323,13 +340,10 @@ fn main() {
 
     assert!(apply_media_time_update(MediaTimeUpdate::ShowCompact {
         style: compact_swatch,
-        geometry: CompactMediaGeometry::from_pill_parts(
-            Rect::new(128.0, 12.5, 11.5, 13.0),
-            Rect::new(158.7, 13.06, 30.0, 11.88),
-            Some(Rect::new(197.0, 13.06, 30.0, 11.88)),
-        ),
+        geometry: compact_time_geometry("0:36", "4:03", 243.0),
         frame: frame(37.0, 37.0 / 243.0),
         synth: CompactSynth::for_track("am-42", true, false),
+        time_visible: true,
     }));
     let snapshot = media_time_overlay_snapshot().expect("compact again");
     assert_eq!(
@@ -424,22 +438,68 @@ fn main() {
 
     // Compact left wing (#54): the same native view carries the two labels and the three
     // window-server synth bars; no Metal layer is ever created.
-    use glance_core::media_time::{CompactMediaGeometry, CompactMediaTimeStyle, CompactSynth};
     let compact_style = CompactMediaTimeStyle::default();
-    let compact_geometry = CompactMediaGeometry::from_pill_parts(
-        Rect::new(128.0, 12.5, 11.5, 13.0),
-        Rect::new(158.7, 13.06, 30.0, 11.88),
-        Some(Rect::new(197.0, 13.06, 30.0, 11.88)),
-    );
+    let compact_geometry = compact_time_geometry("0:36", "4:03", 243.0);
     let playing_synth = CompactSynth::for_track("am-42", true, false);
+    // Start at the dormant 44 pt overlay height, show the compact pill, then resize the parent
+    // through 44 -> 52 -> 220 -> 52 pt (the exact warm -> compact -> expanded -> compact panel
+    // resize sequence). Without empty autoresizing, ViewHeightSizable stretches the view from
+    // 13 pt to 21 pt on 44 -> 52 (dropping the bottom-aligned bars & timer to the floor of the
+    // pill) and squashes it to 0 pt on 220 -> 52 (pinning them to the ceiling).
+    flipped.setFrameSize(NSSize::new(PARENT_W, 44.0));
     assert!(apply_media_time_update(MediaTimeUpdate::ShowCompact {
         style: compact_style.clone(),
         geometry: compact_geometry,
         frame: frame(36.0, 36.0 / 243.0),
         synth: playing_synth,
+        time_visible: true,
+    }));
+    let expected_row = compact_geometry.native_frame();
+    for height in [52.0_f64, 220.0, 52.0] {
+        flipped.setFrameSize(NSSize::new(PARENT_W, height));
+        let after_resize = media_time_overlay_frame().expect("compact frame after parent resize");
+        assert!(
+            (after_resize.origin.y - f64::from(expected_row.y)).abs() < 0.01
+                && (after_resize.size.height - f64::from(expected_row.height)).abs() < 0.01,
+            "parent resize to height {height} must not drift compact row frame: got {after_resize:?}, expected y={} h={}",
+            expected_row.y,
+            expected_row.height
+        );
+    }
+    flipped.setFrameSize(NSSize::new(PARENT_W, PARENT_H));
+    assert!(apply_media_time_update(MediaTimeUpdate::ShowCompact {
+        style: compact_style.clone(),
+        geometry: compact_geometry,
+        frame: frame(36.0, 36.0 / 243.0),
+        synth: playing_synth,
+        time_visible: true,
     }));
     let snapshot = media_time_overlay_snapshot().expect("compact snapshot");
     assert!(snapshot.visible && !snapshot.hidden && snapshot.compact);
+    assert_eq!(snapshot.slash_string, "/");
+    assert!(
+        !snapshot.slash_hidden,
+        "the native layer owns the compact slash"
+    );
+    assert!(
+        snapshot.slash_frame[0] >= snapshot.elapsed_frame[0] + snapshot.elapsed_frame[2] - 0.01,
+        "slash follows the elapsed box: elapsed {:?} slash {:?}",
+        snapshot.elapsed_frame,
+        snapshot.slash_frame
+    );
+    assert!(
+        snapshot.slash_frame[0] + snapshot.slash_frame[2] <= snapshot.duration_frame[0] + 0.01,
+        "slash precedes the duration box: slash {:?} duration {:?}",
+        snapshot.slash_frame,
+        snapshot.duration_frame
+    );
+    assert!(
+        (snapshot.slash_frame[1] - snapshot.duration_frame[1]).abs() < 0.01
+            && (snapshot.slash_frame[3] - snapshot.duration_frame[3]).abs() < 0.01,
+        "slash and duration share one baseline: slash {:?} duration {:?}",
+        snapshot.slash_frame,
+        snapshot.duration_frame
+    );
     let compact_png = std::env::temp_dir().join("glance-compact-label-qa.png");
     assert!(
         capture_media_time_overlay_png(compact_png.to_str().expect("utf8 compact png path")),
@@ -457,8 +517,8 @@ fn main() {
         "playing bar colour",
     );
     assert_eq!(
-        snapshot.sublayers, 15,
-        "2 labels + fill/thumb + 3 bars, fixed"
+        snapshot.sublayers, 16,
+        "elapsed/slash/duration + fill/thumb + 3 bars, fixed"
     );
     assert_eq!(
         snapshot.animating_bars, 3,
@@ -492,10 +552,11 @@ fn main() {
             geometry: compact_geometry,
             frame: frame(elapsed, (elapsed / 243.0) as f32),
             synth: playing_synth,
+            time_visible: true,
         }));
     }
     let snapshot = media_time_overlay_snapshot().expect("compact after ticks");
-    assert_eq!(snapshot.sublayers, 15, "no layer leak across label ticks");
+    assert_eq!(snapshot.sublayers, 16, "no layer leak across label ticks");
     assert_eq!(
         snapshot.animating_bars, 3,
         "one loop per bar, never stacked"
@@ -508,6 +569,7 @@ fn main() {
         geometry: compact_geometry,
         frame: unknown.clone(),
         synth: playing_synth,
+        time_visible: true,
     }));
     let snapshot = media_time_overlay_snapshot().expect("compact unknown elapsed");
     assert!(snapshot.compact);
@@ -524,6 +586,7 @@ fn main() {
         geometry: compact_geometry,
         frame: frame(136.0, 136.0 / 243.0),
         synth: reduced,
+        time_visible: true,
     }));
     let snapshot = media_time_overlay_snapshot().expect("reduced compact snapshot");
     assert_eq!(snapshot.animating_bars, 0, "Reduce Motion stops the loop");
@@ -551,6 +614,7 @@ fn main() {
             playback_rate: 1.0,
         },
         synth: paused,
+        time_visible: true,
     }));
     let snapshot = media_time_overlay_snapshot().expect("paused compact snapshot");
     assert_eq!(snapshot.animating_bars, 0);
@@ -570,7 +634,7 @@ fn main() {
         "hide removes every bar animation"
     );
     assert_eq!(
-        snapshot.sublayers, 15,
+        snapshot.sublayers, 16,
         "hide never removes the fixed layers"
     );
     let stats = media_time_overlay_stats();

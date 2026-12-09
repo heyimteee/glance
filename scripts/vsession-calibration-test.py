@@ -11,8 +11,8 @@ spec.loader.exec_module(cal)
 
 TEXT = """\
 REG154_APP path=/Users/tristan/dev/glance-v13/e2e-pre/dist/GlanceE2EPre.app bundle=com.heyimteee.glance.dev.e2epre sha256=90fff0c0c56d52108a4f8ee3c1dc33dac6cc40650262a25e7105bc5aee30c22c commit=453e07b
-REAL run=0 mode=cold open=true key=true click=true row2=true row0=true switch=true popup=true speed=true preview=true rekey=true tab=true esc=true gear=true menu=true level=true reach=true front=true bottom_left=false
-REAL_SUMMARY runs=6 key=6 click=6 row2=6 row0=6 switch=6 popup=6 speed=5 preview=6 rekey=6 tab=6 esc=6 gear=6 menu=6 level=6 reach=6 front=6 bottom_left=0
+REAL run=0 mode=cold open=true keeps=true takes=true click=true row2=true row0=true switch=true popup=true speed=true preview=true rekey=true tab=true esc=true gear=true menu=true level=true reach=true front=true bottom_left=false
+REAL_SUMMARY runs=6 keeps=6 takes=6 click=6 row2=6 row0=6 switch=6 popup=6 speed=5 preview=6 rekey=6 tab=6 esc=6 gear=6 menu=6 level=6 reach=6 front=6 bottom_left=0
 """
 
 result = cal.parse_real_reg154(TEXT)

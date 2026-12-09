@@ -55,6 +55,35 @@ pub fn local_layer_y(top: f64, height: f64, view_height: f64) -> f64 {
     view_height - top - height
 }
 
+/// Returns true when the live view's AppKit frame has drifted away from the expected native frame.
+///
+/// Even with autoresizing disabled, comparing the current frame against the expected one makes
+/// `apply_compact` self-healing if anything mutates the superview or frame between updates.
+pub fn overlay_frame_drifted(current: [f64; 4], expected: [f64; 4]) -> bool {
+    const EPS: f64 = 0.01;
+    (current[0] - expected[0]).abs() > EPS
+        || (current[1] - expected[1]).abs() > EPS
+        || (current[2] - expected[2]).abs() > EPS
+        || (current[3] - expected[3]).abs() > EPS
+}
+
+/// Downward optical nudge (in top-down points) so a digit row's cap-height centre aligns with
+/// its `line_height` box (and the synth bars) instead of sitting high by half its unused
+/// descender space. Applied identically to elapsed, slash and duration so all three share one
+/// baseline.
+pub fn compact_text_optical_nudge(ascender: f64, cap_height: f64, line_height: f64) -> f64 {
+    if !(ascender.is_finite() && cap_height.is_finite() && line_height.is_finite())
+        || ascender <= 0.0
+        || cap_height <= 0.0
+        || line_height <= 0.0
+    {
+        return 0.0;
+    }
+    let cap_centre = ascender - cap_height * 0.5;
+    let target_centre = line_height * 0.5;
+    (target_centre - cap_centre).clamp(0.0, 1.5)
+}
+
 /// Local x of the seek thumb inside the native view.
 ///
 /// The thumb is centered on the fill's leading edge, clamped to the track, then moved by the
@@ -126,6 +155,14 @@ pub struct MediaTimeOverlaySnapshot {
     pub elapsed_color: [f32; 4],
     /// Resolved duration label colour (`sRGB` components).
     pub duration_color: [f32; 4],
+    /// Compact slash frame in the native view's bottom-up points (`x, y, w, h`).
+    pub slash_frame: [f32; 4],
+    /// Whether the compact slash layer is hidden.
+    pub slash_hidden: bool,
+    /// Resolved compact slash colour (`sRGB` components).
+    pub slash_color: [f32; 4],
+    /// The slash layer's current string.
+    pub slash_string: String,
     /// Resolved fill colour of the first compact synth bar (all three share a colour).
     pub bar_color: [f32; 4],
     /// Whether the expanded seek fill is hidden (unknown elapsed position).
@@ -210,7 +247,7 @@ mod imp {
     use glance_core::media_time::{
         COMPACT_SYNTH_BARS, CompactMediaGeometry, CompactMediaTimeStyle, CompactSynth,
         MediaTimeFrame, MediaTimeGeometry, MediaTimeStyle, MediaTimeUpdate, RgbaSrgb,
-        compact_synth_key_times, next_compact_tick,
+        compact_synth_key_times, compact_time_line_height, next_compact_tick,
     };
     use objc2::rc::{Retained, Weak};
     use objc2::runtime::{AnyObject, NSObjectProtocol};
@@ -219,14 +256,15 @@ mod imp {
     };
     use objc2_app_kit::{
         NSAutoresizingMaskOptions, NSBitmapImageFileType, NSBitmapImageRep,
-        NSBitmapImageRepPropertyKey, NSDeviceRGBColorSpace, NSFont, NSFontWeightBold,
-        NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold, NSGraphicsContext, NSView,
-        NSWindow,
+        NSBitmapImageRepPropertyKey, NSColor, NSDeviceRGBColorSpace, NSFont, NSFontAttributeName,
+        NSFontWeightBold, NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold,
+        NSForegroundColorAttributeName, NSGraphicsContext, NSView, NSWindow,
     };
     use objc2_core_foundation::CGFloat;
-    use objc2_core_graphics::{CGColor, CGImage};
+    use objc2_core_graphics::{CGColor, CGContext, CGImage};
     use objc2_foundation::{
-        NSArray, NSDictionary, NSNumber, NSObject, NSPoint, NSRect, NSSize, NSString, NSTimer,
+        NSArray, NSAttributedString, NSDictionary, NSMutableAttributedString, NSNumber, NSObject,
+        NSPoint, NSRect, NSSize, NSString, NSTimer,
     };
     use objc2_quartz_core::{
         CAKeyframeAnimation, CALayer, CAMediaTiming, CATextLayer, CATransaction, CATransform3D,
@@ -239,8 +277,9 @@ mod imp {
     use super::{
         COMPACT, COMPACT_TIMER_ARMED, EXPECTED_VIEW_Y_BITS, HIDES, INSTALLED, INSTALLS,
         LAST_DURATION_MS, LAST_ELAPSED_MS, LAST_PROGRESS_BP, PARENT_FLIPPED, PARENT_HEIGHT_BITS,
-        ROW_TOP_BITS, SHOWS, SYNTH_ANIMATING, UPDATES, VIEW_FRAME_Y_BITS, VISIBLE, local_layer_y,
-        overlay_frame_origin_y, store_f32, thumb_origin_x,
+        ROW_TOP_BITS, SHOWS, SYNTH_ANIMATING, UPDATES, VIEW_FRAME_Y_BITS, VISIBLE,
+        compact_text_optical_nudge, local_layer_y, overlay_frame_drifted, overlay_frame_origin_y,
+        store_f32, thumb_origin_x,
     };
 
     /// Row height of the Rune scrubber row, used for vertically centering native labels.
@@ -255,6 +294,8 @@ mod imp {
 
     struct MediaTimeIvars {
         elapsed: Retained<CATextLayer>,
+        /// The compact `/` between elapsed and duration. Expanded mode hides it.
+        slash: Retained<CATextLayer>,
         /// Compact elapsed digits as pre-rendered images. The clock tick swaps only the
         /// changed slots, so no `CATextLayer` re-lays-out the string every second.
         compact_glyphs: [Retained<CALayer>; COMPACT_GLYPH_CELLS],
@@ -267,6 +308,12 @@ mod imp {
         compact_glyph_box: Cell<[f64; 4]>,
         /// Last compact text laid out as glyph images, for change-only updates.
         compact_glyph_text: RefCell<String>,
+        /// Shared top-down optical nudge so elapsed, slash and duration cap-heights centre on
+        /// the synth bars rather than sitting high by unused descender space.
+        compact_text_nudge: Cell<f64>,
+        /// Whether the compact clock is shown. False in the minimal pill: the synth bars keep
+        /// animating but no time layer is visible and no label timer is armed.
+        compact_time_visible: Cell<bool>,
         duration: Retained<CATextLayer>,
         fill: Retained<CALayer>,
         thumb: Retained<CALayer>,
@@ -354,6 +401,9 @@ mod imp {
         fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
             // SAFETY: `kCAAlignmentLeft` is an immutable QuartzCore string constant.
             let elapsed = make_text_layer(unsafe { kCAAlignmentLeft });
+            // SAFETY: `kCAAlignmentCenter` is an immutable QuartzCore string constant.
+            let slash = make_text_layer(unsafe { kCAAlignmentCenter });
+            set_text(&slash, "/");
             // SAFETY: `kCAAlignmentRight` is an immutable QuartzCore string constant.
             let duration = make_text_layer(unsafe { kCAAlignmentRight });
             let fill = make_shape_layer();
@@ -367,6 +417,7 @@ mod imp {
             });
             let this = mtm.alloc().set_ivars(MediaTimeIvars {
                 elapsed,
+                slash,
                 compact_glyphs,
                 compact_glyph_images: RefCell::new(Vec::new()),
                 compact_glyph_digit_width: Cell::new(0.0),
@@ -374,6 +425,8 @@ mod imp {
                 compact_glyph_dash_width: Cell::new(0.0),
                 compact_glyph_box: Cell::new([0.0; 4]),
                 compact_glyph_text: RefCell::new(String::new()),
+                compact_text_nudge: Cell::new(0.0),
+                compact_time_visible: Cell::new(true),
                 duration,
                 fill,
                 thumb,
@@ -396,6 +449,7 @@ mod imp {
                 root.setMasksToBounds(false);
                 let ivars = view.ivars();
                 root.addSublayer(&ivars.elapsed);
+                root.addSublayer(&ivars.slash);
                 root.addSublayer(&ivars.duration);
                 for glyph in &ivars.compact_glyphs {
                     root.addSublayer(glyph);
@@ -431,6 +485,7 @@ mod imp {
                 glyph.setHidden(true);
             }
             ivars.elapsed.setHidden(false);
+            ivars.slash.setHidden(true);
             ivars.fill.setHidden(!frame.elapsed_known);
             ivars.thumb.setHidden(!frame.elapsed_known);
             ivars.duration.setHidden(false);
@@ -554,6 +609,7 @@ mod imp {
                         glyph.setHidden(true);
                     }
                     ivars.elapsed.setHidden(false);
+                    ivars.slash.setHidden(true);
                 }
                 return;
             }
@@ -565,6 +621,7 @@ mod imp {
                 glyph.setHidden(true);
             }
             ivars.elapsed.setHidden(false);
+            ivars.slash.setHidden(true);
             ivars.compact.set(compact);
         }
 
@@ -600,14 +657,22 @@ mod imp {
             }
             let font = resolved_font_parts(&style.font_family, style.font_size, style.font_weight);
             set_text_font(&ivars.elapsed, &font, style.font_size);
+            set_text_font(&ivars.slash, &font, style.font_size);
             set_text_font(&ivars.duration, &font, style.font_size);
-            // Rune lays the compact elapsed label with `.align(End)`; the shared text layer is
-            // left-aligned in expanded mode, so each mode owns the alignment.
-            // SAFETY: the alignment constant is an immutable QuartzCore string.
+            // Rune lays the compact elapsed label with `.align(End)`, the slash centred and the
+            // duration left-aligned right after it; the shared text layers are left/right in
+            // expanded mode, so each mode owns the alignment.
+            // SAFETY: the alignment constants are immutable QuartzCore strings.
             let right = unsafe { kCAAlignmentRight };
+            // SAFETY: the alignment constants are immutable QuartzCore strings.
+            let center = unsafe { kCAAlignmentCenter };
+            // SAFETY: the alignment constants are immutable QuartzCore strings.
+            let left = unsafe { kCAAlignmentLeft };
             ivars.elapsed.setAlignmentMode(right);
-            ivars.duration.setAlignmentMode(right);
+            ivars.slash.setAlignmentMode(center);
+            ivars.duration.setAlignmentMode(left);
             set_text_color(&ivars.elapsed, style.elapsed_color);
+            set_text_color(&ivars.slash, style.slash_color);
             set_text_color(&ivars.duration, style.duration_color);
             // Tabular SF Pro medium advances: every digit shares the widest cell so the
             // clock never jitters; colon and en dash keep their own narrower cells.
@@ -617,7 +682,16 @@ mod imp {
             ivars.compact_glyph_digit_width.set(digit_width);
             ivars.compact_glyph_colon_width.set(colon_width);
             ivars.compact_glyph_dash_width.set(dash_width);
-            let glyph_height = f64::from(style.font_size) * 1.4;
+            // One authoritative line height shared with `compact_time_row_layout`: the live
+            // slash/duration layers and the glyph bitmap are both this tall, so the bitmap's
+            // 2x backing pixels map 1:1 onto the layer and no glyph sits higher than the
+            // slash (#154-2).
+            let glyph_height = f64::from(compact_time_line_height(style.font_size));
+            ivars.compact_text_nudge.set(compact_text_optical_nudge(
+                font.ascender(),
+                font.capHeight(),
+                glyph_height,
+            ));
             let mut images = Vec::with_capacity(COMPACT_GLYPH_IMAGES);
             for index in 0..COMPACT_GLYPH_IMAGES {
                 let text = match index {
@@ -634,7 +708,14 @@ mod imp {
                 } else {
                     colon_width
                 };
-                images.push(render_glyph_image(&text, style, width, glyph_height, 2.0));
+                images.push(render_glyph_image(
+                    &text,
+                    style,
+                    width,
+                    glyph_height,
+                    digit_width,
+                    2.0,
+                ));
             }
             *ivars.compact_glyph_images.borrow_mut() = images;
             // Appearance/font changed: force the next layout to write every slot from the new
@@ -658,6 +739,7 @@ mod imp {
             geometry: &CompactMediaGeometry,
             frame: &MediaTimeFrame,
             synth: &CompactSynth,
+            time_visible: bool,
         ) {
             let mode_changed = !self.ivars().compact.get();
             let style_changed = self.ivars().compact_style.borrow().as_ref() != Some(style);
@@ -665,10 +747,52 @@ mod imp {
                 self.ivars().compact_geometry.borrow().as_ref() != Some(geometry);
             let text_changed = self.ivars().frame.borrow().as_ref() != Some(frame);
             let synth_changed = self.ivars().synth.borrow().as_ref() != Some(synth);
+            let time_visibility_changed = self.ivars().compact_time_visible.get() != time_visible;
+
+            let row = geometry.native_frame();
+            // SAFETY: the view is attached to the live panel's content view on the main thread.
+            let parent = unsafe { self.superview() };
+            let parent_height = parent
+                .as_ref()
+                .map(|parent| parent.bounds().size.height)
+                .unwrap_or(row.height as f64);
+            let parent_flipped = parent.as_ref().is_some_and(|parent| parent.isFlipped());
+            let assigned_y =
+                overlay_frame_origin_y(row.y, row.height, parent_height, parent_flipped);
+            let expected_y = if parent_flipped {
+                f64::from(row.y)
+            } else {
+                parent_height - f64::from(row.y + row.height)
+            };
+            let expected_frame = NSRect::new(
+                NSPoint::new(row.x as f64, assigned_y),
+                NSSize::new(row.width as f64, row.height as f64),
+            );
+            let current = self.frame();
+            let frame_drifted = overlay_frame_drifted(
+                [
+                    current.origin.x,
+                    current.origin.y,
+                    current.size.width,
+                    current.size.height,
+                ],
+                [
+                    expected_frame.origin.x,
+                    expected_frame.origin.y,
+                    expected_frame.size.width,
+                    expected_frame.size.height,
+                ],
+            );
+
             // A text-only tick is one `CATextLayer.string` write: no layer is re-framed and
             // nothing animates, so it needs neither a transaction nor a layout pass.
-            let needs_transaction =
-                mode_changed || style_changed || geometry_changed || text_changed || synth_changed;
+            let needs_transaction = mode_changed
+                || style_changed
+                || geometry_changed
+                || frame_drifted
+                || text_changed
+                || synth_changed
+                || time_visibility_changed;
             if needs_transaction {
                 CATransaction::begin();
                 CATransaction::setDisableActions(true);
@@ -679,38 +803,26 @@ mod imp {
                 self.apply_compact_style(style);
             }
             let ivars = self.ivars();
-            if geometry_changed {
+            ivars.compact_time_visible.set(time_visible);
+            if geometry_changed || style_changed || frame_drifted {
                 ivars.fill.setHidden(true);
                 ivars.thumb.setHidden(true);
-                ivars.duration.setHidden(geometry.duration.is_none());
+                ivars
+                    .slash
+                    .setHidden(!time_visible || geometry.slash.is_none());
+                ivars
+                    .duration
+                    .setHidden(!time_visible || geometry.duration.is_none());
                 for bar in &ivars.bars {
                     bar.setHidden(false);
                 }
 
-                let row = geometry.native_frame();
-                // SAFETY: the view is attached to the live panel's content view on the main thread.
-                let parent = unsafe { self.superview() };
-                let parent_height = parent
-                    .as_ref()
-                    .map(|parent| parent.bounds().size.height)
-                    .unwrap_or(row.height as f64);
-                let parent_flipped = parent.as_ref().is_some_and(|parent| parent.isFlipped());
-                let assigned_y =
-                    overlay_frame_origin_y(row.y, row.height, parent_height, parent_flipped);
-                let expected_y = if parent_flipped {
-                    f64::from(row.y)
-                } else {
-                    parent_height - f64::from(row.y + row.height)
-                };
                 store_f32(&ROW_TOP_BITS, row.y);
                 store_f32(&PARENT_HEIGHT_BITS, parent_height as f32);
                 store_f32(&VIEW_FRAME_Y_BITS, assigned_y as f32);
                 store_f32(&EXPECTED_VIEW_Y_BITS, expected_y as f32);
                 PARENT_FLIPPED.store(parent_flipped, Ordering::Relaxed);
-                self.setFrame(NSRect::new(
-                    NSPoint::new(row.x as f64, assigned_y),
-                    NSSize::new(row.width as f64, row.height as f64),
-                ));
+                self.setFrame(expected_frame);
 
                 let scale = self
                     .window()
@@ -718,6 +830,7 @@ mod imp {
                     .unwrap_or(2.0);
                 for layer in [
                     &*ivars.elapsed,
+                    &*ivars.slash,
                     &*ivars.duration,
                     &*ivars.fill,
                     &*ivars.thumb,
@@ -728,7 +841,8 @@ mod imp {
                     layer.setContentsScale(scale);
                 }
 
-                let elapsed_top = f64::from(geometry.elapsed.y - row.y);
+                let nudge = ivars.compact_text_nudge.get();
+                let elapsed_top = f64::from(geometry.elapsed.y - row.y) + nudge;
                 let elapsed_h = f64::from(geometry.elapsed.height.max(1.0));
                 let elapsed_x = f64::from(geometry.elapsed.x - row.x);
                 let elapsed_w = f64::from(geometry.elapsed.width);
@@ -740,8 +854,19 @@ mod imp {
                 ivars
                     .compact_glyph_box
                     .set([elapsed_x, elapsed_y, elapsed_w, elapsed_h]);
+                if let Some(slash) = geometry.slash {
+                    let top = f64::from(slash.y - row.y) + nudge;
+                    let height = f64::from(slash.height.max(1.0));
+                    ivars.slash.setFrame(NSRect::new(
+                        NSPoint::new(
+                            f64::from(slash.x - row.x),
+                            local_layer_y(top, height, f64::from(row.height)),
+                        ),
+                        NSSize::new(f64::from(slash.width), height),
+                    ));
+                }
                 if let Some(duration) = geometry.duration {
-                    let top = f64::from(duration.y - row.y);
+                    let top = f64::from(duration.y - row.y) + nudge;
                     let height = f64::from(duration.height.max(1.0));
                     ivars.duration.setFrame(NSRect::new(
                         NSPoint::new(
@@ -768,15 +893,39 @@ mod imp {
                     );
                 }
                 *ivars.compact_geometry.borrow_mut() = Some(*geometry);
+            } else {
+                // A re-show after `hide` keeps the last geometry; re-assert the pieces the
+                // hide path hid, without paying a frame write.
+                ivars
+                    .slash
+                    .setHidden(!time_visible || geometry.slash.is_none());
+                ivars
+                    .duration
+                    .setHidden(!time_visible || geometry.duration.is_none());
             }
 
-            if text_changed {
-                self.update_compact_glyphs(&frame.elapsed_text);
+            if !time_visible {
+                // Minimal pill: the synth bars animate, but no clock layer may paint and no
+                // label timer may run.
+                self.stop_compact_timer();
+                ivars.elapsed.setHidden(true);
+                for glyph in &ivars.compact_glyphs {
+                    glyph.setHidden(true);
+                }
+            } else if text_changed
+                || geometry_changed
+                || style_changed
+                || frame_drifted
+                || time_visibility_changed
+            {
+                // A pure text tick lays out from the changed string; a geometry/style/frame change
+                // must re-frame every visible slot even when the string is byte-identical
+                // (`0:05` -> `0:00`), or the glyphs keep the previous track's frame (#154-3).
+                let force_layout = geometry_changed || style_changed || frame_drifted;
+                self.update_compact_glyphs(&frame.elapsed_text, force_layout);
                 if geometry.duration.is_some() {
                     set_text(&ivars.duration, &frame.duration_text);
                 }
-            } else if geometry_changed {
-                self.update_compact_glyphs(&frame.elapsed_text);
             }
 
             if synth_changed {
@@ -899,6 +1048,7 @@ mod imp {
                 glyph.setHidden(true);
             }
             self.ivars().elapsed.setHidden(false);
+            self.ivars().slash.setHidden(true);
             self.stop_synth();
             self.ivars().compact.set(false);
             self.setHidden(true);
@@ -951,6 +1101,10 @@ mod imp {
         /// Re-arms from the authoritative frame at the next displayed-second boundary. Live
         /// streams with an unknown duration still tick; only a paused or unknown position stops.
         fn schedule_compact_timer(&self) {
+            if !self.ivars().compact_time_visible.get() {
+                self.stop_compact_timer();
+                return;
+            }
             let (elapsed, known, playing, rate) = {
                 let frame = self.ivars().frame.borrow();
                 let Some(frame) = frame.as_ref() else {
@@ -975,7 +1129,7 @@ mod imp {
         /// One clock-driven tick: advance from the frame's authoritative position and rate,
         /// write the current glyphs, then request the next whole displayed second.
         fn compact_tick(&self) {
-            if !self.ivars().compact.get() {
+            if !self.ivars().compact.get() || !self.ivars().compact_time_visible.get() {
                 self.stop_compact_timer();
                 return;
             }
@@ -998,7 +1152,7 @@ mod imp {
             let elapsed = (base + now.saturating_duration_since(at).as_secs_f64() * rate).max(0.0);
             frame.elapsed_secs = elapsed;
             format_media_time_into(&mut frame.elapsed_text, elapsed);
-            self.update_compact_glyphs(&frame.elapsed_text);
+            self.update_compact_glyphs(&frame.elapsed_text, false);
             LAST_ELAPSED_MS.store((elapsed.max(0.0) * 1000.0) as u64, Ordering::Relaxed);
             UPDATES.fetch_add(1, Ordering::Relaxed);
             drop(frame_ref);
@@ -1007,9 +1161,20 @@ mod imp {
 
         /// Writes the compact elapsed label as pre-rendered glyph images. Every text change
         /// re-lays the slots; only changed cells get a new image. No CoreText runs here.
-        fn update_compact_glyphs(&self, text: &str) {
+        ///
+        /// `force_layout` re-frames every visible slot even when the string is unchanged. A
+        /// track change can keep the same digits (`0:05` -> `0:00`) while the elapsed box moves,
+        /// and the glyph layers must follow it (#154-3).
+        fn update_compact_glyphs(&self, text: &str, force_layout: bool) {
             let ivars = self.ivars();
-            if ivars.compact_glyph_text.borrow().as_str() == text {
+            if !ivars.compact_time_visible.get() {
+                ivars.elapsed.setHidden(true);
+                for glyph in &ivars.compact_glyphs {
+                    glyph.setHidden(true);
+                }
+                return;
+            }
+            if !force_layout && ivars.compact_glyph_text.borrow().as_str() == text {
                 return;
             }
             let images = ivars.compact_glyph_images.borrow();
@@ -1081,9 +1246,11 @@ mod imp {
                 _ => 0.0,
             };
             // The layout is recomputed on every text change; frames are written only when the
-            // computed geometry differs (a digit/colon swap moves every later slot).
-            let layout_changed = (0..COMPACT_GLYPH_CELLS)
-                .any(|cell| width_of(current[cell]) != width_of(previous[cell]));
+            // computed geometry differs (a digit/colon swap moves every later slot) or the
+            // owner forced a re-layout after a geometry/style change.
+            let layout_changed = force_layout
+                || (0..COMPACT_GLYPH_CELLS)
+                    .any(|cell| width_of(current[cell]) != width_of(previous[cell]));
             for (cell, glyph) in ivars.compact_glyphs.iter().enumerate() {
                 let Some((index, cell_width)) = cells[cell] else {
                     if previous[cell] != '\0' || !glyph.isHidden() {
@@ -1160,11 +1327,21 @@ mod imp {
     }
 
     /// Renders one compact clock glyph into a straight-alpha bitmap at `scale`.
+    ///
+    /// Scales the bitmap context by `scale` and lays out a `CATextLayer` at the exact logical
+    /// `style.font_size` (never `font_size * scale`), so SF Pro optical sizing, hinting and
+    /// baseline match the live `slash` and `duration` `CATextLayer`s pixel-for-pixel.
+    ///
+    /// For `":"`, CoreText only applies digit-contextual colon elevation when the colon sits
+    /// between digits (as in `"4:09"`). We therefore shape `"0:0"` with transparent `'0'`
+    /// neighbours in a wider layer shifted left by `digit_width`, capturing only the raised
+    /// middle colon cleanly without digit bleed.
     fn render_glyph_image(
         text: &str,
         style: &CompactMediaTimeStyle,
         cell_width: f64,
         cell_height: f64,
+        digit_width: f64,
         scale: f64,
     ) -> Option<Retained<CGImage>> {
         let width = (cell_width * scale).round().max(1.0) as isize;
@@ -1189,19 +1366,75 @@ mod imp {
         let context = NSGraphicsContext::graphicsContextWithBitmapImageRep(&rep)?;
         NSGraphicsContext::saveGraphicsState_class();
         NSGraphicsContext::setCurrentContext(Some(&context));
+        let cg = context.CGContext();
+        CGContext::scale_ctm(Some(&cg), scale, scale);
         let layer = CATextLayer::new();
-        layer.setFrame(NSRect::new(
-            NSPoint::ZERO,
-            NSSize::new(width as f64, height as f64),
-        ));
-        let font_size = (f64::from(style.font_size) * scale) as f32;
-        let font = resolved_font_parts(&style.font_family, font_size, style.font_weight);
-        set_text_font(&layer, &font, font_size);
+        layer.setContentsScale(scale);
+        let font = resolved_font_parts(&style.font_family, style.font_size, style.font_weight);
+        set_text_font(&layer, &font, style.font_size);
         // SAFETY: the alignment constant is an immutable QuartzCore string.
         layer.setAlignmentMode(unsafe { kCAAlignmentCenter });
         set_text_color(&layer, style.elapsed_color);
-        set_text(&layer, text);
-        layer.renderInContext(&context.CGContext());
+        if text == ":" {
+            layer.setFrame(NSRect::new(
+                NSPoint::ZERO,
+                NSSize::new(cell_width + 2.0 * digit_width, cell_height),
+            ));
+            let clear = NSColor::clearColor();
+            let color = style.elapsed_color.clamped();
+            let visible = NSColor::colorWithSRGBRed_green_blue_alpha(
+                f64::from(color.r),
+                f64::from(color.g),
+                f64::from(color.b),
+                f64::from(color.a),
+            );
+            // SAFETY: the AppKit attribute name constants are immutable string pointers and the
+            // keys/values have the documented `NSFont` and `NSColor` types.
+            let (zero_attrs, colon_attrs) = unsafe {
+                let keys = [NSFontAttributeName, NSForegroundColorAttributeName];
+                let zero_vals: [&AnyObject; 2] = [&*font, &*clear];
+                let colon_vals: [&AnyObject; 2] = [&*font, &*visible];
+                (
+                    NSDictionary::from_slices(&keys, &zero_vals),
+                    NSDictionary::from_slices(&keys, &colon_vals),
+                )
+            };
+            let zero_str = NSString::from_str("0");
+            let colon_str = NSString::from_str(":");
+            // SAFETY: valid `NSString` and attribute dictionaries for `NSAttributedString`.
+            let (zero_attr, colon_attr) = unsafe {
+                (
+                    NSAttributedString::initWithString_attributes(
+                        NSAttributedString::alloc(),
+                        &zero_str,
+                        Some(&zero_attrs),
+                    ),
+                    NSAttributedString::initWithString_attributes(
+                        NSAttributedString::alloc(),
+                        &colon_str,
+                        Some(&colon_attrs),
+                    ),
+                )
+            };
+            let combined = NSMutableAttributedString::new();
+            combined.appendAttributedString(&zero_attr);
+            combined.appendAttributedString(&colon_attr);
+            combined.appendAttributedString(&zero_attr);
+            // SAFETY: `CATextLayer.setString:` accepts an `NSAttributedString` and copies it.
+            unsafe {
+                layer.setString(Some(
+                    &*(&*combined as *const NSMutableAttributedString as *const AnyObject),
+                ));
+            }
+            CGContext::translate_ctm(Some(&cg), -digit_width, 0.0);
+        } else {
+            layer.setFrame(NSRect::new(
+                NSPoint::ZERO,
+                NSSize::new(cell_width, cell_height),
+            ));
+            set_text(&layer, text);
+        }
+        layer.renderInContext(&cg);
         NSGraphicsContext::restoreGraphicsState_class();
         rep.CGImage()
     }
@@ -1333,10 +1566,12 @@ mod imp {
         VIEW.with_borrow_mut(|slot| *slot = None);
 
         let view = GlanceMediaTimeOverlayView::new(mtm, content.bounds());
-        view.setAutoresizingMask(
-            NSAutoresizingMaskOptions::ViewWidthSizable
-                | NSAutoresizingMaskOptions::ViewHeightSizable,
-        );
+        // The native row is placed with explicit coordinates on every mode/geometry update. Never
+        // let AppKit autoresizing stretch or squash its height when the overlay panel resizes
+        // between 44 pt (dormant), 52 pt (compact) and 220 pt (expanded): because this view is
+        // unflipped, a stretched height drops the bottom-aligned synth bars and timer straight to
+        // the floor of the compact pill, and a squashed height pins them to the ceiling (#154).
+        view.setAutoresizingMask(NSAutoresizingMaskOptions::empty());
         content.addSubview(&view);
         VIEW.with_borrow_mut(|slot| *slot = Some(view));
         INSTALLED.store(true, Ordering::Relaxed);
@@ -1368,7 +1603,8 @@ mod imp {
                     geometry,
                     frame,
                     synth,
-                } => view.apply_compact(&style, &geometry, &frame, &synth),
+                    time_visible,
+                } => view.apply_compact(&style, &geometry, &frame, &synth, time_visible),
             }
             true
         })
@@ -1440,8 +1676,9 @@ mod imp {
         })
     }
 
-    /// Live-test seam: number of native sublayers (text ×2, fill, thumb, 3 synth bars; no
-    /// Metal layer). Fixed forever, so switching compact/expanded never leaks a layer.
+    /// Live-test seam: number of native sublayers (text ×3 including the compact slash, eight
+    /// glyph slots, fill, thumb, 3 synth bars; no Metal layer). Fixed forever, so switching
+    /// compact/expanded never leaks a layer.
     pub fn media_time_overlay_sublayer_count() -> usize {
         VIEW.with_borrow(|slot| {
             slot.as_ref()
@@ -1488,6 +1725,10 @@ mod imp {
                     duration_alignment: alignment_name(&ivars.duration),
                     elapsed_color: text_color(&ivars.elapsed),
                     duration_color: text_color(&ivars.duration),
+                    slash_frame: layer_frame(&ivars.slash),
+                    slash_hidden: ivars.slash.isHidden(),
+                    slash_color: text_color(&ivars.slash),
+                    slash_string: layer_string(&ivars.slash),
                     bar_color: layer_color(&ivars.bars[0]),
                     fill_hidden: ivars.fill.isHidden(),
                     thumb_hidden: ivars.thumb.isHidden(),
@@ -1508,6 +1749,41 @@ mod imp {
                     duration_string: layer_string(&ivars.duration),
                 }
             })
+        })
+    }
+
+    /// Renders the live native layer to straight RGBA at its backing scale.
+    ///
+    /// Same in-memory `cacheDisplay` cache as [`capture_media_time_overlay_png`], but the
+    /// pixels stay in a `Vec<u8>` so a hidden probe can assert ink geometry without a PNG
+    /// decoder or an extra dependency.
+    pub fn capture_media_time_overlay_rgba() -> Option<(u32, u32, Vec<u8>)> {
+        VIEW.with_borrow(|slot| {
+            let view = slot.as_ref()?;
+            let bounds = view.bounds();
+            let rep = view.bitmapImageRepForCachingDisplayInRect(bounds)?;
+            view.cacheDisplayInRect_toBitmapImageRep(bounds, &rep);
+            let width = u32::try_from(rep.pixelsWide()).ok()?;
+            let height = u32::try_from(rep.pixelsHigh()).ok()?;
+            let stride = usize::try_from(rep.bytesPerRow()).ok()?;
+            let samples = usize::try_from(rep.samplesPerPixel()).ok()?;
+            if width == 0 || height == 0 || samples != 4 || stride < width as usize * 4 {
+                return None;
+            }
+            let data = rep.bitmapData();
+            if data.is_null() {
+                return None;
+            }
+            let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+            for row in 0..height as usize {
+                // SAFETY: `cacheDisplay` filled the rep's buffer with `height` rows of
+                // `bytesPerRow` bytes; each row's first `width * 4` bytes are RGBA samples.
+                let line = unsafe {
+                    std::slice::from_raw_parts(data.add(row * stride), width as usize * 4)
+                };
+                rgba.extend_from_slice(line);
+            }
+            Some((width, height, rgba))
         })
     }
 
@@ -1631,8 +1907,8 @@ mod imp {
 
 #[cfg(target_os = "macos")]
 pub use imp::{
-    apply_media_time_update, capture_media_time_overlay_png, clear_media_time_overlay,
-    install_media_time_overlay, media_time_overlay_frame,
+    apply_media_time_update, capture_media_time_overlay_png, capture_media_time_overlay_rgba,
+    clear_media_time_overlay, install_media_time_overlay, media_time_overlay_frame,
     media_time_overlay_hit_test_is_transparent, media_time_overlay_parent_is_flipped,
     media_time_overlay_screen_frame, media_time_overlay_snapshot,
     media_time_overlay_sublayer_count, media_time_overlay_sublayer_frames, test_window,
@@ -1646,6 +1922,11 @@ pub fn install_media_time_overlay(_window_number: Option<u32>) -> bool {
 #[cfg(not(target_os = "macos"))]
 pub fn apply_media_time_update(_update: MediaTimeUpdate) -> bool {
     false
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn capture_media_time_overlay_rgba() -> Option<(u32, u32, Vec<u8>)> {
+    None
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1668,7 +1949,35 @@ pub fn media_time_overlay_snapshot() -> Option<MediaTimeOverlaySnapshot> {
 
 #[cfg(test)]
 mod tests {
-    use super::{local_layer_y, overlay_frame_origin_y, thumb_origin_x};
+    use super::{
+        compact_text_optical_nudge, local_layer_y, overlay_frame_drifted, overlay_frame_origin_y,
+        thumb_origin_x,
+    };
+
+    #[test]
+    fn overlay_frame_drifted_catches_height_and_origin_mutations() {
+        let expected = [128.0, 12.5, 177.0, 13.0];
+        assert!(!overlay_frame_drifted(expected, expected));
+        // Simulates a 44 -> 52 pt panel resize stretching height by +8 pt (floor drop).
+        assert!(overlay_frame_drifted([128.0, 12.5, 177.0, 21.0], expected));
+        // Simulates a 220 -> 52 pt panel resize squashing height to 0 (ceiling jump).
+        assert!(overlay_frame_drifted([128.0, 12.5, 177.0, 0.0], expected));
+        assert!(overlay_frame_drifted([128.0, 20.5, 177.0, 13.0], expected));
+    }
+
+    #[test]
+    fn compact_text_optical_nudge_centres_cap_height_and_is_bounded() {
+        // SF Pro 9 pt: ascender ~8.57, capHeight ~6.34, line_height 13.0 -> cap centre 5.40 vs
+        // box centre 6.50, so digits move ~1.10 pt down to meet the synth bars.
+        let nudge = compact_text_optical_nudge(8.57, 6.34, 13.0);
+        assert!(
+            (nudge - 1.10).abs() < 0.02,
+            "expected ~1.10 pt, got {nudge}"
+        );
+        assert_eq!(compact_text_optical_nudge(0.0, 6.34, 13.0), 0.0);
+        assert_eq!(compact_text_optical_nudge(f64::NAN, 6.34, 13.0), 0.0);
+        assert_eq!(compact_text_optical_nudge(4.0, 2.0, 13.0), 1.5);
+    }
 
     // REG-118: see docs/regressions.md
     #[test]

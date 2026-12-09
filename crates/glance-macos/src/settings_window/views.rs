@@ -12,28 +12,38 @@ use objc2::{
     AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class,
     msg_send, sel,
 };
+use objc2_app_kit::NSEventType;
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSBezierPath, NSBitmapImageFileType, NSBitmapImageRep,
     NSBox, NSBoxType, NSButton, NSButtonType, NSColor, NSControlStateValueOff,
     NSControlStateValueOn, NSEvent, NSFocusRingType, NSFontAttributeName,
     NSForegroundColorAttributeName, NSImage, NSImageScaling, NSImageView, NSKernAttributeName,
-    NSLayoutAttribute, NSLayoutConstraintOrientation, NSLayoutPriorityDefaultHigh,
-    NSLayoutPriorityDefaultLow, NSLayoutPriorityRequired, NSLineBreakMode, NSPopUpButton,
-    NSResponder, NSScrollView, NSSegmentStyle, NSSegmentSwitchTracking, NSSegmentedControl,
-    NSSlider, NSStackView, NSStackViewDistribution, NSTableRowView, NSTableView, NSTextField,
-    NSTitlePosition, NSTrackingArea, NSTrackingAreaOptions, NSUserInterfaceLayoutOrientation,
-    NSView, NSViewBoundsDidChangeNotification, NSWindowStyleMask,
+    NSLayoutAttribute, NSLayoutConstraint, NSLayoutConstraintOrientation,
+    NSLayoutPriorityDefaultHigh, NSLayoutPriorityDefaultLow, NSLayoutPriorityRequired,
+    NSLineBreakMode, NSPopUpButton, NSResponder, NSScrollView, NSSegmentStyle,
+    NSSegmentSwitchTracking, NSSegmentedControl, NSSlider, NSStackView, NSStackViewDistribution,
+    NSTableRowView, NSTableView, NSTextField, NSTitlePosition, NSTrackingArea,
+    NSTrackingAreaOptions, NSUserInterfaceLayoutOrientation, NSView,
+    NSViewBoundsDidChangeNotification, NSWindowStyleMask,
 };
-use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+use objc2_core_foundation::{
+    CFRunLoop, CFRunLoopActivity, CFRunLoopObserver, CFType, CGPoint, CGRect, CGSize,
+    kCFRunLoopCommonModes,
+};
 use objc2_foundation::{
     NSArray, NSAttributedString, NSDictionary, NSNotificationCenter, NSNumber, NSPoint, NSRect,
-    NSSize, NSString, NSTimer,
+    NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSTimer,
 };
 use objc2_quartz_core::{
-    CALayer, CAMediaTiming, CAShapeLayer, CASpringAnimation, CATransaction, CATransform3D,
+    CADisplayLink, CAFrameRateRange, CALayer, CAMediaTiming, CAShapeLayer, CASpringAnimation,
+    CATransaction, CATransform3D,
 };
 
-use glance_core::settings::StatusTone;
+use glance_core::settings::{
+    SettingsKeyAction, SettingsKeyHandover, SettingsKeyPhase, SettingsKeyTrigger, StatusTone,
+    settings_may_take_keys,
+};
+use glance_core::settings_geometry::SettingsLayoutMode;
 
 use super::theme::{Ink, Palette, RgbColor, font, medium, mono_font, palette, regular, semibold};
 
@@ -804,6 +814,13 @@ define_class!(
             })
         }
 
+        /// A user open can be non-key while Glance is inactive; the first click must still be
+        /// delivered to this toggle instead of being spent on the window transition (#84).
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _event: *mut objc2_app_kit::NSEvent) -> bool {
+            true
+        }
+
         #[unsafe(method(mouseDown:))]
         fn toggle_mouse_down(&self, event: &NSEvent) {
             crate::objc_guard::guarded_void("toggle_mouse_down", || {
@@ -927,6 +944,13 @@ define_class!(
     unsafe impl NSObjectProtocol for FocusButtonView {}
 
     impl FocusButtonView {
+        /// A user open can be non-key while Glance is inactive; the first click must still be
+        /// delivered to this button instead of being spent on the window transition (#84).
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _event: *mut objc2_app_kit::NSEvent) -> bool {
+            true
+        }
+
         #[unsafe(method(mouseDown:))]
         fn focus_button_mouse_down(&self, event: &NSEvent) {
             crate::objc_guard::guarded_void("focus_button_mouse_down", || {
@@ -1646,11 +1670,38 @@ fn set_responder_focus_visible(responder: Option<&NSResponder>, visible: bool) {
     }
 }
 
+pub struct SettingsWindowIvars {
+    /// True for a user open: a click may make the panel key. False for a background/gate open,
+    /// which stays show-only even for the harness's synthetic clicks.
+    focused_open: Cell<bool>,
+    /// The one owner of "page first, then keyboard" (#155). Resting state is `Waiting`: the
+    /// panel is open, not key, and a permitted click may start a handover.
+    key_handover: RefCell<SettingsKeyHandover>,
+    /// Which open/reopen this gate belongs to. A frame callback from an older open is ignored.
+    key_generation: Cell<u64>,
+    /// `canBecomeKeyWindow` is true only while a permitted handover (or key-on-open, Preview
+    /// re-key, QA capture) is actually asking. This is what keeps AppKit's mouse-down funnel
+    /// from keying the panel behind our back.
+    key_allowed: Cell<bool>,
+    /// A real click on a control that does not track is followed by a separate mouse-up. The
+    /// handover waits for that up; a tracking loop consumes the up and ends the click itself.
+    awaiting_mouse_up: Cell<bool>,
+    /// One-shot Core Animation commit observer: records that the click's page transaction has
+    /// committed. The display tick is armed independently at the click end so a tick that lands
+    /// just before this commit is remembered rather than lost.
+    commit_observer: RefCell<Option<objc2_core_foundation::CFRetained<CFRunLoopObserver>>>,
+    /// One-shot frame probe: the handover consumes the first display tick after the click ends.
+    /// A tick before the commit is remembered; the commit then completes the handover.
+    frame_link: RefCell<Option<Retained<CADisplayLink>>>,
+    /// True while the NSWorkspace activation observer is installed.
+    workspace_observer: Cell<bool>,
+}
+
 define_class!(
     #[unsafe(super(objc2_app_kit::NSPanel))]
     #[thread_kind = MainThreadOnly]
     #[name = "GlanceSettingsWindow"]
-    #[ivars = ()]
+    #[ivars = SettingsWindowIvars]
     pub struct SettingsWindow;
 
     unsafe impl NSObjectProtocol for SettingsWindow {}
@@ -1658,12 +1709,93 @@ define_class!(
     impl SettingsWindow {
         #[unsafe(method(canBecomeKeyWindow))]
         fn can_become_key(&self) -> bool {
-            true
+            // #155: the panel may become key only at a boundary the product chose: key-on-open
+            // when Glance is active, the click handover after its frame, or an explicit Preview
+            // re-key. AppKit's mouse-down funnel asks this too, so returning false while
+            // `Waiting` is what keeps the key round-trip out of the click's first frame.
+            self.ivars().key_allowed.get()
         }
 
         #[unsafe(method(canBecomeMainWindow))]
         fn can_become_main(&self) -> bool {
             true
+        }
+
+        /// The click boundary of a non-key panel. This only *starts* the gate: AppKit's own
+        /// click-to-key is declined by `canBecomeKeyWindow` and the product never keys in the
+        /// mouse-down turn.
+        #[unsafe(method(sendEvent:))]
+        fn send_event(&self, event: &objc2_app_kit::NSEvent) {
+            crate::objc_guard::guarded_void("settings_send_event", || {
+                super::gate::trace_mark("mk_enter");
+                let kind = event.r#type();
+                let mut started_click = false;
+                if kind == NSEventType::LeftMouseDown && !self.isKeyWindow() {
+                    super::gate::trace_mark("mk_nonkey_down");
+                    let mut handover = self.ivars().key_handover.borrow_mut();
+                    if handover.phase() == SettingsKeyPhase::Waiting {
+                        let mode = super::open_mode_from_focused(self.ivars().focused_open.get());
+                        let allowed = settings_may_take_keys(
+                            mode,
+                            SettingsKeyTrigger::Click,
+                            super::app_is_active(),
+                        );
+                        handover.on_click_began(allowed);
+                        started_click = allowed;
+                        if allowed {
+                            super::gate::trace_mark("mk_click_begin");
+                        } else {
+                            super::gate::trace_mark("mk_click_declined");
+                        }
+                    }
+                }
+                super::gate::trace_mark("mk_super_begin");
+                // SAFETY: Forwarding the same event to NSWindow's implementation.
+                let _: () = unsafe { msg_send![super(self), sendEvent: event] };
+                super::gate::trace_mark("mk_super_end");
+                if started_click {
+                    // A tracking loop (button, slider, popup) consumes the up inside sendEvent;
+                    // a plain row select does not, so wait for the up the window will receive
+                    // next. Either way the page change has already been dispatched here.
+                    if objc2_app_kit::NSEvent::pressedMouseButtons() == 0 {
+                        self.finish_click();
+                    } else {
+                        self.ivars().awaiting_mouse_up.set(true);
+                    }
+                } else if kind == NSEventType::LeftMouseUp && self.ivars().awaiting_mouse_up.replace(false)
+                {
+                    // The up has been delivered to the control; now the click is finished.
+                    self.finish_click();
+                }
+            });
+        }
+
+        /// One-shot display-link callback: the click's frame boundary has been reached.
+        #[unsafe(method(handoverFrame:))]
+        fn handover_frame(&self, _link: &CADisplayLink) {
+            crate::objc_guard::guarded_void("settings_handover_frame", || {
+                super::gate::trace_mark("ho_frame");
+                // One post-click tick is all the handover can ever use: it either completes the
+                // handover now (the commit settled first) or is remembered until the commit
+                // arrives. Invalidate before acting so no 120 Hz link survives either branch.
+                self.invalidate_frame_link();
+                let action = self.ivars().key_handover.borrow_mut().on_tick();
+                if action == SettingsKeyAction::RequestKey {
+                    self.request_key_after_click();
+                }
+            });
+        }
+
+        /// Another app came forward while a click handover was pending: drop it. The level is
+        /// already the normal-window level from the open, so no level work belongs here.
+        #[unsafe(method(workspaceActivated:))]
+        fn workspace_activated(&self, _notification: &objc2_foundation::NSNotification) {
+            crate::objc_guard::guarded_void("settings_workspace_activated", || {
+                if self.ivars().key_handover.borrow().phase().is_pending() {
+                    super::gate::trace_mark("ho_cancel_app");
+                    self.cancel_key_handover();
+                }
+            });
         }
 
         #[unsafe(method(makeFirstResponder:))]
@@ -1730,7 +1862,16 @@ define_class!(
 
 impl SettingsWindow {
     pub fn new(mtm: MainThreadMarker, rect: NSRect, style: NSWindowStyleMask) -> Retained<Self> {
-        let this = mtm.alloc().set_ivars(());
+        let this = mtm.alloc().set_ivars(SettingsWindowIvars {
+            focused_open: Cell::new(false),
+            key_handover: RefCell::new(SettingsKeyHandover::new()),
+            key_generation: Cell::new(0),
+            key_allowed: Cell::new(false),
+            awaiting_mouse_up: Cell::new(false),
+            commit_observer: RefCell::new(None),
+            frame_link: RefCell::new(None),
+            workspace_observer: Cell::new(false),
+        });
         // SAFETY: Initializing the allocated NSWindow subclass with the superclass initializer.
         unsafe {
             msg_send![
@@ -1740,6 +1881,355 @@ impl SettingsWindow {
                 backing: objc2_app_kit::NSBackingStoreType::Buffered,
                 defer: false
             ]
+        }
+    }
+
+    /// Records whether this open is a user open (clicks may key it) or a background/gate open
+    /// (show-only, even for synthetic clicks).
+    pub fn set_focused_open(&self, focused: bool) {
+        self.ivars().focused_open.set(focused);
+    }
+
+    /// Starts a fresh gate for this open/reopen. The panel is not key and AppKit may not key it
+    /// from a click until the product's handover boundary.
+    pub fn configure_key_gate(&self, generation: u64, focused: bool) {
+        self.set_focused_open(focused);
+        self.ivars().key_generation.set(generation);
+        let was_key = self.isKeyWindow();
+        if was_key {
+            self.ivars().key_handover.borrow_mut().on_keyed();
+            self.ivars().key_allowed.set(true);
+            self.setBecomesKeyOnlyIfNeeded(false);
+        } else {
+            self.ivars().key_handover.borrow_mut().reset_for_open();
+            self.ivars().key_allowed.set(false);
+            self.setBecomesKeyOnlyIfNeeded(true);
+        }
+        self.ivars().awaiting_mouse_up.set(false);
+        self.invalidate_commit_observer();
+        self.invalidate_frame_link();
+        self.install_workspace_observer();
+    }
+
+    /// A close, resign, app switch or explicit cancellation drops any pending handover.
+    pub fn cancel_key_handover(&self) {
+        self.ivars().key_handover.borrow_mut().cancel();
+        self.ivars().awaiting_mouse_up.set(false);
+        self.invalidate_commit_observer();
+        self.invalidate_frame_link();
+        self.ivars().key_allowed.set(false);
+        self.setBecomesKeyOnlyIfNeeded(true);
+    }
+
+    /// The product is about to make the panel key for a permitted reason (key-on-open, the
+    /// click handover, Preview re-key or the QA capture path).
+    pub fn allow_key_request(&self) {
+        self.ivars().key_allowed.set(true);
+        // `becomesKeyOnlyIfNeeded` also suppresses an explicit `makeKeyWindow`; it is only a
+        // guard for the waiting state, never for a permitted request.
+        self.setBecomesKeyOnlyIfNeeded(false);
+    }
+
+    /// The key request failed or was withdrawn; put the click gate back in charge.
+    pub fn deny_key_request(&self) {
+        self.ivars().key_allowed.set(false);
+        self.setBecomesKeyOnlyIfNeeded(true);
+        self.ivars().key_handover.borrow_mut().cancel();
+    }
+
+    /// The panel is key now: later clicks are ordinary and must not re-run the handover.
+    pub fn note_keyed(&self) {
+        self.ivars().key_handover.borrow_mut().on_keyed();
+        self.ivars().key_allowed.set(true);
+        self.ivars().awaiting_mouse_up.set(false);
+        self.invalidate_commit_observer();
+        self.invalidate_frame_link();
+        self.setBecomesKeyOnlyIfNeeded(false);
+    }
+
+    /// The panel lost key: the next click must earn the keyboard again.
+    pub fn note_resigned(&self) {
+        self.ivars().key_handover.borrow_mut().on_resigned();
+        self.ivars().key_allowed.set(false);
+        self.ivars().awaiting_mouse_up.set(false);
+        self.invalidate_commit_observer();
+        self.invalidate_frame_link();
+        self.setBecomesKeyOnlyIfNeeded(true);
+    }
+
+    /// Test/diagnostic view of the gate phase.
+    pub fn key_handover_phase(&self) -> SettingsKeyPhase {
+        self.ivars().key_handover.borrow().phase()
+    }
+
+    fn finish_click(&self) {
+        let action = self.ivars().key_handover.borrow_mut().on_click_ended();
+        super::gate::trace_mark("mk_click_end");
+        if action == SettingsKeyAction::RequestKey {
+            self.request_key_after_click();
+        } else {
+            // Both remaining boundaries are armed together. The frame link is what catches a
+            // display tick that lands a few tens of microseconds before Core Animation's
+            // commit; without it that tick is lost and the handover waits a whole frame.
+            self.arm_commit_observer();
+            self.arm_frame_link();
+        }
+    }
+
+    /// Record the Core Animation transaction containing the click's page change.
+    ///
+    /// A display tick can arrive before that commit (the 69c2c3a race); the tick link armed at
+    /// the click end remembers such a tick. This observer is ordered after Core Animation's
+    /// before-waiting commit observer, so it records the commit rather than racing it.
+    fn arm_commit_observer(&self) {
+        if !self.isVisible() || self.isKeyWindow() {
+            self.cancel_key_handover();
+            return;
+        }
+        if self.ivars().commit_observer.borrow().is_some() {
+            return;
+        }
+        // SAFETY: `self` is a live Objective-C window on the main thread. The retained +1 keeps
+        // it alive while the one-shot observer holds the block, and the retain is released when
+        // the observer and its block are released.
+        let Some(keep_alive) = (unsafe { Retained::retain(self as *const Self as *mut Self) })
+        else {
+            return;
+        };
+        let block = block2::RcBlock::new(move |_observer: *mut CFRunLoopObserver, _activity| {
+            crate::objc_guard::guarded_void("settings_handover_commit", || {
+                keep_alive.handle_commit_observer();
+            });
+        });
+        // Core Animation commits its before-waiting transaction at order 2_000_000. Running one
+        // step later makes this observer see the commit, not race it.
+        const AFTER_CA_COMMIT_OBSERVER: isize = 2_000_001;
+        // SAFETY: the observer is a main-run-loop object, the block is copied by Core
+        // Foundation, and the callback only touches the retained window on the main thread.
+        let observer = unsafe {
+            CFRunLoopObserver::with_handler(
+                None,
+                CFRunLoopActivity::BeforeWaiting.bits(),
+                false,
+                AFTER_CA_COMMIT_OBSERVER,
+                Some(&block),
+            )
+        };
+        let Some(observer) = observer else {
+            return;
+        };
+        if let Some(run_loop) = CFRunLoop::main() {
+            // SAFETY: the common-mode constant is a Core Foundation static and the observer is
+            // a live main-run-loop observer.
+            unsafe {
+                run_loop.add_observer(Some(&observer), kCFRunLoopCommonModes);
+            }
+        }
+        *self.ivars().commit_observer.borrow_mut() = Some(observer);
+    }
+
+    fn handle_commit_observer(&self) {
+        self.invalidate_commit_observer();
+        super::gate::trace_mark("ho_commit");
+        if !self.isVisible() || self.isKeyWindow() {
+            self.cancel_key_handover();
+            return;
+        }
+        glance_core::diag::event(glance_core::diag::Level::Info, "settings.key")
+            .field("stage", "commit")
+            .field("generation", self.ivars().key_generation.get())
+            .emit();
+        let action = self.ivars().key_handover.borrow_mut().on_commit();
+        if action == SettingsKeyAction::RequestKey {
+            // The tick settled first and was remembered; the commit is the second boundary.
+            // This runs inside `BeforeWaiting` at order 2_000_001, AFTER Core Animation's own
+            // commit observer (2_000_000) has flushed this turn, so making the panel key here
+            // would spill the key transition across the next display frames. Post the request
+            // to the next normal main-run-loop turn instead; its block runs before that turn's
+            // Core Animation commit, which flushes the key transition in one turn.
+            self.invalidate_frame_link();
+            self.post_key_after_commit();
+        } else if self.ivars().key_handover.borrow().phase() == SettingsKeyPhase::Committed {
+            // The commit settled first; the one-shot display link is already armed from the
+            // click end (arm is a no-op when a link exists), and its next tick hands over.
+            self.arm_frame_link();
+        }
+    }
+
+    fn arm_frame_link(&self) {
+        if !self.isVisible() || self.isKeyWindow() {
+            self.cancel_key_handover();
+            return;
+        }
+        if self.ivars().frame_link.borrow().is_some() {
+            return;
+        }
+        super::gate::trace_mark("ho_arm");
+        // SAFETY: `self` is a live Objective-C object; the cast only re-types the receiver for
+        // the display-link target, which retains it for the link's lifetime.
+        let target: &AnyObject = unsafe { &*(self as *const Self).cast() };
+        // SAFETY: `self` is a live main-thread NSWindow and the selector is defined on this
+        // class; the display link retains the target until it is invalidated.
+        unsafe {
+            let link = self.displayLinkWithTarget_selector(target, sel!(handoverFrame:));
+            link.setPreferredFrameRateRange(CAFrameRateRange {
+                minimum: 60.0,
+                maximum: 120.0,
+                preferred: 120.0,
+            });
+            link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes);
+            *self.ivars().frame_link.borrow_mut() = Some(link);
+        }
+    }
+
+    /// Posts the key request settled by the commit observer to the next normal main-run-loop
+    /// turn (#155).
+    ///
+    /// The commit observer runs in `BeforeWaiting` at order 2_000_001, after Core Animation's
+    /// commit observer (2_000_000) has flushed the turn. Making the panel key there adds the
+    /// key transition's level and focus-ring work after the flush, so it spills across the next
+    /// 2-3 display frames. A performed block runs at the run loop's next wakeup, before that
+    /// turn's `BeforeWaiting` observers, so the next commit flushes the key transition in one
+    /// turn. There is no timer and no delay: the block re-checks the open generation, the
+    /// handover phase and visibility, and does nothing when the panel closed, was keyed, or the
+    /// user switched apps in between.
+    fn post_key_after_commit(&self) {
+        let expected_generation = self.ivars().key_generation.get();
+        // SAFETY: `self` is a live Objective-C window on the main thread. The retained +1 keeps
+        // it alive while the performed block holds it.
+        let Some(keep_alive) = (unsafe { Retained::retain(self as *const Self as *mut Self) })
+        else {
+            return;
+        };
+        let block = block2::RcBlock::new(move || {
+            crate::objc_guard::guarded_void("settings_handover_post_commit", || {
+                super::gate::trace_mark("ho_post_commit_run");
+                let presented =
+                    keep_alive.ivars().key_handover.borrow().phase() == SettingsKeyPhase::Presented;
+                if keep_alive.ivars().key_generation.get() != expected_generation
+                    || !presented
+                    || !keep_alive.isVisible()
+                    || keep_alive.isKeyWindow()
+                {
+                    return;
+                }
+                keep_alive.request_key_after_click();
+            });
+        });
+        let Some(run_loop) = CFRunLoop::main() else {
+            return;
+        };
+        // SAFETY: the common-mode constant is a Core Foundation static that the run loop has
+        // already been using since `arm_commit_observer`.
+        let Some(mode) = (unsafe { kCFRunLoopCommonModes }) else {
+            return;
+        };
+        // SAFETY: `CFRunLoopMode` is a `CFString`, and every CF string is a `CFType`.
+        let mode: &CFType = unsafe { &*std::ptr::from_ref(mode).cast::<CFType>() };
+        super::gate::trace_mark("ho_post_commit_arm");
+        // SAFETY: the main run loop is live, the mode is a Core Foundation static, and Core
+        // Foundation copies the block. The block only touches main-thread state.
+        unsafe {
+            run_loop.perform_block(Some(mode), Some(&block));
+        }
+        run_loop.wake_up();
+    }
+
+    fn request_key_after_click(&self) {
+        let generation = self.ivars().key_generation.get();
+        if !self.isVisible() || self.isKeyWindow() {
+            self.cancel_key_handover();
+            return;
+        }
+        let mode = super::open_mode_from_focused(self.ivars().focused_open.get());
+        if !settings_may_take_keys(mode, SettingsKeyTrigger::Click, super::app_is_active()) {
+            super::gate::trace_mark("ho_key_declined");
+            self.cancel_key_handover();
+            return;
+        }
+        if generation != self.ivars().key_generation.get() {
+            self.cancel_key_handover();
+            return;
+        }
+        self.allow_key_request();
+        super::gate::trace_mark("ho_key_begin");
+        self.makeKeyWindow();
+        super::gate::trace_mark("ho_key_end");
+        if self.isKeyWindow() {
+            self.note_keyed();
+            // Complete the key-window redraw and its Core Animation commit in this same
+            // run-loop turn (#155, REG-T155-5). Returning to `CFRunLoop` with the key
+            // transition still dirty lets a display-link tick land between `makeKeyWindow`
+            // and the implicit commit, splitting one ~30 ms transition into two ~15 ms
+            // dropped frames. No timer, delay or retry: this only moves the flush that the
+            // run loop would do at `BeforeWaiting` to before the next tick can interleave.
+            super::gate::trace_mark("ho_key_display_begin");
+            self.displayIfNeeded();
+            super::gate::trace_mark("ho_key_flush_begin");
+            CATransaction::flush();
+            super::gate::trace_mark("ho_key_flush_end");
+            glance_core::diag::event(glance_core::diag::Level::Info, "settings.key")
+                .field("stage", "handover")
+                .field("generation", generation)
+                .field("active", super::app_is_active())
+                .emit();
+        } else {
+            super::gate::trace_mark("ho_key_failed");
+            self.deny_key_request();
+        }
+    }
+
+    fn invalidate_commit_observer(&self) {
+        if let Some(observer) = self.ivars().commit_observer.borrow_mut().take()
+            && let Some(run_loop) = CFRunLoop::main()
+        {
+            // SAFETY: the observer was added to this run loop in common modes and is removed
+            // exactly once while it is alive.
+            unsafe {
+                run_loop.remove_observer(Some(&observer), kCFRunLoopCommonModes);
+            }
+        }
+    }
+
+    fn invalidate_frame_link(&self) {
+        if let Some(link) = self.ivars().frame_link.borrow_mut().take() {
+            link.invalidate();
+        }
+    }
+
+    fn install_workspace_observer(&self) {
+        if self.ivars().workspace_observer.replace(true) {
+            return;
+        }
+        let workspace = objc2_app_kit::NSWorkspace::sharedWorkspace();
+        let center = workspace.notificationCenter();
+        // SAFETY: `self` is a live Objective-C object; the cast only re-types the receiver for
+        // the notification centre, which retains its observers.
+        let observer: &AnyObject = unsafe { &*(self as *const Self).cast() };
+        // SAFETY: the observer is this live window, the selector is defined on this class, and
+        // the notification is posted on NSWorkspace's own notification centre.
+        unsafe {
+            center.addObserver_selector_name_object(
+                observer,
+                sel!(workspaceActivated:),
+                Some(objc2_app_kit::NSWorkspaceDidActivateApplicationNotification),
+                None,
+            );
+        }
+    }
+
+    pub fn remove_workspace_observer(&self) {
+        if !self.ivars().workspace_observer.replace(false) {
+            return;
+        }
+        let workspace = objc2_app_kit::NSWorkspace::sharedWorkspace();
+        let center = workspace.notificationCenter();
+        // SAFETY: `self` is a live Objective-C object; the cast only re-types the receiver for
+        // the notification centre, which retains its observers.
+        let observer: &AnyObject = unsafe { &*(self as *const Self).cast() };
+        // SAFETY: the observer was registered by this method and is removed once.
+        unsafe {
+            center.removeObserver(observer);
         }
     }
 }
@@ -2068,52 +2558,206 @@ pub fn page_scroll_shell(mtm: MainThreadMarker) -> Retained<NSScrollView> {
     scroll
 }
 
-/// Builds a pane document (centered 760 pt column + stack) without installing the clip-width
-/// constraint; the controller activates that only while the document is attached.
-pub fn page_document(mtm: MainThreadMarker, stack: &NSStackView) -> Retained<NSView> {
-    let doc = FlippedView::new(mtm);
-    doc.setTranslatesAutoresizingMaskIntoConstraints(false);
-    doc.setContentHuggingPriority_forOrientation(
-        NSLayoutPriorityDefaultLow,
-        NSLayoutConstraintOrientation::Horizontal,
-    );
-    doc.setContentCompressionResistancePriority_forOrientation(
-        1.0,
-        NSLayoutConstraintOrientation::Horizontal,
-    );
-    let column = NSView::new(mtm);
-    column.setTranslatesAutoresizingMaskIntoConstraints(false);
-    doc.addSubview(&column);
-    column
-        .topAnchor()
-        .constraintEqualToAnchor(&doc.topAnchor())
-        .setActive(true);
-    column
-        .centerXAnchor()
-        .constraintEqualToAnchor(&doc.centerXAnchor())
-        .setActive(true);
-    doc.bottomAnchor()
-        .constraintEqualToAnchor(&column.bottomAnchor())
-        .setActive(true);
-    column
-        .widthAnchor()
-        .constraintLessThanOrEqualToAnchor(&doc.widthAnchor())
-        .setActive(true);
-    column
-        .widthAnchor()
-        .constraintLessThanOrEqualToConstant(760.0)
-        .setActive(true);
-    let fill = column
-        .widthAnchor()
-        .constraintEqualToAnchor(&doc.widthAnchor());
-    fill.setPriority(250.0);
-    fill.setActive(true);
+/// The built page document's responsive layout: the centered column, the body that either stacks
+/// its two columns or puts them side by side, and the constraints that switch between the two.
+/// It owns no frames; Auto Layout derives every one from the page stack and the detail width.
+pub struct PageLayout {
+    body: Retained<NSStackView>,
+    left: Retained<NSStackView>,
+    right: Retained<NSStackView>,
+    max_width: Retained<NSLayoutConstraint>,
+    /// In the one-column page each column fills the body, so rows keep the exact existing width.
+    narrow_left: Retained<NSLayoutConstraint>,
+    narrow_right: Retained<NSLayoutConstraint>,
+    /// The gutter the rows had where the one-column page stacked the two groups.
+    single_gap: f64,
+    two_column: Cell<bool>,
+}
 
-    stack.setTranslatesAutoresizingMaskIntoConstraints(false);
-    column.addSubview(stack);
-    pin(stack, &column, 0.0, 0.0, 0.0, 0.0);
+impl PageLayout {
+    /// Applies `mode` and reports whether it changed. Resize calls this every pass; the cheap
+    /// comparison keeps the constraint churn at the breakpoint crossings only.
+    pub fn set_mode(&self, mode: SettingsLayoutMode) -> bool {
+        let two_column = mode.is_two_column();
+        if self.two_column.replace(two_column) == two_column {
+            return false;
+        }
+        self.max_width.setConstant(f64::from(mode.max_width()));
+        self.narrow_left.setActive(!two_column);
+        self.narrow_right.setActive(!two_column);
+        if two_column {
+            self.body
+                .setOrientation(NSUserInterfaceLayoutOrientation::Horizontal);
+            self.body
+                .setDistribution(NSStackViewDistribution::FillEqually);
+            self.body.setAlignment(NSLayoutAttribute::Top);
+            self.body.setSpacing(f64::from(mode.column_gap()));
+        } else {
+            self.body
+                .setOrientation(NSUserInterfaceLayoutOrientation::Vertical);
+            self.body.setDistribution(NSStackViewDistribution::Fill);
+            self.body.setAlignment(NSLayoutAttribute::Leading);
+            self.body.setSpacing(self.single_gap);
+        }
+        true
+    }
 
-    Retained::into_super(doc)
+    /// The page's logical top-level rows in build order. The page stack holds the header and the
+    /// responsive body; the body holds the two columns. Descending only through those known
+    /// containers keeps cards opaque, exactly like the old direct arranged-subview roster.
+    pub fn rows(&self, page: &NSStackView) -> Vec<Retained<NSView>> {
+        let mut rows = Vec::new();
+        for view in page.arrangedSubviews().iter() {
+            let is_body = std::ptr::eq(
+                &*view as *const NSView,
+                &*self.body as *const NSStackView as *const NSView,
+            );
+            if is_body {
+                for column in [&self.left, &self.right] {
+                    for row in column.arrangedSubviews().iter() {
+                        rows.push(row);
+                    }
+                }
+            } else {
+                rows.push(view);
+            }
+        }
+        rows
+    }
+}
+
+/// Builds the page's two-column scaffold without installing a document. The builder adds the
+/// header to `page`, and each top-level section/card/note to `left` or `right` in build order;
+/// [`PageScaffold::document`] then attaches the responsive body and wraps everything in the
+/// centered page document.
+pub struct PageScaffold {
+    pub page: Retained<NSStackView>,
+    pub left: Retained<NSStackView>,
+    pub right: Retained<NSStackView>,
+    body: Retained<NSStackView>,
+    narrow_left: Retained<NSLayoutConstraint>,
+    narrow_right: Retained<NSLayoutConstraint>,
+    single_gap: f64,
+    mode: SettingsLayoutMode,
+}
+
+impl PageScaffold {
+    /// `single_gap` is the vertical spacing the old one-column stack had between the two groups
+    /// at the seam (so the two groups stack with exactly the previous spacing).
+    pub fn new(mtm: MainThreadMarker, mode: SettingsLayoutMode, single_gap: f64) -> Self {
+        let page = vstack(mtm, 0.0);
+        let body = vstack(mtm, single_gap);
+        let left = vstack(mtm, 0.0);
+        let right = vstack(mtm, 0.0);
+        body.addArrangedSubview(&left);
+        body.addArrangedSubview(&right);
+        let narrow_left = left
+            .widthAnchor()
+            .constraintEqualToAnchor(&body.widthAnchor());
+        let narrow_right = right
+            .widthAnchor()
+            .constraintEqualToAnchor(&body.widthAnchor());
+        let scaffold = Self {
+            page,
+            left,
+            right,
+            body,
+            narrow_left,
+            narrow_right,
+            single_gap,
+            mode,
+        };
+        if mode.is_two_column() {
+            scaffold
+                .body
+                .setOrientation(NSUserInterfaceLayoutOrientation::Horizontal);
+            scaffold
+                .body
+                .setDistribution(NSStackViewDistribution::FillEqually);
+            scaffold.body.setAlignment(NSLayoutAttribute::Top);
+            scaffold.body.setSpacing(f64::from(mode.column_gap()));
+        } else {
+            scaffold.narrow_left.setActive(true);
+            scaffold.narrow_right.setActive(true);
+        }
+        scaffold
+    }
+
+    /// Attaches the body under the header and builds the pane document (centered column with
+    /// the mode's width cap + stack) without installing the clip-width constraint; the controller
+    /// activates that only while the document is attached.
+    pub fn document(self, mtm: MainThreadMarker) -> (Retained<NSView>, PageLayout) {
+        let PageScaffold {
+            page,
+            left,
+            right,
+            body,
+            narrow_left,
+            narrow_right,
+            single_gap,
+            mode,
+        } = self;
+        page.addArrangedSubview(&body);
+        let body_width = body
+            .widthAnchor()
+            .constraintEqualToAnchor(&page.widthAnchor());
+        body_width.setPriority(NSLayoutPriorityDefaultHigh);
+        body_width.setActive(true);
+
+        let doc = FlippedView::new(mtm);
+        doc.setTranslatesAutoresizingMaskIntoConstraints(false);
+        doc.setContentHuggingPriority_forOrientation(
+            NSLayoutPriorityDefaultLow,
+            NSLayoutConstraintOrientation::Horizontal,
+        );
+        doc.setContentCompressionResistancePriority_forOrientation(
+            1.0,
+            NSLayoutConstraintOrientation::Horizontal,
+        );
+        let column = NSView::new(mtm);
+        column.setTranslatesAutoresizingMaskIntoConstraints(false);
+        doc.addSubview(&column);
+        column
+            .topAnchor()
+            .constraintEqualToAnchor(&doc.topAnchor())
+            .setActive(true);
+        column
+            .centerXAnchor()
+            .constraintEqualToAnchor(&doc.centerXAnchor())
+            .setActive(true);
+        doc.bottomAnchor()
+            .constraintEqualToAnchor(&column.bottomAnchor())
+            .setActive(true);
+        column
+            .widthAnchor()
+            .constraintLessThanOrEqualToAnchor(&doc.widthAnchor())
+            .setActive(true);
+        let max_width = column
+            .widthAnchor()
+            .constraintLessThanOrEqualToConstant(f64::from(mode.max_width()));
+        max_width.setActive(true);
+        let fill = column
+            .widthAnchor()
+            .constraintEqualToAnchor(&doc.widthAnchor());
+        fill.setPriority(250.0);
+        fill.setActive(true);
+
+        page.setTranslatesAutoresizingMaskIntoConstraints(false);
+        column.addSubview(&page);
+        pin(&page, &column, 0.0, 0.0, 0.0, 0.0);
+
+        let layout = PageLayout {
+            body,
+            left,
+            right,
+            max_width,
+            narrow_left,
+            narrow_right,
+            single_gap,
+            two_column: Cell::new(mode.is_two_column()),
+        };
+        (Retained::into_super(doc), layout)
+    }
 }
 
 pub fn observe_scroll_edge(target: &AnyObject, scroll: &NSScrollView) {

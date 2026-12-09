@@ -26,7 +26,11 @@ Defaults:
 Set `GLANCE_EVIDENCE_ROOT` to move the root (for example a larger disk). The root must be outside
 the checkout; the defaults are.
 
-Tiers are the four test tiers: `hidden`, `visible`, `real-cursor`, `real-display-perf`.
+Tiers are the four test tiers (`hidden`, `visible`, `real-cursor`, `real-display-perf`) plus
+`nightly`, the archive tier for nightly repeats. Nightly keeps its own newest three runs, so it
+never prunes the hidden gate's evidence. The standalone soak still writes under `hidden` (it is a
+hidden-tier process) and therefore competes with the hidden gate; moving it would edit
+`scripts/vsession-soak.sh`, which is in the no-edit list until v1.3.5 is out.
 
 ```sh
 python3 scripts/evidence_archive.py root                  # print the live root
@@ -41,6 +45,14 @@ real-display memory log), `vsession-soak.sh` (standalone soak), `vsession-away-b
 decisive record) and `gate-settings.sh` (hidden artifacts / visible log). An
 explicit `VSESSION_SOAK_OUT`, `GLANCE_AWAY_OUT`, `GLANCE_GATE_OUT` or `GLANCE_GATE_ARTIFACTS`
 still wins for a deliberate local run.
+
+A `--final --visible-only` run does not start the hidden tier. `glance-gate proved` must print
+exactly one `GLANCE_PROOF {json}` line; `scripts/vsession-proof-check.py` checks its schema, one
+run id, lanes and slots 1, the app and runner hashes, the proving journal hash and exactly the
+hidden stages in `scripts/glance-proof-stages.txt`. The script copies the checked output to
+`real-display-perf/<run>/hidden-proof.txt` beside the visible memory log, and the final verdict
+repeats it. The proof itself lives in the runner's verdict store
+(`target/glance-gate/verdicts` by default, or `--store DIR`), not in the evidence archive.
 
 ## What stays in the repository
 

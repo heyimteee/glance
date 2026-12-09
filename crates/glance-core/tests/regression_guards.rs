@@ -410,7 +410,160 @@ fn reg_178_ws_no_go_fixtures() {
     assert!(ws_point_allowed(user_window.0, user_window.1, true, true));
 }
 
+// REG-T156-1: the WindowServer's cursor is a window at the cursor level, owned by the
+// WindowServer process. It hides by itself, so it is not a user window; identity is the owner
+// plus the level, never the window id or the size.
+fn is_system_cursor_window(owner_is_window_server: bool, layer: i32, cursor_level: i32) -> bool {
+    owner_is_window_server && layer == cursor_level
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct FixtureWindow {
+    bounds: String,
+    onscreen: bool,
+    layer: i32,
+}
+
+type FixtureWindowMap = std::collections::BTreeMap<i32, FixtureWindow>;
+
+/// tuples: id, owner is WindowServer, layer, on-screen, bounds
+fn fixture_user_windows(
+    records: &[(i32, bool, i32, bool, &str)],
+    cursor_level: i32,
+) -> FixtureWindowMap {
+    records
+        .iter()
+        .filter(|(_, owner_is_window_server, layer, _, _)| {
+            !is_system_cursor_window(*owner_is_window_server, *layer, cursor_level)
+        })
+        .map(|(id, _, layer, onscreen, bounds)| {
+            (
+                *id,
+                FixtureWindow {
+                    bounds: (*bounds).to_string(),
+                    onscreen: *onscreen,
+                    layer: *layer,
+                },
+            )
+        })
+        .collect()
+}
+
+fn fixture_user_window_diff(
+    before: &[(i32, bool, i32, bool, &str)],
+    after: &[(i32, bool, i32, bool, &str)],
+    cursor_level: i32,
+) -> (Vec<i32>, Vec<i32>, Vec<i32>) {
+    let before = fixture_user_windows(before, cursor_level);
+    let after = fixture_user_windows(after, cursor_level);
+    let mut closed = Vec::new();
+    let mut moved = Vec::new();
+    let mut added = Vec::new();
+    for (id, b) in &before {
+        match after.get(id) {
+            None => closed.push(*id),
+            Some(a) if a.bounds != b.bounds => moved.push(*id),
+            Some(_) => {}
+        }
+    }
+    for id in after.keys() {
+        if !before.contains_key(id) {
+            added.push(*id);
+        }
+    }
+    (closed, moved, added)
+}
+
+// REG-T156-1: the recorded run 20261207T124727 had only WindowServer's cursor window id 2
+// (28x40 at the cursor level) disappear; every other close/move/add, at any level, still fails.
+#[test]
+fn reg_t156_1_system_cursor_is_not_a_user_window() {
+    // CGWindowLevelForKey(.cursorWindow) on the recorded host; the Swift fixture prints the same.
+    const CURSOR: i32 = 2_147_483_630;
+    let recorded = [
+        (2, true, CURSOR, true, "451.0,611.0,28.0,40.0"),
+        (67, false, -2_147_483_601, true, "8.0,39.0,180.0,180.0"),
+        (45632, false, 24, true, "0.0,0.0,1800.0,1169.0"),
+        (107258, false, 24, true, "0.0,0.0,1800.0,39.0"),
+    ];
+    let after = &recorded[1..];
+    assert_eq!(
+        fixture_user_window_diff(&recorded, after, CURSOR),
+        (vec![], vec![], vec![])
+    );
+    assert!(!fixture_user_windows(&recorded, CURSOR).contains_key(&2));
+    assert_eq!(
+        fixture_user_windows(&recorded, CURSOR)
+            .keys()
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![67, 45632, 107258]
+    );
+    assert_eq!(
+        fixture_user_window_diff(
+            &recorded[..1],
+            &[(3, true, CURSOR, true, "600.0,500.0,28.0,40.0")],
+            CURSOR
+        ),
+        (vec![], vec![], vec![])
+    );
+
+    let normal = &recorded[1..];
+    let closed: Vec<_> = normal.iter().copied().filter(|r| r.0 != 45632).collect();
+    assert_eq!(
+        fixture_user_window_diff(normal, &closed, CURSOR),
+        (vec![45632], vec![], vec![])
+    );
+    let mut moved = normal.to_vec();
+    moved[0].4 = "28.0,39.0,180.0,180.0";
+    assert_eq!(
+        fixture_user_window_diff(normal, &moved, CURSOR),
+        (vec![], vec![67], vec![])
+    );
+    let mut added = normal.to_vec();
+    added.push((9001, false, 0, true, "0.0,0.0,10.0,10.0"));
+    assert_eq!(
+        fixture_user_window_diff(normal, &added, CURSOR),
+        (vec![], vec![], vec![9001])
+    );
+
+    // A floating window is a user window too.
+    assert_eq!(
+        fixture_user_window_diff(
+            &[(77, false, 3, true, "100.0,100.0,200.0,200.0")],
+            &[],
+            CURSOR
+        ),
+        (vec![77], vec![], vec![])
+    );
+    // A non-WindowServer window at the cursor level still fails.
+    assert_eq!(
+        fixture_user_window_diff(
+            &[(2, false, CURSOR, true, "451.0,611.0,28.0,40.0")],
+            &[],
+            CURSOR
+        ),
+        (vec![2], vec![], vec![])
+    );
+    // The cursor id and size are not identity: the same shape at layer 0 is a user window.
+    assert_eq!(
+        fixture_user_window_diff(&[(2, false, 0, true, "451.0,611.0,28.0,40.0")], &[], CURSOR),
+        (vec![2], vec![], vec![])
+    );
+    // Only the cursor level is special; another WindowServer window still fails.
+    assert_eq!(
+        fixture_user_window_diff(
+            &[(88, true, 24, true, "0.0,0.0,1800.0,1169.0")],
+            &[],
+            CURSOR
+        ),
+        (vec![88], vec![], vec![])
+    );
+}
+
 // REG-158: the tier map must be enforced by executable gate steps, not comments.
+// FAST-135 (user approval 2026-12-08): a final visible-only run replaces the hidden tier with
+// the stored proof that the full hidden gate and soak passed for the same app.
 #[test]
 fn reg_158_gate_tier_steps_are_executable_not_comments() {
     assert!(!active_line(
@@ -429,6 +582,10 @@ fn reg_158_gate_tier_steps_are_executable_not_comments() {
         "xcrun swiftc -O \"$ROOT/scripts/real_input_gate.swift\"",
         "real_input_gate.swift"
     ));
+    let gate = read("scripts/verify-release-gate.sh");
+    assert!(active_line(&gate, "--visible-only"));
+    assert!(active_line(&gate, "PROOF_ARGS=(proved --root"));
+    assert!(active_line(&gate, "--require-live-app"));
 }
 
 /// The v1.2 Settings bug: open/focus/pane appearance did not re-read Calendar authorization.
@@ -1621,7 +1778,9 @@ fn reg_000_every_ledger_entry_has_a_resolvable_tagged_test() {
     );
 
     // Every tier used by the ledger must be exercised by executable release-gate code. The
-    // away bundle owns visible/real-cursor; comments do not satisfy this.
+    // visible tier is the away bundle (--recalibrate) and the visible-only final memory stages;
+    // a final visible-only run proves the hidden tier from stored verdicts and starts nothing
+    // hidden (FAST-135, 2026-12-08).
     let gate = read("scripts/verify-release-gate.sh");
     let away = read("scripts/vsession-away-bundle.sh");
     let tier_steps: [(&str, &str, &str); 8] = [
@@ -1644,6 +1803,14 @@ fn reg_000_every_ledger_entry_has_a_resolvable_tagged_test() {
             "release gate has no executable {tier} step ({step})"
         );
     }
+    assert!(
+        active_line(&gate, "--visible-only"),
+        "the final visible-only path must be an executable gate step"
+    );
+    assert!(
+        active_line(&gate, "PROOF_ARGS=(proved --root"),
+        "the final visible-only path must run glance-gate proved, not only say so in a comment"
+    );
     assert!(
         active_line(&gate, "vsession-away-bundle.sh"),
         "release gate must invoke the away bundle for visible/real-cursor"
@@ -1853,7 +2020,8 @@ fn reg_181_real_gate_aborts_restore_before_exit() {
 }
 
 /// A final release needs a matching one-time real-cursor calibration; missing or stale
-/// environment/tool-binary records fail closed with "calibration required".
+/// environment/tool-binary records fail closed with "calibration required". FAST-135 keeps the
+/// ten real-cursor rounds and adds the visible-only proof path; schema 6 is the record shape.
 // REG-182: see docs/regressions.md
 #[test]
 fn reg_182_final_requires_matching_calibration() {
@@ -1869,6 +2037,16 @@ fn reg_182_final_requires_matching_calibration() {
         gate.contains("--hidden") && gate.contains("HIDDEN=1"),
         "the hidden final path must exist (releases no longer need the user away)"
     );
+    assert!(
+        gate.contains("--visible-only") && gate.contains("--require-live-app"),
+        "final visible-only must prove the hidden tier and bind the record to the proved app"
+    );
+    assert!(
+        gate.contains("--expect-runner")
+            && gate.contains("--stop-after-proof")
+            && gate.contains("vsession-proof-check.py"),
+        "final visible-only must check the strict proof line and offer --stop-after-proof"
+    );
     let calibration = read("scripts/vsession-calibration.py");
     assert!(
         calibration.contains("macos_build")
@@ -1878,6 +2056,27 @@ fn reg_182_final_requires_matching_calibration() {
             && calibration.contains("no record")
             && calibration.contains("run-dir"),
         "the calibration record must bind macOS build, hardware, display, tool binaries and protocol"
+    );
+    assert!(
+        calibration.contains("SCHEMA = 6")
+            && calibration.contains("REQUIRED_CURRENT_ROUNDS = 10")
+            && calibration.contains("OPTIONAL_EVIDENCE"),
+        "schema 6 keeps ten real-cursor rounds and makes REG-154/hidden Settings optional"
+    );
+    assert!(
+        calibration.contains("numbers_ok")
+            && calibration.contains("GATE done")
+            && calibration.contains("shipped_level"),
+        "the record needs GATE done, every certified number and the shipped window level"
+    );
+    assert!(
+        workspace_root()
+            .join("scripts/vsession-proof-check.py")
+            .is_file()
+            && workspace_root()
+                .join("scripts/glance-proof-stages.txt")
+                .is_file(),
+        "the strict proof checker and the committed hidden-stage list must exist"
     );
     assert!(
         workspace_root()
@@ -2024,13 +2223,18 @@ fn reg_188_final_requires_production_code_identity() {
     assert!(
         identity.contains("--remove-signature")
             && identity.contains("executable_sha256")
-            && identity.contains("ALLOWED_PLIST_DIFF"),
-        "the identity proof must compare unsigned executables and allowed plist keys"
+            && identity.contains("ALLOWED_PLIST_DIFF")
+            && identity.contains("dev-dev"),
+        "the identity proof must compare unsigned executables and allowed plist keys, including the proved-vs-measured dev pair"
     );
     let gate = read("scripts/verify-release-gate.sh");
     assert!(
         gate.contains("vsession-app-identity.py") && gate.contains("production app identity"),
         "final must refuse a production identity mismatch"
+    );
+    assert!(
+        gate.contains("--pair dev-dev") && gate.contains("proved app and the measured app"),
+        "visible-only final must compare the proved app with the measured release build"
     );
 }
 

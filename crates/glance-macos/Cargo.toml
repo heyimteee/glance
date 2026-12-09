@@ -92,6 +92,7 @@ objc2-app-kit = { workspace = true, features = [
 objc2-core-foundation = { workspace = true, features = [
     "std",
     "bitflags",
+    "block2",
     "objc2",
     "CFArray",
     "CFBase",
@@ -270,4 +271,8 @@ harness = false
 
 [[test]]
 name = "settings_interaction_live"
+harness = false
+
+[[test]]
+name = "settings_key_policy_live"
 harness = false

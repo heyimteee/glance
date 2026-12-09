@@ -36,7 +36,7 @@ func sendCommand(_ session: VSSession, _ line: String, timeout: Double = 8.0) th
     }
     close(fd)
     var found: [String: Any]?
-    let ok = waitUntil(timeout: timeout) {
+    let ok = waitUntil(timeout: timeout, poll: answerPollSeconds) {
         let (lines, _) = logLines(session.logPath, from: offset)
         for object in lines where (object["event"] as? String) == "cmd_done" &&
             (object["id"] as? NSNumber)?.uint64Value == id {
@@ -56,7 +56,7 @@ func startSession(appPath: String, id: String, hidden: Bool, dylib: String,
                   activationDebug: String? = nil, tracking: Bool = true,
                   pixelRule: Bool = true, extraEnv: [String: String] = [:],
                   config: [String: String] = [:], appArgs: [String] = [],
-                  shelfText: String? = nil) throws -> VSSession {
+                  shelfText: String? = nil, settingsQa: Bool = true) throws -> VSSession {
     let identity = try appIdentity(appPath)
     let allowedRoot = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("dev/glance-v13", isDirectory: true)
@@ -136,8 +136,12 @@ func startSession(appPath: String, id: String, hidden: Bool, dylib: String,
     environment["HOME"] = home.path
     environment["GLANCE_DATA_DIR"] = dataDir.path
     // Harness placement: QA_DIR also keeps the overlay's QA lifecycle (the prototype's working
-    // setup). The activation scenario opts into the old activation path explicitly.
-    environment["GLANCE_SETTINGS_QA_DIR"] = qaDir.path
+    // setup). The activation scenario opts into the old activation path explicitly. A scenario
+    // that must exercise the shipped Settings focus path passes `settingsQa: false`: the QA
+    // branch keys and activates the panel explicitly and would hide the product rule (#155).
+    if settingsQa {
+        environment["GLANCE_SETTINGS_QA_DIR"] = qaDir.path
+    }
     if let activationDebug {
         environment["GLANCE_SETTINGS_ACTIVATION_DEBUG"] = activationDebug
     }
@@ -198,7 +202,7 @@ func startSession(appPath: String, id: String, hidden: Bool, dylib: String,
         throw fail("dylib refused to install: \(jsonString(abort))")
     }
     guard installed else {
-        try? stopSession(session, quiet: true)
+        try? stopSession(session)
         throw fail("dylib did not install within 15 s; app log: \(tail(appLog.path))")
     }
 
@@ -215,19 +219,21 @@ func startSession(appPath: String, id: String, hidden: Bool, dylib: String,
         return false
     }
     guard sawWindow else {
-        try? stopSession(session, quiet: true)
+        try? stopSession(session)
         throw fail("app has no window after 12 s")
     }
     let preflight = try sendCommand(session, "preflight", timeout: 10)
     guard let result = preflight["result"] as? [String: Any],
           (result["ok"] as? Bool) == true else {
-        try? stopSession(session, quiet: true)
+        try? stopSession(session)
         throw fail("preflight failed: \(jsonString(preflight))")
     }
     return session
 }
 
-func stopSession(_ session: VSSession, quiet: Bool = false) throws {
+@discardableResult
+func stopSession(_ session: VSSession, quiet: Bool = false) throws -> [String: Any] {
+    _ = quiet  // kept for the scenario runner's call site; the caller prints the answer
     if processAlive(session.pid) {
         let path = processPath(session.pid)
         let stamp = processStartStamp(session.pid)
@@ -253,7 +259,7 @@ func stopSession(_ session: VSSession, quiet: Bool = false) throws {
        owner.trimmingCharacters(in: .whitespacesAndNewlines) == session.id {
         try? FileManager.default.removeItem(at: lockDir)
     }
-    if !quiet { printJSON(["ok": true, "stopped": session.pid, "run_dir": session.runDir]) }
+    return ["ok": true, "stopped": session.pid, "run_dir": session.runDir]
 }
 
 func tail(_ path: String, lines: Int = 20) -> String {

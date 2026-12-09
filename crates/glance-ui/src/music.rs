@@ -18,8 +18,8 @@ use glance_core::media::{
     format_media_time, progress_fraction,
 };
 use glance_core::media_time::{
-    COMPACT_TIME_ROW_GAP, SEEK_TIME_FONT_SIZE, UNKNOWN_MEDIA_TIME_TEXT,
-    compact_time_available_label_width, compact_time_font_and_width, media_time_label_width,
+    COMPACT_TIME_ROW_GAP, COMPACT_TIME_SLASH_WIDTH, SEEK_TIME_FONT_SIZE, UNKNOWN_MEDIA_TIME_TEXT,
+    compact_time_available_width, compact_time_row_layout, media_time_label_width,
 };
 use glance_core::motion::MotionSpec;
 use glance_core::platform::PlatformEvent;
@@ -39,6 +39,7 @@ pub const KEY_COMPACT_SPECTRUM: &str = "music-compact-spectrum";
 pub const KEY_COMPACT_META: &str = "music-compact-meta";
 pub const KEY_COMPACT_TIME: &str = "music-compact-time";
 pub const KEY_COMPACT_ELAPSED: &str = "music-compact-elapsed";
+pub const KEY_COMPACT_SLASH: &str = "music-compact-slash";
 pub const KEY_COMPACT_DURATION: &str = "music-compact-duration";
 pub const KEY_MUSIC_CARD: &str = "slot-media";
 pub const KEY_EXPANDED_ART: &str = "music-expanded-art";
@@ -479,7 +480,9 @@ pub fn compact_pill_view(state: &NotchShellState) -> El {
     let track = media.track();
 
     let geometry = state.machine().geometry();
-    let compact = NotchDimensions::compact_pill(geometry);
+    let layout = state.machine().app_config().compact_pill_layout;
+    let minimal = layout == glance_core::config::CompactPillLayout::Minimal;
+    let compact = NotchDimensions::compact_pill_for_layout(geometry, layout);
     let wing_width = ((compact.core_width - geometry.width) * 0.5).max(0.0);
     // Keep the whole metadata group outside the actual hardware housing, then let the
     // title/artist ellipsize inside the remaining outer padding. A fixed 80 pt column only
@@ -588,14 +591,30 @@ pub fn compact_pill_view(state: &NotchShellState) -> El {
     // time cluster right-aligned 12 pt before the centered camera housing.
     let left_wing_content_width = (wing_width - COMPACT_INNER_PAD - COMPACT_INNER_PAD).max(0.0);
     let spectrum_width = SPECTRUM_BAR_STRIDE * (SPECTRUM_BARS as f32 - 1.0) + SPECTRUM_BAR_WIDTH;
-    let available_label_width =
-        compact_time_available_label_width(left_wing_content_width, spectrum_width);
-    let (time_font_size, time_label_width) =
-        compact_time_font_and_width(available_label_width, duration_secs);
+    let available_time_width =
+        compact_time_available_width(left_wing_content_width, spectrum_width);
+    let duration_text = duration_known.then(|| format_media_time(duration_secs));
+    // One rule owns the row's pieces: the Rune fallback and the native layer share these exact
+    // boxes. The elapsed box is right-aligned, the slash follows it and the duration hugs its
+    // own text, so the three read as the expanded card's `33:34 / 1:00:09`.
+    let time_layout = compact_time_row_layout(
+        0.0,
+        0.0,
+        0.0,
+        "",
+        duration_text.as_deref(),
+        duration_secs,
+        available_time_width,
+    );
+    let time_font_size = time_layout.font_size;
+    let time_label_width = time_layout.elapsed.width;
     let mut time_cluster = row()
         .key(KEY_COMPACT_TIME)
         .items_center()
         .gap(COMPACT_TIME_ROW_GAP)
+        .on_layout_tx(|s: &mut NotchShellState, rect: [f32; 4], tx| {
+            s.set_compact_time_layout(rect, tx);
+        })
         .child(
             text("")
                 .key(KEY_COMPACT_ELAPSED)
@@ -605,18 +624,19 @@ pub fn compact_pill_view(state: &NotchShellState) -> El {
                 .w(time_label_width)
                 .align(rune::Align::End)
                 .single_line()
-                .live_opacity(&visuals.compact_left_opacity)
-                .on_layout_tx(|s: &mut NotchShellState, rect: [f32; 4], tx| {
-                    s.set_compact_elapsed_layout(rect, tx);
-                }),
+                .live_opacity(&visuals.compact_left_opacity),
         );
-    if duration_known {
+    if let Some(duration_box) = time_layout.duration {
         time_cluster = time_cluster
             .child(
                 text("/")
+                    .key(KEY_COMPACT_SLASH)
                     .font(theme::number(time_font_size, 500.0))
                     .color(theme::notch::ink_tertiary())
-                    .single_line(),
+                    .w(COMPACT_TIME_SLASH_WIDTH)
+                    .align(rune::Align::Center)
+                    .single_line()
+                    .live_opacity(&visuals.compact_left_opacity),
             )
             .child(
                 text("")
@@ -624,23 +644,29 @@ pub fn compact_pill_view(state: &NotchShellState) -> El {
                     .live_text(&visuals.duration_label)
                     .font(theme::number(time_font_size, 500.0))
                     .color(theme::notch::ink_tertiary())
-                    .w(time_label_width)
-                    .align(rune::Align::End)
+                    .w(duration_box.width)
+                    .align(rune::Align::Start)
                     .single_line()
-                    .live_opacity(&visuals.compact_left_opacity)
-                    .on_layout_tx(|s: &mut NotchShellState, rect: [f32; 4], tx| {
-                        s.set_compact_duration_layout(rect, tx);
-                    }),
+                    .live_opacity(&visuals.compact_left_opacity),
             );
     }
-    let left_wing = row()
-        .w(left_wing_content_width)
-        .items_center()
-        .child(spectrum)
-        .child(spacer())
-        .child(time_cluster);
+    let left_wing = if minimal {
+        // Tight wing: the 3 synth bars alone, centred in the 24 pt content column.
+        row()
+            .w(left_wing_content_width)
+            .justify_center()
+            .items_center()
+            .child(spectrum)
+    } else {
+        row()
+            .w(left_wing_content_width)
+            .items_center()
+            .child(spectrum)
+            .child(spacer())
+            .child(time_cluster)
+    };
 
-    row()
+    let mut root = row()
         .key("notch-compact-inner")
         .label(
             media
@@ -655,8 +681,11 @@ pub fn compact_pill_view(state: &NotchShellState) -> El {
         .gap(7.0)
         .child(left_wing)
         .child(spacer())
-        .child(artwork)
-        .child(meta)
+        .child(artwork);
+    if !minimal {
+        root = root.child(meta);
+    }
+    root
 }
 
 /// Renders the centered expanded Home Music player wrapped in [`rune::memo`] so high-

@@ -9,6 +9,7 @@
 # for the hidden all-vs-minimal self-check.
 set -eu
 case " $* " in
+    *" --hidden-only "*) ;;
     *" --user-approved-away "*) ;;
     *) echo "ABORT: visible/real runs require --user-approved-away <token>" >&2; exit 64 ;;
 esac

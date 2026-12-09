@@ -5,7 +5,7 @@
 //! `visible && active_tab == SettingsTab::MemoryAndPerformance`.
 
 use crate::calendar::CalendarAuthStatus;
-use crate::config::{AppConfig, FullscreenAutoHide};
+use crate::config::{AppConfig, CompactPillLayout, FullscreenAutoHide};
 use crate::display::DisplayGeometry;
 use crate::machine::NotchPhase;
 use crate::media_adapter::{MediaHelperInfo, MediaHelperStatus};
@@ -39,9 +39,10 @@ pub const DEEP_DORMANT_PRESETS_SECS: &[u64] = &[15, 30, 60, 120, 300];
 /// only through `GLANCE_SETTINGS_ACTIVATION_DEBUG`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsOpenMode {
-    /// User-initiated open: key the panel. The shipped non-activating panel keeps the user's
-    /// app frontmost; only the debug activation modes activate Glance, and closing never
-    /// restores another app.
+    /// User-initiated open: the panel may become key, but only when Glance is already active
+    /// (see [`settings_may_take_keys`]). The shipped non-activating panel keeps the user's app
+    /// frontmost; only the debug activation modes activate Glance, and closing never restores
+    /// another app.
     Focused,
     /// Background/gate: `show()` only; no activation, key request, or focus capture.
     Background,
@@ -59,6 +60,258 @@ impl SettingsOpenMode {
     pub const fn should_focus(self) -> bool {
         matches!(self, Self::Focused)
     }
+}
+
+/// What would make the Settings panel key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsKeyTrigger {
+    /// The panel is being ordered front.
+    Open,
+    /// The user clicked inside the panel.
+    Click,
+}
+
+/// The one rule for whether the Settings panel may become the key window.
+///
+/// Settings is a non-activating `NSPanel`: AppKit can make it key while Glance stays inactive,
+/// and the WindowServer then sends the user's keystrokes to a Settings window with no focused
+/// field. The shipped contract (ADR 0003, #97) is that Settings never takes focus from the app
+/// the user is using. Therefore:
+///
+/// - a background/gate open never takes the keyboard;
+/// - a user open takes it on open only when Glance is already the active app;
+/// - a click inside the panel is the user deliberately handing Settings the keyboard, so it may
+///   key the panel even while Glance stays inactive.
+pub const fn settings_may_take_keys(
+    mode: SettingsOpenMode,
+    trigger: SettingsKeyTrigger,
+    glance_active: bool,
+) -> bool {
+    match mode {
+        SettingsOpenMode::Background => false,
+        SettingsOpenMode::Focused => match trigger {
+            SettingsKeyTrigger::Open => glance_active,
+            SettingsKeyTrigger::Click => true,
+        },
+    }
+}
+
+/// Where the click-to-keyboard handover of a non-key Settings panel currently is (#155).
+///
+/// `Waiting` is the shipped resting state: the panel is open but not key, and the next click
+/// may start a handover. `ClickInFlight` means the click's page change is happening and no key
+/// request may run yet. `HandoverDue` means the click has ended but its Core Animation
+/// transaction has not committed. `Committed` means the transaction is committed and a
+/// post-click display tick is still owed. `Presented` is the boundary where the click has
+/// ended, the transaction has committed and a post-click tick has arrived: the one key
+/// request. `Key` means the panel owns the keyboard and a new click is ordinary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsKeyPhase {
+    Waiting,
+    ClickInFlight,
+    HandoverDue,
+    Committed,
+    Presented,
+    Key,
+}
+
+impl SettingsKeyPhase {
+    /// True while a click handover can still be completed or cancelled. Every phase from the
+    /// click's start through the emitted key request is live; `Presented` is the window between
+    /// the commit observer asking for the key and the next normal main-run-loop turn acting on
+    /// it. A workspace activation drops all of them; `Waiting` and `Key` have no pending
+    /// handover.
+    pub const fn is_pending(self) -> bool {
+        matches!(
+            self,
+            Self::ClickInFlight | Self::HandoverDue | Self::Committed | Self::Presented
+        )
+    }
+}
+
+/// The only side effect the pure handover machine can ask the adapter for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsKeyAction {
+    None,
+    /// The click and its frame are both done; re-check the rule and make the panel key once.
+    RequestKey,
+}
+
+/// One owner of "page first, then keyboard".
+///
+/// The macOS adapter feeds it the click boundary, the Core Animation commit boundary and the
+/// display tick. It never derives permission itself: the caller asks
+/// [`settings_may_take_keys`] and passes the answer to [`Self::on_click_began`]. The three
+/// conditions are orthogonal: `click_ended`, `transaction_committed` and `frame_ticked`. A
+/// commit or a tick that settles before the other is remembered; whichever settles second
+/// emits the one `RequestKey`, and only when the click has also ended. A tick alone therefore
+/// never requests the key before the commit (the v135b race), and a tick that lands 44-52 us
+/// before the commit is not thrown away (the wave-2 split into two dropped frames).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SettingsKeyHandover {
+    phase: SettingsKeyPhase,
+    click_ended: bool,
+    transaction_committed: bool,
+    frame_ticked: bool,
+}
+
+impl Default for SettingsKeyHandover {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SettingsKeyHandover {
+    pub const fn new() -> Self {
+        Self {
+            phase: SettingsKeyPhase::Waiting,
+            click_ended: false,
+            transaction_committed: false,
+            frame_ticked: false,
+        }
+    }
+
+    pub const fn phase(&self) -> SettingsKeyPhase {
+        self.phase
+    }
+
+    /// A left mouse-down on a non-key panel. Only a permitted click while `Waiting` starts a
+    /// handover; a refused (background) click and a second click in the same gesture are ordinary
+    /// clicks.
+    pub fn on_click_began(&mut self, may_take_keys: bool) -> SettingsKeyAction {
+        if may_take_keys && self.phase == SettingsKeyPhase::Waiting {
+            self.phase = SettingsKeyPhase::ClickInFlight;
+            self.click_ended = false;
+            self.transaction_committed = false;
+            self.frame_ticked = false;
+        }
+        SettingsKeyAction::None
+    }
+
+    /// The click's dispatch (including a control's tracking loop) has finished.
+    ///
+    /// If both other boundaries already settled, the handover is complete and the key is
+    /// requested now; otherwise the phase remembers which boundary is still owed.
+    pub fn on_click_ended(&mut self) -> SettingsKeyAction {
+        if self.phase != SettingsKeyPhase::ClickInFlight || self.click_ended {
+            return SettingsKeyAction::None;
+        }
+        self.click_ended = true;
+        if self.transaction_committed && self.frame_ticked {
+            self.phase = SettingsKeyPhase::Presented;
+            return SettingsKeyAction::RequestKey;
+        }
+        self.phase = if self.transaction_committed {
+            SettingsKeyPhase::Committed
+        } else {
+            SettingsKeyPhase::HandoverDue
+        };
+        SettingsKeyAction::None
+    }
+
+    /// The Core Animation transaction containing the click's page change has committed.
+    ///
+    /// A commit that arrives before the click ends is remembered. A commit after a remembered
+    /// tick completes the handover and requests the key now: Core Animation has already
+    /// flushed the page transaction, so the key transition cannot run ahead of it. Otherwise
+    /// the commit waits for the next display tick.
+    pub fn on_commit(&mut self) -> SettingsKeyAction {
+        match self.phase {
+            SettingsKeyPhase::ClickInFlight => {
+                self.transaction_committed = true;
+            }
+            SettingsKeyPhase::HandoverDue => {
+                self.transaction_committed = true;
+                if self.frame_ticked {
+                    self.phase = SettingsKeyPhase::Presented;
+                    return SettingsKeyAction::RequestKey;
+                }
+                self.phase = SettingsKeyPhase::Committed;
+            }
+            SettingsKeyPhase::Committed
+            | SettingsKeyPhase::Presented
+            | SettingsKeyPhase::Waiting
+            | SettingsKeyPhase::Key => {}
+        }
+        SettingsKeyAction::None
+    }
+
+    /// A display tick. A tick during the click or before the commit is remembered, never acted
+    /// on; a tick after the commit completes the handover and requests the key exactly once.
+    pub fn on_tick(&mut self) -> SettingsKeyAction {
+        match self.phase {
+            SettingsKeyPhase::ClickInFlight | SettingsKeyPhase::HandoverDue => {
+                self.frame_ticked = true;
+            }
+            SettingsKeyPhase::Committed => {
+                self.frame_ticked = true;
+                self.phase = SettingsKeyPhase::Presented;
+                return SettingsKeyAction::RequestKey;
+            }
+            SettingsKeyPhase::Waiting | SettingsKeyPhase::Presented | SettingsKeyPhase::Key => {}
+        }
+        SettingsKeyAction::None
+    }
+
+    /// The panel is key now (the handover succeeded, or it keyed on open / Preview re-key).
+    pub fn on_keyed(&mut self) {
+        self.phase = SettingsKeyPhase::Key;
+        self.click_ended = false;
+        self.transaction_committed = false;
+        self.frame_ticked = false;
+    }
+
+    /// The panel lost key: the next click must earn the keyboard again.
+    pub fn on_resigned(&mut self) {
+        self.cancel();
+    }
+
+    /// A new open (or reopen) starts a fresh gate.
+    pub fn reset_for_open(&mut self) {
+        self.cancel();
+    }
+
+    /// A close, app switch or cancelled click drops any pending handover.
+    pub fn cancel(&mut self) {
+        self.phase = SettingsKeyPhase::Waiting;
+        self.click_ended = false;
+        self.transaction_committed = false;
+        self.frame_ticked = false;
+    }
+}
+
+/// The window level a Settings panel state asks for (#155).
+///
+/// A non-key panel is a normal window: it is ordered in front when it opens with
+/// `orderFrontRegardless`, and the user clicking another window (same app or another) puts it
+/// behind exactly like any normal window. Only a key panel floats. The harness calibration
+/// keeps the panel above the user's call window at every state; the shipped default never
+/// selects it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsPanelLevel {
+    Normal,
+    Floating,
+    FloatingAbove,
+}
+
+pub const fn settings_panel_level(key: bool, above_discord: bool) -> SettingsPanelLevel {
+    if above_discord {
+        SettingsPanelLevel::FloatingAbove
+    } else if key {
+        SettingsPanelLevel::Floating
+    } else {
+        SettingsPanelLevel::Normal
+    }
+}
+
+/// Whether a WindowServer panel-level change is needed (#155).
+///
+/// `setLevel:` is a real round-trip even when the requested level is the one the panel already
+/// has. The Settings panel is created at the normal level for a non-key open, so a state that
+/// asks for normal is already there; a key state asks for floating and does the one real
+/// transition. One comparison keeps a redundant WindowServer call out of the key path.
+pub const fn settings_level_change_needed(current: isize, desired: isize) -> bool {
+    current != desired
 }
 
 /// Actions emitted by [`SettingsModel`] back to the running notch host.
@@ -111,7 +364,7 @@ pub fn unaccounted_delta_text(kb: i64, narrow: bool) -> String {
 }
 
 /// Displayed application version; the release bump and this label move together.
-pub const APP_VERSION_LABEL: &str = "1.3.4";
+pub const APP_VERSION_LABEL: &str = "1.3.5";
 
 /// Callback type for the host bridge that applies [`SettingsAction`]s.
 pub type SettingsActionSink = Arc<dyn Fn(SettingsAction) + Send + Sync>;
@@ -391,6 +644,16 @@ impl SettingsModel {
             return None;
         }
         self.config.fullscreen_auto_hide = policy;
+        self.bump_revision();
+        Some(SettingsAction::ConfigChanged(Box::new(self.config.clone())))
+    }
+
+    /// Selects how the closed notch presents live music (`Full`, `Minimal`, or `None`).
+    pub fn set_compact_pill_layout(&mut self, layout: CompactPillLayout) -> Option<SettingsAction> {
+        if self.config.compact_pill_layout == layout {
+            return None;
+        }
+        self.config.compact_pill_layout = layout;
         self.bump_revision();
         Some(SettingsAction::ConfigChanged(Box::new(self.config.clone())))
     }
@@ -1389,6 +1652,13 @@ impl SettingsSession {
 
     pub fn set_hover_delay_ms(&mut self, ms: u64) -> bool {
         let action = self.model.set_hover_delay_ms(ms);
+        let changed = action.is_some();
+        self.emit(action);
+        changed
+    }
+
+    pub fn set_compact_pill_layout(&mut self, layout: CompactPillLayout) -> bool {
+        let action = self.model.set_compact_pill_layout(layout);
         let changed = action.is_some();
         self.emit(action);
         changed
