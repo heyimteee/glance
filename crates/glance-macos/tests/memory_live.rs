@@ -1,13 +1,18 @@
-//! Live macOS `procwatch` telemetry & Counting allocator integration test.
+//! Live macOS `procwatch` telemetry & gated counting allocator integration test (#120).
 
 #[global_allocator]
-static ALLOC: procwatch::alloc::Counting = procwatch::alloc::Counting::system();
+static ALLOC: glance_macos::alloc_gate::GatedCountingAlloc =
+    glance_macos::alloc_gate::GatedCountingAlloc::system();
 
 #[cfg(target_os = "macos")]
 fn main() {
     use glance_core::machine::NotchPhase;
     use glance_core::telemetry::{set_artwork_rgba_bytes, set_shelf_thumbnail_bytes};
     use glance_macos::memory::sample_procwatch_telemetry;
+
+    // Counting is conditional (#120): heap figures exist only while the gate is enabled,
+    // which is exactly the state of a shown Memory & Performance pane.
+    let _guard = glance_core::alloc_gate::enable_alloc_counting_guard();
 
     set_artwork_rgba_bytes(65_536);
     set_shelf_thumbnail_bytes(147_456);
@@ -28,11 +33,11 @@ fn main() {
     assert!(sample1.open_fds > 0);
     assert!(
         sample1.heap_live_bytes > 0,
-        "Counting global allocator must report non-zero heap_live_bytes"
+        "enabled gated counting must report non-zero heap_live_bytes"
     );
     assert!(
         sample1.unaccounted_bytes.is_some(),
-        "Counting global allocator must populate procwatch unaccounted()"
+        "enabled gated counting must populate unaccounted bytes"
     );
     assert_eq!(sample1.artwork_bytes, 65_536);
     assert_eq!(sample1.shelf_thumbnail_bytes, 147_456);
