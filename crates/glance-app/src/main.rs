@@ -2472,6 +2472,21 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
                 glance_macos::media_time::apply_media_time_update,
             ));
         });
+        // #183: when the compact ticker reaches a known track end, the native
+        // layer fires this once (guarded per track in core, after a short
+        // settle) instead of ticking past the duration. Probe Now Playing
+        // once — the same bounded probe a hover wake sends — so a
+        // browser/MediaRemote rollover refreshes without waiting for hover.
+        glance_macos::media_time::set_track_end_callback(Some(std::sync::Arc::new(|| {
+            diag::event(Level::Info, "media.track_end_probe").emit();
+            MEDIA_MONITOR.with(|slot| {
+                if let Ok(guard) = slot.try_borrow()
+                    && let Some(monitor) = guard.as_ref()
+                {
+                    monitor.probe_now_playing();
+                }
+            });
+        })));
     }
 
     // Manual live check: `--open-settings memory|general` opens the real Settings window
