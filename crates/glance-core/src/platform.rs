@@ -303,6 +303,15 @@ pub enum PlatformEvent {
         command: MediaCommand,
         now_secs: f64,
     },
+    /// Host OS is about to enter system sleep (`NSWorkspaceWillSleepNotification`).
+    ///
+    /// `now` is a monotonic continuous-clock timestamp in seconds (advances across sleep).
+    SystemWillSleep { now: f64 },
+    /// Host OS woke from system sleep (`NSWorkspaceDidWakeNotification`).
+    ///
+    /// `now` is a monotonic continuous-clock timestamp in seconds; `wall_epoch_secs` is the
+    /// Unix wall-clock timestamp in seconds for calendar day/midnight boundary checks.
+    SystemDidWake { now: f64, wall_epoch_secs: i64 },
 }
 
 /// One selected Shelf payload in a single general-pasteboard write (`Cmd+C`).
@@ -320,6 +329,10 @@ pub enum ShelfClipboardItem {
 pub enum PlatformCommand {
     /// Target the overlay at a specific macOS `CGDirectDisplayID` (`None` = primary display).
     SetOverlayDisplay { display_id: Option<u32> },
+    /// Re-enumerate connected displays, active display UUID, and per-display full-screen
+    /// states from the host OS (e.g. after system wake, when displays may have changed without
+    /// delivering a screen-parameter notification).
+    ReconcileDisplays,
     /// Resize the overlay surface in logical points.
     ResizeOverlay { width: f32, height: f32 },
     /// Configure overlay pointer hit-testing mode (`None` in Dormant eliminates 120 Hz poll).
@@ -503,6 +516,7 @@ pub struct FakePlatform {
     overlay_input: OverlayInputMode,
     overlay_size: Option<(f32, f32)>,
     overlay_display_id: Option<u32>,
+    display_reconcile_requests: u32,
     cache_trim_count: u32,
     exclude_from_capture: bool,
     menu_bar_icon_visible: bool,
@@ -534,6 +548,7 @@ impl FakePlatform {
             overlay_input: OverlayInputMode::None,
             overlay_size: None,
             overlay_display_id: None,
+            display_reconcile_requests: 0,
             cache_trim_count: 0,
             exclude_from_capture: false,
             menu_bar_icon_visible: true,
@@ -593,6 +608,11 @@ impl FakePlatform {
 
     pub const fn overlay_display_id(&self) -> Option<u32> {
         self.overlay_display_id
+    }
+
+    /// How many display-reconciliation requests the machine emitted (e.g. on system wake).
+    pub const fn display_reconcile_requests(&self) -> u32 {
+        self.display_reconcile_requests
     }
 
     pub const fn cache_trim_count(&self) -> u32 {
@@ -734,6 +754,9 @@ impl PlatformBridge for FakePlatform {
             }
             PlatformCommand::SetOverlayDisplay { display_id } => {
                 self.overlay_display_id = *display_id;
+            }
+            PlatformCommand::ReconcileDisplays => {
+                self.display_reconcile_requests = self.display_reconcile_requests.saturating_add(1);
             }
             PlatformCommand::RequestOverlayKeys
             | PlatformCommand::ReleaseOverlayKeys

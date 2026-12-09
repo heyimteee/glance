@@ -1298,3 +1298,83 @@ fn a_fullscreen_hidden_notch_never_arms_a_battery_alert() {
         "a full-screen hidden notch cannot show the alert, so it must not arm its timer"
     );
 }
+
+#[test]
+fn sleep_and_wake_reconcile_deadlines_calendar_media_and_displays() {
+    let mut driver = open_driver();
+    driver.dispatch(PlatformEvent::SetCalendarEnabled(true));
+    driver.dispatch(PlatformEvent::NotchClicked);
+    driver.dispatch(PlatformEvent::CalendarAuthChanged(
+        CalendarAuthStatus::Authorized,
+    ));
+    let monday = 1_763_942_400;
+    let week = glance_e2e::CalendarWeekSnapshot::new(
+        0,
+        monday + 86_400,
+        (0..7)
+            .map(|i| glance_e2e::CalendarDayBounds {
+                start_epoch_secs: monday + i * 86_400,
+                end_epoch_secs: monday + (i + 1) * 86_400,
+                utc_offset_secs: 0,
+                weekday_label: ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][i as usize].into(),
+                date_label: format!("{}", 1 + i),
+            })
+            .collect(),
+        Vec::new(),
+        monday + 3_600,
+    );
+    driver.dispatch(PlatformEvent::CalendarUpdated {
+        snapshot: week,
+        now_epoch_secs: monday + 3_600,
+    });
+    driver.dispatch(PlatformEvent::PointerEnteredNotch);
+    driver.dispatch(PlatformEvent::PointerLeftNotch);
+    assert_eq!(driver.phase(), glance_e2e::NotchPhase::ExpandedNotch);
+    assert!(
+        driver
+            .timers()
+            .iter()
+            .any(|timer| timer.kind == glance_e2e::TimerKind::HoverLeave)
+    );
+    let _ = driver.take_actions();
+
+    driver.dispatch(PlatformEvent::SystemWillSleep { now: 10.0 });
+    assert!(
+        driver.timers().is_empty(),
+        "sleep must quiesce pending timers: {:?}",
+        driver.timers()
+    );
+    let _ = driver.take_actions();
+
+    // Wake after 2 hours (> 60 s deep_dormant_timeout).
+    driver.dispatch(PlatformEvent::SystemDidWake {
+        now: 7_210.0,
+        wall_epoch_secs: monday + 86_400 + 3_600,
+    });
+    let actions = driver.take_actions();
+    assert!(
+        actions.contains(&glance_e2e::PlatformCommand::RefreshCalendar {
+            week: glance_e2e::CalendarWeekRequest::Today,
+        }),
+        "wake must refresh calendar day/week: {actions:?}"
+    );
+    assert!(
+        actions.contains(&glance_e2e::PlatformCommand::ProbeMediaNowPlaying),
+        "wake must probe media playback: {actions:?}"
+    );
+    assert!(
+        actions.contains(&glance_e2e::PlatformCommand::ReconcileDisplays),
+        "wake must reconcile displays: {actions:?}"
+    );
+    assert_eq!(driver.phase(), glance_e2e::NotchPhase::DeepDormant);
+    assert!(
+        driver.timers().is_empty(),
+        "zero overdue timers may remain after long sleep: {:?}",
+        driver.timers()
+    );
+    let state = content(driver.as_ref());
+    assert!(!state.overlay_visible);
+    assert!(state.gpu_parked);
+    assert!(!state.surface_warm);
+    assert!(state.passive_monitor);
+}
