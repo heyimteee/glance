@@ -1,6 +1,93 @@
 import Foundation
 import AppKit
 
+// The synthetic MediaRemote adapter stub, generated per launch for a
+// data scenario that declares GLANCE_MEDIAREMOTE_ADAPTER_DIR. Verbatim
+// from scripts/vsession-compact-time-hidden.sh: it reports a short
+// 0:28 / 4:09 track until the GLANCE_COMPACT_TIME_ADVANCE marker exists,
+// then the long 33:34 / 1:00:09 track the compact-time probe captures.
+let syntheticMediaAdapterScript = #"""
+#!/usr/bin/perl
+use strict;
+use warnings;
+$| = 1;
+my $framework = shift @ARGV;
+my $command = shift @ARGV;
+if (!defined $command) { exit 2; }
+if ($command =~ /TestClient/) {
+    shift @ARGV;
+    exit 0;
+}
+if ($command eq 'test') { exit 0; }
+my $advance = $ENV{GLANCE_COMPACT_TIME_ADVANCE} // '';
+my $long = $advance ne '' && -e $advance;
+my $payload = $long
+  ? '{"bundleIdentifier":"test.browser","title":"Long compact probe","artist":"Synthetic",' .
+    '"durationMicros":3609000000,"elapsedTimeMicros":2014000000,"playbackRate":1,"playing":true}'
+  : '{"bundleIdentifier":"test.browser","title":"Short compact probe","artist":"Synthetic",' .
+    '"durationMicros":249000000,"elapsedTimeMicros":28000000,"playbackRate":1,"playing":true}';
+if ($command eq 'get') { print $payload, "\n"; exit 0; }
+if ($command eq 'stream') {
+    while (1) {
+        my $advanced = $advance ne '' && -e $advance;
+        my $now = $advanced
+          ? '{"bundleIdentifier":"test.browser","title":"Long compact probe","artist":"Synthetic",' .
+            '"durationMicros":3609000000,"elapsedTimeMicros":2014000000,"playbackRate":1,"playing":true}'
+          : '{"bundleIdentifier":"test.browser","title":"Short compact probe","artist":"Synthetic",' .
+            '"durationMicros":249000000,"elapsedTimeMicros":28000000,"playbackRate":1,"playing":true}';
+        print '{"type":"data","diff":false,"payload":', $now, '}', "\n";
+        select undef, undef, undef, 0.25;
+    }
+}
+exit 0;
+"""#
+
+/// Writes the synthetic adapter layout the product's AdapterPaths
+/// completeness check expects (media_adapter.rs):
+/// `<dir>/mediaremote-adapter.pl`, `<dir>/MediaRemoteAdapter.framework/
+/// MediaRemoteAdapter`, `<dir>/MediaRemoteAdapterTestClient`.
+func generateSyntheticMediaAdapter(at dir: String) throws {
+    let fm = FileManager.default
+    let framework = URL(fileURLWithPath: dir)
+        .appendingPathComponent("MediaRemoteAdapter.framework", isDirectory: true)
+    try fm.createDirectory(at: framework, withIntermediateDirectories: true)
+    try Data().write(to: framework.appendingPathComponent("MediaRemoteAdapter"))
+    try Data().write(to: URL(fileURLWithPath: dir)
+        .appendingPathComponent("MediaRemoteAdapterTestClient"))
+    let scriptURL = URL(fileURLWithPath: dir)
+        .appendingPathComponent("mediaremote-adapter.pl")
+    try syntheticMediaAdapterScript.write(to: scriptURL, atomically: true, encoding: .utf8)
+    try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
+}
+
+/// Expands the data-scenario launch-env "{tmp}" token into a fresh
+/// per-run temp root (created here, removed by the caller after the
+/// session stops). When the expanded env declares a media adapter dir
+/// under that root, the synthetic stub is generated there; an adapter
+/// dir outside the root is refused rather than written to.
+func prepareDataLaunchEnv(_ env: [String: String]) throws
+    -> (env: [String: String], tempRoot: String?) {
+    guard env.values.contains(where: { $0.contains("{tmp}") }) else {
+        return (env, nil)
+    }
+    let root = URL(fileURLWithPath: NSTemporaryDirectory())
+        .appendingPathComponent("glance-data-launch-\(UUID().uuidString)",
+                                  isDirectory: true).path
+    try FileManager.default.createDirectory(atPath: root,
+                                             withIntermediateDirectories: true)
+    var expanded: [String: String] = [:]
+    for (key, value) in env {
+        expanded[key] = value.replacingOccurrences(of: "{tmp}", with: root)
+    }
+    if let adapterDir = expanded["GLANCE_MEDIAREMOTE_ADAPTER_DIR"] {
+        guard adapterDir.hasPrefix(root + "/") else {
+            throw fail("generated media adapter dir must live under the {tmp} root: \(adapterDir)")
+        }
+        try generateSyntheticMediaAdapter(at: adapterDir)
+    }
+    return (expanded, root)
+}
+
 func scenarioCLI() throws {
     var arguments = Array(CommandLine.arguments.dropFirst())
     guard let name = arguments.first else {
@@ -63,6 +150,11 @@ func scenarioCLI() throws {
         }
         settingsQa = spec.settingsQa
         activationDebug = spec.activationDebug
+        if sessionPath != nil,
+           !(spec.appArgs?.isEmpty ?? true) || !(spec.env?.isEmpty ?? true) {
+            throw fail("data scenario app_args/env require launching with --app; "
+                + "a loaded session cannot be relaunched with them")
+        }
     } else if arguments.contains("--data-scenario") {
         throw fail("--data-scenario requires the data scenario (vsession-scenario data --data-scenario <path>)")
     }
@@ -87,6 +179,7 @@ func scenarioCLI() throws {
 
     var session: VSSession?
     var started = false
+    var dataLaunchTempRoot: String?
     if let sessionPath {
         session = try loadSession(sessionPath, slot: slot)
     } else if let app {
@@ -105,13 +198,29 @@ func scenarioCLI() throws {
             }
             index += 1
         }
+        // Data-scenario launch contract: spec app_args/env apply at this
+        // launch (compact-time's harness arg + probe env). CLI --env wins
+        // over spec env on conflict; "{tmp}" expands per run and a
+        // declared adapter dir is generated under it.
+        var launchEnv = extraEnv
+        var launchArgs: [String] = []
+        if let spec = dataSpec {
+            launchArgs = spec.appArgs ?? []
+            for (key, value) in spec.env ?? [:] where launchEnv[key] == nil {
+                launchEnv[key] = value
+            }
+        }
+        let launchPrep = try prepareDataLaunchEnv(launchEnv)
+        launchEnv = launchPrep.env
+        dataLaunchTempRoot = launchPrep.tempRoot
         session = try startSession(appPath: app, id: id,
                                    hidden: !visible,
                                    dylib: dylib,
                                    activationDebug: activationDebug,
                                    tracking: !arguments.contains("--no-track"),
                                    pixelRule: !arguments.contains("--no-pixel"),
-                                   extraEnv: extraEnv,
+                                   extraEnv: launchEnv,
+                                   appArgs: launchArgs,
                                    shelfText: option("--shelf-text"),
                                    settingsQa: settingsQa,
                                    slot: slot)
@@ -145,6 +254,9 @@ func scenarioCLI() throws {
         ]
         printJSON(summary)
         if started { try? stopSession(session, quiet: true) }
+        if let root = dataLaunchTempRoot {
+            try? FileManager.default.removeItem(atPath: root)
+        }
         if expectFail {
             let failed = dataRunner.checks.filter { !$0.ok }.map { $0.id }
             let missing = expectFailTargets.filter { !failed.contains($0) }

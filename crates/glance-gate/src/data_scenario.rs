@@ -20,7 +20,11 @@
 //!   itself is under test;
 //! - every timeout is in `(0, 30_000]` ms, check ids are non-empty and unique,
 //!   and every declared `required_paths` entry is a known harness path actually
-//!   exercised by the steps.
+//!   exercised by the steps;
+//! - the optional launch contract (`app_args`/`env`, only `compact-time`
+//!   declares one) must survive `startSession`'s own env filter: non-empty
+//!   argv entries, and only non-reserved `GLANCE_*` keys with non-empty
+//!   values — anything the launch would drop is rejected here instead.
 //!
 //! [`execute_mock`] is a pure, deterministic protocol executor over a simulated
 //! healthy state machine. It exists so Linux can prove the data files and their
@@ -31,7 +35,7 @@
 //! that is not persisted). It is not a product model and must never be read as
 //! evidence that the real app passes; only the Swift runner on a Mac can show that.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 
@@ -77,6 +81,22 @@ pub struct ScenarioSpec {
     pub required_paths: Vec<String>,
     /// Ordered actions, predicate waits and assertions.
     pub steps: Vec<Step>,
+    /// App launch arguments passed to the test app verbatim at session
+    /// start (`startSession`'s `appArgs`). Empty for every scenario that
+    /// does not launch the app under a harness mode; only
+    /// `compact-time` declares one (`--glance-harness=compact-time`, the
+    /// gate `crates/glance-app` checks before spawning its probe).
+    #[serde(default)]
+    pub app_args: Vec<String>,
+    /// Extra launch environment for the test app, applied at session start
+    /// through the same filter `startSession` enforces on the Swift side
+    /// (only `GLANCE_*` / `RUNE_OVERLAY_TRACE_INPUT`, never a
+    /// harness-owned safety key; see [`validate_spec`]). The token
+    /// `{tmp}` in a value expands to a fresh per-run temp directory the
+    /// runner creates (and, for a declared media-adapter dir, populates
+    /// with the synthetic stub) before launch.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
 }
 
 /// One step of a data scenario. Serialized with a `kind` discriminator; the
@@ -636,6 +656,33 @@ fn timeout_ok(ms: u32) -> bool {
     ms > 0 && ms <= MAX_TIMEOUT_MS
 }
 
+/// Env keys `startSession` (VSSession.swift) treats as harness-owned
+/// safety switches: a spec may never declare them, because the launch
+/// would silently drop or override the harness value.
+const LAUNCH_ENV_RESERVED: [&str; 12] = [
+    "HOME",
+    "VSESSION_SLOT",
+    "DYLD_INSERT_LIBRARIES",
+    "GLANCE_DATA_DIR",
+    "GLANCE_VPOINTER_LOG",
+    "GLANCE_VPOINTER_CMD",
+    "GLANCE_VHIDDEN",
+    "GLANCE_VFOCUS",
+    "GLANCE_VTRACK",
+    "GLANCE_VMONITORS",
+    "GLANCE_VENFORCE",
+    "GLANCE_VNOPIXEL",
+];
+
+fn env_key_ok(key: &str) -> bool {
+    let mut chars = key.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() || first == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 /// A capture label becomes one directory component under
 /// `capture-data/<scenario>/` in the Swift interpreter, so it must be a single
 /// component with no separators or traversal.
@@ -760,6 +807,39 @@ pub fn validate_spec(spec: &ScenarioSpec) -> Result<(), Vec<String>> {
             "activation_debug {other:?} is unsupported; only \"immediate\" (with the \
              activation contract) is defined"
         )),
+    }
+
+    // Launch contract: args pass verbatim, so each must be a real argv
+    // entry; env entries must survive startSession's own filter
+    // (VSSession.swift: `GLANCE_*`/`RUNE_OVERLAY_TRACE_INPUT` only, never
+    // a harness-owned safety key) instead of being silently dropped.
+    for arg in &spec.app_args {
+        if arg.is_empty() || arg.contains('\0') {
+            errors.push("app_args entries must be non-empty without NUL".to_owned());
+        }
+    }
+    for (key, value) in &spec.env {
+        if !env_key_ok(key) {
+            errors.push(format!(
+                "env key {key:?} must be a valid environment name \
+                 ([A-Za-z_][A-Za-z0-9_]*)"
+            ));
+        } else if LAUNCH_ENV_RESERVED.contains(&key.as_str()) {
+            errors.push(format!(
+                "env key {key:?} is harness-owned (startSession safety switch) \
+                 and must not be declared by a scenario"
+            ));
+        } else if !key.starts_with("GLANCE_") && key != "RUNE_OVERLAY_TRACE_INPUT" {
+            errors.push(format!(
+                "env key {key:?} would be dropped by startSession: only \
+                 GLANCE_* (non-reserved) and RUNE_OVERLAY_TRACE_INPUT may be declared"
+            ));
+        }
+        if value.is_empty() || value.contains('\0') {
+            errors.push(format!(
+                "env value for {key:?} must be non-empty without NUL"
+            ));
+        }
     }
 
     let exercised = exercised_paths(spec);

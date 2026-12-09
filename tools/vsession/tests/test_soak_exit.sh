@@ -56,7 +56,7 @@ printf '#!/bin/sh\nexit 0\n' > "$EMPTY_SCENARIO"
 GOOD_SCENARIO="$TMP/soak-good.sh"
 cat > "$GOOD_SCENARIO" <<'SH'
 #!/bin/sh
-printf '\n{\n  "scenario": "soak-good",\n  "pass": 1,\n  "fail": 0,\n  "checks": [{"id": "ok", "ok": true}]\n}\n'
+printf '\n{\n  "scenario": "soak-good",\n  "session": "/tmp/fake-run-dir",\n  "pass": 1,\n  "fail": 0,\n  "checks": [{"id": "ok", "ok": true}]\n}\n'
 SH
 
 LEAK_CTL="$TMP/leakctl.sh"
@@ -69,7 +69,11 @@ if [ "${1:-}" = stop ]; then
     mkdir -p "$HOME/Library/Caches/glance-vsession"
     # ADR 0013: vsession-soak.sh judges leaks against its own slot pointer
     # (current-$SLOT, slot 0 by default), never the retired shared current.
-    printf x > "$HOME/Library/Caches/glance-vsession/current-0"
+    # The pointer still names the run dir that was just stopped (the
+    # "session" GOOD_SCENARIO emits), which is exactly the leak the soak's
+    # slot-0 check flags: without the session field the soak never calls
+    # stop and this write never happens.
+    printf '%s' "${3:-}" > "$HOME/Library/Caches/glance-vsession/current-0"
 fi
 exit 0
 SH

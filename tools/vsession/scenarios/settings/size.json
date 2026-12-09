@@ -1,6 +1,6 @@
 {
   "name": "size",
-  "description": "Settings defaults to 720x620, and a user resize to 900x700 survives close and reopen.",
+  "description": "Settings defaults to 720x620, and a user resize to 900x700 survives keyed Esc close and reopen.",
   "settings_qa": false,
   "activation_debug": null,
   "tests_time_itself": false,
@@ -14,10 +14,15 @@
     { "kind": "wait-for", "predicate": { "kind": "settings-size-matches", "width": 720, "height": 620, "tolerance": 2 }, "timeout_ms": 3000, "check_id": "default_size_is_720x620" },
     { "kind": "resize-settings", "width": 900, "height": 700 },
     { "kind": "wait-for", "predicate": { "kind": "settings-size-matches", "width": 900, "height": 700, "tolerance": 2 }, "timeout_ms": 2000, "check_id": "user_resize_applied" },
+    { "kind": "activate" },
+    { "kind": "wait-for", "predicate": { "kind": "app-active" }, "timeout_ms": 1000, "check_id": "setup_active_for_key_close" },
+    { "kind": "click-settings-body" },
+    { "kind": "wait-for", "predicate": { "kind": "settings-key" }, "timeout_ms": 2000, "check_id": "settings_is_key_before_close" },
     { "kind": "close-settings" },
     { "kind": "wait-for", "predicate": { "kind": "settings-closed" }, "timeout_ms": 2000, "check_id": "settings_closes_before_reopen" },
     { "kind": "resign" },
     { "kind": "hover-notch" },
+    { "kind": "wait-for", "predicate": { "kind": "notch-expanded" }, "timeout_ms": 2000, "check_id": "notch_expands_before_reopen" },
     { "kind": "click-gear" },
     { "kind": "wait-for", "predicate": { "kind": "settings-open", "require_key": false }, "timeout_ms": 3000, "check_id": "settings_reopens_after_resize" },
     { "kind": "wait-for", "predicate": { "kind": "settings-size-matches", "width": 900, "height": 700, "tolerance": 2 }, "timeout_ms": 2000, "check_id": "user_size_survives_reopen" }

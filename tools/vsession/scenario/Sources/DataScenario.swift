@@ -38,6 +38,13 @@ struct DataScenarioSpec: Decodable {
     let testsTimeItself: Bool
     let requiredPaths: [String]
     let steps: [DataStep]
+    // Launch contract (#168 compact-time), identical to the Rust
+    // `app_args`/`env` fields: args pass to the app verbatim, env is
+    // applied through startSession's filter, and "{tmp}" in a value
+    // expands to a fresh per-run temp root prepared in main.swift.
+    // Absent in every spec that does not declare a launch contract.
+    let appArgs: [String]?
+    let env: [String: String]?
 
     enum CodingKeys: String, CodingKey {
         case name
@@ -47,6 +54,8 @@ struct DataScenarioSpec: Decodable {
         case testsTimeItself = "tests_time_itself"
         case requiredPaths = "required_paths"
         case steps
+        case appArgs = "app_args"
+        case env
     }
 }
 
@@ -179,7 +188,7 @@ func dataScenarioRejectUnknownKeys(_ data: Data) throws {
     }
     let topAllowed: Set<String> = [
         "name", "description", "settings_qa", "activation_debug",
-        "tests_time_itself", "required_paths", "steps",
+        "tests_time_itself", "required_paths", "steps", "app_args", "env",
     ]
     for key in raw.keys where !topAllowed.contains(key) {
         throw fail("data scenario has unknown field \(key)")

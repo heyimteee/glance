@@ -8,7 +8,7 @@
 //! because Linux has no `swiftc`; the Mac compile/run is still required (see the module
 //! docs in `data_scenario.rs`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use glance_gate::data_scenario::{
@@ -67,6 +67,8 @@ fn minimal_spec() -> ScenarioSpec {
                 check_id: "hover_expands_notch".to_owned(),
             },
         ],
+        app_args: Vec::new(),
+        env: BTreeMap::new(),
     }
 }
 
@@ -900,7 +902,125 @@ fn a_missing_compact_time_row_fails_exactly_the_compact_checks() {
         failed_ids(&spec, MockFault::CompactTimeRowMissing),
         failed_set(&[
             "compact_time_row_present",
-            "compact_time_row_present_after_capture",
+            "compact_time_row_present_confirmed",
         ])
     );
+}
+
+#[test]
+fn launch_env_and_args_are_strict_and_default_empty() {
+    // No launch contract: empty by default, as every pre-existing spec is.
+    let spec = minimal_spec();
+    assert!(spec.app_args.is_empty(), "app_args defaults empty");
+    assert!(spec.env.is_empty(), "env defaults empty");
+    assert_eq!(validate_spec(&spec), Ok(()), "{:?}", errors_of(&spec));
+
+    // The compact-time probe contract validates.
+    let mut spec = minimal_spec();
+    spec.app_args = vec!["--glance-harness=compact-time".to_owned()];
+    spec.env
+        .insert("GLANCE_COMPACT_TIME_PROBE".to_owned(), "1".to_owned());
+    spec.env.insert(
+        "GLANCE_MEDIAREMOTE_ADAPTER_DIR".to_owned(),
+        "{tmp}/adapter".to_owned(),
+    );
+    assert_eq!(validate_spec(&spec), Ok(()), "{:?}", errors_of(&spec));
+
+    // An empty or NUL-bearing launch arg can never be passed verbatim.
+    for bad in ["", "a\0b"] {
+        let mut spec = minimal_spec();
+        spec.app_args = vec![bad.to_owned()];
+        assert_rejected(&spec, "app_args");
+    }
+
+    // Env keys the harness owns (VSSession.swift `safetyReserved`) are
+    // rejected, not silently dropped by startSession.
+    for key in [
+        "HOME",
+        "DYLD_INSERT_LIBRARIES",
+        "GLANCE_VHIDDEN",
+        "GLANCE_VTRACK",
+    ] {
+        let mut spec = minimal_spec();
+        spec.env.insert(key.to_owned(), "x".to_owned());
+        assert_rejected(&spec, "env");
+    }
+    // Keys startSession would drop (not GLANCE_* / RUNE_OVERLAY_TRACE_INPUT).
+    for key in ["PATH", "EDITOR"] {
+        let mut spec = minimal_spec();
+        spec.env.insert(key.to_owned(), "x".to_owned());
+        assert_rejected(&spec, "env");
+    }
+    // Malformed keys and empty/NUL values are rejected.
+    for (key, value) in [
+        ("GLANCE-BAD", "x"),
+        ("1GLANCE", "x"),
+        ("GLANCE_EMPTY", ""),
+        ("GLANCE_NUL", "a\0b"),
+    ] {
+        let mut spec = minimal_spec();
+        spec.env.insert(key.to_owned(), value.to_owned());
+        assert_rejected(&spec, "env");
+    }
+}
+
+#[test]
+fn compact_time_spec_declares_the_probe_launch_contract() {
+    // scripts/vsession-compact-time-hidden.sh launches with
+    // --arg --glance-harness=compact-time plus GLANCE_COMPACT_TIME_PROBE,
+    // the synthetic-adapter dir and the advance/out paths; the data spec
+    // must declare the identical contract ({tmp} is expanded per run).
+    let spec = load_notch_committed("compact-time.json");
+    assert_eq!(spec.app_args, vec!["--glance-harness=compact-time"]);
+    assert_eq!(
+        spec.env
+            .get("GLANCE_COMPACT_TIME_PROBE")
+            .map(String::as_str),
+        Some("1")
+    );
+    for key in [
+        "GLANCE_MEDIAREMOTE_ADAPTER_DIR",
+        "GLANCE_COMPACT_TIME_ADVANCE",
+        "GLANCE_COMPACT_TIME_OUT",
+    ] {
+        let value = spec
+            .env
+            .get(key)
+            .unwrap_or_else(|| panic!("compact-time env must declare {key}"));
+        assert!(
+            value.contains("{tmp}"),
+            "{key} must expand under the per-run temp root, got {value:?}"
+        );
+    }
+    assert_eq!(validate_spec(&spec), Ok(()), "{:?}", errors_of(&spec));
+}
+
+#[test]
+fn swift_main_wires_spec_launch_env_and_args_into_start_session() {
+    let main_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tools/vsession/scenario/Sources/main.swift");
+    let main_swift = std::fs::read_to_string(&main_path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", main_path.display()));
+    for needle in [
+        "appArgs",
+        "prepareDataLaunchEnv",
+        "GLANCE_MEDIAREMOTE_ADAPTER_DIR",
+        "mediaremote-adapter.pl",
+        "{tmp}",
+    ] {
+        assert!(
+            main_swift.contains(needle),
+            "main.swift must wire {needle} for data-scenario launches"
+        );
+    }
+    let data_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tools/vsession/scenario/Sources/DataScenario.swift");
+    let data_swift = std::fs::read_to_string(&data_path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", data_path.display()));
+    for needle in ["\"app_args\"", "\"env\"", "appArgs"] {
+        assert!(
+            data_swift.contains(needle),
+            "DataScenario.swift must decode {needle} identically to Rust"
+        );
+    }
 }
