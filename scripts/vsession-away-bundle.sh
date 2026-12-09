@@ -402,11 +402,12 @@ END_FRONT_BUNDLE=$(printf '%s' "$END_FOCUS" | python3 -c 'import json,sys; print
     exit 1
 }
 stamp "9/9 one-time calibration record"
-python3 - "$OUT" "$BUILD_ID" <<'PY'
+python3 - "$OUT" "$BUILD_ID" "$RUNS" <<'PY'
 import json, re, sys
 from pathlib import Path
 
 out = Path(sys.argv[1]); build = sys.argv[2]
+required_rounds = int(sys.argv[3])
 compare = json.loads((out / "settings-compare.json").read_text())
 hidden_text = (out / "hidden-chain.json").read_text(errors="ignore")
 at = hidden_text.find("\n{\n")
@@ -431,7 +432,7 @@ try:
 except (OSError, ValueError):
     reg_app = {}
 flags = {
-    "real_cursor": True,
+    "real_cursor": runs >= required_rounds,
     "keeps": keeps == runs,
     "takes": takes == runs,
     "hover_gear": checks.get("gear_opens_settings") and gear == runs,
@@ -441,6 +442,7 @@ flags = {
     "reg154": reg_runs > 0,
 }
 evidence = {
+    "required_real_cursor_rounds": required_rounds,
     "calibration": flags,
     "settings": compare,
     "reg154": {"runs": reg_runs, "real_click_toggled": reg_click,

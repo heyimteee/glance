@@ -245,6 +245,7 @@ macro_rules! row {
 const ROWS: &[Row] = &[
     row!("scenario.preflight.fixed", "scenario preflight", Fixed, "preflight", "gate-preflight", true, &[], 5, 4_000, "the virtual-session preflight and hidden-leak checks pass", &[]),
     row!("scenario.hidden-flow.fixed", "hidden flow (fixed build)", Fixed, "hidden-flow", "gate-hidden-flow", true, &[], 5, 6_000, "the user path hover -> gear -> Settings -> keys works below the wallpaper", &["REG-156", "REG-167", "REG-T104-1"]),
+    Row { env: &[("GLANCE_VCAPTUREBLANK", "1")], ..row!("scenario.hidden-flow.blank.canary", "hidden flow blank-capture canary run", Fixed, "hidden-flow", "gate-hidden-flow-blank-canary", true, &["hidden_settings_captured"], 1, 6_000, "a blank opaque Settings capture still fails hidden_settings_captured, so content is not certified by opacity alone (REG-T104-1)", &["REG-T104-1"]) },
     row!("scenario.reg027.fixed", "REG-027 hover with Settings behind another app (fixed)", Fixed, "reg027", "gate-reg027-fixed", true, &[], 4, 5_000, "hover is suspended while Settings is open behind another app", &["REG-027"]),
     row!("scenario.reg027.canary", "REG-027 canary (must fail the named check)", Canary027, "reg027", "gate-reg027-canary", true, &["hover_opens_with_settings_behind_another_app"], 1, 5_000, "the REG-027 check can still fail (canary)", &["REG-027"]),
     row!("scenario.reg076.fixed", "REG-076 routed click (fixed)", Fixed, "reg076", "gate-reg076-fixed", true, &[], 4, 5_000, "a hidden placeholder never swallows a routed Settings click", &["REG-076"]),
