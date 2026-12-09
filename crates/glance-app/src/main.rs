@@ -4211,6 +4211,10 @@ struct CompactTimeProbeShot {
     elapsed_ink: Option<[u32; 4]>,
     slash_ink: Option<[u32; 4]>,
     duration_ink: Option<[u32; 4]>,
+    /// Ink box of the elapsed label's first `':'` cell only (digit-contextual colon check).
+    elapsed_colon_ink: Option<[u32; 4]>,
+    /// Ink box of the duration label's first `':'` cell only.
+    duration_colon_ink: Option<[u32; 4]>,
 }
 
 /// Captures and ink-analyses the native compact row on the AppKit main thread.
@@ -4234,12 +4238,35 @@ fn compact_time_probe_shot(
                 let elapsed_ink = compact_probe_ink(&rgba, view_size, snapshot.elapsed_frame);
                 let slash_ink = compact_probe_ink(&rgba, view_size, snapshot.slash_frame);
                 let duration_ink = compact_probe_ink(&rgba, view_size, snapshot.duration_frame);
+                // Colon-only ink: clip each label to its first ':' cell (elapsed glyph slots
+                // are right-aligned in the reserved box; the live duration layer is
+                // left-aligned) so the probe can compare the two colon centres directly.
+                let elapsed_colon_ink = compact_first_colon_cell(
+                    &snapshot.elapsed,
+                    snapshot.font_size,
+                    snapshot.elapsed_frame,
+                    true,
+                )
+                .and_then(|range| {
+                    compact_probe_ink_in_x_range(&rgba, view_size, snapshot.elapsed_frame, range)
+                });
+                let duration_colon_ink = compact_first_colon_cell(
+                    &snapshot.duration,
+                    snapshot.font_size,
+                    snapshot.duration_frame,
+                    false,
+                )
+                .and_then(|range| {
+                    compact_probe_ink_in_x_range(&rgba, view_size, snapshot.duration_frame, range)
+                });
                 Some(CompactTimeProbeShot {
                     snapshot,
                     view_size,
                     elapsed_ink,
                     slash_ink,
                     duration_ink,
+                    elapsed_colon_ink,
+                    duration_colon_ink,
                 })
             }
             _ => None,
@@ -4260,6 +4287,8 @@ fn compact_time_probe_shot(
                 elapsed_ink: shot.elapsed_ink,
                 slash_ink: shot.slash_ink,
                 duration_ink: shot.duration_ink,
+                elapsed_colon_ink: shot.elapsed_colon_ink,
+                duration_colon_ink: shot.duration_colon_ink,
             });
         }
         std::thread::sleep(Duration::from_millis(2));
@@ -4290,11 +4319,38 @@ fn wait_for_compact_shot(
     compact_time_probe_shot(overlay, path).filter(|shot| shot.snapshot.duration == duration)
 }
 
+/// First `':'` cell of one compact label, in view points, via the core advance model.
+fn compact_first_colon_cell(
+    text: &str,
+    font_size: f32,
+    frame: [f32; 4],
+    right_aligned: bool,
+) -> Option<(f32, f32)> {
+    glance_core::media_time::compact_first_colon_cell(
+        text,
+        font_size,
+        frame[0],
+        frame[2],
+        right_aligned,
+    )
+}
+
 /// Ink box `[x0, y0, x1, y1]` inside one native layer box, in captured pixels.
 fn compact_probe_ink(
     rgba: &(u32, u32, Vec<u8>),
     view_size: [f32; 2],
     frame: [f32; 4],
+) -> Option<[u32; 4]> {
+    compact_probe_ink_in_x_range(rgba, view_size, frame, (frame[0], frame[0] + frame[2]))
+}
+
+/// Ink box inside one native layer box, clipped horizontally to `x_range` (view points).
+/// Used to isolate a label's first `':'` cell from its digits.
+fn compact_probe_ink_in_x_range(
+    rgba: &(u32, u32, Vec<u8>),
+    view_size: [f32; 2],
+    frame: [f32; 4],
+    x_range: (f32, f32),
 ) -> Option<[u32; 4]> {
     let (width, height, data) = rgba;
     let (width, height) = (*width, *height);
@@ -4302,8 +4358,13 @@ fn compact_probe_ink(
         return None;
     }
     let scale = width as f32 / view_size[0].max(1.0);
-    let x0 = (frame[0] * scale).floor().max(0.0) as u32;
-    let x1 = ((frame[0] + frame[2]) * scale).ceil().min(width as f32) as u32;
+    let x0 = (x_range.0.max(frame[0]) * scale).floor().max(0.0) as u32;
+    let x1 = ((x_range.1.min(frame[0] + frame[2])) * scale)
+        .ceil()
+        .min(width as f32) as u32;
+    if x1 <= x0 {
+        return None;
+    }
     let top = view_size[1] - frame[1] - frame[3];
     let y0 = (top * scale).floor().max(0.0) as u32;
     let y1 = ((top + frame[3]) * scale).ceil().min(height as f32) as u32;
@@ -4373,6 +4434,23 @@ fn compact_shot_check(shot: &CompactTimeProbeShot) -> (bool, String) {
             "ink_vertical_misaligned(top={top_delta},bottom={bottom_delta})"
         ));
     }
+    // Colon-only centres: the whole-label boxes above are digit-dominated, so a mis-elevated
+    // elapsed ':' (the pre-fix capture sat 1.5 px below the duration ':') passed them. Compare
+    // the first-colon cells' own ink centres within 1.0 px (doubled-centre delta <= 2).
+    if snapshot.elapsed.contains(':') && snapshot.duration.contains(':') {
+        match (shot.elapsed_colon_ink, shot.duration_colon_ink) {
+            (Some(elapsed_colon), Some(duration_colon)) => {
+                let centre2_delta = (elapsed_colon[1] + elapsed_colon[3])
+                    .abs_diff(duration_colon[1] + duration_colon[3]);
+                if centre2_delta > 2 {
+                    failures.push(format!(
+                        "ink_colon_vertical_misaligned(centre2_delta={centre2_delta})"
+                    ));
+                }
+            }
+            _ => failures.push(String::from("missing_colon_ink")),
+        }
+    }
     (failures.is_empty(), failures.join(","))
 }
 
@@ -4381,7 +4459,8 @@ fn compact_shot_line(label: &str, shot: &CompactTimeProbeShot) -> String {
     format!(
         "COMPACT_TIME_PROBE shot={label} compact={} visible={} duration={} elapsed={} \
          font={:.2} view={:?} elapsed_frame={:?} slash_frame={:?} duration_frame={:?} \
-         elapsed_ink={:?} slash_ink={:?} duration_ink={:?}",
+         elapsed_ink={:?} slash_ink={:?} duration_ink={:?} \
+         elapsed_colon_ink={:?} duration_colon_ink={:?}",
         snapshot.compact,
         snapshot.visible,
         snapshot.duration,
@@ -4394,6 +4473,8 @@ fn compact_shot_line(label: &str, shot: &CompactTimeProbeShot) -> String {
         shot.elapsed_ink,
         shot.slash_ink,
         shot.duration_ink,
+        shot.elapsed_colon_ink,
+        shot.duration_colon_ink,
     )
 }
 

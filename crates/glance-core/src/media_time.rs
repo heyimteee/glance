@@ -426,6 +426,41 @@ pub fn media_time_em_width(text: &str) -> f32 {
         .sum()
 }
 
+/// Horizontal cell `[start, end]` (in points, in the label frame's coordinate space) occupied
+/// by the first `':'` of a compact time label.
+///
+/// This is the same tabular advance model the native glyph slots and the duration `CATextLayer`
+/// use: the elapsed run is right-aligned in its reserved box, the duration run is left-aligned
+/// at its frame. The hidden compact-time probe clips captured ink to this cell so it can compare
+/// the elapsed colon's vertical ink centre against the duration colon's own, instead of the
+/// digit-dominated whole-label ink boxes. `None` when the text has no colon or the font size is
+/// not a positive finite value.
+pub fn compact_first_colon_cell(
+    text: &str,
+    font_size: f32,
+    frame_x: f32,
+    frame_width: f32,
+    right_aligned: bool,
+) -> Option<(f32, f32)> {
+    if !font_size.is_finite()
+        || font_size <= 0.0
+        || !frame_x.is_finite()
+        || !frame_width.is_finite()
+    {
+        return None;
+    }
+    let colon = text.find(':')?;
+    let total = font_size * media_time_em_width(text);
+    let run_start = if right_aligned {
+        frame_x + (frame_width - total).max(0.0)
+    } else {
+        frame_x
+    };
+    let start = run_start + font_size * media_time_em_width(&text[..colon]);
+    let end = start + font_size * media_time_em_width(":");
+    Some((start, end))
+}
+
 /// Width of a tabular-digit time string at `font_size`, including [`MEDIA_TIME_BOX_MARGIN`].
 pub fn media_time_text_width(text: &str, font_size: f32) -> f32 {
     font_size * media_time_em_width(text) + MEDIA_TIME_BOX_MARGIN

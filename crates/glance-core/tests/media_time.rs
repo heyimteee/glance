@@ -12,8 +12,8 @@ use glance_core::media_time::{
     COMPACT_SYNTH_BARS, COMPACT_SYNTH_KEYFRAMES, CompactMediaGeometry, CompactMediaTimeStyle,
     CompactSynth, MediaTimeFrame, MediaTimeGeometry, MediaTimeStyle,
     NATIVE_MEDIA_TIME_MIN_DELAY_SECS, NATIVE_MEDIA_TIME_SCRUB_TICK_SECS,
-    NATIVE_MEDIA_TIME_TICK_SECS, UNKNOWN_MEDIA_TIME_TEXT, clamp_playback_rate, next_compact_tick,
-    next_label_second, next_update_due,
+    NATIVE_MEDIA_TIME_TICK_SECS, UNKNOWN_MEDIA_TIME_TEXT, clamp_playback_rate,
+    compact_first_colon_cell, next_compact_tick, next_label_second, next_update_due,
 };
 
 fn track(state: PlaybackState, position_secs: f64) -> MediaTrack {
@@ -571,4 +571,41 @@ fn compact_tick_is_absent_for_paused_or_unknown_elapsed() {
     assert_eq!(next_compact_tick(10.0, true, false, 1.0), None);
     assert_eq!(next_compact_tick(10.0, false, true, 1.0), None);
     assert_eq!(next_compact_tick(f64::NAN, true, true, 1.0), None);
+}
+
+#[test]
+fn compact_first_colon_cell_right_aligns_the_elapsed_run() {
+    // Tabular advances at 9 pt: digit 0.664 em, colon 0.334 em. "0:28" is 2.326 em wide, so
+    // right-aligned in a 40 pt box at x=100 its colon cell starts after the first digit:
+    // 100 + 40 - 20.934 + 5.976.
+    let cell =
+        compact_first_colon_cell("0:28", 9.0, 100.0, 40.0, true).expect("elapsed text has a colon");
+    assert!((cell.0 - 125.042).abs() < 0.01, "colon start {}", cell.0);
+    assert!((cell.1 - 128.048).abs() < 0.01, "colon end {}", cell.1);
+}
+
+#[test]
+fn compact_first_colon_cell_left_aligns_the_duration_run() {
+    // The live duration layer is left-aligned, so "4:09" starts at its frame x and the colon
+    // cell follows the first digit: 200 + 5.976 .. 200 + 8.982.
+    let cell = compact_first_colon_cell("4:09", 9.0, 200.0, 30.0, false)
+        .expect("duration text has a colon");
+    assert!((cell.0 - 205.976).abs() < 0.01, "colon start {}", cell.0);
+    assert!((cell.1 - 208.982).abs() < 0.01, "colon end {}", cell.1);
+}
+
+#[test]
+fn compact_first_colon_cell_uses_the_first_colon_of_an_hour_long_label() {
+    // "1:00:09": the first colon still follows exactly one digit.
+    let cell = compact_first_colon_cell("1:00:09", 9.0, 200.0, 60.0, false)
+        .expect("hour-long text has a colon");
+    assert!((cell.0 - 205.976).abs() < 0.01, "colon start {}", cell.0);
+    assert!((cell.1 - 208.982).abs() < 0.01, "colon end {}", cell.1);
+}
+
+#[test]
+fn compact_first_colon_cell_is_none_without_a_colon_or_font() {
+    assert!(compact_first_colon_cell("28", 9.0, 0.0, 40.0, true).is_none());
+    assert!(compact_first_colon_cell("0:28", 0.0, 0.0, 40.0, true).is_none());
+    assert!(compact_first_colon_cell("0:28", f32::NAN, 0.0, 40.0, true).is_none());
 }
