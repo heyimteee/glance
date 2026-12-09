@@ -870,18 +870,18 @@ fn build_player_pane(state: &NotchShellState) -> El {
     let active_tint = theme::notch::accent();
     let muted_tint = theme::notch::ink_tertiary();
 
-    let shuffle_btn = transport_icon_button(
-        KEY_MUSIC_BTN_SHUFFLE,
-        &icons::SHUFFLE_ICON,
-        12.0,
-        if track.shuffle {
-            active_tint
-        } else {
-            muted_tint
-        },
-        track.shuffle,
-        MediaCommand::ToggleShuffle,
-    );
+    // Spec #88 US25: shuffle/repeat render only when the source reported a real state.
+    // Unknown (e.g. browser MediaRemote) controls are omitted, never dead clickable buttons.
+    let shuffle_btn = track.shuffle.map(|shuffle| {
+        transport_icon_button(
+            KEY_MUSIC_BTN_SHUFFLE,
+            &icons::SHUFFLE_ICON,
+            12.0,
+            if shuffle { active_tint } else { muted_tint },
+            shuffle,
+            MediaCommand::ToggleShuffle,
+        )
+    });
 
     let prev_btn = transport_icon_button(
         KEY_MUSIC_BTN_PREV,
@@ -930,31 +930,39 @@ fn build_player_pane(state: &NotchShellState) -> El {
         MediaCommand::NextTrack,
     );
 
-    let (repeat_icon, repeat_color, repeat_active) = match track.repeat {
-        RepeatMode::Off => (&icons::REPEAT_ICON, muted_tint, false),
-        RepeatMode::All => (&icons::REPEAT_ICON, active_tint, true),
-        RepeatMode::One => (&icons::REPEAT_ONE_ICON, active_tint, true),
-    };
-    let repeat_btn = transport_icon_button(
-        KEY_MUSIC_BTN_REPEAT,
-        repeat_icon,
-        12.0,
-        repeat_color,
-        repeat_active,
-        MediaCommand::CycleRepeat,
-    );
+    let repeat_btn = track.repeat.map(|repeat| {
+        let (repeat_icon, repeat_color, repeat_active) = match repeat {
+            RepeatMode::Off => (&icons::REPEAT_ICON, muted_tint, false),
+            RepeatMode::All => (&icons::REPEAT_ICON, active_tint, true),
+            RepeatMode::One => (&icons::REPEAT_ONE_ICON, active_tint, true),
+        };
+        transport_icon_button(
+            KEY_MUSIC_BTN_REPEAT,
+            repeat_icon,
+            12.0,
+            repeat_color,
+            repeat_active,
+            MediaCommand::CycleRepeat,
+        )
+    });
 
-    let transport_row = row()
+    let mut transport_row = row()
         .w_full()
         .h(30.0)
         .items_center()
         .justify_center()
-        .gap(14.0)
-        .child(shuffle_btn)
+        .gap(14.0);
+    if let Some(shuffle_btn) = shuffle_btn {
+        transport_row = transport_row.child(shuffle_btn);
+    }
+    transport_row = transport_row
         .child(prev_btn)
         .child(play_pause_btn)
-        .child(next_btn)
-        .child(repeat_btn);
+        .child(next_btn);
+    if let Some(repeat_btn) = repeat_btn {
+        transport_row = transport_row.child(repeat_btn);
+    }
+    let transport_row = transport_row;
 
     col()
         .w(MEDIA_PANE_WIDTH)

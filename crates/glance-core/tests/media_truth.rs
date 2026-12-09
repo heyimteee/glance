@@ -49,8 +49,8 @@ fn track(
         } else {
             0.0
         },
-        shuffle: false,
-        repeat: RepeatMode::Off,
+        shuffle: Some(false),
+        repeat: Some(RepeatMode::Off),
         artwork_key: artwork_key.map(str::to_string),
     }
 }

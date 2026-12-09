@@ -673,8 +673,8 @@ fn sample_playing_track() -> MediaTrack {
         position_known: true,
         playback_rate: 1.0,
         playback_state: PlaybackState::Playing,
-        shuffle: false,
-        repeat: RepeatMode::Off,
+        shuffle: Some(false),
+        repeat: Some(RepeatMode::Off),
         artwork_key: Some("scene:midnight-city".into()),
     }
 }
@@ -694,8 +694,8 @@ fn sample_paused_track() -> MediaTrack {
         position_known: true,
         playback_rate: 1.0,
         playback_state: PlaybackState::Paused,
-        shuffle: true,
-        repeat: RepeatMode::One,
+        shuffle: Some(true),
+        repeat: Some(RepeatMode::One),
         artwork_key: Some("scene:instant-crush".into()),
     }
 }
@@ -715,8 +715,9 @@ fn sample_system_track() -> MediaTrack {
         position_known: true,
         playback_rate: 1.0,
         playback_state: PlaybackState::Playing,
-        shuffle: false,
-        repeat: RepeatMode::Off,
+        // Browser sessions do not report shuffle/repeat (spec #88 US25): unknown.
+        shuffle: None,
+        repeat: None,
         artwork_key: Some("scene:horizon".into()),
     }
 }
@@ -736,8 +737,8 @@ fn sample_unknown_system_track() -> MediaTrack {
         position_known: true,
         playback_rate: 1.0,
         playback_state: PlaybackState::Playing,
-        shuffle: false,
-        repeat: RepeatMode::Off,
+        shuffle: None,
+        repeat: None,
         artwork_key: None,
     }
 }

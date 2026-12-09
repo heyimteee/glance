@@ -50,8 +50,8 @@ fn sample_track() -> MediaTrack {
         position_known: true,
         playback_rate: 1.0,
         playback_state: PlaybackState::Playing,
-        shuffle: false,
-        repeat: RepeatMode::Off,
+        shuffle: Some(false),
+        repeat: Some(RepeatMode::Off),
         artwork_key: Some("layout-art".into()),
     }
 }

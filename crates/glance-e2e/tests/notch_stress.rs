@@ -60,8 +60,8 @@ fn track(state: PlaybackState, seed: u64) -> MediaTrack {
         position_known: true,
         playback_state: state,
         playback_rate: 1.0,
-        shuffle: false,
-        repeat: RepeatMode::Off,
+        shuffle: Some(false),
+        repeat: Some(RepeatMode::Off),
         artwork_key: None,
     }
 }
