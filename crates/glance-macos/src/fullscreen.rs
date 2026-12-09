@@ -6,14 +6,16 @@
 //!   wraps returned `CFArrayRef` values in `CFRetained::from_raw` so zero CoreFoundation objects
 //!   leak.
 //! - Public fallback uses `CGWindowListCopyWindowInfo` strictly reading `kCGWindowLayer`,
-//!   `kCGWindowBounds`, `kCGWindowOwnerPID`, and `kCGWindowOwnerName` — NEVER `kCGWindowName` —
-//!   so macOS NEVER requests Screen Recording permission.
+//!   `kCGWindowAlpha`, `kCGWindowBounds`, `kCGWindowOwnerPID`, and `kCGWindowOwnerName` —
+//!   NEVER `kCGWindowName` — so macOS NEVER requests Screen Recording permission.
 //! - Purely event-driven with zero polling timers: observes
 //!   `NSWorkspaceActiveSpaceDidChangeNotification` and `NSWorkspaceDidActivateApplicationNotification`
 //!   on `NSWorkspace::sharedWorkspace().notificationCenter()` plus
 //!   `NSApplicationDidChangeScreenParametersNotification` on `NSNotificationCenter::defaultCenter()`,
 //!   unregistering every observer token and closing any `dlopen` handle on `Drop`.
 
+#[cfg(any(target_os = "macos", test))]
+use glance_core::diag::{self, Level};
 use glance_core::display::{DisplayFullscreenState, DisplayGeometry, Rect};
 
 /// Pure representation of one space dictionary inside `CGSCopyManagedDisplaySpaces`.
@@ -44,25 +46,51 @@ pub struct RawDisplaySpaces {
 #[derive(Clone, Debug, PartialEq)]
 pub struct RawWindowInfo {
     pub layer: i32,
+    pub alpha: f32,
     pub bounds: Rect,
     pub owner_pid: i32,
     pub owner_name: Option<String>,
 }
 
 const FULLSCREEN_SPACE_TYPE: i64 = 4;
-const MAIN_MENU_WINDOW_LAYER: i32 = 24;
+/// macOS system-chrome overlay layers start here (`WindowManager` = 16/17, `Dock` = 20,
+/// `Notification Center` / `Siri` = 23, `MainMenu` = 24, `Status` = 25). Real borderless
+/// full-screen apps and games sit at normal/floating app layers (`0..16`).
+const SYSTEM_OVERLAY_WINDOW_LAYER: i32 = 16;
 const FULLSCREEN_COVERAGE_TOLERANCE_PT: f32 = 2.0;
 
 const EXCLUDED_SYSTEM_WINDOW_OWNERS: &[&str] = &[
     "Dock",
     "Window Server",
+    "WindowServer",
     "Wallpaper",
     "Control Center",
     "SystemUIServer",
+    "Notification Center",
     "NotificationCenter",
+    "WindowManager",
+    "Siri",
+    "Screenshot",
+    "screencaptureui",
+    "MenuBarAgent",
+    "UniversalControl",
     "Spotlight",
     "ScreenSaverEngine",
     "loginwindow",
+];
+
+const EXCLUDED_SYSTEM_BUNDLE_IDS: &[&str] = &[
+    "com.apple.notificationcenterui",
+    "com.apple.WindowManager",
+    "com.apple.Siri",
+    "com.apple.dock",
+    "com.apple.controlcenter",
+    "com.apple.Spotlight",
+    "com.apple.screencaptureui",
+    "com.apple.systemuiserver",
+    "com.apple.loginwindow",
+    "com.apple.ScreenSaver.Engine",
+    "com.apple.universalcontrol",
 ];
 
 fn push_unique_bundle_id(out: &mut Vec<String>, candidate: String) {
@@ -147,9 +175,19 @@ fn is_excluded_system_owner(owner_name: Option<&str>) -> bool {
         .any(|excluded| name.eq_ignore_ascii_case(excluded))
 }
 
+fn is_excluded_system_bundle_id(bundle_id: Option<&str>) -> bool {
+    let Some(id) = bundle_id else {
+        return false;
+    };
+    EXCLUDED_SYSTEM_BUNDLE_IDS
+        .iter()
+        .any(|excluded| id.eq_ignore_ascii_case(excluded))
+}
+
 /// Pure public fallback detector for borderless/game full-screen windows from
-/// `CGWindowListCopyWindowInfo` (excluding Glance's own PID, desktop/system windows,
-/// high overlays above menu-bar layer 24, and regular below-menu-bar maximized windows).
+/// `CGWindowListCopyWindowInfo` (excluding Glance's own PID, zero-alpha windows, desktop/system
+/// owners and bundle IDs, system-chrome overlays at layer 16+, and regular below-menu-bar
+/// maximized windows).
 pub fn detect_window_list_fullscreen(
     displays: &[DisplayGeometry],
     windows: &[RawWindowInfo],
@@ -162,7 +200,10 @@ pub fn detect_window_list_fullscreen(
         let mut app_bundle_ids = Vec::new();
 
         for win in windows {
-            if win.layer < 0 || win.layer >= MAIN_MENU_WINDOW_LAYER {
+            if win.layer < 0 || win.layer >= SYSTEM_OVERLAY_WINDOW_LAYER {
+                continue;
+            }
+            if win.alpha <= 0.0 || win.alpha.is_nan() {
                 continue;
             }
             if win.owner_pid <= 0 || win.owner_pid == self_pid {
@@ -175,8 +216,13 @@ pub fn detect_window_list_fullscreen(
                 continue;
             }
 
+            let bundle_id = resolve_pid_bundle_id(win.owner_pid);
+            if is_excluded_system_bundle_id(bundle_id.as_deref()) {
+                continue;
+            }
+
             is_fullscreen = true;
-            if let Some(bundle_id) = resolve_pid_bundle_id(win.owner_pid) {
+            if let Some(bundle_id) = bundle_id {
                 push_unique_bundle_id(&mut app_bundle_ids, bundle_id);
             }
         }
@@ -220,6 +266,94 @@ pub fn merge_fullscreen_states(
     spaces
 }
 
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FullscreenSource {
+    None,
+    Spaces,
+    WindowList,
+    SpacesAndWindowList,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl FullscreenSource {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Spaces => "spaces",
+            Self::WindowList => "window_list",
+            Self::SpacesAndWindowList => "spaces+window_list",
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn fullscreen_source_for_display(
+    display_uuid: &str,
+    space_states: &[DisplayFullscreenState],
+    window_states: &[DisplayFullscreenState],
+) -> FullscreenSource {
+    let from_spaces = space_states
+        .iter()
+        .any(|s| s.display_uuid.eq_ignore_ascii_case(display_uuid) && s.is_fullscreen);
+    let from_window_list = window_states
+        .iter()
+        .any(|s| s.display_uuid.eq_ignore_ascii_case(display_uuid) && s.is_fullscreen);
+    match (from_spaces, from_window_list) {
+        (true, true) => FullscreenSource::SpacesAndWindowList,
+        (true, false) => FullscreenSource::Spaces,
+        (false, true) => FullscreenSource::WindowList,
+        (false, false) => FullscreenSource::None,
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn build_fullscreen_changed_events(
+    previous: &[DisplayFullscreenState],
+    next: &[DisplayFullscreenState],
+    space_states: &[DisplayFullscreenState],
+    window_states: &[DisplayFullscreenState],
+) -> Vec<diag::Event> {
+    let mut events = Vec::new();
+    for state in next {
+        let prev = previous
+            .iter()
+            .find(|p| p.display_uuid.eq_ignore_ascii_case(&state.display_uuid));
+        if prev == Some(state) {
+            continue;
+        }
+        let source =
+            fullscreen_source_for_display(&state.display_uuid, space_states, window_states);
+        let apps = if state.app_bundle_ids.is_empty() {
+            "none".to_string()
+        } else {
+            state.app_bundle_ids.join(",")
+        };
+        events.push(
+            diag::event(Level::Info, "fullscreen.changed")
+                .field("display_uuid", &state.display_uuid)
+                .field("is_fullscreen", state.is_fullscreen)
+                .field("source", source.as_str())
+                .field("apps", apps),
+        );
+    }
+    for prev in previous {
+        let still_present = next
+            .iter()
+            .any(|s| s.display_uuid.eq_ignore_ascii_case(&prev.display_uuid));
+        if !still_present {
+            events.push(
+                diag::event(Level::Info, "fullscreen.changed")
+                    .field("display_uuid", &prev.display_uuid)
+                    .field("is_fullscreen", false)
+                    .field("source", "removed")
+                    .field("apps", "none"),
+            );
+        }
+    }
+    events
+}
+
 #[cfg(target_os = "macos")]
 mod imp {
     use std::cell::RefCell;
@@ -242,15 +376,16 @@ mod imp {
     };
     use objc2_core_graphics::{
         CGRectMakeWithDictionaryRepresentation, CGWindowListCopyWindowInfo, CGWindowListOption,
-        kCGNullWindowID, kCGWindowBounds, kCGWindowLayer, kCGWindowOwnerName, kCGWindowOwnerPID,
+        kCGNullWindowID, kCGWindowAlpha, kCGWindowBounds, kCGWindowLayer, kCGWindowOwnerName,
+        kCGWindowOwnerPID,
     };
     use objc2_foundation::{
         NSNotification, NSNotificationCenter, NSObjectProtocol, NSOperationQueue,
     };
 
     use super::{
-        RawDisplaySpaces, RawSpaceEntry, RawWindowInfo, detect_window_list_fullscreen,
-        merge_fullscreen_states, parse_managed_display_spaces,
+        RawDisplaySpaces, RawSpaceEntry, RawWindowInfo, build_fullscreen_changed_events,
+        detect_window_list_fullscreen, merge_fullscreen_states, parse_managed_display_spaces,
     };
     use crate::display::{active_display_uuid, connected_displays};
 
@@ -514,12 +649,13 @@ mod imp {
                 continue;
             };
 
-            // SAFETY: `kCGWindowLayer`, `kCGWindowOwnerPID`, `kCGWindowBounds`, and
-            // `kCGWindowOwnerName` are static CoreGraphics CFString constants. We intentionally
+            // SAFETY: `kCGWindowLayer`, `kCGWindowAlpha`, `kCGWindowOwnerPID`, `kCGWindowBounds`,
+            // and `kCGWindowOwnerName` are static CoreGraphics CFString constants. We intentionally
             // NEVER read `kCGWindowName` to guarantee zero Screen Recording TCC prompts.
-            let (layer_val, pid_val, bounds_val, owner_val) = unsafe {
+            let (layer_val, alpha_val, pid_val, bounds_val, owner_val) = unsafe {
                 (
                     cf_dict_value_by_cfstr(dict, kCGWindowLayer),
+                    cf_dict_value_by_cfstr(dict, kCGWindowAlpha),
                     cf_dict_value_by_cfstr(dict, kCGWindowOwnerPID),
                     cf_dict_value_by_cfstr(dict, kCGWindowBounds),
                     cf_dict_value_by_cfstr(dict, kCGWindowOwnerName),
@@ -532,6 +668,15 @@ mod imp {
             else {
                 continue;
             };
+            let alpha = alpha_val
+                .and_then(|v| v.downcast_ref::<CFNumber>())
+                .and_then(|n| {
+                    n.as_f64()
+                        .map(|v| v as f32)
+                        .or_else(|| n.as_f32())
+                        .or_else(|| n.as_i64().map(|v| v as f32))
+                })
+                .unwrap_or(1.0);
             let Some(owner_pid) = pid_val
                 .and_then(|v| v.downcast_ref::<CFNumber>())
                 .and_then(CFNumber::as_i32)
@@ -558,6 +703,7 @@ mod imp {
 
             out.push(RawWindowInfo {
                 layer,
+                alpha,
                 bounds: Rect::new(
                     cg_rect.origin.x as f32,
                     cg_rect.origin.y as f32,
@@ -572,10 +718,14 @@ mod imp {
         out
     }
 
-    fn query_with_skylight(
+    fn query_with_skylight_parts(
         mtm: MainThreadMarker,
         skylight: Option<&SkyLightSpaces>,
-    ) -> Vec<DisplayFullscreenState> {
+    ) -> (
+        Vec<DisplayFullscreenState>,
+        Vec<DisplayFullscreenState>,
+        Vec<DisplayFullscreenState>,
+    ) {
         let displays = connected_displays(mtm);
         let primary_uuid = displays
             .iter()
@@ -593,7 +743,15 @@ mod imp {
         let window_states =
             detect_window_list_fullscreen(&displays, &windows, self_pid, bundle_id_for_pid);
 
-        merge_fullscreen_states(space_states, window_states)
+        let merged = merge_fullscreen_states(space_states.clone(), window_states.clone());
+        (space_states, window_states, merged)
+    }
+
+    fn query_with_skylight(
+        mtm: MainThreadMarker,
+        skylight: Option<&SkyLightSpaces>,
+    ) -> Vec<DisplayFullscreenState> {
+        query_with_skylight_parts(mtm, skylight).2
     }
 
     /// Queries raw managed display spaces via safe `dlopen`/`dlsym` (`CGSCopyManagedDisplaySpaces`).
@@ -634,8 +792,17 @@ mod imp {
                 None
             };
 
-            let next_states = query_with_skylight(mtm, self.skylight.as_ref());
+            let (space_states, window_states, next_states) =
+                query_with_skylight_parts(mtm, self.skylight.as_ref());
             let fullscreen_states = if next_states != self.last_states {
+                for event in build_fullscreen_changed_events(
+                    &self.last_states,
+                    &next_states,
+                    &space_states,
+                    &window_states,
+                ) {
+                    event.emit();
+                }
                 self.last_states = next_states.clone();
                 Some(next_states)
             } else {
@@ -786,3 +953,331 @@ pub use imp::{
     FullscreenMonitor, install_fullscreen_monitor, query_fullscreen_spaces_raw,
     query_fullscreen_states,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn primary_display() -> DisplayGeometry {
+        DisplayGeometry {
+            uuid: "MACBOOK-1800-UUID".into(),
+            display_id: 1,
+            name: Some("Built-in Retina Display".into()),
+            frame: Rect::new(0.0, 0.0, 1800.0, 1169.0),
+            visible_frame: Rect::new(0.0, 38.0, 1800.0, 1131.0),
+            scale: 2.0,
+            safe_area_top: 38.0,
+            aux_top_left_width: 790.0,
+            aux_top_right_width: 790.0,
+            is_primary: true,
+        }
+    }
+
+    // REG-T182-1: "Notification Center" (with a space) at layer 23 must never count as fullscreen.
+    #[test]
+    fn notification_center_layer_23_overlay_does_not_trigger_fullscreen() {
+        let displays = vec![primary_display()];
+        let windows = vec![
+            RawWindowInfo {
+                layer: 23,
+                alpha: 1.0,
+                bounds: Rect::new(0.0, 0.0, 1800.0, 1169.0),
+                owner_pid: 412,
+                owner_name: Some("Notification Center".into()),
+            },
+            // Defense in depth: even at layer 0, "Notification Center" must be excluded by owner name.
+            RawWindowInfo {
+                layer: 0,
+                alpha: 1.0,
+                bounds: Rect::new(0.0, 0.0, 1800.0, 1169.0),
+                owner_pid: 413,
+                owner_name: Some("Notification Center".into()),
+            },
+        ];
+
+        let detected = detect_window_list_fullscreen(&displays, &windows, 9999, |_| None);
+        assert_eq!(detected.len(), 1);
+        assert!(!detected[0].is_fullscreen);
+        assert!(detected[0].app_bundle_ids.is_empty());
+    }
+
+    #[test]
+    fn window_manager_siri_and_system_overlays_do_not_trigger_fullscreen() {
+        let displays = vec![primary_display()];
+        let full = Rect::new(0.0, 0.0, 1800.0, 1169.0);
+        let windows = vec![
+            RawWindowInfo {
+                layer: 16,
+                alpha: 1.0,
+                bounds: full,
+                owner_pid: 501,
+                owner_name: Some("WindowManager".into()),
+            },
+            RawWindowInfo {
+                layer: 17,
+                alpha: 1.0,
+                bounds: full,
+                owner_pid: 502,
+                owner_name: Some("WindowManager".into()),
+            },
+            RawWindowInfo {
+                layer: 23,
+                alpha: 1.0,
+                bounds: full,
+                owner_pid: 503,
+                owner_name: Some("Siri".into()),
+            },
+            RawWindowInfo {
+                layer: 0,
+                alpha: 1.0,
+                bounds: full,
+                owner_pid: 504,
+                owner_name: Some("WindowManager".into()),
+            },
+            RawWindowInfo {
+                layer: 0,
+                alpha: 1.0,
+                bounds: full,
+                owner_pid: 505,
+                owner_name: Some("Siri".into()),
+            },
+            RawWindowInfo {
+                layer: 0,
+                alpha: 1.0,
+                bounds: full,
+                owner_pid: 506,
+                owner_name: Some("Screenshot".into()),
+            },
+            RawWindowInfo {
+                layer: 0,
+                alpha: 1.0,
+                bounds: full,
+                owner_pid: 507,
+                owner_name: Some("screencaptureui".into()),
+            },
+            RawWindowInfo {
+                layer: 0,
+                alpha: 1.0,
+                bounds: full,
+                owner_pid: 508,
+                owner_name: Some("MenuBarAgent".into()),
+            },
+            RawWindowInfo {
+                layer: 0,
+                alpha: 1.0,
+                bounds: full,
+                owner_pid: 509,
+                owner_name: Some("WindowServer".into()),
+            },
+            RawWindowInfo {
+                layer: 0,
+                alpha: 1.0,
+                bounds: full,
+                owner_pid: 510,
+                owner_name: Some("UniversalControl".into()),
+            },
+            // Even an unknown process at a system overlay layer (>= 16) must not trigger fullscreen.
+            RawWindowInfo {
+                layer: 16,
+                alpha: 1.0,
+                bounds: full,
+                owner_pid: 511,
+                owner_name: Some("UnknownOverlay".into()),
+            },
+        ];
+
+        let detected = detect_window_list_fullscreen(&displays, &windows, 9999, |_| None);
+        assert_eq!(detected.len(), 1);
+        assert!(!detected[0].is_fullscreen);
+        assert!(detected[0].app_bundle_ids.is_empty());
+    }
+
+    #[test]
+    fn excluded_apple_system_bundle_id_blocks_unknown_or_localized_owner_name() {
+        let displays = vec![primary_display()];
+        let full = Rect::new(0.0, 0.0, 1800.0, 1169.0);
+        let bundle_ids = [
+            "com.apple.notificationcenterui",
+            "COM.APPLE.WINDOWMANAGER",
+            "com.apple.Siri",
+            "com.apple.dock",
+            "com.apple.controlcenter",
+            "com.apple.Spotlight",
+            "com.apple.screencaptureui",
+            "com.apple.systemuiserver",
+            "com.apple.loginwindow",
+            "com.apple.ScreenSaver.Engine",
+            "com.apple.universalcontrol",
+        ];
+
+        let windows: Vec<RawWindowInfo> = bundle_ids
+            .iter()
+            .enumerate()
+            .map(|(idx, _)| RawWindowInfo {
+                layer: 0,
+                alpha: 1.0,
+                bounds: full,
+                owner_pid: 600 + idx as i32,
+                owner_name: Some(format!("LocalizedSystemOverlay{idx}")),
+            })
+            .collect();
+
+        let detected = detect_window_list_fullscreen(&displays, &windows, 9999, |pid| {
+            bundle_ids
+                .get((pid - 600) as usize)
+                .map(|id| (*id).to_string())
+        });
+        assert_eq!(detected.len(), 1);
+        assert!(!detected[0].is_fullscreen);
+        assert!(detected[0].app_bundle_ids.is_empty());
+    }
+
+    #[test]
+    fn zero_alpha_full_display_window_does_not_trigger_fullscreen() {
+        let displays = vec![primary_display()];
+        let full = Rect::new(0.0, 0.0, 1800.0, 1169.0);
+        let windows = vec![
+            RawWindowInfo {
+                layer: 0,
+                alpha: 0.0,
+                bounds: full,
+                owner_pid: 701,
+                owner_name: Some("Google Chrome".into()),
+            },
+            RawWindowInfo {
+                layer: 0,
+                alpha: -0.5,
+                bounds: full,
+                owner_pid: 702,
+                owner_name: Some("Game".into()),
+            },
+            RawWindowInfo {
+                layer: 0,
+                alpha: f32::NAN,
+                bounds: full,
+                owner_pid: 703,
+                owner_name: Some("Player".into()),
+            },
+        ];
+
+        let detected = detect_window_list_fullscreen(&displays, &windows, 9999, |_| {
+            Some("com.google.Chrome".into())
+        });
+        assert_eq!(detected.len(), 1);
+        assert!(!detected[0].is_fullscreen);
+        assert!(detected[0].app_bundle_ids.is_empty());
+    }
+
+    #[test]
+    fn real_borderless_app_window_triggers_fullscreen() {
+        let displays = vec![primary_display()];
+        let full = Rect::new(0.0, 0.0, 1800.0, 1169.0);
+        let windows = vec![RawWindowInfo {
+            layer: 0,
+            alpha: 1.0,
+            bounds: full,
+            owner_pid: 801,
+            owner_name: Some("Google Chrome".into()),
+        }];
+
+        let detected = detect_window_list_fullscreen(&displays, &windows, 9999, |pid| {
+            (pid == 801).then(|| "com.google.Chrome".into())
+        });
+        assert_eq!(
+            detected,
+            vec![DisplayFullscreenState {
+                display_uuid: "MACBOOK-1800-UUID".into(),
+                is_fullscreen: true,
+                app_bundle_ids: vec!["com.google.Chrome".into()],
+            }]
+        );
+    }
+
+    #[test]
+    fn native_macos_fullscreen_space_triggers_fullscreen() {
+        let raw = vec![RawDisplaySpaces {
+            display_identifier: "MACBOOK-1800-UUID".into(),
+            current_space_id: Some(42),
+            spaces: vec![
+                RawSpaceEntry {
+                    managed_space_id: 1,
+                    space_type: 0,
+                    has_tile_layout_manager: false,
+                    pids: Vec::new(),
+                },
+                RawSpaceEntry {
+                    managed_space_id: 42,
+                    space_type: 4,
+                    has_tile_layout_manager: false,
+                    pids: vec![901],
+                },
+            ],
+        }];
+
+        let parsed = parse_managed_display_spaces(&raw, Some("MACBOOK-1800-UUID"), |pid| {
+            (pid == 901).then(|| "com.apple.Safari".into())
+        });
+        assert_eq!(
+            parsed,
+            vec![DisplayFullscreenState {
+                display_uuid: "MACBOOK-1800-UUID".into(),
+                is_fullscreen: true,
+                app_bundle_ids: vec!["com.apple.Safari".into()],
+            }]
+        );
+    }
+
+    #[test]
+    fn fullscreen_changed_diagnostic_event_logs_display_state_source_and_apps() {
+        let dir = std::env::temp_dir().join(format!(
+            "glance-fullscreen-diag-test-{}",
+            std::process::id()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        let path = dir.join("Glance.log");
+        let logger = diag::Logger::start(diag::Config::new(&path)).expect("start diag logger");
+
+        let previous = vec![DisplayFullscreenState {
+            display_uuid: "MACBOOK-1800-UUID".into(),
+            is_fullscreen: false,
+            app_bundle_ids: Vec::new(),
+        }];
+        let space_states = vec![DisplayFullscreenState {
+            display_uuid: "MACBOOK-1800-UUID".into(),
+            is_fullscreen: false,
+            app_bundle_ids: Vec::new(),
+        }];
+        let window_states = vec![DisplayFullscreenState {
+            display_uuid: "MACBOOK-1800-UUID".into(),
+            is_fullscreen: true,
+            app_bundle_ids: vec!["com.google.Chrome".into()],
+        }];
+        let next = merge_fullscreen_states(space_states.clone(), window_states.clone());
+
+        let events =
+            build_fullscreen_changed_events(&previous, &next, &space_states, &window_states);
+        assert_eq!(events.len(), 1);
+        for event in events {
+            logger.emit(event);
+        }
+
+        // Unchanged state emits no diagnostic events.
+        let unchanged =
+            build_fullscreen_changed_events(&next, &next, &space_states, &window_states);
+        assert!(unchanged.is_empty());
+
+        assert!(logger.flush(std::time::Duration::from_secs(2)));
+        let log = std::fs::read_to_string(&path).expect("read diag log");
+        let line = log
+            .lines()
+            .find(|line| line.contains(" code=fullscreen.changed "))
+            .unwrap_or_else(|| panic!("expected fullscreen.changed event in log:\n{log}"));
+        assert!(line.contains("lvl=info"), "{line}");
+        assert!(line.contains("display_uuid=MACBOOK-1800-UUID"), "{line}");
+        assert!(line.contains("is_fullscreen=true"), "{line}");
+        assert!(line.contains("source=window_list"), "{line}");
+        assert!(line.contains("apps=com.google.Chrome"), "{line}");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
