@@ -1,0 +1,28 @@
+{
+  "name": "scroll",
+  "description": "Open Settings, click to key, shrink the window so the page overflows, scroll the page shell, verify the page moved, then scroll back to the top.",
+  "settings_qa": false,
+  "activation_debug": null,
+  "tests_time_itself": false,
+  "required_paths": ["notch-hover", "notch-gear-click", "routed-settings-click", "settings-scroll"],
+  "steps": [
+    { "kind": "resign" },
+    { "kind": "hover-notch" },
+    { "kind": "wait-for", "predicate": { "kind": "notch-expanded" }, "timeout_ms": 2000, "check_id": "hover_expands_notch" },
+    { "kind": "click-gear" },
+    { "kind": "wait-for", "predicate": { "kind": "settings-open", "require_key": false }, "timeout_ms": 3000, "check_id": "settings_opens_after_gear" },
+    { "kind": "activate" },
+    { "kind": "wait-for", "predicate": { "kind": "app-active" }, "timeout_ms": 1000, "check_id": "setup_active_for_hidden_route" },
+    { "kind": "click-settings-body" },
+    { "kind": "wait-for", "predicate": { "kind": "settings-key" }, "timeout_ms": 2000, "check_id": "settings_is_key" },
+    { "kind": "resize-settings", "width": 720, "height": 500 },
+    { "kind": "wait-for", "predicate": { "kind": "settings-size-matches", "width": 720, "height": 500, "tolerance": 2 }, "timeout_ms": 2000, "check_id": "settings_resized_for_scroll" },
+    { "kind": "scroll-settings", "dy": -20 },
+    { "kind": "assert", "check_id": "page_scroll_moves_page", "predicate": { "kind": "page-scroll-moved" } },
+    { "kind": "scroll-settings", "dy": 20 },
+    { "kind": "assert", "check_id": "page_scroll_returns_to_top", "predicate": { "kind": "page-at-top" } },
+    { "kind": "assert", "check_id": "settings_still_open", "predicate": { "kind": "settings-key" } },
+    { "kind": "close-settings" },
+    { "kind": "wait-for", "predicate": { "kind": "settings-closed" }, "timeout_ms": 2000, "check_id": "settings_closes_after_scroll" }
+  ]
+}

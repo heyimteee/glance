@@ -1,0 +1,627 @@
+//! #167: declarative Settings scenarios as data (`tools/vsession/scenarios/settings/*.json`).
+//!
+//! These tests are the Linux proof for the data-scenario contract: every committed JSON
+//! file loads and validates, the pure mock executor passes it on a healthy simulated
+//! state machine, and each named canary/mutation fault fails on exactly the check that
+//! names the broken behaviour. The Swift interpreter
+//! (`tools/vsession/scenario/Sources/DataScenario.swift`) is checked structurally here
+//! because Linux has no `swiftc`; the Mac compile/run is still required (see the module
+//! docs in `data_scenario.rs`).
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use glance_gate::data_scenario::{
+    MockFault, Predicate, ScenarioSpec, Step, execute_mock, load_spec_json, validate_spec,
+};
+
+const EXPECTED_FILES: [&str; 8] = [
+    "activation.json",
+    "close-focus.json",
+    "interaction-matrix.json",
+    "keys.json",
+    "menu.json",
+    "open.json",
+    "scroll.json",
+    "size.json",
+];
+
+fn settings_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/vsession/scenarios/settings")
+}
+
+fn load_committed(file: &str) -> ScenarioSpec {
+    let path = settings_dir().join(file);
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+    load_spec_json(&text).unwrap_or_else(|error| panic!("parse {}: {error}", path.display()))
+}
+
+fn failed_ids(spec: &ScenarioSpec, fault: MockFault) -> BTreeSet<String> {
+    let run = execute_mock(spec, fault).expect("valid spec executes");
+    run.checks
+        .iter()
+        .filter(|check| !check.ok)
+        .map(|check| check.id.clone())
+        .collect()
+}
+
+fn failed_set(ids: &[&str]) -> BTreeSet<String> {
+    ids.iter().map(|id| (*id).to_owned()).collect()
+}
+
+/// A minimal valid user-path spec that validator tests mutate one rule at a time.
+fn minimal_spec() -> ScenarioSpec {
+    ScenarioSpec {
+        name: "open".to_owned(),
+        description: "minimal user-path fixture".to_owned(),
+        settings_qa: false,
+        activation_debug: None,
+        tests_time_itself: false,
+        required_paths: vec!["notch-hover".to_owned()],
+        steps: vec![
+            Step::HoverNotch,
+            Step::WaitFor {
+                predicate: Predicate::NotchExpanded,
+                timeout_ms: 1_000,
+                check_id: "hover_expands_notch".to_owned(),
+            },
+        ],
+    }
+}
+
+fn errors_of(spec: &ScenarioSpec) -> Vec<String> {
+    validate_spec(spec).err().unwrap_or_default()
+}
+
+fn assert_rejected(spec: &ScenarioSpec, needle: &str) {
+    let errors = errors_of(spec);
+    assert!(
+        errors.iter().any(|error| error.contains(needle)),
+        "expected a rejection mentioning {needle:?}, got {errors:?}"
+    );
+}
+
+#[test]
+fn every_committed_file_loads_validates_and_passes_the_healthy_mock() {
+    let dir = settings_dir();
+    let mut found: Vec<String> = std::fs::read_dir(&dir)
+        .expect("settings scenarios dir")
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            name.ends_with(".json").then_some(name)
+        })
+        .collect();
+    found.sort();
+    let expected: Vec<String> = EXPECTED_FILES
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect();
+    assert_eq!(
+        found, expected,
+        "exactly the 8 committed Settings scenarios"
+    );
+
+    for file in EXPECTED_FILES {
+        let spec = load_committed(file);
+        assert_eq!(
+            validate_spec(&spec),
+            Ok(()),
+            "{file} must validate: {:?}",
+            errors_of(&spec)
+        );
+        let run = execute_mock(&spec, MockFault::Healthy).expect("healthy execution");
+        assert!(!run.checks.is_empty(), "{file} produced no checks");
+        let failed = failed_set(
+            &run.checks
+                .iter()
+                .filter(|check| !check.ok)
+                .map(|check| check.id.as_str())
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(failed, failed_set(&[]), "{file} healthy mock must pass");
+        for required in &spec.required_paths {
+            assert!(
+                run.exercised_paths.contains(required),
+                "{file} required path {required} not exercised by its steps"
+            );
+        }
+    }
+}
+
+#[test]
+fn settings_qa_true_is_rejected_on_a_user_path_scenario() {
+    let mut spec = minimal_spec();
+    spec.settings_qa = true;
+    assert_rejected(&spec, "settings_qa");
+}
+
+#[test]
+fn activation_debug_immediate_without_the_activation_contract_is_rejected() {
+    // --no-settings-qa combined with --activation-debug immediate (main.swift guard).
+    let mut spec = minimal_spec();
+    spec.activation_debug = Some("immediate".to_owned());
+    assert_rejected(&spec, "activation_debug");
+
+    // The activation contract is exactly: name `activation`, settings_qa true,
+    // activation_debug immediate. The same debug value on a QA run of a
+    // differently-named scenario is still a contradiction.
+    let mut spec = minimal_spec();
+    spec.name = "open".to_owned();
+    spec.settings_qa = true;
+    spec.activation_debug = Some("immediate".to_owned());
+    assert_rejected(&spec, "activation_debug");
+
+    // Any other activation_debug value is unsupported by the schema.
+    let mut spec = minimal_spec();
+    spec.activation_debug = Some("whenever".to_owned());
+    assert_rejected(&spec, "activation_debug");
+}
+
+#[test]
+fn the_activation_contract_itself_is_valid() {
+    let mut spec = minimal_spec();
+    spec.name = "activation".to_owned();
+    spec.settings_qa = true;
+    spec.activation_debug = Some("immediate".to_owned());
+    spec.required_paths = vec!["notch-hover".to_owned(), "activation-request".to_owned()];
+    spec.steps.push(Step::WaitFor {
+        predicate: Predicate::AppActive,
+        timeout_ms: 2_500,
+        check_id: "settings_activation_grants_active".to_owned(),
+    });
+    assert_eq!(validate_spec(&spec), Ok(()), "{:?}", errors_of(&spec));
+}
+
+#[test]
+fn timed_wait_requires_a_real_time_test_reason() {
+    let timed = |ms: u32, reason: &str| Step::TimedWait {
+        ms,
+        reason: reason.to_owned(),
+    };
+    let with_step = |step: Step, tests_time_itself: bool| {
+        let mut spec = minimal_spec();
+        spec.tests_time_itself = tests_time_itself;
+        spec.steps = vec![Step::HoverNotch, step];
+        spec
+    };
+
+    assert_rejected(&with_step(timed(100, ""), false), "TimedWait");
+    assert_rejected(
+        &with_step(timed(100, "let the animation finish"), false),
+        "TimedWait",
+    );
+    assert_rejected(&with_step(timed(100, ""), true), "TimedWait");
+    assert_rejected(&with_step(timed(0, "fallback fires"), true), "timeout");
+    assert_rejected(&with_step(timed(30_001, "fallback fires"), true), "timeout");
+
+    let valid = with_step(
+        timed(
+            300,
+            "tests that the 300 ms activation fallback fires after menu tracking",
+        ),
+        true,
+    );
+    assert_eq!(validate_spec(&valid), Ok(()), "{:?}", errors_of(&valid));
+    assert!(
+        execute_mock(&valid, MockFault::Healthy)
+            .expect("a TimedWait with a time-test reason executes")
+            .checks
+            .iter()
+            .all(|check| check.ok)
+    );
+}
+
+#[test]
+fn timeouts_must_be_in_the_open_closed_range() {
+    for (timeout_ms, valid) in [(0_u32, false), (1, true), (30_000, true), (30_001, false)] {
+        let mut spec = minimal_spec();
+        spec.steps = vec![Step::WaitFor {
+            predicate: Predicate::NotchExpanded,
+            timeout_ms,
+            check_id: "hover_expands_notch".to_owned(),
+        }];
+        spec.required_paths = vec!["notch-hover".to_owned()];
+        // WaitFor alone does not exercise notch-hover; add the hover action whose
+        // WaitFor this is, keeping the required path exercised in every case.
+        spec.steps.insert(0, Step::HoverNotch);
+        if valid {
+            assert_eq!(validate_spec(&spec), Ok(()), "timeout {timeout_ms}");
+        } else {
+            assert_rejected(&spec, "timeout");
+        }
+    }
+}
+
+#[test]
+fn duplicate_and_empty_check_ids_are_rejected() {
+    let mut spec = minimal_spec();
+    spec.steps.push(Step::Assert {
+        check_id: "hover_expands_notch".to_owned(),
+        predicate: Predicate::NotchExpanded,
+    });
+    assert_rejected(&spec, "duplicate check_id");
+
+    let mut spec = minimal_spec();
+    spec.steps.push(Step::CheckUnroutable {
+        check_id: "hover_expands_notch".to_owned(),
+    });
+    assert_rejected(&spec, "duplicate check_id");
+
+    let mut spec = minimal_spec();
+    spec.steps[1] = Step::WaitFor {
+        predicate: Predicate::NotchExpanded,
+        timeout_ms: 1_000,
+        check_id: "  ".to_owned(),
+    };
+    assert_rejected(&spec, "check_id");
+}
+
+#[test]
+fn unexercised_and_unknown_required_paths_are_rejected() {
+    let mut spec = minimal_spec();
+    spec.required_paths = vec!["keyboard".to_owned()];
+    assert_rejected(&spec, "keyboard");
+
+    let mut spec = minimal_spec();
+    spec.required_paths = vec!["not-a-real-path".to_owned()];
+    assert_rejected(&spec, "not-a-real-path");
+
+    let mut spec = minimal_spec();
+    spec.required_paths = vec!["notch-hover".to_owned(), "notch-hover".to_owned()];
+    assert_rejected(&spec, "duplicate");
+}
+
+#[test]
+fn empty_name_and_empty_steps_are_rejected() {
+    let mut spec = minimal_spec();
+    spec.name = "  ".to_owned();
+    assert_rejected(&spec, "name");
+
+    let mut spec = minimal_spec();
+    spec.steps = Vec::new();
+    assert_rejected(&spec, "steps");
+}
+
+#[test]
+fn unknown_json_fields_are_rejected_by_the_typed_schema() {
+    let extra_top = r#"{
+      "name": "open", "description": "x", "settings_qa": false,
+      "activation_debug": null, "tests_time_itself": false,
+      "required_paths": ["notch-hover"], "surprise": true,
+      "steps": [{"kind": "hover-notch"}]
+    }"#;
+    assert!(
+        load_spec_json(extra_top).is_err(),
+        "unknown top-level field"
+    );
+
+    let extra_step = r#"{
+      "name": "open", "description": "x", "settings_qa": false,
+      "activation_debug": null, "tests_time_itself": false,
+      "required_paths": ["notch-hover"],
+      "steps": [{"kind": "hover-notch", "sleep_ms": 500}]
+    }"#;
+    assert!(
+        load_spec_json(extra_step).is_err(),
+        "unknown step field (a sleep in disguise)"
+    );
+
+    let extra_predicate = r#"{
+      "name": "open", "description": "x", "settings_qa": false,
+      "activation_debug": null, "tests_time_itself": false,
+      "required_paths": ["notch-hover"],
+      "steps": [{"kind": "assert", "check_id": "x",
+                 "predicate": {"kind": "notch-expanded", "after_ms": 10}}]
+    }"#;
+    assert!(
+        load_spec_json(extra_predicate).is_err(),
+        "unknown predicate field"
+    );
+}
+
+#[test]
+fn the_mock_executor_refuses_an_invalid_spec() {
+    let mut spec = minimal_spec();
+    spec.settings_qa = true;
+    assert!(
+        execute_mock(&spec, MockFault::Healthy).is_err(),
+        "an invalid spec must never execute as a pass"
+    );
+}
+
+#[test]
+fn exercised_paths_follow_the_real_harness_actions() {
+    let mut spec = minimal_spec();
+    spec.required_paths = Vec::new();
+    spec.steps = vec![
+        Step::HoverNotch,
+        Step::ClickGear,
+        Step::OpenStatusMenu,
+        Step::ClickToggle,
+        Step::ClickSidebarRow { row: 1 },
+        Step::ClickSettingsBody,
+        Step::Key {
+            code: 48,
+            flags: Vec::new(),
+        },
+        Step::Activate,
+        Step::ScrollSettings { dy: -20 },
+    ];
+    let exercised: BTreeSet<String> = glance_gate::data_scenario::exercised_paths(&spec)
+        .iter()
+        .cloned()
+        .collect();
+    assert_eq!(
+        exercised,
+        failed_set(&[
+            "activation-request",
+            "keyboard",
+            "notch-gear-click",
+            "notch-hover",
+            "routed-menu-item-click",
+            "routed-settings-click",
+            "settings-scroll",
+            "status-item-press",
+        ])
+    );
+}
+
+// --- Canary / mutation faults: each fails on exactly its named check set. ---
+
+#[test]
+fn non_key_open_taking_the_keyboard_fails_exactly_the_non_key_check() {
+    // 914edea-like: opening Settings while inactive must not activate or take key.
+    let spec = load_committed("open.json");
+    assert_eq!(
+        failed_ids(&spec, MockFault::NonKeyOpenTakesKeyboard),
+        failed_set(&["settings_open_stays_non_key"])
+    );
+}
+
+#[test]
+fn a_swallowed_toggle_click_fails_exactly_the_toggle_check() {
+    // Pre076-like: the routed toggle click never reaches Settings.
+    let spec = load_committed("open.json");
+    assert_eq!(
+        failed_ids(&spec, MockFault::ToggleClickSwallowed),
+        failed_set(&["toggle_click_persisted"])
+    );
+    let matrix = load_committed("interaction-matrix.json");
+    assert_eq!(
+        failed_ids(&matrix, MockFault::ToggleClickSwallowed),
+        failed_set(&["toggle_click_persisted"])
+    );
+}
+
+#[test]
+fn a_swallowed_scroll_fails_exactly_the_page_scroll_check() {
+    let spec = load_committed("scroll.json");
+    assert_eq!(
+        failed_ids(&spec, MockFault::ScrollSwallowed),
+        failed_set(&["page_scroll_moves_page"])
+    );
+}
+
+#[test]
+fn close_requesting_activation_fails_exactly_the_reg195_check() {
+    let spec = load_committed("close-focus.json");
+    assert_eq!(
+        failed_ids(&spec, MockFault::CloseRequestsActivation),
+        failed_set(&["close_requests_no_activation"])
+    );
+}
+
+#[test]
+fn a_sidebar_hover_that_never_arrives_fails_exactly_the_hover_check() {
+    // Canary027-like: hover behind another app never changes the sidebar row.
+    let spec = load_committed("interaction-matrix.json");
+    assert_eq!(
+        failed_ids(&spec, MockFault::SidebarHoverSwallowed),
+        failed_set(&["sidebar_hover_changes"])
+    );
+}
+
+#[test]
+fn a_resize_that_is_not_persisted_fails_exactly_the_reopen_check() {
+    let spec = load_committed("size.json");
+    assert_eq!(
+        failed_ids(&spec, MockFault::SizeNotPersisted),
+        failed_set(&["user_size_survives_reopen"])
+    );
+}
+
+#[test]
+fn a_wrong_default_size_fails_exactly_the_default_check() {
+    let spec = load_committed("size.json");
+    assert_eq!(
+        failed_ids(&spec, MockFault::DefaultSizeWrong),
+        failed_set(&["default_size_is_720x620"])
+    );
+}
+
+#[test]
+fn a_status_menu_that_never_opens_settings_fails_exactly_the_menu_check() {
+    let spec = load_committed("menu.json");
+    assert_eq!(
+        failed_ids(&spec, MockFault::StatusMenuFails),
+        failed_set(&["menu_settings_is_key"])
+    );
+}
+
+#[test]
+fn an_inactive_keystroke_consumed_by_glance_fails_exactly_its_check() {
+    // REG-T155: while another app owns the keyboard the keystroke must be dropped.
+    let spec = load_committed("keys.json");
+    assert_eq!(
+        failed_ids(&spec, MockFault::InactiveKeystrokeConsumed),
+        failed_set(&["inactive_keystroke_not_consumed"])
+    );
+}
+
+#[test]
+fn keying_before_the_page_changes_fails_exactly_the_page_first_check() {
+    let spec = load_committed("keys.json");
+    assert_eq!(
+        failed_ids(&spec, MockFault::FirstClickKeysBeforePage),
+        failed_set(&["first_click_changes_page_before_key"])
+    );
+}
+
+#[test]
+fn tab_not_moving_focus_fails_exactly_the_tab_check() {
+    let spec = load_committed("keys.json");
+    assert_eq!(
+        failed_ids(&spec, MockFault::TabDoesNotMoveFocus),
+        failed_set(&["tab_after_handover_moves_focus"])
+    );
+}
+
+#[test]
+fn activation_never_granting_fails_exactly_the_activation_checks() {
+    let spec = load_committed("activation.json");
+    assert_eq!(
+        failed_ids(&spec, MockFault::ActivationNeverGrants),
+        failed_set(&["settings_activation_grants_active", "settings_becomes_key"])
+    );
+}
+
+#[test]
+fn a_blank_capture_fails_exactly_the_capture_check() {
+    let spec = load_committed("open.json");
+    assert_eq!(
+        failed_ids(&spec, MockFault::CaptureBlank),
+        failed_set(&["hidden_settings_captured"])
+    );
+}
+
+#[test]
+fn regions_never_expanding_fails_exactly_the_regions_check() {
+    let spec = load_committed("open.json");
+    assert_eq!(
+        failed_ids(&spec, MockFault::RegionsNotReady),
+        failed_set(&["expanded_regions_ready"])
+    );
+}
+
+#[test]
+fn a_routable_hidden_window_fails_exactly_the_unroutable_check() {
+    let spec = load_committed("interaction-matrix.json");
+    assert_eq!(
+        failed_ids(&spec, MockFault::UnroutableLeak),
+        failed_set(&["settings_unroutable"])
+    );
+}
+
+#[test]
+fn a_window_at_or_above_wallpaper_fails_exactly_the_below_wallpaper_check() {
+    let spec = load_committed("interaction-matrix.json");
+    assert_eq!(
+        failed_ids(&spec, MockFault::AboveWallpaper),
+        failed_set(&["settings_below_wallpaper"])
+    );
+}
+
+#[test]
+fn settings_that_never_close_fail_exactly_the_close_check() {
+    let spec = load_committed("close-focus.json");
+    assert_eq!(
+        failed_ids(&spec, MockFault::SettingsCloseFails),
+        failed_set(&["settings_esc_closes"])
+    );
+}
+
+#[test]
+fn a_dead_notch_hover_still_fails_its_named_setup_check_first() {
+    // A dead hover is a cascade (nothing downstream can open), so this asserts the
+    // named setup check is the first failure rather than a single-check canary.
+    let spec = load_committed("open.json");
+    let run = execute_mock(&spec, MockFault::NotchHoverFails).expect("executes");
+    let first_failed = run
+        .checks
+        .iter()
+        .find(|check| !check.ok)
+        .map(|check| check.id.as_str());
+    assert_eq!(first_failed, Some("hover_expands_notch"));
+}
+
+#[test]
+fn the_swift_interpreter_names_every_step_and_predicate_kind() {
+    let swift_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tools/vsession/scenario/Sources/DataScenario.swift");
+    let swift = std::fs::read_to_string(&swift_path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", swift_path.display()));
+    assert!(
+        swift
+            .contains("func runDataScenario(atPath path: String, runner: VSRunner) throws -> Bool"),
+        "the Swift entry point keeps the dispatched signature"
+    );
+    // Every kind the Rust schema can decode must have a Swift case with the identical
+    // JSON string, or the interpreter would silently skip a step on the Mac.
+    for kind in [
+        "\"resign\"",
+        "\"activate\"",
+        "\"hover-notch\"",
+        "\"click-gear\"",
+        "\"open-status-menu\"",
+        "\"click-toggle\"",
+        "\"click-sidebar-row\"",
+        "\"click-settings-body\"",
+        "\"hover-sidebar-row\"",
+        "\"key\"",
+        "\"scroll-settings\"",
+        "\"resize-settings\"",
+        "\"close-settings\"",
+        "\"capture-settings\"",
+        "\"check-unroutable\"",
+        "\"check-below-wallpaper\"",
+        "\"wait-for\"",
+        "\"timed-wait\"",
+        "\"assert\"",
+        "\"app-inactive\"",
+        "\"app-active\"",
+        "\"notch-expanded\"",
+        "\"notch-collapsed\"",
+        "\"expanded-regions-ready\"",
+        "\"settings-open\"",
+        "\"settings-closed\"",
+        "\"settings-non-key\"",
+        "\"settings-key\"",
+        "\"toggle-changed\"",
+        "\"sidebar-hover-changed\"",
+        "\"first-responder-is\"",
+        "\"first-responder-moved\"",
+        "\"page-scroll-moved\"",
+        "\"page-scroll-unchanged\"",
+        "\"page-at-top\"",
+        "\"settings-size-matches\"",
+        "\"no-activation-requests\"",
+        "\"capture-has-content\"",
+        "\"unroutable\"",
+        "\"below-wallpaper\"",
+        "\"inactive-keystroke-dropped\"",
+        "\"first-click-page-before-key\"",
+    ] {
+        assert!(
+            swift.contains(kind),
+            "DataScenario.swift must handle {kind}"
+        );
+    }
+    // Real VSRunner helpers from this tree (#175), not invented signatures.
+    for helper in [
+        "ensureInactiveForUserOpen",
+        "verifyNonKeySettingsOpen",
+        "activateForHiddenRoute",
+        "clickSettingsBodyToKey",
+        "openSettingsViaStatusMenu",
+        "scrollSettingsPage",
+        "settingsWindowFrame",
+        "captureHasContent",
+    ] {
+        assert!(
+            swift.contains(helper),
+            "DataScenario.swift must use {helper}"
+        );
+    }
+}

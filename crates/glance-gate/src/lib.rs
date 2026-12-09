@@ -11,6 +11,7 @@ pub mod catalog;
 pub mod checks;
 pub mod cli;
 pub mod clock;
+pub mod data_scenario;
 pub mod digest;
 pub mod environment;
 pub mod executor;
