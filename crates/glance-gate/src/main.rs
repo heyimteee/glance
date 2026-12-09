@@ -30,7 +30,7 @@ use glance_gate::stored::{StoredVerdicts, VerdictStore};
 use glance_gate::user_app::SystemUserGlance;
 use glance_gate::verdict::{EXIT_ENVIRONMENT, EXIT_HARNESS, EXIT_PLAN, StageOutcome, Verdict};
 use glance_gate::work_budget::{
-    Counter, budget_by_name, evaluate_all, evaluate_budget, parse_counts,
+    Counter, budget_by_name, evaluate_all, evaluate_budget, parse_counts, parse_counts_open_phase,
 };
 
 fn main() {
@@ -105,10 +105,12 @@ fn usage() -> String {
       exits 0 only when at least one spec validates and every spec passes,
       1 on any invalid spec, 64 on bad args or a missing dir
   glance-gate check-budgets --glance-log PATH [--vp-log PATH]
-      [--interaction NAME] [--json]
+      [--interaction NAME] [--phase whole|open] [--json]
       counts one interaction window with work_budget and judges the named
-      built-in budget (or all four); exits 0 pass, 1 budget failure,
-      64 bad args or unreadable logs
+      built-in budget (or all four); --phase open counts only the open
+      phase (first gear button_down to the first later button_down at a
+      different point, by vp seq / converted timestamps); exits 0 pass,
+      1 budget failure, 64 bad args or unreadable logs
   glance-gate judge-paired --input JSONL [--json]
       judges a paired-measurements study; exits 0 only on EligibleForProposal,
       1 on KeepCurrent (valid but insufficient or disagreeing), 64 on
@@ -1138,6 +1140,7 @@ fn check_budgets_command(args: &[String]) -> Result<i32, String> {
     let mut glance_log: Option<PathBuf> = None;
     let mut vp_log: Option<PathBuf> = None;
     let mut interaction: Option<String> = None;
+    let mut phase = "whole".to_owned();
     let mut json = false;
     let mut index = 0;
     while index < args.len() {
@@ -1157,6 +1160,10 @@ fn check_budgets_command(args: &[String]) -> Result<i32, String> {
             }
             "--interaction" => {
                 interaction = Some(value(index)?);
+                index += 2;
+            }
+            "--phase" => {
+                phase = value(index)?;
                 index += 2;
             }
             "--json" => {
@@ -1185,7 +1192,21 @@ fn check_budgets_command(args: &[String]) -> Result<i32, String> {
             })?),
             None => None,
         };
-    let counts = parse_counts(&glance_text, vp_text.as_deref(), None);
+    let counts = match phase.as_str() {
+        "whole" => parse_counts(&glance_text, vp_text.as_deref(), None),
+        "open" => {
+            parse_counts_open_phase(&glance_text, vp_text.as_deref(), None).ok_or_else(|| {
+                "check-budgets: --phase open needs a gear button_down in the vp log \
+                 (no open-phase window is defined)"
+                    .to_owned()
+            })?
+        }
+        other => {
+            return Err(format!(
+                "check-budgets: unknown phase {other:?} (known: whole, open)"
+            ));
+        }
+    };
     let verdicts = match &interaction {
         Some(name) => {
             let budget = budget_by_name(name).ok_or_else(|| {
@@ -1217,6 +1238,7 @@ fn check_budgets_command(args: &[String]) -> Result<i32, String> {
         );
         let value = serde_json::json!({
             "command": "check-budgets",
+            "phase": phase,
             "counts": counts_value,
             "budgets": verdicts
                 .iter()

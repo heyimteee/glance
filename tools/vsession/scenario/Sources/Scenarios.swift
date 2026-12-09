@@ -557,13 +557,17 @@ final class VSRunner {
     }
 
     /// Capture the notch only after two consecutive own-window captures are byte-identical,
-    /// so a mid-animation frame can never enter the audit set.
+    /// so a mid-animation frame can never enter the audit set. The pair is
+    /// captured close in time (0.1 s) so a per-second clock tick or synth
+    /// animation phase does not straddle nearly every pair, and the retry
+    /// cap is wide enough for the pair to land in a settled phase; the
+    /// byte-identical requirement itself is unchanged.
     func captureSettledNotch(_ finalDir: String) -> [[String: Any]] {
-        for attempt in 0..<6 {
+        for attempt in 0..<16 {
             let aDir = finalDir + "-a\(attempt)"
             let bDir = finalDir + "-b\(attempt)"
             let a = (try? driver.capture(aDir)) ?? [:]
-            sleep(0.35)
+            sleep(0.1)
             let b = (try? driver.capture(bDir)) ?? [:]
             let aCaps = a["captures"] as? [[String: Any]] ?? []
             let bCaps = b["captures"] as? [[String: Any]] ?? []

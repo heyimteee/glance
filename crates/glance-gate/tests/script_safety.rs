@@ -78,6 +78,31 @@ fn the_hidden_chain_uses_the_shipped_no_settings_qa_focus_path() {
     );
 }
 
+#[test]
+fn capture_settled_notch_waits_condition_based_with_a_longer_cap() {
+    // The settled-capture pair must stay byte-identical (same
+    // assertions); only the wait widens: more attempts and a short
+    // inter-capture gap so a per-second clock tick / synth animation
+    // phase does not straddle nearly every pair within 6 attempts.
+    let scenarios = repo_file("tools/vsession/scenario/Sources/Scenarios.swift");
+    let start = scenarios
+        .find("func captureSettledNotch")
+        .expect("captureSettledNotch exists");
+    let body = &scenarios[start..start + 2400];
+    assert!(
+        body.contains("for attempt in 0..<16"),
+        "captureSettledNotch must allow enough settled-pair attempts"
+    );
+    assert!(
+        body.contains("sleep(0.1)"),
+        "the two captures of a pair must be close in time (same tick/animation phase)"
+    );
+    assert!(
+        !body.contains("sleep(0.35)"),
+        "the old 0.35s intra-pair gap straddled per-second ticks too often"
+    );
+}
+
 fn repo_file(relative: &str) -> String {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     std::fs::read_to_string(root.join(relative)).expect(relative)

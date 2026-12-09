@@ -98,6 +98,16 @@ pub struct ScenarioSpec {
     /// with the synthetic stub) before launch.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// Session `config.toml` entries for the isolated test data root,
+    /// written verbatim by `startSession` as `key = value` lines before
+    /// launch (string values carry their TOML quotes). Only
+    /// `compact-time` declares one (`fullscreen_auto_hide = "never"`:
+    /// with a fullscreen app on the active display the product
+    /// correctly suppresses the automatic compact pill, which would
+    /// make the probe's compact captures impossible for environment
+    /// reasons unrelated to the time row under test).
+    #[serde(default)]
+    pub config: BTreeMap<String, String>,
 }
 
 /// One step of a data scenario. Serialized with a `kind` discriminator; the
@@ -675,6 +685,13 @@ const LAUNCH_ENV_RESERVED: [&str; 12] = [
     "GLANCE_VNOPIXEL",
 ];
 
+fn config_key_ok(key: &str) -> bool {
+    !key.is_empty()
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
 fn env_key_ok(key: &str) -> bool {
     let mut chars = key.chars();
     match chars.next() {
@@ -849,6 +866,23 @@ pub fn validate_spec(spec: &ScenarioSpec) -> Result<(), Vec<String>> {
         if value.is_empty() || value.contains('\0') {
             errors.push(format!(
                 "env value for {key:?} must be non-empty without NUL"
+            ));
+        }
+    }
+    // Session config is written verbatim as `key = value` TOML lines by
+    // startSession, so keys must be TOML bare keys and values single-line:
+    // a newline would inject arbitrary extra config lines.
+    for (key, value) in &spec.config {
+        if !config_key_ok(key) {
+            errors.push(format!(
+                "config key {key:?} must be a TOML bare key ([A-Za-z0-9_-]+)"
+            ));
+        }
+        if value.is_empty() || value.contains('\0') || value.contains('\n') || value.contains('\r')
+        {
+            errors.push(format!(
+                "config value for {key:?} must be non-empty without NUL or newline \
+                 (written verbatim as one TOML line)"
             ));
         }
     }

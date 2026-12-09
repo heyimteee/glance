@@ -69,6 +69,7 @@ fn minimal_spec() -> ScenarioSpec {
         ],
         app_args: Vec::new(),
         env: BTreeMap::new(),
+        config: BTreeMap::new(),
     }
 }
 
@@ -1000,6 +1001,35 @@ fn the_compact_time_contract_itself_is_valid_and_narrow() {
 }
 
 #[test]
+fn launch_config_is_strict_and_default_empty() {
+    // config.toml lines are written verbatim by startSession
+    // (`key = value`), so keys must be TOML bare keys and values must
+    // be single-line; anything else would inject extra config lines.
+    let spec = minimal_spec();
+    assert!(spec.config.is_empty(), "config defaults empty");
+    assert_eq!(validate_spec(&spec), Ok(()), "{:?}", errors_of(&spec));
+
+    let mut spec = minimal_spec();
+    spec.config
+        .insert("fullscreen_auto_hide".to_owned(), "\"never\"".to_owned());
+    assert_eq!(validate_spec(&spec), Ok(()), "{:?}", errors_of(&spec));
+
+    for (key, value) in [
+        ("bad key", "1"),
+        ("bad.key", "1"),
+        ("", "1"),
+        ("ok_key", ""),
+        ("ok_key", "a\nb"),
+        ("ok_key", "a\rb"),
+        ("ok_key", "a\0b"),
+    ] {
+        let mut spec = minimal_spec();
+        spec.config.insert(key.to_owned(), value.to_owned());
+        assert_rejected(&spec, "config");
+    }
+}
+
+#[test]
 fn compact_time_spec_declares_the_probe_launch_contract() {
     // scripts/vsession-compact-time-hidden.sh launches with
     // --arg --glance-harness=compact-time plus GLANCE_COMPACT_TIME_PROBE,
@@ -1013,6 +1043,16 @@ fn compact_time_spec_declares_the_probe_launch_contract() {
         "compact-time mirrors the script's QA-on launch"
     );
     assert_eq!(spec.activation_debug.as_deref(), Some("immediate"));
+    // The isolated test session opts out of fullscreen auto-hide: with
+    // a fullscreen app on the active display the product correctly
+    // suppresses the automatic pill (machine.rs
+    // should_show_compact_pill), which would make the probe's compact
+    // captures impossible for environment reasons unrelated to the
+    // time row under test. Written as raw TOML (quoted string).
+    assert_eq!(
+        spec.config.get("fullscreen_auto_hide").map(String::as_str),
+        Some("\"never\"")
+    );
     assert_eq!(spec.app_args, vec!["--glance-harness=compact-time"]);
     assert_eq!(
         spec.env
@@ -1064,6 +1104,29 @@ fn data_interpreter_selects_the_page_shell_by_window_local_x() {
             "page predicates must not use {helper} (screen-x filter assumes QA placement)"
         );
     }
+}
+
+#[test]
+fn data_interpreter_wheels_at_the_page_shell_centre_after_overflow_ready() {
+    // The old fixed point (frameX+250) sits 4pt inside the shell's
+    // leading edge (shell x = frameX+246 for the 450-wide pane in a
+    // 720 window: detail 222 + inset 24), where a small frame/padding
+    // drift moves the hit onto the detail container and the wheel is
+    // inert. The interpreter must wheel at the shell's own centre
+    // (from scroll-state) and wait until the shell actually overflows
+    // (max_y > 0) before posting, mirroring Swift's shell-ready wait.
+    let data_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tools/vsession/scenario/Sources/DataScenario.swift");
+    let swift = std::fs::read_to_string(&data_path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", data_path.display()));
+    assert!(
+        swift.contains("sx + sw / 2"),
+        "scroll-settings must wheel at the page shell centre from scroll-state"
+    );
+    assert!(
+        swift.contains("self.dataPageScroll() != nil"),
+        "scroll-settings must wait for page overflow before posting the wheel"
+    );
 }
 
 #[test]

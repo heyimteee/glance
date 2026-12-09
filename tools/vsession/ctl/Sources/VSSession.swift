@@ -197,63 +197,77 @@ func startSession(appPath: String, id: String, hidden: Bool, dylib: String,
         runDir: runDir.path, home: home.path, dataDir: dataDir.path, qaDir: qaDir.path,
         logPath: logPath, fifoPath: fifoPath, hidden: hidden, startedAt: stamp,
         startStamp: processStartStamp(pid), id: id, slot: slot)
-    try saveSession(session)
-    keepLock = true
+    // Every failure after the app process started must release the
+    // slot: the catch below stops our app (best effort) before
+    // rethrowing, so a timeout here can never leak the process, its
+    // slot lock, or its current-<slot> pointer into later runs. The
+    // start must release the slot on failure, not wedge it.
+    do {
+        try saveSession(session)
+        keepLock = true
 
-    let installed = waitUntil(timeout: 15) {
-        let (lines, _) = logLines(logPath, from: 0)
-        return lines.contains { ($0["event"] as? String) == "installed" ||
-                                ($0["event"] as? String) == "install_abort" }
-    }
-    let (installLines, _) = logLines(logPath, from: 0)
-    if installLines.contains(where: { ($0["event"] as? String) == "install_abort" }) {
-        let abort = installLines.last { ($0["event"] as? String) == "install_abort" }!
-        throw fail("dylib refused to install: \(jsonString(abort))")
-    }
-    guard installed else {
-        try? stopSession(session)
-        throw fail("dylib did not install within 15 s; app log: \(tail(appLog.path))")
-    }
-
-    // Wait for the app's first window before preflight (a transient empty app must not fail the
-    // session closed).
-    var sawWindow = false
-    _ = waitUntil(timeout: 12) {
-        if let state = try? sendCommand(session, "state", timeout: 2),
-           let result = state["result"] as? [String: Any],
-           let windows = result["windows"] as? [[String: Any]], !windows.isEmpty {
-            sawWindow = true
-            return true
+        let installed = waitUntil(timeout: 15) {
+            let (lines, _) = logLines(logPath, from: 0)
+            return lines.contains { ($0["event"] as? String) == "installed" ||
+                                    ($0["event"] as? String) == "install_abort" }
         }
-        return false
-    }
-    guard sawWindow else {
+        let (installLines, _) = logLines(logPath, from: 0)
+        if installLines.contains(where: { ($0["event"] as? String) == "install_abort" }) {
+            let abort = installLines.last { ($0["event"] as? String) == "install_abort" }!
+            throw fail("dylib refused to install: \(jsonString(abort))")
+        }
+        guard installed else {
+            throw fail("dylib did not install within 15 s; app log: \(tail(appLog.path))")
+        }
+
+        // Wait for the app's first window before preflight (a transient empty app must not fail the
+        // session closed).
+        var sawWindow = false
+        _ = waitUntil(timeout: 12) {
+            if let state = try? sendCommand(session, "state", timeout: 2),
+               let result = state["result"] as? [String: Any],
+               let windows = result["windows"] as? [[String: Any]], !windows.isEmpty {
+                sawWindow = true
+                return true
+            }
+            return false
+        }
+        guard sawWindow else {
+            throw fail("app has no window after 12 s")
+        }
+        let preflight = try sendCommand(session, "preflight", timeout: 10)
+        guard let result = preflight["result"] as? [String: Any],
+              (result["ok"] as? Bool) == true else {
+            throw fail("preflight failed: \(jsonString(preflight))")
+        }
+        return session
+    } catch {
         try? stopSession(session)
-        throw fail("app has no window after 12 s")
+        throw error
     }
-    let preflight = try sendCommand(session, "preflight", timeout: 10)
-    guard let result = preflight["result"] as? [String: Any],
-          (result["ok"] as? Bool) == true else {
-        try? stopSession(session)
-        throw fail("preflight failed: \(jsonString(preflight))")
-    }
-    return session
 }
 
 @discardableResult
 func stopSession(_ session: VSSession, quiet: Bool = false) throws -> [String: Any] {
     _ = quiet  // kept for the scenario runner's call site; the caller prints the answer
+    var identityError: String?
     if processAlive(session.pid) {
         let path = processPath(session.pid)
         let stamp = processStartStamp(session.pid)
-        guard path == session.bin && stamp == session.startStamp else {
-            throw fail("refusing to stop pid \(session.pid): identity changed (path=\(path), stamp=\(stamp))")
-        }
-        kill(session.pid, SIGTERM)
-        let exited = waitUntil(timeout: 5) { !processAlive(session.pid) }
-        if !exited {
-            kill(session.pid, SIGKILL)
-            _ = waitUntil(timeout: 2) { !processAlive(session.pid) }
+        if path == session.bin && stamp == session.startStamp {
+            kill(session.pid, SIGTERM)
+            let exited = waitUntil(timeout: 5) { !processAlive(session.pid) }
+            if !exited {
+                kill(session.pid, SIGKILL)
+                _ = waitUntil(timeout: 2) { !processAlive(session.pid) }
+            }
+        } else {
+            // Refuse to kill a pid that is no longer our app, but still
+            // release this session's slot lock and pointers below: they
+            // name our runDir, and skipping them wedges the slot forever
+            // (a timed-out start must fail closed, not leak the slot).
+            identityError = "refusing to stop pid \(session.pid): "
+                + "identity changed (path=\(path), stamp=\(stamp))"
         }
     }
     let stopped = URL(fileURLWithPath: session.runDir).appendingPathComponent("stopped")
@@ -276,6 +290,9 @@ func stopSession(_ session: VSSession, quiet: Bool = false) throws -> [String: A
         if recorded == "\(session.slot):\(session.id)" || recorded == session.id {
             try? FileManager.default.removeItem(at: lockDir)
         }
+    }
+    if let identityError {
+        throw fail(identityError)
     }
     return ["ok": true, "stopped": session.pid, "run_dir": session.runDir]
 }

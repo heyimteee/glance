@@ -740,6 +740,84 @@ const OPEN_INACTIVE_VP: &str = "\
 {\"event\":\"focus_installed\",\"pid\":123,\"seq\":1,\"ts\":1.0}\n\
 {\"event\":\"cmd_open\",\"pid\":123,\"seq\":2,\"ts\":1.1}\n";
 
+const PHASE_914_GLANCE: &str = "\
+t=978307301200 lvl=info code=settings.focus key_window=1\n\
+t=978307301300 lvl=debug code=settings.level level=3\n";
+const PHASE_914_VP: &str = "\
+{\"event\":\"focus_installed\",\"pid\":123,\"seq\":1,\"ts\":100.0}\n\
+{\"event\":\"activate_called\",\"kind\":\"NSApp.activate\",\"pid\":123,\"seq\":18,\"ts\":100.5}\n\
+{\"event\":\"button_down\",\"pid\":123,\"seq\":156,\"ts\":101.0,\"x\":1146.0,\"y\":956.0}\n\
+{\"event\":\"focus_key\",\"app_active\":false,\"nonactivating\":true,\"pid\":123,\"seq\":164,\"ts\":101.2,\"window\":240412}\n\
+{\"event\":\"button_down\",\"pid\":123,\"seq\":191,\"ts\":102.0,\"x\":700.0,\"y\":600.0}\n";
+const PHASE_FIXED_VP: &str = "\
+{\"event\":\"focus_installed\",\"pid\":123,\"seq\":1,\"ts\":100.0}\n\
+{\"event\":\"activate_called\",\"kind\":\"NSApp.activate\",\"pid\":123,\"seq\":18,\"ts\":100.5}\n\
+{\"event\":\"button_down\",\"pid\":123,\"seq\":156,\"ts\":101.0,\"x\":1146.0,\"y\":956.0}\n\
+{\"event\":\"button_down\",\"pid\":123,\"seq\":191,\"ts\":102.0,\"x\":700.0,\"y\":600.0}\n\
+{\"event\":\"focus_key\",\"app_active\":false,\"nonactivating\":true,\"pid\":123,\"seq\":195,\"ts\":102.2,\"window\":240412}\n";
+
+#[test]
+fn check_budgets_open_phase_separates_914_from_fixed() {
+    let dir = temp_dir("budgets-phase");
+    let glance = dir.join("Glance.log");
+    let vp = dir.join("vp.jsonl");
+    write_file(&glance, PHASE_914_GLANCE);
+
+    let run_phase = |vp_text: &str| {
+        write_file(&vp, vp_text);
+        run_cli(&[
+            "check-budgets",
+            "--glance-log",
+            glance.to_str().expect("utf8 path"),
+            "--vp-log",
+            vp.to_str().expect("utf8 path"),
+            "--interaction",
+            "settings_open_inactive",
+            "--phase",
+            "open",
+            "--json",
+        ])
+    };
+
+    // 914-style: focus_key inside the open phase fails the budget.
+    let output = run_phase(PHASE_914_VP);
+    assert_eq!(output.status.code(), Some(1), "914 phase must fail");
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+    assert_eq!(value["phase"], "open");
+    assert_eq!(value["counts"]["key_transitions"], 1);
+    assert_eq!(
+        value["counts"]["activation_requests"], 0,
+        "pre-gear harness activation excluded"
+    );
+
+    // Fixed-style: identical whole-log counts, focus_key only after
+    // the body click -> phase passes.
+    let output = run_phase(PHASE_FIXED_VP);
+    assert_eq!(output.status.code(), Some(0), "fixed phase must pass");
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+    assert_eq!(value["counts"]["key_transitions"], 0);
+    assert_eq!(value["counts"]["activation_requests"], 0);
+
+    // No gear button_down in the vp log: refuse (64), never pass-by-default.
+    let output = run_phase(OPEN_INACTIVE_VP);
+    assert_eq!(
+        output.status.code(),
+        Some(64),
+        "undefined phase must refuse"
+    );
+
+    // Unknown phase name refuses too.
+    let output = run_cli(&[
+        "check-budgets",
+        "--glance-log",
+        glance.to_str().expect("utf8 path"),
+        "--phase",
+        "sideways",
+    ]);
+    assert_eq!(output.status.code(), Some(64), "unknown phase");
+    drop(std::fs::remove_dir_all(&dir));
+}
+
 #[test]
 fn check_budgets_shipped_first_click_passes_its_interaction_budget() {
     let dir = temp_dir("budgets-pass");

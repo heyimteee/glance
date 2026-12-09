@@ -26,7 +26,7 @@
 use glance_gate::work_budget::{
     Counter, CounterStability, IDLE_OPEN_NOTCH, SETTINGS_CLOSE, SETTINGS_FIRST_CLICK,
     SETTINGS_OPEN_INACTIVE, WORK_BUDGETS, budget_by_name, classify_stability, evaluate_all,
-    evaluate_budget, evaluate_budget_with_stability, parse_counts,
+    evaluate_budget, evaluate_budget_with_stability, parse_counts, parse_counts_open_phase,
 };
 
 const SHIPPED_OPEN_INACTIVE_GLANCE: &str = "\
@@ -483,6 +483,88 @@ fn parser_ignores_malformed_lines() {
     assert_eq!(counts.key_transitions, 0);
     let glance_only = parse_counts(glance, None, None);
     assert_eq!(glance_only.key_transitions, 1);
+}
+
+// --- Open-phase slicing (#170 round 3): whole-log counts cannot
+// distinguish the 914edea open (focus_key right after the gear click)
+// from the shipped open (focus_key only after the body click), and a
+// harness activation before the gear pollutes whole-log activation
+// counts identically on both. The phase window runs from the first
+// gear button_down (vp seq) to the first later button_down at a
+// different point (body click); vp `ts` is CFAbsoluteTime (seconds
+// since 2001-01-01), converted to app.log epoch-ms (+978307200s).
+// Gear ts=101.0 -> t=978307301000; body ts=102.0 -> t=978307302000.
+
+const PHASE_914_GLANCE: &str = "\
+t=978307301200 lvl=info code=settings.focus key_window=1\n\
+t=978307301300 lvl=debug code=settings.level level=3\n\
+t=978307302200 lvl=info code=settings.focus key_window=1\n";
+
+const PHASE_914_VP: &str = "\
+{\"event\":\"focus_installed\",\"pid\":123,\"seq\":1,\"ts\":100.0}\n\
+{\"event\":\"activate_called\",\"kind\":\"NSApp.activate\",\"pid\":123,\"seq\":18,\"ts\":100.5}\n\
+{\"event\":\"button_down\",\"pid\":123,\"seq\":156,\"ts\":101.0,\"x\":1146.0,\"y\":956.0}\n\
+{\"event\":\"button_down\",\"pid\":123,\"seq\":157,\"ts\":101.01,\"x\":1146.0,\"y\":956.0}\n\
+{\"event\":\"focus_key\",\"app_active\":false,\"nonactivating\":true,\"pid\":123,\"seq\":164,\"ts\":101.2,\"window\":240412}\n\
+{\"event\":\"button_down\",\"pid\":123,\"seq\":191,\"ts\":102.0,\"x\":700.0,\"y\":600.0}\n\
+{\"event\":\"button_down\",\"pid\":123,\"seq\":192,\"ts\":102.01,\"x\":700.0,\"y\":600.0}\n";
+
+const PHASE_FIXED_VP: &str = "\
+{\"event\":\"focus_installed\",\"pid\":123,\"seq\":1,\"ts\":100.0}\n\
+{\"event\":\"activate_called\",\"kind\":\"NSApp.activate\",\"pid\":123,\"seq\":18,\"ts\":100.5}\n\
+{\"event\":\"button_down\",\"pid\":123,\"seq\":156,\"ts\":101.0,\"x\":1146.0,\"y\":956.0}\n\
+{\"event\":\"button_down\",\"pid\":123,\"seq\":157,\"ts\":101.01,\"x\":1146.0,\"y\":956.0}\n\
+{\"event\":\"button_down\",\"pid\":123,\"seq\":191,\"ts\":102.0,\"x\":700.0,\"y\":600.0}\n\
+{\"event\":\"button_down\",\"pid\":123,\"seq\":192,\"ts\":102.01,\"x\":700.0,\"y\":600.0}\n\
+{\"event\":\"focus_key\",\"app_active\":false,\"nonactivating\":true,\"pid\":123,\"seq\":195,\"ts\":102.2,\"window\":240412}\n";
+
+#[test]
+fn open_phase_914_style_fails_open_inactive_and_fixed_style_passes() {
+    // Whole-log counts are identical (key=1, activation=1 from the
+    // pre-gear harness activation) — only the phase window separates.
+    for vp in [PHASE_914_VP, PHASE_FIXED_VP] {
+        let whole = parse_counts(PHASE_914_GLANCE, Some(vp), None);
+        assert_eq!(whole.key_transitions, 1, "914 fixture whole key");
+        assert_eq!(whole.activation_requests, 1, "pre-gear harness activation");
+    }
+
+    let counts914 = parse_counts_open_phase(PHASE_914_GLANCE, Some(PHASE_914_VP), None)
+        .expect("phase window defined");
+    assert_eq!(
+        counts914.key_transitions, 1,
+        "914 focus_key inside open phase"
+    );
+    assert_eq!(
+        counts914.activation_requests, 0,
+        "pre-gear harness activation must not count in phase"
+    );
+    assert_eq!(counts914.level_changes, 1, "level line inside phase window");
+    let verdict = evaluate_budget(&counts914, &SETTINGS_OPEN_INACTIVE);
+    assert!(!verdict.passed, "{verdict:?}");
+    assert!(failure_counters(&verdict).contains(&Counter::KeyTransitions));
+
+    let fixed = parse_counts_open_phase(PHASE_914_GLANCE, Some(PHASE_FIXED_VP), None)
+        .expect("phase window defined");
+    assert_eq!(
+        fixed.key_transitions, 0,
+        "fixed focus_key lands after body click"
+    );
+    assert_eq!(fixed.activation_requests, 0, "pre-gear activation excluded");
+    assert_eq!(
+        fixed.level_changes, 1,
+        "level at gear+300ms is inside the window"
+    );
+    let verdict = evaluate_budget(&fixed, &SETTINGS_OPEN_INACTIVE);
+    assert!(verdict.passed, "{verdict:?}");
+}
+
+#[test]
+fn open_phase_is_undefined_without_a_gear_button_down() {
+    assert!(parse_counts_open_phase(PHASE_914_GLANCE, None, None).is_none());
+    assert!(
+        parse_counts_open_phase(PHASE_914_GLANCE, Some(SHIPPED_OPEN_INACTIVE_VP), None).is_none(),
+        "no button_down -> no phase window (CLI refuses, 64)"
+    );
 }
 
 #[test]

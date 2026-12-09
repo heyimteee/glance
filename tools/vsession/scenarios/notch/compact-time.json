@@ -11,6 +11,9 @@
     "GLANCE_COMPACT_TIME_PROBE": "1",
     "GLANCE_MEDIAREMOTE_ADAPTER_DIR": "{tmp}/adapter"
   },
+  "config": {
+    "fullscreen_auto_hide": "\"never\""
+  },
   "required_paths": [],
   "steps": [
     { "kind": "park-pointer" },

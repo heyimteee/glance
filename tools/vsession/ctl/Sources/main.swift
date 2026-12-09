@@ -133,7 +133,16 @@ func runCommand(_ arguments: [String], sessionSource: VSSessionSource,
                                       config: config, appArgs: appArgs, shelfText: shelfText,
                                       settingsQa: !flag(rest, "--no-settings-qa"),
                                       slot: startSlot)
-        let preflight = try sendCommand(session, "preflight", timeout: 10)
+        let preflight: [String: Any]
+        do {
+            preflight = try sendCommand(session, "preflight", timeout: 10)
+        } catch {
+            // startSession already preflighted once; if this second
+            // command times out, release the just-started session
+            // instead of orphaning it (and its slot lock) on exit.
+            try? stopSession(session)
+            throw error
+        }
         return VSCommandResult(["ok": true, "slot": session.slot,
                                 "session": sessionObject(session), "preflight": preflight],
                                session: session)

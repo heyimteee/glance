@@ -22,7 +22,13 @@ Counters are derived from the real emitted lines:
 - `instructions`/`cpu_ms`: reported only, always — never fail a budget.
 
 Run: scripts/vsession-work-budgets.py --log Glance.log [--vp vp.jsonl]
-     [--evidence gate-evidence.txt] [--budget NAME]...
+     [--evidence gate-evidence.txt] [--budget NAME]... [--phase whole|open]
+With --phase whole (default) counts cover the whole log. With
+--phase open only the Settings open phase counts: from the first gear
+button_down in the vp log (by seq) to the first later button_down at a
+different point (the body click); app.log lines slice by the vp
+timestamps converted from CFAbsoluteTime (2001 epoch) to epoch-ms.
+Phase mode refuses (64) when no gear button_down defines a window.
 Prints JSON {counts, has_present_evidence, enforced, reported_only, passed,
 failing_budgets, budgets}; exits 0 on pass, 1 on a budget failure, 64 on refusal
 (missing/unknown input).
@@ -264,6 +270,132 @@ def parse_counts(glance_log, vp_log=None, evidence=None):
     )
 
 
+CF_REFERENCE_EPOCH_OFFSET = 978307200  # seconds from 1970 to 2001-01-01
+
+
+def _cf_ts_to_epoch_ms(ts):
+    return int((ts + CF_REFERENCE_EPOCH_OFFSET) * 1000)
+
+
+def _parse_vp_events(text):
+    events = []
+    for line in text.splitlines():
+        try:
+            value = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(value, dict):
+            continue
+        seq, ts, event = value.get("seq"), value.get("ts"), value.get("event")
+        if not isinstance(seq, int) or not isinstance(ts, (int, float)) \
+                or not isinstance(event, str):
+            continue
+        events.append(
+            {
+                "seq": seq,
+                "ts": float(ts),
+                "event": event,
+                "x": value.get("x") if isinstance(value.get("x"), (int, float)) else None,
+                "y": value.get("y") if isinstance(value.get("y"), (int, float)) else None,
+            }
+        )
+    return events
+
+
+def parse_counts_open_phase(glance_log, vp_log=None, evidence=None):
+    """Mirror of Rust parse_counts_open_phase; None when no gear
+    button_down defines the open-phase window."""
+    if vp_log is None:
+        return None
+    events = _parse_vp_events(vp_log)
+    gear_index = next(
+        (i for i, e in enumerate(events) if e["event"] == "button_down"), None
+    )
+    if gear_index is None:
+        return None
+    gear = events[gear_index]
+    if gear["x"] is None or gear["y"] is None:
+        return None
+    end_seq = None
+    end_ts_ms = None
+    for event in events[gear_index + 1:]:
+        if event["event"] != "button_down":
+            continue
+        if event["x"] is None or event["y"] is None:
+            continue
+        if event["x"] != gear["x"] or event["y"] != gear["y"]:
+            end_seq = event["seq"]
+            end_ts_ms = _cf_ts_to_epoch_ms(event["ts"])
+            break
+    gear_ts_ms = _cf_ts_to_epoch_ms(gear["ts"])
+
+    def in_phase_seq(seq):
+        return seq >= gear["seq"] and (end_seq is None or seq < end_seq)
+
+    def in_phase_line(line):
+        raw = _field_value(line, "t")
+        if raw is None:
+            return False
+        try:
+            t = int(raw)
+        except ValueError:
+            return False
+        return t >= gear_ts_ms and (end_ts_ms is None or t < end_ts_ms)
+
+    lines = glance_log.splitlines()
+    level_changes = sum(
+        1 for l in lines if in_phase_line(l) and _has_code(l, "settings.level")
+    )
+    focus_become = sum(
+        1
+        for l in lines
+        if in_phase_line(l)
+        and _has_code(l, "settings.focus")
+        and _field_value(l, "key_window") == "1"
+    )
+    handover = sum(
+        1
+        for l in lines
+        if in_phase_line(l)
+        and _has_code(l, "settings.key")
+        and _field_value(l, "stage") == "handover"
+    )
+
+    _, _, authoritative = _parse_vp(vp_log)
+    if authoritative:
+        key_transitions = sum(
+            1
+            for e in events
+            if e["event"] == "focus_key" and in_phase_seq(e["seq"])
+        )
+        activation_requests = sum(
+            1
+            for e in events
+            if e["event"] == "activate_called" and in_phase_seq(e["seq"])
+        )
+    elif focus_become > 0:
+        key_transitions, activation_requests = focus_become, 0
+    else:
+        key_transitions, activation_requests = handover, 0
+
+    gate = None
+    if evidence is not None:
+        gate = _parse_gate_compact(evidence)
+    if gate is None:
+        gate = _parse_gate_compact(glance_log)
+
+    return InteractionCounts(
+        key_transitions=key_transitions,
+        presents=gate["presents"] if gate else 0,
+        level_changes=level_changes,
+        activation_requests=activation_requests,
+        wakeups=gate["wakes"] if gate else 0,
+        instructions=gate["instructions"] if gate else 0,
+        cpu_ms=gate["cpu_ms"] if gate else 0,
+        has_present_evidence=gate is not None,
+    )
+
+
 def read_inputs(paths):
     texts = {}
     for label, path in paths.items():
@@ -295,6 +427,12 @@ def main() -> int:
         default=[],
         help="budget to evaluate (repeatable; default: every built-in budget)",
     )
+    parser.add_argument(
+        "--phase",
+        choices=["whole", "open"],
+        default="whole",
+        help="whole-log counts (default) or the gear-to-body-click open phase",
+    )
     args = parser.parse_args()
 
     budgets = []
@@ -311,11 +449,24 @@ def main() -> int:
     if texts is None:
         return 64
 
-    counts = parse_counts(texts["--log"], texts["--vp"], texts["--evidence"])
+    if args.phase == "open":
+        counts = parse_counts_open_phase(
+            texts["--log"], texts["--vp"], texts["--evidence"]
+        )
+        if counts is None:
+            print(
+                "work budgets refused: --phase open needs a gear button_down "
+                "in the vp log (no open-phase window is defined)",
+                file=sys.stderr,
+            )
+            return 64
+    else:
+        counts = parse_counts(texts["--log"], texts["--vp"], texts["--evidence"])
     verdicts = {budget["name"]: evaluate_budget(counts, budget) for budget in budgets}
     failing = [name for name, verdict in verdicts.items() if not verdict["passed"]]
     counts_dict = counts.as_dict()
     payload = {
+        "phase": args.phase,
         "counts": counts_dict,
         "has_present_evidence": counts.has_present_evidence,
         "enforced": {

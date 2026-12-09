@@ -151,8 +151,9 @@ func scenarioCLI() throws {
         settingsQa = spec.settingsQa
         activationDebug = spec.activationDebug
         if sessionPath != nil,
-           !(spec.appArgs?.isEmpty ?? true) || !(spec.env?.isEmpty ?? true) {
-            throw fail("data scenario app_args/env require launching with --app; "
+           !(spec.appArgs?.isEmpty ?? true) || !(spec.env?.isEmpty ?? true)
+               || !(spec.config?.isEmpty ?? true) {
+            throw fail("data scenario app_args/env/config require launching with --app; "
                 + "a loaded session cannot be relaunched with them")
         }
     } else if arguments.contains("--data-scenario") {
@@ -220,6 +221,7 @@ func scenarioCLI() throws {
                                    tracking: !arguments.contains("--no-track"),
                                    pixelRule: !arguments.contains("--no-pixel"),
                                    extraEnv: launchEnv,
+                                   config: dataSpec?.config ?? [:],
                                    appArgs: launchArgs,
                                    shelfText: option("--shelf-text"),
                                    settingsQa: settingsQa,
@@ -231,6 +233,17 @@ func scenarioCLI() throws {
         throw fail("scenario needs --app or --session")
     }
     guard let session else { throw fail("no session") }
+
+    // Fail closed on every throw path after a session exists: a
+    // timed-out command must release the app and its slot lock instead
+    // of leaking the session into later runs. Success paths exit()
+    // below after their explicit stopSession, bypassing this defer.
+    defer {
+        if started { try? stopSession(session, quiet: true) }
+        if let root = dataLaunchTempRoot {
+            try? FileManager.default.removeItem(atPath: root)
+        }
+    }
 
     if name == "data" {
         guard let dataPath = dataScenarioPath, let spec = dataSpec else {

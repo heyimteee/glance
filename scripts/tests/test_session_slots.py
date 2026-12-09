@@ -66,6 +66,37 @@ class ScriptStructureTest(unittest.TestCase):
         self.assertIn("current-$SLOT", text)
 
 
+class StartTimeoutCleanupTest(unittest.TestCase):
+    """A timed-out start/scenario must fail closed: release the app,
+    its slot lock and its pointers instead of leaking the session
+    into later runs (round-3 slot1 leak). The Swift cannot compile on
+    Linux, so this pins the cleanup structure in the sources."""
+
+    def test_start_session_stops_on_every_post_launch_failure(self):
+        text = (REPO / "tools/vsession/ctl/Sources/VSSession.swift").read_text()
+        # One catch around the whole post-launch section stops the app
+        # before rethrowing (covers install_abort, no-window and the
+        # preflight sendCommand throwing on timeout).
+        self.assertIn("try? stopSession(session)\n        throw error", text)
+        self.assertIn("must release the slot", text)
+
+    def test_stop_session_cleans_up_before_identity_refusal(self):
+        text = (REPO / "tools/vsession/ctl/Sources/VSSession.swift").read_text()
+        # A pid-identity mismatch must not skip lock/pointer cleanup:
+        # the refusal is recorded, cleanup runs, then the throw fires.
+        self.assertIn("identityError", text)
+        self.assertIn("if let identityError", text)
+
+    def test_scenario_main_defers_stop_on_throw_paths(self):
+        text = (REPO / "tools/vsession/scenario/Sources/main.swift").read_text()
+        self.assertIn("Fail closed on every throw path", text)
+        self.assertIn("defer {", text)
+
+    def test_ctl_start_stops_session_when_extra_preflight_times_out(self):
+        text = (REPO / "tools/vsession/ctl/Sources/main.swift").read_text()
+        self.assertIn("try? stopSession(session)", text)
+
+
 class SoakSlotBehaviourTest(unittest.TestCase):
     """Run vsession-soak.sh against stub ctl/scenario binaries in slot 1."""
 

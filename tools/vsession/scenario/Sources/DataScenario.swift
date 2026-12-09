@@ -45,6 +45,10 @@ struct DataScenarioSpec: Decodable {
     // Absent in every spec that does not declare a launch contract.
     let appArgs: [String]?
     let env: [String: String]?
+    // Session config.toml entries (`key = value` lines written verbatim
+    // by startSession into the isolated data root; string values carry
+    // their TOML quotes). Only compact-time declares one.
+    let config: [String: String]?
 
     enum CodingKeys: String, CodingKey {
         case name
@@ -56,6 +60,7 @@ struct DataScenarioSpec: Decodable {
         case steps
         case appArgs = "app_args"
         case env
+        case config
     }
 }
 
@@ -188,7 +193,7 @@ func dataScenarioRejectUnknownKeys(_ data: Data) throws {
     }
     let topAllowed: Set<String> = [
         "name", "description", "settings_qa", "activation_debug",
-        "tests_time_itself", "required_paths", "steps", "app_args", "env",
+        "tests_time_itself", "required_paths", "steps", "app_args", "env", "config",
     ]
     for key in raw.keys where !topAllowed.contains(key) {
         throw fail("data scenario has unknown field \(key)")
@@ -472,12 +477,33 @@ final class DataScenarioInterpreter {
         guard (-32768...32767).contains(dy) else {
             throw fail("scroll-settings dy \(dy) does not fit Int32 wheel delta")
         }
+        // Mirror Swift's shell-ready wait (scenarioSettingsScroll):
+        // after a resize the clip may not have re-laid-out yet, and a
+        // wheel posted in that window lands on a shell with max_y == 0
+        // and is inert. Wait until the page shell actually overflows.
+        _ = runner.waitFor(2.0) { self.dataPageScroll() != nil }
         pageOffsetBefore = dataPageScroll()?.y
             ?? (dataPageShell()?["offset_y"] as? NSNumber)?.doubleValue
-        let frame = runner.settingsWindowFrame()
-        let top = frame.map { screenPointSize().height - ($0[1].doubleValue + $0[3].doubleValue) } ?? 549
-        let x = frame.map { $0[0].doubleValue + 250 } ?? 250
-        runner.scrollSettingsPage(dy: Int32(dy), at: CGPoint(x: x, y: top + 181))
+        // Wheel at the page shell's own centre (scroll-state screen
+        // coords: x AppKit, y CG-top). A fixed frame-relative point
+        // (frameX+250) sits only ~4pt inside the shell's leading edge
+        // (shell x = frameX+246 for the 450-wide pane), where padding
+        // drift puts the hit on the detail container instead of the
+        // scroll view and the wheel never moves the offset.
+        let point: CGPoint
+        if let shell = dataPageShell(),
+           let sx = (shell["x"] as? NSNumber)?.doubleValue,
+           let sy = (shell["y"] as? NSNumber)?.doubleValue,
+           let sw = (shell["w"] as? NSNumber)?.doubleValue,
+           let sh = (shell["h"] as? NSNumber)?.doubleValue, sw > 0, sh > 0 {
+            point = CGPoint(x: sx + sw / 2, y: sy + sh / 2)
+        } else {
+            let frame = runner.settingsWindowFrame()
+            let top = frame.map { screenPointSize().height - ($0[1].doubleValue + $0[3].doubleValue) } ?? 549
+            let x = frame.map { $0[0].doubleValue + 250 } ?? 250
+            point = CGPoint(x: x, y: top + 181)
+        }
+        runner.scrollSettingsPage(dy: Int32(dy), at: point)
     }
 
     func resizeSettings(_ step: DataStep) throws {

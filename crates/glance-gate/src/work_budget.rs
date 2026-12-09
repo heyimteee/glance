@@ -38,6 +38,18 @@
 //! (`focus_installed`, `focus_key`, `focus_key_declined`, `focus_resign_key`,
 //! `activate_called`), which also excludes quiet-mode logs that filter those events
 //! out (`vp_log.m`). Malformed lines are ignored deterministically.
+//!
+//! # Open-phase mode
+//!
+//! [`parse_counts_open_phase`] restricts a window to the Settings *open
+//! phase*: from the first gear `button_down` (vp seq) to the first later
+//! `button_down` at a different point (the body click). Whole-log counts
+//! cannot separate the 914edea open (focus_key right after the gear
+//! click) from the shipped open (focus_key only after the body click),
+//! and a pre-gear harness activation pollutes both identically. vp
+//! counters slice by seq; app.log counters slice by the converted
+//! timestamp window (vp `ts` is CFAbsoluteTime, +978307200 s to epoch-ms).
+//! No gear `button_down` means no phase window (`None`; CLIs refuse 64).
 
 /// One countable event kind in an interaction window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -521,4 +533,151 @@ pub fn parse_counts(
         cpu_ms: gate.as_ref().map_or(0, |gate| gate.cpu_ms),
         has_present_evidence: gate.is_some(),
     }
+}
+
+/// One parsed `vp.jsonl` event with the fields the open-phase window
+/// needs. Events without numeric `seq`/`ts` are skipped for phase
+/// purposes (the dylib always emits both, `vp_log.m`).
+struct VpEvent {
+    seq: u64,
+    ts: f64,
+    event: String,
+    x: Option<f64>,
+    y: Option<f64>,
+}
+
+fn parse_vp_events(text: &str) -> Vec<VpEvent> {
+    let mut events = Vec::new();
+    for line in text.lines() {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let (Some(seq), Some(ts), Some(event)) = (
+            value.get("seq").and_then(serde_json::Value::as_u64),
+            value.get("ts").and_then(serde_json::Value::as_f64),
+            value.get("event").and_then(serde_json::Value::as_str),
+        ) else {
+            continue;
+        };
+        events.push(VpEvent {
+            seq,
+            ts,
+            event: event.to_owned(),
+            x: value.get("x").and_then(serde_json::Value::as_f64),
+            y: value.get("y").and_then(serde_json::Value::as_f64),
+        });
+    }
+    events
+}
+
+/// CFAbsoluteTime (seconds since 2001-01-01) to app.log epoch-ms
+/// (`t=<ms>` diag field): the reference-date offset is 978307200 s.
+fn cf_ts_to_epoch_ms(ts: f64) -> i64 {
+    ((ts + 978_307_200.0) * 1000.0) as i64
+}
+
+/// Parse one interaction window restricted to the Settings *open
+/// phase*: from the first gear `button_down` in the vp log (by seq)
+/// until the first later `button_down` at a different point (the body
+/// click), or end-of-log when there is no such click. Whole-log
+/// counts cannot separate the 914edea open (focus_key right after the
+/// gear click) from the shipped open (focus_key only after the body
+/// click), and a harness activation before the gear click pollutes
+/// whole-log activation counts identically on both; the phase window
+/// excludes both distortions.
+///
+/// vp counters slice by seq; app.log counters (`settings.level`,
+/// and the focus/handover fallbacks when the vp log is not
+/// authoritative) slice by the converted timestamp window, and lines
+/// without a parseable `t=` are excluded. Gate counters
+/// (`presents`/`wakeups`/reported-only) keep whole-log semantics.
+/// Returns `None` when no phase window is defined (no vp log, or no
+/// `button_down` with a point): callers must refuse (exit 64), never
+/// judge an unwindowed log as a phase pass.
+pub fn parse_counts_open_phase(
+    glance_log: &str,
+    vp_log: Option<&str>,
+    evidence: Option<&str>,
+) -> Option<InteractionCounts> {
+    let vp_text = vp_log?;
+    let events = parse_vp_events(vp_text);
+    let gear_index = events
+        .iter()
+        .position(|event| event.event == "button_down")?;
+    let (gear_seq, gear_ts) = (events[gear_index].seq, events[gear_index].ts);
+    let (gear_x, gear_y) = (events[gear_index].x?, events[gear_index].y?);
+    let mut end_seq = u64::MAX;
+    let mut end_ts_ms = i64::MAX;
+    for event in &events[gear_index + 1..] {
+        if event.event == "button_down"
+            && let (Some(x), Some(y)) = (event.x, event.y)
+            && (x != gear_x || y != gear_y)
+        {
+            end_seq = event.seq;
+            end_ts_ms = cf_ts_to_epoch_ms(event.ts);
+            break;
+        }
+    }
+
+    let in_phase_seq = |seq: u64| (gear_seq..end_seq).contains(&seq);
+    let gear_ts_ms = cf_ts_to_epoch_ms(gear_ts);
+    let in_phase_line = |line: &str| {
+        field_value(line, "t")
+            .and_then(|value| value.parse::<i64>().ok())
+            .is_some_and(|t| t >= gear_ts_ms && t < end_ts_ms)
+    };
+
+    let level_changes = glance_log
+        .lines()
+        .filter(|line| in_phase_line(line) && has_code(line, "settings.level"))
+        .count() as u64;
+    let focus_become = glance_log
+        .lines()
+        .filter(|line| {
+            in_phase_line(line)
+                && has_code(line, "settings.focus")
+                && field_value(line, "key_window") == Some("1")
+        })
+        .count() as u64;
+    let handover = glance_log
+        .lines()
+        .filter(|line| {
+            in_phase_line(line)
+                && has_code(line, "settings.key")
+                && field_value(line, "stage") == Some("handover")
+        })
+        .count() as u64;
+
+    let whole = parse_vp(vp_text);
+    let (key_transitions, activation_requests) = if whole.authoritative {
+        (
+            events
+                .iter()
+                .filter(|event| event.event == "focus_key" && in_phase_seq(event.seq))
+                .count() as u64,
+            events
+                .iter()
+                .filter(|event| event.event == "activate_called" && in_phase_seq(event.seq))
+                .count() as u64,
+        )
+    } else if focus_become > 0 {
+        (focus_become, 0)
+    } else {
+        (handover, 0)
+    };
+
+    let gate = evidence
+        .and_then(parse_gate_compact)
+        .or_else(|| parse_gate_compact(glance_log));
+
+    Some(InteractionCounts {
+        key_transitions,
+        presents: gate.as_ref().map_or(0, |gate| gate.presents),
+        level_changes,
+        activation_requests,
+        wakeups: gate.as_ref().map_or(0, |gate| gate.wakes),
+        instructions: gate.as_ref().map_or(0, |gate| gate.instructions),
+        cpu_ms: gate.as_ref().map_or(0, |gate| gate.cpu_ms),
+        has_present_evidence: gate.is_some(),
+    })
 }
