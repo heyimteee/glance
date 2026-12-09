@@ -1,7 +1,8 @@
 //! `glance-gate`: the dev-only Gate runner. `plan`/`dry-run` is pure and works on Linux;
 //! `run` executes through the real adapters and is macOS-only for now.
 
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use glance_gate::away::{
     AwayFacts, AwayPlan, AwayReport, AwayRequest, AwayRun, AwaySettings, diagnostic_plan,
@@ -9,7 +10,9 @@ use glance_gate::away::{
 };
 use glance_gate::catalog::hidden_gate;
 use glance_gate::clock::SystemClock;
+use glance_gate::data_scenario::{load_spec_json, validate_spec};
 use glance_gate::journal::FileJournal;
+use glance_gate::paired_measure::{MethodDecision, evaluate_paired_study, parse_paired_jsonl};
 use glance_gate::plan::{AwayApproval, Host, HostOs, Mode, Plan, Request, plan};
 use glance_gate::prepare::{PrepareRequest, prepare, require_prepared};
 use glance_gate::progress::{ProgressJournal, ProgressWriter};
@@ -18,6 +21,7 @@ use glance_gate::rehearse::{
     PathRequest, Request as RehearsalRequest, Scope, SystemFacts, build_path, rehearse,
     require_start,
 };
+use glance_gate::release::{PublishAction, ReleaseInput, StepOutcomes, StepStatus, plan_release};
 use glance_gate::resume::JournalResume;
 use glance_gate::run::{Report, RunOptions, StoredPolicy, run_with_lanes};
 use glance_gate::schedule::{ScheduleOptions, schedule};
@@ -25,6 +29,9 @@ use glance_gate::stage::Storable;
 use glance_gate::stored::{StoredVerdicts, VerdictStore};
 use glance_gate::user_app::SystemUserGlance;
 use glance_gate::verdict::{EXIT_ENVIRONMENT, EXIT_HARNESS, EXIT_PLAN, StageOutcome, Verdict};
+use glance_gate::work_budget::{
+    Counter, budget_by_name, evaluate_all, evaluate_budget, parse_counts,
+};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -54,6 +61,10 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
             Err(error) => Err(error),
         },
         "rehearse" => rehearse_command(&args[1..]),
+        "validate-scenarios" => validate_scenarios_command(&args[1..]),
+        "check-budgets" => check_budgets_command(&args[1..]),
+        "judge-paired" => judge_paired_command(&args[1..]),
+        "release-plan" => release_plan_command(&args[1..]),
         "quick" => glance_gate::quick::command(&args[1..]),
         "--help" | "-h" | "help" => {
             println!("{}", usage());
@@ -88,6 +99,28 @@ fn usage() -> String {
   glance-gate quick [--base REF] [--dry-run] [--first] [--root DIR] [--app APP]
                     [--run-id ID] [--journal PATH] [--store DIR] [--fresh] [--json]
   glance-gate dry-run  (alias of plan)
+  glance-gate validate-scenarios [--dir DIR] [--root DIR] [--json]
+      validates every *.json data scenario under DIR (default
+      <root>/tools/vsession/scenarios, walking settings/ and notch/);
+      exits 0 only when at least one spec validates and every spec passes,
+      1 on any invalid spec, 64 on bad args or a missing dir
+  glance-gate check-budgets --glance-log PATH [--vp-log PATH]
+      [--interaction NAME] [--json]
+      counts one interaction window with work_budget and judges the named
+      built-in budget (or all four); exits 0 pass, 1 budget failure,
+      64 bad args or unreadable logs
+  glance-gate judge-paired --input JSONL [--json]
+      judges a paired-measurements study; exits 0 only on EligibleForProposal,
+      1 on KeepCurrent (valid but insufficient or disagreeing), 64 on
+      malformed input
+  glance-gate release-plan --version vX.Y.Z --prepared-dir DIR
+      --downloads-dir DIR [--git-head COMMIT] [--working-tree-clean] [--json]
+      pure dry-run plan from the glance-release.sh prepared-dir contract;
+      runs no git/tag/package command and mutates nothing; exits 0 ready,
+      64 on any refusal. HEAD and clean-tree are caller-asserted facts
+      (--git-head / --working-tree-clean, or git-head.txt /
+      working-tree-clean.passed in the prepared dir); release-plan never
+      fabricates them and never runs git to learn them
 
 plan is pure and prints the exact stages on Linux. run needs macOS because it starts the
 virtual session; the away mode also needs the typed approval words and time.
@@ -955,6 +988,789 @@ fn proved_command(args: &[String]) -> Result<i32, String> {
             Ok(1)
         }
     }
+}
+
+/// One validated (or refused) scenario file, for text and JSON reporting alike.
+struct ScenarioResult {
+    path: PathBuf,
+    errors: Vec<String>,
+}
+
+impl ScenarioResult {
+    fn ok(&self) -> bool {
+        self.errors.is_empty()
+    }
+}
+
+/// Recursively collect `*.json` files under `dir`, in sorted order. An unreadable
+/// subdirectory is recorded as a failed result for that path, never silently skipped.
+fn collect_scenario_files(
+    dir: &Path,
+    files: &mut Vec<PathBuf>,
+    failures: &mut Vec<ScenarioResult>,
+) {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) => {
+            failures.push(ScenarioResult {
+                path: dir.to_path_buf(),
+                errors: vec![format!("read directory {}: {error}", dir.display())],
+            });
+            return;
+        }
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .collect();
+    paths.sort();
+    for path in paths {
+        if path.is_dir() {
+            collect_scenario_files(&path, files, failures);
+        } else if path.extension().is_some_and(|ext| ext == "json") {
+            files.push(path);
+        }
+    }
+}
+
+fn validate_scenarios_command(args: &[String]) -> Result<i32, String> {
+    let mut root = std::env::current_dir().map_err(|error| error.to_string())?;
+    let mut dir: Option<PathBuf> = None;
+    let mut json = false;
+    let mut index = 0;
+    while index < args.len() {
+        let value = |index: usize| {
+            args.get(index + 1)
+                .cloned()
+                .ok_or_else(|| format!("validate-scenarios: {} needs a value", args[index]))
+        };
+        match args[index].as_str() {
+            "--dir" => {
+                dir = Some(PathBuf::from(value(index)?));
+                index += 2;
+            }
+            "--root" => {
+                root = PathBuf::from(value(index)?);
+                index += 2;
+            }
+            "--json" => {
+                json = true;
+                index += 1;
+            }
+            "--help" | "-h" => {
+                println!("{}", usage());
+                return Ok(0);
+            }
+            other => return Err(format!("validate-scenarios: unknown argument {other}")),
+        }
+    }
+    let dir = dir.unwrap_or_else(|| root.join("tools/vsession/scenarios"));
+    if !dir.is_dir() {
+        return Err(format!(
+            "validate-scenarios: missing scenarios dir {}",
+            dir.display()
+        ));
+    }
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut results: Vec<ScenarioResult> = Vec::new();
+    collect_scenario_files(&dir, &mut files, &mut results);
+    for path in files {
+        let errors = match std::fs::read_to_string(&path) {
+            Ok(text) => match load_spec_json(&text) {
+                Ok(spec) => validate_spec(&spec).err().unwrap_or_default(),
+                Err(error) => vec![error],
+            },
+            Err(error) => vec![format!("read {}: {error}", path.display())],
+        };
+        results.push(ScenarioResult { path, errors });
+    }
+    results.sort_by(|a, b| a.path.cmp(&b.path));
+    let total = results.len();
+    let passed = results.iter().filter(|result| result.ok()).count();
+    let failed = total - passed;
+    // Exit 0 iff at least one spec was validated and every spec passed. An empty
+    // dir validated nothing, so it is a failure (1), never a pass.
+    let ok = total >= 1 && failed == 0;
+    if json {
+        let value = serde_json::json!({
+            "command": "validate-scenarios",
+            "dir": dir.to_string_lossy(),
+            "total": total,
+            "passed": passed,
+            "failed": failed,
+            "ok": ok,
+            "results": results
+                .iter()
+                .map(|result| serde_json::json!({
+                    "path": result.path.to_string_lossy(),
+                    "ok": result.ok(),
+                    "errors": result.errors,
+                }))
+                .collect::<Vec<_>>(),
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&value).map_err(|error| error.to_string())?
+        );
+    } else {
+        for result in &results {
+            if result.ok() {
+                println!("PASS {}", result.path.display());
+            } else {
+                println!("FAIL {}", result.path.display());
+                for error in &result.errors {
+                    println!("  - {error}");
+                }
+            }
+        }
+        if results.is_empty() {
+            println!("FAIL no scenario specs found under {}", dir.display());
+        }
+        println!(
+            "validate-scenarios: dir={} total={total} passed={passed} failed={failed}",
+            dir.display()
+        );
+    }
+    Ok(if ok { 0 } else { 1 })
+}
+
+fn check_budgets_command(args: &[String]) -> Result<i32, String> {
+    let mut glance_log: Option<PathBuf> = None;
+    let mut vp_log: Option<PathBuf> = None;
+    let mut interaction: Option<String> = None;
+    let mut json = false;
+    let mut index = 0;
+    while index < args.len() {
+        let value = |index: usize| {
+            args.get(index + 1)
+                .cloned()
+                .ok_or_else(|| format!("check-budgets: {} needs a value", args[index]))
+        };
+        match args[index].as_str() {
+            "--glance-log" => {
+                glance_log = Some(PathBuf::from(value(index)?));
+                index += 2;
+            }
+            "--vp-log" => {
+                vp_log = Some(PathBuf::from(value(index)?));
+                index += 2;
+            }
+            "--interaction" => {
+                interaction = Some(value(index)?);
+                index += 2;
+            }
+            "--json" => {
+                json = true;
+                index += 1;
+            }
+            "--help" | "-h" => {
+                println!("{}", usage());
+                return Ok(0);
+            }
+            other => return Err(format!("check-budgets: unknown argument {other}")),
+        }
+    }
+    let glance_path =
+        glance_log.ok_or_else(|| "check-budgets needs --glance-log PATH".to_owned())?;
+    let glance_text = std::fs::read_to_string(&glance_path).map_err(|error| {
+        format!(
+            "check-budgets: read glance log {}: {error}",
+            glance_path.display()
+        )
+    })?;
+    let vp_text =
+        match &vp_log {
+            Some(path) => Some(std::fs::read_to_string(path).map_err(|error| {
+                format!("check-budgets: read vp log {}: {error}", path.display())
+            })?),
+            None => None,
+        };
+    let counts = parse_counts(&glance_text, vp_text.as_deref(), None);
+    let verdicts = match &interaction {
+        Some(name) => {
+            let budget = budget_by_name(name).ok_or_else(|| {
+                format!(
+                    "check-budgets: unknown interaction {name:?} (known: {})",
+                    glance_gate::work_budget::WORK_BUDGETS
+                        .iter()
+                        .map(|budget| budget.name)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            })?;
+            vec![evaluate_budget(&counts, budget)]
+        }
+        None => evaluate_all(&counts),
+    };
+    let passed = verdicts.iter().all(|verdict| verdict.passed);
+    if json {
+        let mut counts_value = serde_json::Map::new();
+        for counter in Counter::ALL {
+            counts_value.insert(
+                counter.name().to_owned(),
+                serde_json::Value::from(counts.get(counter)),
+            );
+        }
+        counts_value.insert(
+            "has_present_evidence".to_owned(),
+            serde_json::Value::from(counts.has_present_evidence),
+        );
+        let value = serde_json::json!({
+            "command": "check-budgets",
+            "counts": counts_value,
+            "budgets": verdicts
+                .iter()
+                .map(|verdict| serde_json::json!({
+                    "budget": verdict.budget,
+                    "passed": verdict.passed,
+                    "failures": verdict
+                        .failures
+                        .iter()
+                        .map(|failure| serde_json::json!({
+                            "counter": failure.counter.name(),
+                            "limit": failure.limit,
+                            "actual": failure.actual,
+                            "missing_evidence": failure.missing_evidence,
+                        }))
+                        .collect::<Vec<_>>(),
+                    "reported_only": verdict
+                        .reported_only
+                        .iter()
+                        .map(|counter| counter.name())
+                        .collect::<Vec<_>>(),
+                }))
+                .collect::<Vec<_>>(),
+            "passed": passed,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&value).map_err(|error| error.to_string())?
+        );
+    } else {
+        let names: Vec<String> = Counter::ALL
+            .iter()
+            .map(|counter| format!("{}={}", counter.name(), counts.get(*counter)))
+            .collect();
+        println!(
+            "check-budgets: counts {} has_present_evidence={}",
+            names.join(" "),
+            if counts.has_present_evidence {
+                "yes"
+            } else {
+                "no"
+            }
+        );
+        for verdict in &verdicts {
+            println!(
+                "budget {}: {}",
+                verdict.budget,
+                if verdict.passed { "PASS" } else { "FAIL" }
+            );
+            for failure in &verdict.failures {
+                if failure.missing_evidence {
+                    println!(
+                        "  - {} limit={} actual={} (missing present evidence)",
+                        failure.counter.name(),
+                        failure.limit,
+                        failure.actual
+                    );
+                } else {
+                    println!(
+                        "  - {} limit={} actual={} exceeds",
+                        failure.counter.name(),
+                        failure.limit,
+                        failure.actual
+                    );
+                }
+            }
+            if !verdict.reported_only.is_empty() {
+                let reported: Vec<&str> = verdict
+                    .reported_only
+                    .iter()
+                    .map(|counter| counter.name())
+                    .collect();
+                println!("  reported-only: {}", reported.join(", "));
+            }
+        }
+        println!("check-budgets: {}", if passed { "PASS" } else { "FAIL" });
+    }
+    Ok(if passed { 0 } else { 1 })
+}
+
+fn judge_paired_command(args: &[String]) -> Result<i32, String> {
+    let mut input: Option<PathBuf> = None;
+    let mut json = false;
+    let mut index = 0;
+    while index < args.len() {
+        let value = |index: usize| {
+            args.get(index + 1)
+                .cloned()
+                .ok_or_else(|| format!("judge-paired: {} needs a value", args[index]))
+        };
+        match args[index].as_str() {
+            "--input" => {
+                input = Some(PathBuf::from(value(index)?));
+                index += 2;
+            }
+            "--json" => {
+                json = true;
+                index += 1;
+            }
+            "--help" | "-h" => {
+                println!("{}", usage());
+                return Ok(0);
+            }
+            other => return Err(format!("judge-paired: unknown argument {other}")),
+        }
+    }
+    let path = input.ok_or_else(|| "judge-paired needs --input JSONL".to_owned())?;
+    let text = std::fs::read_to_string(&path)
+        .map_err(|error| format!("judge-paired: read input {}: {error}", path.display()))?;
+    // A parse refusal (broken JSON, blank lines, unknown/missing fields, invalid
+    // records, duplicate run_ids) is malformed input: exit 64 via Err. A study
+    // that parses but is too small or disagrees is KeepCurrent: exit 1 below.
+    // The two are never conflated.
+    let runs = parse_paired_jsonl(&text)
+        .map_err(|error| format!("judge-paired: malformed input {}: {error}", path.display()))?;
+    let verdict = evaluate_paired_study(&runs);
+    if json {
+        let mut value = serde_json::to_value(&verdict).map_err(|error| error.to_string())?;
+        if let serde_json::Value::Object(map) = &mut value {
+            map.insert(
+                "command".to_owned(),
+                serde_json::Value::from("judge-paired"),
+            );
+        }
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&value).map_err(|error| error.to_string())?
+        );
+    } else {
+        println!("judge-paired: decision={:?}", verdict.decision);
+        let summary = &verdict.summary;
+        println!(
+            "summary: total_pairs={} hidden_pairs={} visible_pairs={} max_open_delta_mb={} max_close_delta_mb={} cpu_verdict_mismatches={} requires_user_yes_and_adr_0006={}",
+            summary.total_pairs,
+            summary.hidden_pairs,
+            summary.visible_pairs,
+            summary.max_open_delta_mb,
+            summary.max_close_delta_mb,
+            summary.cpu_verdict_mismatches,
+            summary.requires_user_yes_and_adr_0006
+        );
+        for reason in &verdict.reasons {
+            println!("  - {reason}");
+        }
+    }
+    Ok(match verdict.decision {
+        MethodDecision::EligibleForProposal => 0,
+        MethodDecision::KeepCurrent => 1,
+    })
+}
+
+/// The first line of a prepared-dir text file, trimmed (the shell wrapper's
+/// `first_line`). A missing or unreadable file reads as empty; the release
+/// planner then refuses the empty value by name.
+///
+/// Pure file reading only: release-plan never runs git, tag or package
+/// commands and never writes anything.
+fn prepared_first_line(path: &Path) -> String {
+    std::fs::read_to_string(path)
+        .map(|text| text.lines().next().unwrap_or_default().trim().to_owned())
+        .unwrap_or_default()
+}
+
+/// Parse `evidence.env` exactly like `scripts/glance-release.sh`: blank lines and
+/// `#` comments are skipped, duplicate or unknown keys refuse, and the file is
+/// parsed, never sourced.
+fn parse_evidence_env(text: &str) -> Result<BTreeMap<String, String>, String> {
+    const KNOWN_KEYS: [&str; 10] = [
+        "open_ms",
+        "first_frame_ms",
+        "memory_open_mb",
+        "close10_mb",
+        "graphics_mb",
+        "real_cursor_rounds",
+        "required_real_cursor_rounds",
+        "hidden_proof_run",
+        "release_date",
+        "rune_rev",
+    ];
+    let mut values: BTreeMap<String, String> = BTreeMap::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            return Err(format!(
+                "release-plan: refused: evidence.env malformed line {line:?}"
+            ));
+        };
+        if !KNOWN_KEYS.contains(&key) {
+            return Err(format!(
+                "release-plan: refused: evidence.env has unknown key {key:?}"
+            ));
+        }
+        if values.insert(key.to_owned(), value.to_owned()).is_some() {
+            return Err(format!(
+                "release-plan: refused: evidence.env repeats key {key:?}"
+            ));
+        }
+    }
+    Ok(values)
+}
+
+/// An `evidence.env` unsigned-integer metric, in the shell wrapper's `^[0-9]+$`
+/// form. A missing key stays `None` so the planner refuses it by name.
+fn evidence_u64(values: &BTreeMap<String, String>, key: &str) -> Result<Option<u64>, String> {
+    let Some(value) = values.get(key) else {
+        return Ok(None);
+    };
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(format!(
+            "release-plan: refused: evidence.env integer metric {key}={value:?} is malformed"
+        ));
+    }
+    value.parse::<u64>().map(Some).map_err(|_| {
+        format!("release-plan: refused: evidence.env integer metric {key}={value:?} is malformed")
+    })
+}
+
+/// An `evidence.env` round count: an unsigned integer that must fit the planner's
+/// `u32` round fields. A missing key stays `None` so the planner refuses it by name.
+fn evidence_u32(values: &BTreeMap<String, String>, key: &str) -> Result<Option<u32>, String> {
+    evidence_u64(values, key)?
+        .map(|value| {
+            u32::try_from(value).map_err(|_| {
+                format!(
+                    "release-plan: refused: evidence.env integer metric {key}={value:?} is out of range"
+                )
+            })
+        })
+        .transpose()
+}
+
+/// An `evidence.env` MB metric, in the shell wrapper's `^[0-9]+(\.[0-9]+)?$` form.
+fn evidence_f64(values: &BTreeMap<String, String>, key: &str) -> Result<Option<f64>, String> {
+    let Some(value) = values.get(key) else {
+        return Ok(None);
+    };
+    let valid = {
+        let mut parts = value.splitn(2, '.');
+        let whole = parts.next().unwrap_or_default();
+        let frac = parts.next();
+        !whole.is_empty()
+            && whole.bytes().all(|byte| byte.is_ascii_digit())
+            && frac.is_none_or(|frac| {
+                !frac.is_empty() && frac.bytes().all(|byte| byte.is_ascii_digit())
+            })
+    };
+    if !valid {
+        return Err(format!(
+            "release-plan: refused: evidence.env MB metric {key}={value:?} is malformed"
+        ));
+    }
+    value.parse::<f64>().map(Some).map_err(|_| {
+        format!("release-plan: refused: evidence.env MB metric {key}={value:?} is malformed")
+    })
+}
+
+/// The normalized tag form of a `vX.Y.Z`/`X.Y.Z` version, or `None` when malformed
+/// (the planner then refuses it as `InvalidVersion`).
+fn normalized_version(version: &str) -> Option<String> {
+    let bare = version.strip_prefix('v').unwrap_or(version);
+    let parts: Vec<&str> = bare.split('.').collect();
+    let valid = parts.len() == 3
+        && parts
+            .iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()));
+    valid.then(|| format!("v{bare}"))
+}
+
+fn release_plan_command(args: &[String]) -> Result<i32, String> {
+    let mut version: Option<String> = None;
+    let mut prepared_dir: Option<PathBuf> = None;
+    let mut downloads_dir: Option<PathBuf> = None;
+    let mut git_head: Option<String> = None;
+    let mut working_tree_clean = false;
+    let mut json = false;
+    let mut index = 0;
+    while index < args.len() {
+        let value = |index: usize| {
+            args.get(index + 1)
+                .cloned()
+                .ok_or_else(|| format!("release-plan: {} needs a value", args[index]))
+        };
+        match args[index].as_str() {
+            "--version" => {
+                version = Some(value(index)?);
+                index += 2;
+            }
+            "--prepared-dir" => {
+                prepared_dir = Some(PathBuf::from(value(index)?));
+                index += 2;
+            }
+            "--downloads-dir" => {
+                downloads_dir = Some(PathBuf::from(value(index)?));
+                index += 2;
+            }
+            "--git-head" => {
+                git_head = Some(value(index)?);
+                index += 2;
+            }
+            "--working-tree-clean" => {
+                working_tree_clean = true;
+                index += 1;
+            }
+            "--json" => {
+                json = true;
+                index += 1;
+            }
+            "--help" | "-h" => {
+                println!("{}", usage());
+                return Ok(0);
+            }
+            other => return Err(format!("release-plan: unknown argument {other}")),
+        }
+    }
+    let version = version.ok_or_else(|| "release-plan needs --version vX.Y.Z".to_owned())?;
+    let prepared_dir =
+        prepared_dir.ok_or_else(|| "release-plan needs --prepared-dir DIR".to_owned())?;
+    let downloads_dir =
+        downloads_dir.ok_or_else(|| "release-plan needs --downloads-dir DIR".to_owned())?;
+    if !prepared_dir.is_dir() {
+        return Err(format!(
+            "release-plan: refused: prepared dir not found: {}",
+            prepared_dir.display()
+        ));
+    }
+    // Pure plan printing: a missing downloads dir is refused, never created by
+    // mkdir (the shell wrapper creates it; this command mutates nothing).
+    if !downloads_dir.is_dir() {
+        return Err(format!(
+            "release-plan: refused: downloads dir not found: {}",
+            downloads_dir.display()
+        ));
+    }
+
+    let step_status = |name: &str| {
+        if prepared_dir.join(format!("{name}.passed")).is_file() {
+            StepStatus::Passed
+        } else {
+            StepStatus::Missing
+        }
+    };
+    let steps = StepOutcomes {
+        prepare: step_status("prepare"),
+        away: step_status("away"),
+        check_release: step_status("check-release"),
+        final_: step_status("final"),
+        package_dmg: step_status("package-dmg"),
+    };
+    let prepared_sha = prepared_first_line(&prepared_dir.join("binary.sha256"));
+    let certified_sha = prepared_first_line(&prepared_dir.join("certified-binary.sha256"));
+    let embedded_sha = prepared_first_line(&prepared_dir.join("dmg-embedded-binary.sha256"));
+    let dmg_sha = prepared_first_line(&prepared_dir.join("dmg.sha256"));
+    let certified_commit = prepared_first_line(&prepared_dir.join("certified-commit.txt"));
+
+    let evidence_path = prepared_dir.join("evidence.env");
+    let evidence_text = std::fs::read_to_string(&evidence_path)
+        .map_err(|_| format!("release-plan: refused: missing {}", evidence_path.display()))?;
+    let evidence = parse_evidence_env(&evidence_text)?;
+
+    // The packaged DMG and the tag/notes cross-checks mirror the shell wrapper's
+    // prepared-dir contract. They are skipped for a malformed version, which the
+    // planner refuses first (InvalidVersion) when it validates.
+    let mut dmg_size_bytes: Option<u64> = None;
+    if let Some(tag) = normalized_version(&version) {
+        let dmg_name = format!("Glance-{tag}-arm64.dmg");
+        let dmg_source = prepared_dir.join(&dmg_name);
+        let size = std::fs::metadata(&dmg_source)
+            .ok()
+            .filter(|meta| meta.is_file())
+            .map(|meta| meta.len())
+            .unwrap_or(0);
+        if size == 0 {
+            return Err(format!(
+                "release-plan: refused: packaged DMG missing or empty: {}",
+                dmg_source.display()
+            ));
+        }
+        dmg_size_bytes = Some(size);
+        let tag_file = prepared_dir.join("tag-message.txt");
+        let tag_text = std::fs::read_to_string(&tag_file)
+            .map_err(|_| format!("release-plan: refused: missing {}", tag_file.display()))?;
+        if certified_commit.is_empty()
+            || dmg_sha.is_empty()
+            || !tag_text.contains(&tag)
+            || !tag_text.contains(&certified_commit)
+            || !tag_text.contains(&dmg_sha)
+        {
+            return Err(format!(
+                "release-plan: refused: tag message does not name {tag}, the certified commit and the DMG SHA-256"
+            ));
+        }
+        let notes_file = prepared_dir.join("release-notes.txt");
+        let notes_text = std::fs::read_to_string(&notes_file)
+            .map_err(|_| format!("release-plan: refused: missing {}", notes_file.display()))?;
+        if certified_sha.is_empty()
+            || dmg_sha.is_empty()
+            || !notes_text.contains(&format!("dmg_sha256={dmg_sha}"))
+            || !notes_text.contains(&format!("binary_sha256={certified_sha}"))
+        {
+            return Err(
+                "release-plan: refused: release notes do not name the DMG SHA-256 and the certified binary SHA-256"
+                    .to_owned(),
+            );
+        }
+    }
+
+    // HEAD and clean-tree are facts the caller has already established (see
+    // ReleaseInput): supplied by flag, or by git-head.txt /
+    // working-tree-clean.passed in the prepared dir. Absent evidence is passed
+    // through as empty/not-clean so the planner refuses; it is never fabricated
+    // and git is never run to learn it.
+    let git_head = git_head.unwrap_or_else(|| {
+        let file = prepared_dir.join("git-head.txt");
+        if file.is_file() {
+            prepared_first_line(&file)
+        } else {
+            String::new()
+        }
+    });
+    let working_tree_clean =
+        working_tree_clean || prepared_dir.join("working-tree-clean.passed").is_file();
+
+    let input = ReleaseInput {
+        version,
+        certified_commit,
+        git_head,
+        working_tree_clean,
+        prepared_binary_sha256: prepared_sha,
+        certified_record_app_code_sha256: certified_sha.clone(),
+        dmg_embedded_binary_sha256: embedded_sha,
+        steps,
+        open_ms: evidence_u64(&evidence, "open_ms")?,
+        first_frame_ms: evidence_u64(&evidence, "first_frame_ms")?,
+        memory_open_mb: evidence_f64(&evidence, "memory_open_mb")?,
+        close10_mb: evidence_f64(&evidence, "close10_mb")?,
+        graphics_mb: evidence_f64(&evidence, "graphics_mb")?,
+        real_cursor_rounds: evidence_u32(&evidence, "real_cursor_rounds")?,
+        required_real_cursor_rounds: evidence_u32(&evidence, "required_real_cursor_rounds")?,
+        hidden_proof_run: evidence.get("hidden_proof_run").cloned(),
+        dmg_sha256: Some(dmg_sha),
+        binary_sha256: Some(certified_sha),
+        dmg_size_bytes,
+        release_date: evidence.get("release_date").cloned().unwrap_or_default(),
+        rune_rev: evidence.get("rune_rev").cloned(),
+        downloads_dir: downloads_dir.clone(),
+    };
+    // Any refusal is exit 64 via Err and carries zero publish actions: the
+    // planner validates everything before constructing a single action.
+    let plan = plan_release(&input).map_err(|error| format!("release-plan: refused: {error}"))?;
+
+    if json {
+        let actions: Vec<serde_json::Value> = plan
+            .publish_actions
+            .iter()
+            .map(|action| match action {
+                PublishAction::TagAnnotated { name, message } => serde_json::json!({
+                    "action": "tag_annotated",
+                    "name": name,
+                    "message": message,
+                }),
+                PublishAction::PushTag { name } => serde_json::json!({
+                    "action": "push_tag",
+                    "name": name,
+                }),
+                PublishAction::InstallDmg { to, sha256 } => serde_json::json!({
+                    "action": "install_dmg",
+                    "to": to.to_string_lossy(),
+                    "sha256": sha256,
+                    "dmg_name": plan.dmg_name,
+                }),
+                PublishAction::InstallDmgSha256 {
+                    to,
+                    sha256,
+                    dmg_name,
+                } => serde_json::json!({
+                    "action": "install_dmg_sha256",
+                    "to": to.to_string_lossy(),
+                    "sha256": sha256,
+                    "dmg_name": dmg_name,
+                }),
+            })
+            .collect();
+        let value = serde_json::json!({
+            "command": "release-plan",
+            "dry_run": true,
+            "version": plan.version,
+            "dmg_name": plan.dmg_name,
+            "dmg_path": plan.dmg_path.to_string_lossy(),
+            "dmg_sha256_path": plan.dmg_sha256_path.to_string_lossy(),
+            "prepared_dir": prepared_dir.to_string_lossy(),
+            "downloads_dir": downloads_dir.to_string_lossy(),
+            "certified_commit": plan.certified_commit,
+            "binary_sha256": plan.binary_sha256,
+            "dmg_sha256": plan.dmg_sha256,
+            "dmg_size_bytes": plan.dmg_size_bytes,
+            "hidden_proof_run": plan.hidden_proof_run,
+            "tag_message": plan.tag_message,
+            "release_notes": plan.release_notes,
+            "publish_actions": actions,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&value).map_err(|error| error.to_string())?
+        );
+    } else {
+        println!(
+            "release-plan ready: version={} dmg={} dmg_sha256={} binary_sha256={} certified_commit={} hidden_proof_run={} dmg_size_bytes={}",
+            plan.version,
+            plan.dmg_name,
+            plan.dmg_sha256,
+            plan.binary_sha256,
+            plan.certified_commit,
+            plan.hidden_proof_run,
+            plan.dmg_size_bytes
+        );
+        for (index, action) in plan.publish_actions.iter().enumerate() {
+            let step = index + 1;
+            match action {
+                PublishAction::TagAnnotated { name, .. } => {
+                    println!(
+                        "ACTION {step} git tag -a {name} -F {}",
+                        prepared_dir.join("tag-message.txt").display()
+                    );
+                }
+                PublishAction::PushTag { name } => {
+                    println!("ACTION {step} git push origin {name}");
+                }
+                PublishAction::InstallDmg { to, .. } => {
+                    println!(
+                        "ACTION {step} cp {} {}",
+                        prepared_dir.join(&plan.dmg_name).display(),
+                        to.display()
+                    );
+                }
+                PublishAction::InstallDmgSha256 {
+                    to,
+                    sha256,
+                    dmg_name,
+                } => {
+                    println!(
+                        "ACTION {step} write {} content=\"{sha256}  {dmg_name}\"",
+                        to.display()
+                    );
+                }
+            }
+        }
+        println!("tag-message:\n{}", plan.tag_message);
+        println!("release-notes:\n{}", plan.release_notes);
+        println!("DRY-RUN: no git, tag, push or copy command was executed; nothing was mutated");
+    }
+    Ok(0)
 }
 
 fn rehearse_command(args: &[String]) -> Result<i32, String> {
