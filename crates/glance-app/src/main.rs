@@ -70,7 +70,7 @@ use glance_core::media::{
     RepeatMode, bound_rgba_and_extract_accent,
 };
 use glance_core::platform::{
-    OverlayInputMode, PlatformCommand, PlatformEvent, SettingsTab, TrayAction,
+    OverlayInputMode, PlatformCommand, PlatformEvent, SettingsTab, TrayAction, launch_lazy_gpu,
 };
 use glance_core::settings::{SettingsAction, SettingsKeyTrigger, SettingsOpenMode};
 use glance_core::share::{ActiveShareSession, ShareTarget};
@@ -1731,7 +1731,9 @@ fn wire_overlay_command_sink(
             // Create/warm the panel, GPU surface and renderer during the hover delay without
             // marking the overlay shown. The later ShowOverlay is then a real reveal: AppKit
             // primes its occlusion state and the first grow frames draw instead of backing off
-            // as an alpha-zero prewarmed panel (the released-open stall).
+            // as an alpha-zero prewarmed panel (the released-open stall). On the dormant
+            // launch (#120) no GPU device exists yet; this prewarm is what makes it, through
+            // Rune's reattach path, instead of at startup.
             cmd_overlay.prewarm();
         }
         PlatformCommand::ShowOverlay => {
@@ -1768,7 +1770,9 @@ fn wire_overlay_command_sink(
         PlatformCommand::ReleaseGpuSurface => {
             // Same park path as Deep Dormant without changing the live phase: the machine is
             // still WarmDormant and keeps its caches. The next reveal's prewarm recreates the
-            // panel, surface, renderer and device during the hover delay.
+            // panel, surface, renderer and device during the hover delay. Hiding a still
+            // deferred overlay that was never prewarmed is a clean no-op in Rune: it parks
+            // with no live surface or device to drop (#120).
             cmd_overlay.hide();
             glance_macos::memory::request_malloc_trim(200);
         }
@@ -8676,12 +8680,31 @@ fn main() {
         spawn_startup_peak_sampler();
     }
     let headless = rune::is_headless();
+    // #120: a normal launch is dormant (the overlay stays hidden until hover), so the
+    // root app opts into lazy GPU creation and launch makes no Metal device. A headless
+    // tooling launch renders an immediate visible scene and stays eager. Rune reads the
+    // lazy flag before it runs the window factory (beside AppKit's startup), so the
+    // native root app is built here, before the loop starts; attaching the overlay to
+    // it still happens in the factory, on the event-loop thread.
+    let lazy_gpu = launch_lazy_gpu(headless);
+    let mut native_root_app = None;
+    if !headless {
+        native_root_app = Some(
+            App::new(native_root_app_spec())
+                .accessory()
+                .gpu_backend(GpuBackend::Metal)
+                .windowless()
+                .on_quit(on_quit)
+                .lazy_gpu(lazy_gpu),
+        );
+    }
     rune::run_windows_with(RunOptions { accessory: true }, move |_displays| {
         if headless {
             let app = App::new(notch_app_spec())
                 .accessory()
                 .gpu_backend(GpuBackend::Metal)
                 .windowless()
+                .lazy_gpu(lazy_gpu)
                 .on_quit(on_quit_headless);
             let notch_spec: AnyWindowSpec = WindowSpec::from_app("notch", app)
                 .options(WindowOptions {
@@ -8696,21 +8719,23 @@ fn main() {
         // Native macOS runtime: ultra-lean windowless root host + notch overlay. Settings is a
         // native AppKit window created lazily by `glance_macos::settings_window`; it never
         // creates a Rune host, Metal device or surface.
-        let mut root_app = App::new(native_root_app_spec())
-            .accessory()
-            .gpu_backend(GpuBackend::Metal)
-            .windowless()
-            .on_quit(on_quit);
+        let mut root_app =
+            native_root_app.expect("native root app is built for a non-headless launch");
         let root_handle = root_app.handle();
 
         attach_native_notch_overlay(&mut root_app, root_handle);
 
+        // The windowless root window is not created at launch; `visible: false` is what
+        // lets Rune's deferred-at-create check keep the launch prewarm device off (#120).
+        // The first hover prewarm (or reveal) makes the device through the overlay path.
         let root_spec: AnyWindowSpec = WindowSpec::from_app("notch", root_app)
             .options(WindowOptions {
                 transparent: true,
                 borderless: true,
+                visible: false,
                 ..Default::default()
             })
+            .lazy_gpu(lazy_gpu)
             .boxed();
 
         vec![root_spec]

@@ -1836,7 +1836,7 @@ checksum = "9c4482d912d7671a7cd2089794f90ef3bb5f5f8c738230fb0fcd50fa020f0ed3"
 [[package]]
 name = "parley_engine"
 version = "0.12.0"
-source = "git+https://github.com/heyimteee/rune?rev=81a476506c1b367ae6b24a5d32f8b6a06e51971f#81a476506c1b367ae6b24a5d32f8b6a06e51971f"
+source = "git+https://github.com/heyimteee/rune?rev=23164437aba36abf875508e2e021db0b7eaa6b69#23164437aba36abf875508e2e021db0b7eaa6b69"
 dependencies = [
  "fontique",
  "harfrust",
@@ -1993,7 +1993,7 @@ dependencies = [
 [[package]]
 name = "procwatch"
 version = "0.1.0"
-source = "git+https://github.com/heyimteee/rune?rev=81a476506c1b367ae6b24a5d32f8b6a06e51971f#81a476506c1b367ae6b24a5d32f8b6a06e51971f"
+source = "git+https://github.com/heyimteee/rune?rev=23164437aba36abf875508e2e021db0b7eaa6b69#23164437aba36abf875508e2e021db0b7eaa6b69"
 dependencies = [
  "libc",
 ]
@@ -2136,7 +2136,7 @@ dependencies = [
 [[package]]
 name = "rune"
 version = "0.0.1"
-source = "git+https://github.com/heyimteee/rune?rev=81a476506c1b367ae6b24a5d32f8b6a06e51971f#81a476506c1b367ae6b24a5d32f8b6a06e51971f"
+source = "git+https://github.com/heyimteee/rune?rev=23164437aba36abf875508e2e021db0b7eaa6b69#23164437aba36abf875508e2e021db0b7eaa6b69"
 dependencies = [
  "accesskit",
  "arboard",
@@ -2197,7 +2197,7 @@ dependencies = [
 [[package]]
 name = "rune-core"
 version = "0.0.1"
-source = "git+https://github.com/heyimteee/rune?rev=81a476506c1b367ae6b24a5d32f8b6a06e51971f#81a476506c1b367ae6b24a5d32f8b6a06e51971f"
+source = "git+https://github.com/heyimteee/rune?rev=23164437aba36abf875508e2e021db0b7eaa6b69#23164437aba36abf875508e2e021db0b7eaa6b69"
 dependencies = [
  "js-sys",
  "libc",
@@ -2216,7 +2216,7 @@ dependencies = [
 [[package]]
 name = "rune-edit"
 version = "0.0.1"
-source = "git+https://github.com/heyimteee/rune?rev=81a476506c1b367ae6b24a5d32f8b6a06e51971f#81a476506c1b367ae6b24a5d32f8b6a06e51971f"
+source = "git+https://github.com/heyimteee/rune?rev=23164437aba36abf875508e2e021db0b7eaa6b69#23164437aba36abf875508e2e021db0b7eaa6b69"
 dependencies = [
  "js-sys",
  "parley",
@@ -2230,7 +2230,7 @@ dependencies = [
 [[package]]
 name = "rune-gpu"
 version = "0.0.1"
-source = "git+https://github.com/heyimteee/rune?rev=81a476506c1b367ae6b24a5d32f8b6a06e51971f#81a476506c1b367ae6b24a5d32f8b6a06e51971f"
+source = "git+https://github.com/heyimteee/rune?rev=23164437aba36abf875508e2e021db0b7eaa6b69#23164437aba36abf875508e2e021db0b7eaa6b69"
 dependencies = [
  "blake3",
  "bytemuck",
@@ -2257,7 +2257,7 @@ dependencies = [
 [[package]]
 name = "rune-image"
 version = "0.0.1"
-source = "git+https://github.com/heyimteee/rune?rev=81a476506c1b367ae6b24a5d32f8b6a06e51971f#81a476506c1b367ae6b24a5d32f8b6a06e51971f"
+source = "git+https://github.com/heyimteee/rune?rev=23164437aba36abf875508e2e021db0b7eaa6b69#23164437aba36abf875508e2e021db0b7eaa6b69"
 dependencies = [
  "blake3",
  "image",
@@ -2274,7 +2274,7 @@ dependencies = [
 [[package]]
 name = "rune-media"
 version = "0.0.1"
-source = "git+https://github.com/heyimteee/rune?rev=81a476506c1b367ae6b24a5d32f8b6a06e51971f#81a476506c1b367ae6b24a5d32f8b6a06e51971f"
+source = "git+https://github.com/heyimteee/rune?rev=23164437aba36abf875508e2e021db0b7eaa6b69#23164437aba36abf875508e2e021db0b7eaa6b69"
 dependencies = [
  "ash",
  "blake3",
@@ -2303,12 +2303,12 @@ dependencies = [
 [[package]]
 name = "rune-motion"
 version = "0.1.0"
-source = "git+https://github.com/heyimteee/rune?rev=81a476506c1b367ae6b24a5d32f8b6a06e51971f#81a476506c1b367ae6b24a5d32f8b6a06e51971f"
+source = "git+https://github.com/heyimteee/rune?rev=23164437aba36abf875508e2e021db0b7eaa6b69#23164437aba36abf875508e2e021db0b7eaa6b69"
 
 [[package]]
 name = "rune-spell"
 version = "0.0.1"
-source = "git+https://github.com/heyimteee/rune?rev=81a476506c1b367ae6b24a5d32f8b6a06e51971f#81a476506c1b367ae6b24a5d32f8b6a06e51971f"
+source = "git+https://github.com/heyimteee/rune?rev=23164437aba36abf875508e2e021db0b7eaa6b69#23164437aba36abf875508e2e021db0b7eaa6b69"
 dependencies = [
  "js-sys",
  "objc2-app-kit 0.3.2",
@@ -2327,7 +2327,7 @@ dependencies = [
 [[package]]
 name = "rune-staging"
 version = "0.0.1"
-source = "git+https://github.com/heyimteee/rune?rev=81a476506c1b367ae6b24a5d32f8b6a06e51971f#81a476506c1b367ae6b24a5d32f8b6a06e51971f"
+source = "git+https://github.com/heyimteee/rune?rev=23164437aba36abf875508e2e021db0b7eaa6b69#23164437aba36abf875508e2e021db0b7eaa6b69"
 dependencies = [
  "wgpu",
  "windows",
@@ -2336,7 +2336,7 @@ dependencies = [
 [[package]]
 name = "rune-taffy"
 version = "0.0.1"
-source = "git+https://github.com/heyimteee/rune?rev=81a476506c1b367ae6b24a5d32f8b6a06e51971f#81a476506c1b367ae6b24a5d32f8b6a06e51971f"
+source = "git+https://github.com/heyimteee/rune?rev=23164437aba36abf875508e2e021db0b7eaa6b69#23164437aba36abf875508e2e021db0b7eaa6b69"
 dependencies = [
  "stacker",
  "taffy",
@@ -2345,7 +2345,7 @@ dependencies = [
 [[package]]
 name = "rune-text"
 version = "0.0.1"
-source = "git+https://github.com/heyimteee/rune?rev=81a476506c1b367ae6b24a5d32f8b6a06e51971f#81a476506c1b367ae6b24a5d32f8b6a06e51971f"
+source = "git+https://github.com/heyimteee/rune?rev=23164437aba36abf875508e2e021db0b7eaa6b69#23164437aba36abf875508e2e021db0b7eaa6b69"
 dependencies = [
  "bytemuck",
  "fontique",
@@ -2373,7 +2373,7 @@ dependencies = [
 [[package]]
 name = "rune-tiny-skia-path"
 version = "0.11.4"
-source = "git+https://github.com/heyimteee/rune?rev=81a476506c1b367ae6b24a5d32f8b6a06e51971f#81a476506c1b367ae6b24a5d32f8b6a06e51971f"
+source = "git+https://github.com/heyimteee/rune?rev=23164437aba36abf875508e2e021db0b7eaa6b69#23164437aba36abf875508e2e021db0b7eaa6b69"
 dependencies = [
  "arrayref",
  "bytemuck",
@@ -3251,7 +3251,7 @@ dependencies = [
 [[package]]
 name = "wgpu-hal"
 version = "30.0.1"
-source = "git+https://github.com/heyimteee/rune?rev=81a476506c1b367ae6b24a5d32f8b6a06e51971f#81a476506c1b367ae6b24a5d32f8b6a06e51971f"
+source = "git+https://github.com/heyimteee/rune?rev=23164437aba36abf875508e2e021db0b7eaa6b69#23164437aba36abf875508e2e021db0b7eaa6b69"
 dependencies = [
  "android_system_properties",
  "arrayvec",
@@ -3544,7 +3544,7 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 [[package]]
 name = "winit"
 version = "0.30.13"
-source = "git+https://github.com/heyimteee/rune?rev=81a476506c1b367ae6b24a5d32f8b6a06e51971f#81a476506c1b367ae6b24a5d32f8b6a06e51971f"
+source = "git+https://github.com/heyimteee/rune?rev=23164437aba36abf875508e2e021db0b7eaa6b69#23164437aba36abf875508e2e021db0b7eaa6b69"
 dependencies = [
  "ahash",
  "android-activity",
