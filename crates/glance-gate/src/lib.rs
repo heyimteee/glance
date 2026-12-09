@@ -36,6 +36,7 @@ pub mod stored;
 pub mod user_app;
 pub mod verdict;
 pub mod watch;
+pub mod work_budget;
 
 pub use checks::CheckFinding;
 pub use clock::{Clock, SystemClock};

@@ -125,6 +125,37 @@ class FinalVerifiesRecordTest(unittest.TestCase):
             self.assertEqual(output.returncode, 64, value)
             self.assertIn("GLANCE_AWAY_RUNS", output.stderr)
 
+    def test_verify_release_gate_refuses_real_cursor_rounds_below_three(self):
+        # #164 final link: GLANCE_REAL_CURSOR_ROUNDS < 3 (or non-numeric) is refused
+        # with exit 64 before the macOS stage, like the ceiling-override refusals.
+        for value in ("2", "0", "abc"):
+            output = gate(
+                "--final", "--hidden", env={"GLANCE_REAL_CURSOR_ROUNDS": value}
+            )
+            self.assertEqual(output.returncode, 64, (value, output.stderr))
+            self.assertIn("GLANCE_REAL_CURSOR_ROUNDS", output.stderr)
+
+    def test_verify_release_gate_explicit_three_rounds_reaches_macos_refusal(self):
+        # Explicit 3 passes the rounds refusal and reaches the platform stop on
+        # Linux; the check-release.sh end-to-end verification of a 3-round record
+        # is test_three_round_record_needs_the_explicit_switch_at_final above.
+        output = gate(
+            "--final", "--hidden", env={"GLANCE_REAL_CURSOR_ROUNDS": "3"}
+        )
+        self.assertEqual(output.returncode, 1, output.stderr)
+        self.assertIn("must run on macOS", output.stderr)
+        self.assertNotIn("GLANCE_REAL_CURSOR_ROUNDS", output.stderr)
+
+    def test_verify_release_gate_forwards_real_cursor_rounds_to_check_release(self):
+        # #164 final link: both check-release.sh call sites in --final forward the
+        # rounds switch (default 10), so a 3-round record can verify at --final
+        # only when GLANCE_REAL_CURSOR_ROUNDS=3 is set explicitly.
+        script = GATE.read_text(encoding="utf-8")
+        self.assertGreaterEqual(
+            script.count('--real-cursor-rounds "${REAL_CURSOR_ROUNDS}"'), 2, script
+        )
+        self.assertIn('REAL_CURSOR_ROUNDS="${GLANCE_REAL_CURSOR_ROUNDS:-10}"', script)
+
     def test_missing_record_fails_with_a_clear_reason(self):
         with tempfile.TemporaryDirectory() as tmp:
             fixture(Path(tmp))
