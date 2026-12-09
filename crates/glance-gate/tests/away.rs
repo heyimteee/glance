@@ -217,6 +217,31 @@ fn three_rounds_is_an_explicit_switch_that_flows_to_the_record() {
             .any(|arg| arg.ends_with("vsession-calibration.py")),
         "{record_args:?}"
     );
+
+    let evidence = away
+        .plan
+        .stage("away.evidence")
+        .expect("calibration evidence stage");
+    let evidence_args = evidence.stage.action.command_args();
+    assert!(
+        evidence_args
+            .windows(2)
+            .any(|pair| pair == ["--real-cursor-rounds", "3"]),
+        "{evidence_args:?}"
+    );
+
+    let final_stage = away
+        .plan
+        .stage("away.final")
+        .expect("final release-gate stage");
+    let final_cmd = final_stage.stage.action.command().expect("final command");
+    assert_eq!(
+        final_cmd
+            .env
+            .get("GLANCE_REAL_CURSOR_ROUNDS")
+            .map(String::as_str),
+        Some("3")
+    );
 }
 
 #[test]

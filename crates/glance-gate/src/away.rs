@@ -850,6 +850,8 @@ fn away_stages(host: &Host, request: &AwayRequest, facts: &AwayFacts, out: &str)
                     out,
                     "--build-id",
                     &facts.app_code_sha256,
+                    "--real-cursor-rounds",
+                    &rounds,
                 ],
                 &exported,
             ),
@@ -982,7 +984,10 @@ fn away_stages(host: &Host, request: &AwayRequest, facts: &AwayFacts, out: &str)
                     .join("scripts/verify-release-gate.sh")
                     .to_string_lossy(),
                 &["--final", "--visible-only", "--user-approved-away", words],
-                &final_stage_env(host, words),
+                &merged(
+                    &final_stage_env(host, words),
+                    &[("GLANCE_REAL_CURSOR_ROUNDS", rounds.clone())],
+                ),
             ),
         )
         .inputs(vec![
