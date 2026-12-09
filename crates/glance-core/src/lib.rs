@@ -32,5 +32,6 @@ pub mod settings_geometry;
 pub mod settings_page_build;
 pub mod share;
 pub mod shelf;
+pub mod store;
 pub mod telemetry;
 pub mod wake;

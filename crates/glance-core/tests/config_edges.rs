@@ -55,6 +55,18 @@ fn config_errors_display_and_expose_their_sources() {
     let parse = AppConfig::from_toml_str("hover_delay_ms = \"nope\"").expect_err("parse error");
     assert!(parse.to_string().contains("parse"));
     assert!(parse.source().is_some());
+
+    let incompatible =
+        AppConfig::from_toml_str("schema_version = 42").expect_err("future schema version error");
+    assert!(matches!(
+        incompatible,
+        ConfigError::IncompatibleSchema {
+            found: 42,
+            supported: 1
+        }
+    ));
+    assert!(incompatible.to_string().contains("42"));
+    assert!(incompatible.source().is_none());
 }
 
 #[test]
