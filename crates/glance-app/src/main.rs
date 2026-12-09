@@ -5080,6 +5080,14 @@ fn gate_host_label() -> String {
         .unwrap_or_else(|| String::from("unknown"))
 }
 
+/// Wall-clock epoch milliseconds for gate evidence lines (cross-reference with
+/// `Glance.log` timestamps in the settled-window diagnosis).
+fn gate_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64)
+}
+
 /// Captures focus evidence on the Rune UI (AppKit main) thread and waits briefly for it.
 ///
 /// The gate itself runs on a worker thread, where AppKit's key-window/active reads are not
@@ -5090,6 +5098,7 @@ fn gate_host_label() -> String {
 /// window (#152): that frame allocates a full Metal frame and its driver pool is still
 /// resident at the 14 s/16 s plateau.
 fn capture_focus_on_ui_thread(overlay: &OverlayHandle<NotchShellState>) -> Option<FocusSnapshot> {
+    let presents_before = overlay.surface_stats().totals.presents;
     let slot = Arc::new(Mutex::new(None::<FocusSnapshot>));
     let write = Arc::clone(&slot);
     overlay.update_if(move |_state, _tx| {
@@ -5103,7 +5112,17 @@ fn capture_focus_on_ui_thread(overlay: &OverlayHandle<NotchShellState>) -> Optio
         if let Ok(guard) = slot.lock()
             && let Some(snapshot) = guard.as_ref()
         {
-            return Some(snapshot.clone());
+            let snapshot = snapshot.clone();
+            drop(guard);
+            let presents_after = overlay.surface_stats().totals.presents;
+            if presents_after != presents_before {
+                println!(
+                    "GATE_FOCUS_PRESENT epoch_ms={} presents_before={presents_before} presents_after={presents_after} presents_delta={} changed=true",
+                    gate_epoch_ms(),
+                    presents_after.saturating_sub(presents_before),
+                );
+            }
+            return Some(snapshot);
         }
         std::thread::sleep(Duration::from_millis(2));
     }
@@ -5698,7 +5717,8 @@ fn spawn_release_gate(
                 let stats = overlay.surface_stats();
                 let set_win = settings_visible(&settings_slot);
                 println!(
-                    "GATE_STAGE stage={stage} pid={pid} footprint_mb={:.2} peak_mb={:.2} resident_mb={:.2} fds={} heap_mb={:.2} art_b={} shelf_b={} ov_win={ov_win:?} ov_surf={ov_surf} set_win={set_win:?} pres={} redr={} wakes={} pace={}",
+                    "GATE_STAGE stage={stage} epoch_ms={} pid={pid} footprint_mb={:.2} peak_mb={:.2} resident_mb={:.2} fds={} heap_mb={:.2} art_b={} shelf_b={} ov_win={ov_win:?} ov_surf={ov_surf} set_win={set_win:?} pres={} redr={} wakes={} pace={}",
+                    gate_epoch_ms(),
                     mb(snap.footprint),
                     mb(snap.footprint_peak),
                     mb(snap.resident),
@@ -5724,14 +5744,44 @@ fn spawn_release_gate(
             // present count opens the window, so the checkpoint hold and the read-only focus
             // probe after it are both inside the measured window.
             let sample_settled = |stage: &str, early: SettleSample, stage_start: Instant| {
-                let elapsed_ms = stage_start.elapsed().as_millis() as u64;
-                if elapsed_ms < GATE_SETTLE_MIN_MS {
-                    std::thread::sleep(Duration::from_millis(GATE_SETTLE_MIN_MS - elapsed_ms));
+                // Instrumentation only (Wave 3B settle diagnosis): poll surface stats
+                // every 50 ms instead of sleeping blind, printing a tick only when the
+                // counters change. Timing targets and every assertion are unchanged.
+                let seeded = overlay.surface_stats().totals;
+                let mut last_tick = Some((seeded.presents, seeded.redraws, seeded.wakes));
+                let mut check_tick = |last_tick: &mut Option<(u64, u64, u64)>| {
+                    let totals = overlay.surface_stats().totals;
+                    let current = (totals.presents, totals.redraws, totals.wakes);
+                    if *last_tick != Some(current) {
+                        println!(
+                            "GATE_SETTLE_TICK stage={stage} epoch_ms={} elapsed_ms={} presents={} redraws={} wakes={}",
+                            gate_epoch_ms(),
+                            stage_start.elapsed().as_millis() as u64,
+                            totals.presents,
+                            totals.redraws,
+                            totals.wakes,
+                        );
+                        *last_tick = Some(current);
+                    }
+                };
+                while (stage_start.elapsed().as_millis() as u64) < GATE_SETTLE_MIN_MS {
+                    check_tick(&mut last_tick);
+                    let remaining_ms = GATE_SETTLE_MIN_MS
+                        .saturating_sub(stage_start.elapsed().as_millis() as u64);
+                    std::thread::sleep(Duration::from_millis(remaining_ms.min(50)));
                 }
+                check_tick(&mut last_tick);
                 let first = snap_now();
                 let first_presents = overlay.surface_stats().totals.presents;
                 let first_ms = stage_start.elapsed().as_millis() as u64;
-                std::thread::sleep(Duration::from_millis(GATE_SETTLE_STEP_MS));
+                let second_target_ms = first_ms + GATE_SETTLE_STEP_MS;
+                while (stage_start.elapsed().as_millis() as u64) < second_target_ms {
+                    check_tick(&mut last_tick);
+                    let remaining_ms =
+                        second_target_ms.saturating_sub(stage_start.elapsed().as_millis() as u64);
+                    std::thread::sleep(Duration::from_millis(remaining_ms.min(50)));
+                }
+                check_tick(&mut last_tick);
                 let second = snap_now();
                 let second_presents = overlay.surface_stats().totals.presents;
                 let second_ms = stage_start.elapsed().as_millis() as u64;
@@ -5751,7 +5801,8 @@ fn spawn_release_gate(
                     ],
                 );
                 println!(
-                    "GATE_SETTLE stage={stage} early_mb={:.2} early_presents={} first_ms={first_ms} first_mb={:.2} first_presents={first_presents} second_ms={second_ms} second_mb={:.2} second_presents={second_presents} presents={} spread_mb={} settled={} transient_release_mb={:.2} footprint_mb={:.2} resident_mb={:.2} heap_mb={:.2} fds={}",
+                    "GATE_SETTLE stage={stage} epoch_ms={} early_mb={:.2} early_presents={} first_ms={first_ms} first_mb={:.2} first_presents={first_presents} second_ms={second_ms} second_mb={:.2} second_presents={second_presents} presents={} spread_mb={} settled={} transient_release_mb={:.2} footprint_mb={:.2} resident_mb={:.2} heap_mb={:.2} fds={}",
+                    gate_epoch_ms(),
                     early.footprint_mb,
                     early.presents,
                     mb(first.footprint),
