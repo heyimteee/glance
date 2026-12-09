@@ -13,6 +13,7 @@
 # Activation itself is asserted separately (active + key before the click).
 set -euo pipefail
 HIDDEN=0
+QUIET_DONE=0
 APPROVAL=""
 IDLE_FLOOR_SEC=600
 ARGS=()
@@ -20,6 +21,10 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --hidden)
             HIDDEN=1; shift ;;
+        --quiet-done)
+            # The caller already waited for the quiet window and keeps a listen-only detector
+            # running (scripts/vsession-away-bundle.sh --user-approved-away). Do not wait twice.
+            QUIET_DONE=1; shift ;;
         --user-approved-away)
             [[ $# -ge 2 ]] || { echo "missing --user-approved-away token" >&2; exit 64; }
             APPROVAL="$2"; shift 2 ;;
@@ -44,15 +49,18 @@ if [[ "$HIDDEN" -eq 0 ]]; then
     }
     export GLANCE_USER_APPROVED_AWAY="$APPROVAL"
     case "$IDLE_FLOOR_SEC" in ''|*[!0-9]*) echo "invalid --idle-floor" >&2; exit 64 ;; esac
-    [[ "$IDLE_FLOOR_SEC" -ge 180 ]] || { echo "idle floor below the approved 180 s" >&2; exit 64; }
+    [[ "$IDLE_FLOOR_SEC" -ge 30 ]] || { echo "idle floor below the approved 30 s" >&2; exit 64; }
     # HIDIdleTime is reset by our own synthetic events. The listen-only tap counts only
-    # untagged/foreign input, so wait for a genuine user-quiet window.
-    DETECT="$ROOT/tools/vsession/user-input/build/user-input-detect"
-    [[ -x "$DETECT" ]] || "$ROOT/tools/vsession/user-input/build.sh" >/dev/null
-    "$DETECT" --seconds "$IDLE_FLOOR_SEC" || {
-        echo "ABORT: real user input during the ${IDLE_FLOOR_SEC}s quiet window" >&2
-        exit 3
-    }
+    # untagged/foreign input, so wait for a genuine user-quiet window. With --quiet-done the
+    # caller already waited and keeps its own listen-only detector for the whole stage.
+    if [[ "$QUIET_DONE" -eq 0 ]]; then
+        DETECT="$ROOT/tools/vsession/user-input/build/user-input-detect"
+        [[ -x "$DETECT" ]] || "$ROOT/tools/vsession/user-input/build.sh" >/dev/null
+        "$DETECT" --seconds "$IDLE_FLOOR_SEC" || {
+            echo "ABORT: real user input during the ${IDLE_FLOOR_SEC}s quiet window" >&2
+            exit 3
+        }
+    fi
 fi
 
 # Hidden tier: the same Settings gate runs under the virtual session. It never activates or
@@ -61,6 +69,8 @@ fi
 if [[ "$HIDDEN" -eq 1 ]]; then
     TMP=$(mktemp -d /tmp/opencode/vsession-gate-settings.XXXXXX)
     OUT="${GLANCE_GATE_OUT:-$TMP/gate-settings.log}"
+    # The app ignores a log it cannot open, and an old log would already say "GATE done".
+    mkdir -p "$(dirname "$OUT")"; rm -f "$OUT"
     LOAD="$TMP/load.log"
     STOP_LOAD="$TMP/stop-load"
     PEER_OUT="$TMP/peer.json"
@@ -161,13 +171,123 @@ fi
 # shellcheck source=scripts/data-root.sh
 source "${ROOT}/scripts/data-root.sh"
 glance_data_root_init glance-gate-settings
+GATE_APP_PID=""
+GATE_OPEN_PID=""
+GATE_CLEANED=0
+
+# `open -W` starts the app through LaunchServices, outside this script's process group. The
+# app's pid is the one that wrote `GATE start pid=` to the unique --gate-out path; the command
+# line is verified again (exact app path, harness name and gate-out path) before any signal.
+# Nothing is ever matched by a bare process name and nothing under /Applications is ended.
+gate_app_command() {
+    ps -ww -o command= -p "$1" 2>/dev/null || true
+}
+
+gate_app_pid_matches() {
+    local pid="$1" cmd
+    [[ -n "$pid" ]] || return 1
+    cmd="$(gate_app_command "$pid")"
+    [[ -n "$cmd" ]] || return 1
+    # A test bundle may execute through its shebang; the real app is a Mach-O binary. Strip one
+    # interpreter prefix before comparing the exact app path.
+    case "$cmd" in
+        "/bin/sh "*) cmd="${cmd#/bin/sh }" ;;
+        "/bin/bash "*) cmd="${cmd#/bin/bash }" ;;
+        "/bin/zsh "*) cmd="${cmd#/bin/zsh }" ;;
+    esac
+    case "$cmd" in
+        "${APP}/Contents/MacOS/${APP_NAME} "*) ;;
+        *) return 1 ;;
+    esac
+    case "$cmd" in
+        *" --glance-harness=gate-settings "*) ;;
+        *) return 1 ;;
+    esac
+    case "$cmd" in
+        *" --gate-out ${OUT}"*) ;;
+        *) return 1 ;;
+    esac
+    case "$cmd" in
+        *"/Applications/"*) return 1 ;;
+    esac
+    return 0
+}
+
+find_gate_app_pid() {
+    local pid found=""
+    if [[ -f "${OUT}" ]]; then
+        pid="$(sed -n 's/^GATE start pid=\([0-9][0-9]*\).*/\1/p' "${OUT}" | head -n 1)"
+        if [[ -n "$pid" ]] && gate_app_pid_matches "$pid"; then
+            printf '%s\n' "$pid"
+            return 0
+        fi
+    fi
+    for pid in $(pgrep -f "gate-out ${OUT}" 2>/dev/null || true); do
+        if gate_app_pid_matches "$pid"; then
+            if [[ -n "$found" && "$found" != "$pid" ]]; then
+                echo "gate-settings: more than one gate app matches ${OUT}; not ending any" >&2
+                return 1
+            fi
+            found="$pid"
+        fi
+    done
+    [[ -n "$found" ]] && printf '%s\n' "$found"
+    return 0
+}
+
+end_gate_app() {
+    local pid="$1" waited=0
+    [[ -n "$pid" ]] || return 0
+    if ! gate_app_pid_matches "$pid"; then
+        echo "gate-settings: not ending pid ${pid}: its command is not this gate app" >&2
+        return 0
+    fi
+    kill -TERM "$pid" 2>/dev/null || true
+    while [[ "$waited" -lt 20 ]] && kill -0 "$pid" 2>/dev/null; do
+        sleep 0.1
+        waited=$((waited + 1))
+    done
+    if kill -0 "$pid" 2>/dev/null && gate_app_pid_matches "$pid"; then
+        kill -KILL "$pid" 2>/dev/null || true
+    fi
+}
+
+record_gate_app_pid() {
+    local pid="$1"
+    [[ -n "$pid" ]] || return 0
+    GATE_APP_PID="$pid"
+    if [[ -n "${GLANCE_GATE_APP_PID:-}" ]]; then
+        mkdir -p "$(dirname "${GLANCE_GATE_APP_PID}")" 2>/dev/null || true
+        printf '%s\n' "$pid" >"${GLANCE_GATE_APP_PID}"
+    fi
+}
+
+forget_gate_app_pid_file() {
+    [[ -n "${GLANCE_GATE_APP_PID:-}" && -f "${GLANCE_GATE_APP_PID}" ]] || return 0
+    if [[ "$(sed -n '1p' "${GLANCE_GATE_APP_PID}" 2>/dev/null || true)" == "${GATE_APP_PID:-}" ]]; then
+        rm -f "${GLANCE_GATE_APP_PID}"
+    fi
+}
+
 cleanup() {
+    [[ "${GATE_CLEANED:-0}" -eq 1 ]] && return 0
+    GATE_CLEANED=1
+    if [[ -n "${GATE_APP_PID:-}" ]]; then
+        end_gate_app "${GATE_APP_PID}"
+    fi
+    forget_gate_app_pid_file
     if [[ -n "${PEER_PID:-}" ]]; then
         kill "${PEER_PID}" 2>/dev/null || true
+        wait "${PEER_PID}" 2>/dev/null || true
+    fi
+    if [[ -n "${GATE_OPEN_PID:-}" ]] && kill -0 "${GATE_OPEN_PID}" 2>/dev/null; then
+        wait "${GATE_OPEN_PID}" 2>/dev/null || true
     fi
     glance_data_root_cleanup
 }
 trap cleanup EXIT
+trap 'cleanup; exit 143' TERM
+trap 'cleanup; exit 130' INT
 
 # Real-input certification: opt-in, moves the real cursor, quits Helium and the user's Glance.
 # The user must have explicitly allowed this run. Preflight is inside the driver.
@@ -249,13 +369,43 @@ echo "==> Repo peer pid ${PEER_PID} bundle ${PEER_BUNDLE}"
 
 echo "==> Clearing old gate output and launching the real bundle via LaunchServices"
 rm -f "${OUT}" "${OUT}.raw"
-pkill -f "${APP}/Contents/MacOS/${APP_NAME} --glance-harness=gate-settings" 2>/dev/null || true
+# End a stale app from an interrupted run only by its exact verified pid, never by pattern.
+STALE_PID=""
+if [[ -n "${GLANCE_GATE_APP_PID:-}" && -f "${GLANCE_GATE_APP_PID}" ]]; then
+    STALE_PID="$(sed -n '1p' "${GLANCE_GATE_APP_PID}" 2>/dev/null || true)"
+fi
+if [[ -z "$STALE_PID" ]] || ! gate_app_pid_matches "$STALE_PID"; then
+    STALE_PID="$(find_gate_app_pid || true)"
+fi
+if [[ -n "$STALE_PID" ]]; then
+    end_gate_app "$STALE_PID"
+fi
+rm -f "${OUT}" "${OUT}.raw"
 ABOVE_ENV=()
 if [[ "${GLANCE_SETTINGS_ABOVE_DISCORD:-0}" == "1" ]]; then ABOVE_ENV=(--env GLANCE_SETTINGS_ABOVE_DISCORD=1); fi
+launch_gate_app() {
 open -W -n --env "GLANCE_DATA_DIR=${GLANCE_DATA_DIR}" \
     --env "GLANCE_GATE_PEER_BUNDLE=${PEER_BUNDLE}" ${ABOVE_ENV[@]+"${ABOVE_ENV[@]}"} \
     --stdout "${OUT}.raw" --stderr "${OUT}.raw" "${APP}" \
     --args --glance-harness=gate-settings --gate-out "${OUT}" ${SHELL_ARG}
+}
+launch_gate_app &
+GATE_OPEN_PID=$!
+# The app writes its own pid as the first line of the unique --gate-out log. Read it while the
+# app runs, verify it, and publish it before waiting for `open -W` to return.
+GATE_PID_DEADLINE=$((SECONDS + 60))
+while [[ "$SECONDS" -lt "$GATE_PID_DEADLINE" ]]; do
+    GATE_APP_PID="$(find_gate_app_pid || true)"
+    [[ -n "$GATE_APP_PID" ]] && break
+    kill -0 "$GATE_OPEN_PID" 2>/dev/null || break
+    sleep 0.1
+done
+if [[ -n "$GATE_APP_PID" ]]; then
+    record_gate_app_pid "$GATE_APP_PID"
+fi
+OPEN_RC=0
+wait "$GATE_OPEN_PID" || OPEN_RC=$?
+: "${OPEN_RC}"
 
 echo
 cat "${OUT}" 2>/dev/null || true

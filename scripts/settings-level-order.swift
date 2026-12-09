@@ -9,20 +9,141 @@
 //   -> click the peer's own window        (peer must come above Settings, no app switch)
 //
 // It uses only the repo-owned peer and a dev build. It refuses to start while any Discord process
-// exists, requires --user-approved-away, refuses /Applications and the production bundle id, and
-// restores the cursor. Run it from the repo root with the user's explicit away token:
+// exists, requires --user-approved-away and an explicit --app, refuses /Applications and the
+// production bundle id, and restores the cursor only while it still owns the pointer. Run it from
+// the repo root with the user's explicit away token:
 //
 //   xcrun swiftc -O scripts/settings-level-order.swift -o /tmp/opencode/glance-level-order
 //   /tmp/opencode/glance-level-order --user-approved-away <token> \
-//       [--app "$HOME/dev/glance-v13/155-ab/Glance AB155new.app"]
+//       --app /path/to/Glance\ Dev.app
 //
 // Exit 0 = PASS, 1 = FAIL, 2 = refused/aborted.
 import AppKit
 import CoreGraphics
 import Foundation
 
+// Marks every HID event this script posts; the listen-only detector accepts this tag as ours.
+let harnessEventTag: Int64 = 0x474C4E48
+var pendingSignal: Int32 = 0
+var restoring = false
+var didRestore = false
+var pressDown = false
+var pressDownPoint: CGPoint?
+var savedCursor: CGPoint?
+/// Where the script itself put the pointer. A pointer more than 3 px away means the user took it.
+var placedCursor: CGPoint?
+/// The user moved the pointer, or the listen-only detector saw real input, after the script placed it.
+var userReturned = false
+var peerPID: pid_t?
+var devPID: pid_t?
+var tempDir: URL?
+
+/// True when the listener saw a hardware event (`pid == 0`) that was not ours. The watch file
+/// may also hold process-posted events (`pid != 0`): those are a harness bug, never the user, so
+/// they must not latch `userReturned`. This only ever leaves the pointer alone; it never changes
+/// the order verdict.
+func watchFileShowsUserInput() -> Bool {
+    guard let path = ProcessInfo.processInfo.environment["GLANCE_USER_INPUT_WATCH"],
+          !path.isEmpty,
+          let text = try? String(contentsOfFile: path, encoding: .utf8) else {
+        return false
+    }
+    for line in text.split(whereSeparator: { $0.isNewline }) {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        if trimmed.isEmpty { continue }
+        guard let data = trimmed.data(using: .utf8),
+              let raw = try? JSONSerialization.jsonObject(with: data),
+              let object = raw as? [String: Any],
+              let pid = object["pid"] as? NSNumber else {
+            // An unreadable line is not proof of the user.
+            continue
+        }
+        if pid.intValue == 0 {
+            return true
+        }
+    }
+    return false
+}
+
+/// True when the pointer is no longer at the point the script placed it at.
+func cursorMovedAway() -> Bool {
+    guard let placed = placedCursor, let current = CGEvent(source: nil)?.location else {
+        return false
+    }
+    let dx = current.x - placed.x
+    let dy = current.y - placed.y
+    return (dx * dx + dy * dy).squareRoot() > 3
+}
+
+/// Latch the user's return: a moved pointer or real input observed by the listen-only detector.
+func noteUserReturn() {
+    if cursorMovedAway() || watchFileShowsUserInput() {
+        userReturned = true
+    }
+}
+
+/// Put the pointer back only while the script still owns it. A signal abort, a pointer the user
+/// moved, or real input means the pointer is theirs; releasing the mouse button and ending the
+/// peer/dev apps is still ours to do, and `restore()` does that either way. A run that never moved
+/// the pointer has nothing to restore. Clearing `savedCursor` keeps the warp to at most one,
+/// wherever it is called from.
+func restoreCursorIfAllowed() {
+    guard placedCursor != nil, let cursor = savedCursor else {
+        savedCursor = nil
+        return
+    }
+    noteUserReturn()
+    savedCursor = nil
+    placedCursor = nil
+    guard !userReturned, pendingSignal == 0 else { return }
+    CGWarpMouseCursorPosition(cursor)
+}
+
+func restore() {
+    if didRestore { return }
+    didRestore = true
+    restoring = true
+    // A signal can arrive between down and up; release first, while the peer is still alive.
+    if pressDown, let point = pressDownPoint {
+        pressDown = false
+        pressDownPoint = nil
+        if let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp,
+                            mouseCursorPosition: point, mouseButton: .left) {
+            up.setIntegerValueField(.eventSourceUserData, value: harnessEventTag)
+            up.post(tap: .cghidEventTap)
+        }
+    }
+    for pid in [peerPID, devPID].compactMap({ $0 }) {
+        NSRunningApplication(processIdentifier: pid)?.terminate()
+    }
+    restoreCursorIfAllowed()
+    if let temp = tempDir { try? FileManager.default.removeItem(at: temp) }
+    restoring = false
+}
+
+func noteSignal(_ signalNumber: Int32) {
+    if pendingSignal == 0 { pendingSignal = signalNumber }
+}
+
+func checkAbort(_ where_: String) {
+    guard pendingSignal != 0, !restoring else { return }
+    let signalNumber = pendingSignal
+    print("LEVEL_ORDER ABORT signal=\(signalNumber) where=\(where_)")
+    restore()
+    exit(128 + signalNumber)
+}
+
+func handleSignal(_ received: Int32) { noteSignal(received) }
+
+func installSignalHandlers() {
+    for signalNumber in [SIGINT, SIGTERM, SIGHUP] {
+        _ = signal(signalNumber, handleSignal)
+    }
+}
+
 func die(_ message: String, code: Int32 = 2) -> Never {
     FileHandle.standardError.write(("settings-level-order: \(message)\n").data(using: .utf8)!)
+    restore()
     exit(code)
 }
 
@@ -32,7 +153,10 @@ func arg(_ name: String) -> String? {
     return args[index + 1]
 }
 
-func sleepMs(_ ms: Int) { Thread.sleep(forTimeInterval: Double(ms) / 1000.0) }
+func sleepMs(_ ms: Int) {
+    Thread.sleep(forTimeInterval: Double(ms) / 1000.0)
+    checkAbort("sleep")
+}
 
 func run(_ executable: String, _ arguments: [String]) -> Int32 {
     let process = Process()
@@ -63,10 +187,13 @@ if !CGPreflightPostEventAccess() {
     die("refusing to start: no permission to post events for the peer click")
 }
 
+installSignalHandlers()
+savedCursor = CGEvent(source: nil)?.location
 let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-let appPath = arg("--app")
-    ?? ProcessInfo.processInfo.environment["GLANCE_LEVEL_APP"]
-    ?? "\(root.path)/../155-ab/Glance AB155new.app"
+let appPath = arg("--app") ?? ProcessInfo.processInfo.environment["GLANCE_LEVEL_APP"]
+guard let appPath, !appPath.trimmingCharacters(in: .whitespaces).isEmpty else {
+    die("missing --app (or GLANCE_LEVEL_APP); refusing to guess an app path")
+}
 let appURL = URL(fileURLWithPath: appPath).standardizedFileURL
 guard !appURL.path.hasPrefix("/Applications/") else { die("refusing an /Applications app") }
 guard let bundle = Bundle(url: appURL),
@@ -85,6 +212,7 @@ if !FileManager.default.isExecutableFile(atPath: peerExecutable.path) {
 let temp = URL(fileURLWithPath: NSTemporaryDirectory())
     .appendingPathComponent("glance-level-order-\(getpid())")
 try? FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
+tempDir = temp
 let peerOut = temp.appendingPathComponent("peer.json")
 let peerLog = temp.appendingPathComponent("peer.log")
 FileManager.default.createFile(atPath: peerLog.path, contents: nil)
@@ -97,6 +225,7 @@ peer.standardOutput = peerHandle
 peer.standardError = peerHandle
 do { try peer.run() } catch { die("could not launch the repo peer: \(error)") }
 let peerPid: pid_t = peer.processIdentifier
+peerPID = peerPid
 
 func jsonValue(_ path: String) -> [String: Any]? {
     guard let data = FileManager.default.contents(atPath: path),
@@ -137,6 +266,7 @@ dev.standardOutput = FileHandle.nullDevice
 dev.standardError = FileHandle.nullDevice
 do { try dev.run() } catch { die("could not launch the dev app: \(error)") }
 let devPid: pid_t = dev.processIdentifier
+devPID = devPid
 
 // Launching the dev app may take activation; put the peer back in front before Settings opens.
 let peerRunningAgain = NSRunningApplication(processIdentifier: peerPid)
@@ -229,8 +359,12 @@ guard let clickPoint = candidates.first(where: { !settingsFrame.contains($0) }) 
     peer.terminate()
     die("the peer window is fully covered by Settings; move the peer origin")
 }
-let savedCursor = CGEvent(source: nil)?.location
+guard let owner = onScreenWindows().first(where: { $0.bounds.contains(clickPoint) })?.pid,
+      owner == peerPid else {
+    die("the topmost window at the click point is not our peer; nothing was posted")
+}
 CGWarpMouseCursorPosition(clickPoint)
+placedCursor = clickPoint
 sleepMs(80)
 let source = CGEventSource(stateID: .hidSystemState)
 for type in [CGEventType.leftMouseDown, .leftMouseUp] {
@@ -240,11 +374,19 @@ for type in [CGEventType.leftMouseDown, .leftMouseUp] {
         mouseCursorPosition: clickPoint,
         mouseButton: .left
     ) else { continue }
+    event.setIntegerValueField(.eventSourceUserData, value: harnessEventTag)
+    if type == .leftMouseDown {
+        pressDown = true
+        pressDownPoint = clickPoint
+    } else {
+        pressDown = false
+        pressDownPoint = nil
+    }
     event.post(tap: .cghidEventTap)
     sleepMs(60)
 }
 sleepMs(500)
-if let savedCursor { CGWarpMouseCursorPosition(savedCursor) }
+restoreCursorIfAllowed()
 
 let windowsAfter = onScreenWindows()
 guard let settingsAfter = windowsAfter.firstIndex(where: { $0.pid == devPid && $0.number == settings.number }),
@@ -261,7 +403,5 @@ print("LEVEL_ORDER settings=\(settings.number) peer=\(peerAtOpen.number) " +
       "settings_layer=\(settings.layer) peer_layer=\(peerAtOpen.layer)")
 print(pass ? "LEVEL_ORDER PASS" : "LEVEL_ORDER FAIL")
 
-dev.terminate()
-peer.terminate()
-try? FileManager.default.removeItem(at: temp)
+restore()
 exit(pass ? 0 : 1)

@@ -725,6 +725,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "glance-gate"
+version = "1.3.5"
+dependencies = [
+ "blake3",
+ "libc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "glance-macos"
 version = "1.3.5"
 dependencies = [

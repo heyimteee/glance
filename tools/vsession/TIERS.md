@@ -5,8 +5,8 @@ Three tiers, deliberately not interchangeable:
 | Tier | Input | Window/occlusion | Use |
 |---|---|---|---|
 | **hidden** | tagged events to the test pid, virtual cursor | below wallpaper, `occlusionState` override | default certification while the user is present |
-| **visible** | same virtual cursor, real window levels/occlusion | test app above the wallpaper | fidelity reference and visible oracle; manual and user-approved (`--user-approved-away <token>`, `HIDIdleTime > 600 s`) |
-| **real** | real HID cursor/keys, Accessibility permission | real | calibration, REG-154, OS-owned paths; manual/user-approved, never auto-started; the repo-owned peer (`com.heyimteee.glance.dev.peer`) is the only other app activated |
+| **visible** | same virtual cursor, real window levels/occlusion | test app above the wallpaper | fidelity reference and visible oracle; manual and user-approved (`--user-approved-away <token>`, 30 s quiet + guard) |
+| **real** | real HID cursor/keys, Accessibility permission | real | calibration, ten real-cursor rounds, OS-owned paths; manual/user-approved, never auto-started; the repo-owned peer (`com.heyimteee.glance.dev.peer`) is the only other app activated |
 
 ## Phase B primitives
 
@@ -27,13 +27,14 @@ Hover→gear, menu→Settings, Tab/Esc, sidebar hover, Settings toggle/persisten
 Settings scroll and the Shelf ⌘V hotkey are covered in hidden. Visible uses the same scenarios
 with `--visible` and `scripts/vsession-fidelity.sh`; real uses
 `scripts/gate-settings.sh --real-input` (real cursor + Accessibility) using the repo-owned
-peer as the other app, REG-154 on `453e07b`. The away bundle also validates the virtual
-`other_front` same-level tie against the real peer.
+peer as the other app. The old-build REG-154 rounds are retired (FAST-135); the away run also
+validates the virtual `other_front` same-level tie against the real peer.
 Every run records the front app that is already present as its baseline; no harness script
 launches, activates or steers a user app. Front identity is compared by pid+bundle, not by a
 formatted display string. User-caused changes (HID input reset) are recorded; harness-caused
-changes, or any activation of the test build/peer, fail. `scripts/verify-release-gate.sh` runs the hidden gate +
-10-chain soak-lite always, and the away bundle (visible + real-cursor) for `--final`.
+changes, or any activation of the test build/peer, fail. `scripts/verify-release-gate.sh` runs the hidden gate + 10-chain soak-lite for a plain
+`--final`; `--final --visible-only` proves that hidden tier from stored verdicts and runs the
+visible memory stages instead of repeating it.
 
 ## Not silently accepted
 

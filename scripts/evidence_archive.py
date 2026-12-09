@@ -26,7 +26,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 SCHEMA = 1
-TIERS = ("hidden", "visible", "real-cursor", "real-display-perf")
+TIERS = ("hidden", "visible", "real-cursor", "real-display-perf", "nightly")
 DEFAULT_KEEP = 3
 RUNS = "runs"
 

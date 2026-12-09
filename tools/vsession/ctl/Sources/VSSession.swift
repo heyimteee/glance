@@ -36,7 +36,7 @@ func sendCommand(_ session: VSSession, _ line: String, timeout: Double = 8.0) th
     }
     close(fd)
     var found: [String: Any]?
-    let ok = waitUntil(timeout: timeout) {
+    let ok = waitUntil(timeout: timeout, poll: answerPollSeconds) {
         let (lines, _) = logLines(session.logPath, from: offset)
         for object in lines where (object["event"] as? String) == "cmd_done" &&
             (object["id"] as? NSNumber)?.uint64Value == id {
@@ -202,7 +202,7 @@ func startSession(appPath: String, id: String, hidden: Bool, dylib: String,
         throw fail("dylib refused to install: \(jsonString(abort))")
     }
     guard installed else {
-        try? stopSession(session, quiet: true)
+        try? stopSession(session)
         throw fail("dylib did not install within 15 s; app log: \(tail(appLog.path))")
     }
 
@@ -219,19 +219,21 @@ func startSession(appPath: String, id: String, hidden: Bool, dylib: String,
         return false
     }
     guard sawWindow else {
-        try? stopSession(session, quiet: true)
+        try? stopSession(session)
         throw fail("app has no window after 12 s")
     }
     let preflight = try sendCommand(session, "preflight", timeout: 10)
     guard let result = preflight["result"] as? [String: Any],
           (result["ok"] as? Bool) == true else {
-        try? stopSession(session, quiet: true)
+        try? stopSession(session)
         throw fail("preflight failed: \(jsonString(preflight))")
     }
     return session
 }
 
-func stopSession(_ session: VSSession, quiet: Bool = false) throws {
+@discardableResult
+func stopSession(_ session: VSSession, quiet: Bool = false) throws -> [String: Any] {
+    _ = quiet  // kept for the scenario runner's call site; the caller prints the answer
     if processAlive(session.pid) {
         let path = processPath(session.pid)
         let stamp = processStartStamp(session.pid)
@@ -257,7 +259,7 @@ func stopSession(_ session: VSSession, quiet: Bool = false) throws {
        owner.trimmingCharacters(in: .whitespacesAndNewlines) == session.id {
         try? FileManager.default.removeItem(at: lockDir)
     }
-    if !quiet { printJSON(["ok": true, "stopped": session.pid, "run_dir": session.runDir]) }
+    return ["ok": true, "stopped": session.pid, "run_dir": session.runDir]
 }
 
 func tail(_ path: String, lines: Int = 20) -> String {

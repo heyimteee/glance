@@ -7,7 +7,7 @@ checkable ones in CI.
 
 ## Workspace
 
-Glance is a five-crate Rust workspace (edition 2024, Rust 1.100). `Cargo.toml` at the repository
+Glance is a six-crate Rust workspace (edition 2024, Rust 1.100). `Cargo.toml` at the repository
 root is the crate-list authority.
 
 | Crate | Responsibility |
@@ -17,6 +17,7 @@ root is the crate-list authority.
 | `glance-ui` | Declarative Rune views: the concave notch shell, compact pill, Home, Shelf and Calendar surfaces. Renderer-independent behaviour is tested through `glance-e2e`, not here. |
 | `glance-app` | Accessory entrypoint and composition root. Today it also contains the verification and release-gate runner; the harness split moves that code to a dev-only crate. |
 | `glance-e2e` | Renderer-independent notch parity seam (`NotchDriver`). It is a dev-dependency of `glance-app` and ships in no product binary. |
+| `glance-gate` | Dev-only Gate runner. Stages are data; `plan` is pure and runs on Linux, and `run` talks to the outside world only through executor, clock, guard and journal seams. It writes a schema-versioned JSON-lines journal, classes verdicts as product, harness or environment, and ships in no product binary. |
 
 Dependency direction today (there are no cycles):
 
@@ -25,6 +26,7 @@ glance-app -> glance-ui, glance-macos, glance-core, glance-e2e (dev)
 glance-ui  -> glance-core
 glance-macos -> glance-core
 glance-e2e -> glance-core
+glance-gate -> no product crate (serde/serde_json/libc only)
 ```
 
 The dependency rule and the crate split are being tightened by the renewal; this page records
@@ -64,8 +66,12 @@ values, and any current README Settings ceiling, with `release.toml`.
   prints its observed-red, unproven and total counts; the ledger stores no count and only an
   `observed red` row counts as verified.
 - `crates/glance-e2e/tests/notch_e2e.rs` is the parity suite. Parity scenarios: **45** in that file.
-- `cargo test -p glance-core` runs on Linux. `glance-macos`, `glance-ui`, `glance-app` and the
-  live/hidden/visible tiers need the reference Mac.
+- `cargo test -p glance-core` and the pure notch suite (`cargo test -p glance-e2e --test
+  notch_e2e`) run on Linux. `cargo test -p glance-gate` also runs on Linux: the planner, runner
+  and journal are tested with a fake executor, virtual clock and scripted guard, and
+  `cargo run -p glance-gate -- dry-run` prints the hidden Gate plan without a Mac.
+  `glance-macos`, `glance-ui`, `glance-app`, the live notch targets and the live/hidden/visible
+  tiers need the reference Mac.
 - The release gate and its record are described in [ADR 0010](adr/0010-harness-architecture.md)
   and the release history; they are not restated here.
 - Generated gate logs, captures and soak output live outside the checkout; the live root,

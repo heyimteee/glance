@@ -32,10 +32,13 @@ for name in ["scenarioHiddenFlow", "scenarioReg027", "scenarioReg076", "scenario
         raise SystemExit(f"{name} uses a direct action for a declared user path")
 PY
 
-FIXED=${VSESSION_FIXED:-"$HOME/dev/glance-v13/t84/dist/Glance.app"}
-CANARY027=${VSESSION_CANARY027:-"$HOME/dev/glance-v13/canary027/dist/GlanceCanary027.app"}
-PRE076=${VSESSION_PRE076:-"$HOME/dev/glance-v13/e2e-pre076/dist/GlanceE2EPre076.app"}
-CANARY_ACT=${VSESSION_CANARY_ACT:-"$HOME/dev/glance-v13/t85-canary-activation/GlanceActivationCanary.app"}
+FIXED=${VSESSION_FIXED:?VSESSION_FIXED is required (the fixed .dev test app path)}
+# The canaries are pinned by bundle id and binary hash in tools/vsession/canaries/identity.json.
+# A guessed `$HOME/dev/glance-v13/...` path would compare whatever an old checkout happens to
+# hold, so each one is required and refused by name when unset or empty.
+CANARY027=${VSESSION_CANARY027:?VSESSION_CANARY027 is required (the REG-027 canary .app path)}
+PRE076=${VSESSION_PRE076:?VSESSION_PRE076 is required (the REG-076 canary .app path)}
+CANARY_ACT=${VSESSION_CANARY_ACT:?VSESSION_CANARY_ACT is required (the activation canary .app path)}
 
 case "$FIXED" in /Applications/*) echo "refusing production app path" >&2; exit 64;; esac
 [ -d "$FIXED" ] || { echo "missing app: $FIXED" >&2; exit 1; }

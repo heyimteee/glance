@@ -7,7 +7,10 @@ bound to the committed ceilings in release.toml (ADR 0006), so a final run canno
 record measured against different limits.
 REG-194, REG-197: see docs/regressions.md
 """
+import importlib.util
 import json
+import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -15,7 +18,12 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
-SCRIPT = ROOT / "scripts/vsession-calibration.py"
+SCRIPT = Path(os.environ.get("GLANCE_CALIBRATION_SCRIPT",
+                             ROOT / "scripts/vsession-calibration.py"))
+spec = importlib.util.spec_from_file_location("vsession_calibration_test", SCRIPT)
+assert spec and spec.loader
+cal = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(cal)
 COMMIT = "a" * 40
 CODE = "b" * 64
 BUILD = "26B131"
@@ -75,12 +83,14 @@ def fixture(root: Path):
             path.write_text(content, encoding="utf-8")
 
 
-def evidence(run_dir: Path, reg154_runs: int = 6, reg154_click: int = 4):
+def evidence(run_dir: Path, reg154_runs: int = 6, reg154_click: int = 4, current_runs: int = 10,
+             open_mb: str = "27.00", closed_mb: str = "24.00"):
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "settings-hidden").mkdir(exist_ok=True)
     (run_dir / "real-current.txt").write_text(
-        "REAL_SUMMARY runs=10 keeps=10 takes=10 click=10 row2=10 row0=10 switch=10 tab=10 esc=10 "
-        "gear=10 menu=10\n"
+        f"REAL_SUMMARY runs={current_runs} keeps={current_runs} takes={current_runs} "
+        f"click={current_runs} row2={current_runs} row0={current_runs} switch={current_runs} "
+        f"tab={current_runs} esc={current_runs} gear={current_runs} menu={current_runs}\n"
         "REAL restored cursor=1.0,2.0 cursor_now=1.0,2.0 user_windows_unchanged=true user_ok=true\n",
         encoding="utf-8",
     )
@@ -92,8 +102,23 @@ def evidence(run_dir: Path, reg154_runs: int = 6, reg154_click: int = 4):
         encoding="utf-8",
     )
     (run_dir / "settings-visible.log").write_text(
-        "GATE open_ms=20 first_frame_ms=30\nGATE memory_open_mb=27.00\n"
-        "GATE close10_mb=24.00\nGATE PASS\n",
+        "GATE open_ms=20 first_frame_ms=30\n"
+        "GATE switch tab=1 changed_ms=Some(12) visible_ms=12 dropped_frames=1 max_drop_ms=3 "
+        "main_block_ms=2 up_gap_ms=1 send_ms=1 appkit_ms=0 handler_ms=1 select_ms=1 commit_ms=1\n"
+        "GATE switch tab=2 changed_ms=Some(10) visible_ms=10 dropped_frames=0 max_drop_ms=0 "
+        "main_block_ms=2 up_gap_ms=1 send_ms=1 appkit_ms=0 handler_ms=1 select_ms=1 commit_ms=1\n"
+        "GATE switch tab=0 changed_ms=Some(9) visible_ms=9 dropped_frames=0 max_drop_ms=0 "
+        "main_block_ms=2 up_gap_ms=1 send_ms=1 appkit_ms=0 handler_ms=1 select_ms=1 commit_ms=1\n"
+        "GATE toggle preview=true enabled=true visible_ms=15 send_ms=1 commit_ms=1 "
+        "frame_gaps=2 max_frame_gap_ms=20\n"
+        "GATE idle pane=0 cpu_pct=0.100 seconds=10 pointer_inside=false threads=[]\n"
+        "GATE idle pane=1 cpu_pct=0.050 seconds=10 pointer_inside=false threads=[]\n"
+        "GATE idle pane=2 cpu_pct=0.070 seconds=10 pointer_inside=false threads=[]\n"
+        "GATE level_open level=Some(0) expected=0\n"
+        f"GATE memory_open_mb={open_mb} memory_open_resident_mb=30.00 open_graphics_mb=0.00\n"
+        f"GATE close10_mb={closed_mb} graphics_mb=0.00\n"
+        "GATE PASS\n"
+        "GATE done\n",
         encoding="utf-8",
     )
     (run_dir / "settings-hidden/gate.log").write_text(
@@ -161,6 +186,22 @@ class CalibrationRecordTest(unittest.TestCase):
             )
             self.assertNotIn("app", json.dumps(key))
             self.assertNotIn("provenance", json.dumps(key))
+
+    def test_key_does_not_read_the_app_build(self):
+        # The key is the environment and the compiled tools; the app build is provenance only.
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture(Path(tmp))
+            first = run("key", "--root", tmp, *env_args())
+            self.assertEqual(first.returncode, 0, first.stderr)
+            app = Path(tmp) / "dist/Glance.app/Contents/MacOS/Glance"
+            app.parent.mkdir(parents=True)
+            app.write_bytes(b"a rebuilt app\n")
+            second = run("key", "--root", tmp, *env_args())
+            self.assertEqual(second.returncode, 0, second.stderr)
+            self.assertEqual(
+                json.loads(first.stdout)["key_id"],
+                json.loads(second.stdout)["key_id"],
+            )
 
     def test_comment_only_tool_edit_does_not_invalidate(self):
         # REG-194
@@ -299,17 +340,13 @@ class CalibrationRecordTest(unittest.TestCase):
 
     def test_visible_memory_range_verdict_is_recorded(self):
         # The record stores the floor, the maximum and the verdict for each memory row; an
-        # above-floor reading passes and is not turned into the goal (ADR 0006, #176).
+        # above-floor reading passes and is not turned into the goal (ADR 0006, #176). The log
+        # is a complete, valid Settings run: the strict parser needs GATE done and both numbers.
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             fixture(root)
             run_dir = root / "run"
-            evidence(run_dir)
-            (run_dir / "settings-visible.log").write_text(
-                "GATE open_ms=20 first_frame_ms=30\nGATE memory_open_mb=28.50\n"
-                "GATE close10_mb=24.00\nGATE PASS\n",
-                encoding="utf-8",
-            )
+            evidence(run_dir, open_mb="28.50")
             written = write_record(tmp, run_dir)
             self.assertEqual(written.returncode, 0, written.stderr)
             record = json.loads(record_files(tmp)[0].read_text(encoding="utf-8"))
@@ -321,6 +358,43 @@ class CalibrationRecordTest(unittest.TestCase):
             self.assertEqual(visible["after_max_mb"], 29.4)
             self.assertEqual(visible["after_verdict"], "within")
             self.assertTrue(visible["passed"])
+
+    def test_partial_visible_log_is_refused_with_memory_ranges(self):
+        # #176 adds the floor report; it never softens item 19. A log that lost `GATE done`,
+        # the open number or the close number has nothing to classify, so memory must not be
+        # recorded as passed (the old range parser defaulted memory_passed to true here).
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fixture(root)
+            ceilings = cal.release_ceilings.load(root)
+            base = root / "base"
+            evidence(base)
+            text = (base / "settings-visible.log").read_text(encoding="utf-8")
+            kept_without = lambda needle: "".join(
+                line for line in text.splitlines(keepends=True) if needle not in line
+            )
+            mutations = {
+                "empty": ("", None, None),
+                "no-done": (text.replace("GATE done\n", ""), "within", "within"),
+                "no-open-number": (kept_without("GATE memory_open_mb="), None, "within"),
+                "no-close-number": (kept_without("GATE close10_mb="), "within", None),
+                "done-without-memory": (
+                    "GATE open_ms=20 first_frame_ms=30\nGATE PASS\nGATE done\n", None, None
+                ),
+            }
+            for label, (content, open_verdict, after_verdict) in mutations.items():
+                parsed = cal.parse_settings_gate(content, ceilings=ceilings)
+                self.assertFalse(parsed["memory_passed"], label)
+                self.assertFalse(parsed["passed"], label)
+                self.assertEqual(parsed["open_verdict"], open_verdict, label)
+                self.assertEqual(parsed["after_verdict"], after_verdict, label)
+                case = root / f"case-{label}"
+                shutil.copytree(base, case)
+                (case / "settings-visible.log").write_text(content, encoding="utf-8")
+                refused = write_record(tmp, case)
+                self.assertNotEqual(
+                    refused.returncode, 0, f"{label} was accepted: {refused.stdout}"
+                )
 
     def test_write_refuses_without_the_committed_ceilings(self):
         # REG-197
@@ -385,10 +459,309 @@ class CalibrationRecordTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             fixture(Path(tmp))
             run_dir = Path(tmp) / "run"
-            evidence(run_dir, reg154_runs=0)
+            evidence(run_dir, current_runs=9)
             refused = write_record(tmp, run_dir)
             self.assertNotEqual(refused.returncode, 0)
             self.assertIn("failed evidence", refused.stderr)
+
+    def test_ten_real_cursor_rounds_are_required(self):
+        # FAST-135: the user withdrew 3 rounds; a 10 % failure needs ten rounds to be caught
+        # with the same chance as the slow path.
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture(Path(tmp))
+            run_dir = Path(tmp) / "run"
+            evidence(run_dir, current_runs=9)
+            refused = write_record(tmp, run_dir)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("real_current", refused.stderr)
+
+    def test_every_real_cursor_round_must_pass(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture(Path(tmp))
+            run_dir = Path(tmp) / "run"
+            evidence(run_dir)
+            current = run_dir / "real-current.txt"
+            current.write_text(
+                current.read_text(encoding="utf-8").replace(
+                    "runs=10 keeps=10 takes=10", "runs=10 keeps=9 takes=10"
+                ),
+                encoding="utf-8",
+            )
+            refused = write_record(tmp, run_dir)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("real_current", refused.stderr)
+
+    def test_schema6_needs_no_reg154_or_hidden_settings(self):
+        # FAST-135: the old-build REG-154 confirmation and the duplicate hidden Settings gate
+        # left the away run. The record still needs the visible Settings log, the real-cursor
+        # oracle and the hidden chain.
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture(Path(tmp))
+            run_dir = Path(tmp) / "run"
+            evidence(run_dir)
+            (run_dir / "real-reg154.txt").unlink()
+            (run_dir / "settings-compare.json").unlink()
+            shutil.rmtree(run_dir / "settings-hidden")
+            written = write_record(tmp, run_dir)
+            self.assertEqual(written.returncode, 0, written.stderr)
+            checked = run("check", "--root", tmp, *env_args())
+            self.assertEqual(checked.returncode, 0, checked.stderr)
+            self.assertIn("calibration OK", checked.stdout)
+            record = json.loads(record_files(tmp)[0].read_text(encoding="utf-8"))
+            names = {entry["name"] for entry in record["evidence"]}
+            self.assertEqual(
+                names,
+                {"real-current.txt", "settings-visible.log", "hidden-chain.json"},
+            )
+            self.assertEqual(record["schema"], 6)
+            self.assertNotIn("real_reg154", record["results"])
+            self.assertNotIn("settings_hidden", record["results"])
+
+    def test_schema6_accepts_the_fallback_bundles_extra_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture(Path(tmp))
+            run_dir = Path(tmp) / "run"
+            evidence(run_dir)
+            written = write_record(tmp, run_dir)
+            self.assertEqual(written.returncode, 0, written.stderr)
+            record = json.loads(record_files(tmp)[0].read_text(encoding="utf-8"))
+            names = {entry["name"] for entry in record["evidence"]}
+            self.assertIn("real-reg154.txt", names)
+            self.assertIn("settings-hidden/gate.log", names)
+            self.assertIn("settings-compare.json", names)
+            self.assertEqual(record["results"]["real_reg154"]["runs"], 6)
+            self.assertEqual(
+                record["memory"]["hidden"]["tier"], "deferred-to-visible"
+            )
+            checked = run("check", "--root", tmp, *env_args())
+            self.assertEqual(checked.returncode, 0, checked.stderr)
+
+    def test_visible_settings_contract_failure_is_refused(self):
+        # The hidden Settings gate left the away run (FAST-135). The visible Settings log must
+        # still fail on every contract target it could fail on, not only on memory.
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture(Path(tmp))
+            run_dir = Path(tmp) / "run"
+            evidence(run_dir)
+            visible = run_dir / "settings-visible.log"
+            visible.write_text(
+                visible.read_text(encoding="utf-8").replace(
+                    "GATE PASS\n", "GATE fail=target4 level_open=Some(3) expected=0\n"
+                ),
+                encoding="utf-8",
+            )
+            refused = write_record(tmp, run_dir)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("settings_visible_contract", refused.stderr)
+
+    def test_visible_memory_failure_including_graphics_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture(Path(tmp))
+            run_dir = Path(tmp) / "run"
+            evidence(run_dir)
+            visible = run_dir / "settings-visible.log"
+            visible.write_text(
+                visible.read_text(encoding="utf-8").replace(
+                    "GATE PASS\n",
+                    "GATE fail=target7 graphics tag=open mb=1.00 ceiling=0.00\n",
+                ),
+                encoding="utf-8",
+            )
+            refused = write_record(tmp, run_dir)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("settings_visible_memory", refused.stderr)
+
+    def test_known_visible_settings_exceptions_do_not_block(self):
+        # The lead's morning rule (FAST-135): fail=target5 pane= and fail=target7 cycle= are
+        # known v1.3.4 residuals and do not stop the run.
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture(Path(tmp))
+            run_dir = Path(tmp) / "run"
+            evidence(run_dir)
+            visible = run_dir / "settings-visible.log"
+            visible.write_text(
+                visible.read_text(encoding="utf-8").replace(
+                    "GATE PASS\n",
+                    "GATE fail=target5 pane=media cpu_pct=0.4\n"
+                    "GATE fail=target7 cycle=2 closed_mb=25.50 first_close=24.00\n",
+                ),
+                encoding="utf-8",
+            )
+            written = write_record(tmp, run_dir)
+            self.assertEqual(written.returncode, 0, written.stderr)
+
+    def test_empty_or_truncated_required_evidence_is_refused(self):
+        # FAST-135 item 19: a missing GATE done, a missing memory number or any missing
+        # certified number must never be recorded as a pass. Start from a valid run, then
+        # empty, truncate and line-drop every required evidence file.
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture(Path(tmp))
+            base = Path(tmp) / "base"
+            evidence(base)
+            for name in ("real-current.txt", "settings-visible.log", "hidden-chain.json"):
+                text = (base / name).read_text(encoding="utf-8")
+                mutations = [
+                    ("empty", ""),
+                    ("first-third", text[: max(1, len(text) // 3)]),
+                    ("half", text[: max(1, len(text) // 2)]),
+                    ("drop-tail", text[: -max(1, len(text) // 10)]),
+                ]
+                for line in text.splitlines(keepends=True):
+                    if line.strip():
+                        mutations.append((f"without:{line[:24]}", text.replace(line, "", 1)))
+                for label, content in mutations:
+                    case = Path(tmp) / f"case-{name.replace('/', '-')}-{len(label)}-{abs(hash(label))}"
+                    shutil.copytree(base, case)
+                    (case / name).write_text(content, encoding="utf-8")
+                    refused = write_record(tmp, case)
+                    self.assertNotEqual(
+                        refused.returncode, 0, f"{name} {label} was accepted: {refused.stdout}"
+                    )
+
+    def test_empty_load_summary_is_not_a_pass(self):
+        # A load summary with zero samples has no evidence; it must not be recorded as passed.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "load.log"
+            path.write_text("GATE_LOAD_SUMMARY samples=0 busy_samples=0\n", encoding="utf-8")
+            result = cal.parse_load(path)
+            self.assertFalse(result["passed"])
+
+    def test_hidden_chain_missing_any_required_check_is_refused(self):
+        checks = (
+            "gear_opens_settings",
+            "menu_opens_settings",
+            "tab_moves_focus",
+            "esc_closes_settings",
+            "sidebar_hover_changes",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture(Path(tmp))
+            base = Path(tmp) / "base"
+            evidence(base)
+            data = json.loads((base / "hidden-chain.json").read_text(encoding="utf-8"))
+            for missing in checks:
+                case = Path(tmp) / f"case-{missing}"
+                shutil.copytree(base, case)
+                mutated = json.loads(json.dumps(data))
+                mutated["scenarios"][0]["checks"] = [
+                    check for check in mutated["scenarios"][0]["checks"]
+                    if check["id"] != missing
+                ]
+                (case / "hidden-chain.json").write_text(
+                    json.dumps(mutated), encoding="utf-8"
+                )
+                refused = write_record(tmp, case)
+                self.assertNotEqual(refused.returncode, 0, f"missing {missing} was accepted")
+
+    def test_visible_log_missing_any_certified_number_is_refused(self):
+        required = (
+            "GATE open_ms=",
+            "GATE switch tab=1 ",
+            "GATE switch tab=2 ",
+            "GATE switch tab=0 ",
+            "GATE toggle ",
+            "GATE idle pane=0 ",
+            "GATE idle pane=1 ",
+            "GATE idle pane=2 ",
+            "GATE level_open ",
+            "GATE memory_open_mb=",
+            "GATE close10_mb=",
+            "GATE done",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture(Path(tmp))
+            base = Path(tmp) / "base"
+            evidence(base)
+            for needle in required:
+                case = Path(tmp) / f"case-{abs(hash(needle))}"
+                shutil.copytree(base, case)
+                log = case / "settings-visible.log"
+                kept = [line for line in log.read_text(encoding="utf-8").splitlines(True)
+                        if needle not in line]
+                log.write_text("".join(kept), encoding="utf-8")
+                refused = write_record(tmp, case)
+                self.assertNotEqual(refused.returncode, 0, f"missing {needle!r} was accepted")
+
+    def test_check_refuses_a_record_with_missing_numbers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture(Path(tmp))
+            run_dir = Path(tmp) / "run"
+            evidence(run_dir)
+            written = write_record(tmp, run_dir)
+            self.assertEqual(written.returncode, 0, written.stderr)
+            record_file = record_files(tmp)[0]
+            record = json.loads(record_file.read_text(encoding="utf-8"))
+            stored = record_file.with_suffix(".d") / "settings-visible.log"
+            text = stored.read_text(encoding="utf-8")
+            stored.write_text(
+                text.replace("GATE idle pane=2 cpu_pct=0.070 seconds=10 pointer_inside=false threads=[]\n", ""),
+                encoding="utf-8",
+            )
+            digest = cal._sha256(stored)
+            for entry in record["evidence"]:
+                if entry["name"] == "settings-visible.log":
+                    entry["sha256"] = digest
+            record["results"] = cal.collect_evidence(stored.parent, cal.release_ceilings.load(Path(tmp)))[0]
+            record_file.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            checked = run("check", "--root", tmp, *env_args())
+            self.assertEqual(checked.returncode, 1)
+            self.assertIn("settings_visible_numbers", checked.stderr)
+
+    def test_override_window_level_is_refused(self):
+        # The visible Settings stage must run at the shipped level; a record from a run with
+        # GLANCE_SETTINGS_ABOVE_DISCORD is not the user's level and is refused.
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture(Path(tmp))
+            run_dir = Path(tmp) / "run"
+            evidence(run_dir)
+            log = run_dir / "settings-visible.log"
+            log.write_text(
+                log.read_text(encoding="utf-8").replace(
+                    "GATE level_open level=Some(0) expected=0",
+                    "GATE level_open level=Some(4) expected=4",
+                ),
+                encoding="utf-8",
+            )
+            refused = write_record(tmp, run_dir)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("settings_visible_level", refused.stderr)
+
+    def test_schema5_record_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture(Path(tmp))
+            run_dir = Path(tmp) / "run"
+            evidence(run_dir)
+            written = write_record(tmp, run_dir)
+            self.assertEqual(written.returncode, 0, written.stderr)
+            record_file = record_files(tmp)[0]
+            record = json.loads(record_file.read_text(encoding="utf-8"))
+            record["schema"] = 5
+            record_file.write_text(
+                json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+            )
+            refused = run("check", "--root", tmp, *env_args())
+            self.assertEqual(refused.returncode, 1)
+            self.assertIn("schema", refused.stderr)
+            self.assertIn("need 6", refused.stderr)
+            self.assertIn("re-record", refused.stderr)
+
+    def test_check_refuses_a_different_live_app(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture(Path(tmp))
+            run_dir = Path(tmp) / "run"
+            evidence(run_dir)
+            written = write_record(tmp, run_dir)
+            self.assertEqual(written.returncode, 0, written.stderr)
+            refused = run(
+                "check",
+                "--root", tmp,
+                "--require-live-app",
+                "--app-commit", "c" * 40,
+                "--app-code-sha256", CODE,
+                *env_args(),
+            )
+            self.assertEqual(refused.returncode, 1)
+            self.assertIn("recorded app is not the app being proved", refused.stderr)
 
 
 if __name__ == "__main__":

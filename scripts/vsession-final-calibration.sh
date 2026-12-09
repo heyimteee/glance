@@ -51,6 +51,13 @@ while [ "$SECONDS" -lt "$DEADLINE" ]; do
   sleep 5
 done
 relaunch
+# The release gate resolves these from GLANCE_CANARY_ROOT; name the same root here so the
+# calibration run, the gate and the canary identity check all agree even when the parent shell
+# has already overridden one path.
+export GLANCE_CANARY_ROOT="${GLANCE_CANARY_ROOT:-$HOME/dev/glance-v13}"
+export VSESSION_CANARY027="${VSESSION_CANARY027:-$GLANCE_CANARY_ROOT/canary027/dist/GlanceCanary027.app}"
+export VSESSION_PRE076="${VSESSION_PRE076:-$GLANCE_CANARY_ROOT/e2e-pre076/dist/GlanceE2EPre076.app}"
+export VSESSION_CANARY_ACT="${VSESSION_CANARY_ACT:-$GLANCE_CANARY_ROOT/t85-canary-activation/GlanceActivationCanary.app}"
 GLANCE_APP_BIN="$APP/Contents/MacOS/Glance" GLANCE_PRODUCTION_APP="$PROD" \
   CARGO_TARGET_DIR="$HOME/dev/glance-v13/t84/target" \
   nice -n 19 "$ROOT/scripts/verify-release-gate.sh" --final --hidden > "$OUT/final.log" 2>&1

@@ -6,7 +6,9 @@
   amended 2026-12-08 (#155, page first then keyboard: the click handover waits for the click to
   end, the page transaction to commit and a post-click display tick; the later of the commit and
   the tick hands over, and a key request settled by the commit observer is posted to the next
-  normal run-loop turn so Core Animation flushes it in one turn)
+  normal run-loop turn so Core Animation flushes it in one turn);
+  amended 2026-12-08 (FAST-135, final visible-only verifies the proved hidden tier and runs the
+  same visible memory stages)
 - Date: 2026-11-27 (Settings contract amended 2026-12-06, 2026-12-07 and 2026-12-08)
 - Tickets: #45, #48 (completion #47); #60 hover-scoped paste; #97 Settings focus restore;
   #155 inactive Settings must not take the keyboard; v1.3 review clipboard note
@@ -138,6 +140,12 @@ keyboard input (Space, Cmd+C/V), but only when the user has deliberately selecte
 - `--functional` runs every stage on a busy host and reports memory evidence without
   certifying ceilings. `--final` is the quiet-host certification; both require the focus,
   cursor, key, Settings timer/host-release and FD invariants.
+- `--final --visible-only` (FAST-135, user approval 2026-12-08) verifies the same bound
+  calibration record, focus strings and production identity, proves that the proved app,
+  the measured `dist/Glance.app` and the production app are the same code, then requires
+  `glance-gate proved --app` for exactly that app before starting anything visible. It then
+  runs the same visible memory stages and prints the same final verdict plus the proving run.
+  Plain `--final` keeps its hidden tier.
 
 ## Consequences
 

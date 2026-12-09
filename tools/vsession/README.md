@@ -186,10 +186,11 @@ comparing against the prototype on the same t84 binary:
 fidelity: both runs share the hidden level. It runs in `scripts/vsession-mac-gate.sh`; preflight
 also fails closed on any private-API mismatch.
 
-`scripts/vsession-fidelity.sh` is the fidelity guard: a VISIBLE minimal-hook reference (real
-levels/occlusion) versus a HIDDEN full candidate. It requires `HIDIdleTime > 600 s` and compares
-decisions, Rune regions, geometry and timing (wake first-frame/content/settle, first expanded
-region, present cadence, RSS). Hidden timing is reported and, if it differs, declared out of scope
+`scripts/vsession-fidelity.py` is the fidelity guard: a VISIBLE minimal-hook reference (real
+levels/occlusion) versus a HIDDEN full candidate. Explicit `--user-approved-away` is the gate;
+`HIDIdleTime` is only the input-reset baseline, never a 600 s rule. It compares decisions, Rune
+regions, geometry and timing (wake first-frame/content/settle, first expanded region, present
+cadence, RSS). Hidden timing is reported and, if it differs, declared out of scope
 for hidden and left to the visible/real tier; it is never silently accepted.
 
 Hidden timing measured 2026-12-04 (override on): first frame/content ~106–109 ms, shell settle
@@ -202,12 +203,15 @@ not first content. The visible reference must confirm the spring/region timing. 
 the dedicated override-off negative fails both target checks 3/3. The chain runner resets between scenarios; it catches state bleed
 (the prototype's reg027-after-hidden-flow failure). `scripts/vsession-soak.sh` runs the 100-run
 hidden soak (fresh matrices + chained) and, with `VSESSION_SOAK_MODE=chained`, the release-gate
-10-chain soak-lite. The away bundle is `scripts/vsession-away-bundle.sh`; visible/real work is manual and requires
-`--user-approved-away <token>` (HIDIdleTime is only an extra abort). The soak never activates or
+10-chain soak-lite. The release path is `glance-gate prepare --for away` (hidden work) and
+`glance-gate run --mode away` (30 s quiet, visible Settings, ten real-cursor rounds, oracle, peer
+tie, visible fidelity, comparison, record and `--final --visible-only`). The fallback bundle is
+`scripts/vsession-away-bundle.sh`; visible/real work is manual and requires
+`--user-approved-away <token>`. The soak never activates or
 focuses another app: it records the front app at the start as the baseline and compares
 pid+bundle (not display strings). A change with HID input is user-attributed and recorded; a
-change without HID input, or any test-build/peer activation, fails. Visible/real runs are manual: they require `--user-approved-away <token>` and are never
-auto-started or queued on HIDIdleTime.
+change without HID input, or any test-build/peer activation, fails. Visible/real runs are
+manual: they require `--user-approved-away <token>` and are never auto-started or queued.
 
 Phase B: `settings-scroll` (fixed 9/9 ×3; REG-076 canary 8/9 ×3) routes a wheel to the page
 shell and reads the real `NSScrollView` offset; after #92 the 720×620 default fits General, so the
@@ -215,7 +219,9 @@ fixed build also proves the shell has no scroll range. `settings-size` proves th
 that a user resize survives `reopen()`. `shelf-hotkey` (fixed 8/8 ×3; leak 7/8,
 not-registered 6/8 ×3) interposes Carbon `RegisterEventHotKey` and stages a private pasteboard
 item, never sending a real ⌘V. The release gate always runs the hidden gate + 10-chain soak-lite;
-`--final` also runs the away bundle (visible + real-cursor), including the repo-owned peer
+`--final --visible-only` runs the visible memory stages and proves the hidden tier with
+`glance-gate proved`; plain `--final` still runs the hidden tier. The away run includes the
+repo-owned peer
 other-app activation and `other_front` tie comparison. Every ledger row carries a Tier;
 `regression_guards.rs` enforces the vocabulary and the gate step.
 

@@ -146,11 +146,11 @@ release history below and in [CHANGELOG.md](./CHANGELOG.md).
 
 ## Architecture
 
-Glance is a five-crate Rust workspace: `glance-core` (domain), `glance-macos` (macOS adapters
+Glance is a six-crate Rust workspace: `glance-core` (domain), `glance-macos` (macOS adapters
 and native windows), `glance-ui` (Rune views), `glance-app` (accessory entrypoint and
-verification runner) and the dev-only `glance-e2e` parity seam. The crate table, dependency
-direction, Rune pin and release profile live in [docs/architecture.md](./docs/architecture.md);
-`Cargo.toml` is the crate-list authority.
+verification runner), the dev-only `glance-e2e` parity seam and the dev-only `glance-gate` Gate
+runner. The crate table, dependency direction, Rune pin and release profile live in
+[docs/architecture.md](./docs/architecture.md); `Cargo.toml` is the crate-list authority.
 
 ### Three-Tier Lifecycle Flow
 
@@ -215,9 +215,24 @@ cargo build --release -p glance-app
 # record from release.toml; it never re-runs the away tier.
 ./scripts/verify-release-gate.sh --final --hidden
 
+# The hidden tier runs the Mac gate against three canaries whose exact bundle id and binary
+# hash are pinned in tools/vsession/canaries/identity.json. The gate resolves them from one
+# root (default $HOME/dev/glance-v13); export GLANCE_CANARY_ROOT to point at another
+# checkout. Explicit VSESSION_CANARY027/VSESSION_PRE076/VSESSION_CANARY_ACT overrides must
+# still live under GLANCE_CANARY_ROOT (or set GLANCE_CANARY_ROOT to cover them), because
+# scripts/vsession-canary-identity.sh confines canary paths to that root.
+GLANCE_CANARY_ROOT=$HOME/dev/glance-v13 ./scripts/verify-release-gate.sh --final --hidden
+
 # Re-record the one-time real-cursor calibration (explicit user-approved away window only;
 # writes the record --final verifies).
 ./scripts/verify-release-gate.sh --recalibrate --user-approved-away <token>
+
+# Prepare every hidden half while the user still works. No approval words are needed yet: the
+# rehearsal's synthetic permission only covers a running Glance so the plan can be walked.
+# Prepare compiles the quit helper but never starts it and never quits or touches the user's
+# Glance; the real away run and a standalone `glance-gate rehearse --for away` still refuse
+# approval.scope unless the user allowed quitting it.
+cargo run -p glance-gate -- prepare --for away
 
 # Build the signed app and Glance-v1.3.5-arm64.dmg installer
 ./scripts/package-dmg.sh

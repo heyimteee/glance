@@ -5,7 +5,7 @@
 
 ## Triggers
 
-- every push to `main` and `renewal/integration`;
+- every push to `main`, `renewal/integration` and `gates/integration`;
 - every pull request (any base branch);
 - `workflow_dispatch` for a manual run.
 
@@ -41,32 +41,73 @@ The ledger counts are computed, not stored: `scripts/check-docs.sh --ledger-summ
 observed-red, unproven and total counts from the table. Only an `observed red` cell counts as
 verified; `unproven` rows are reported, not hidden.
 
-### `rust` — pure core
+### `rust` — pure core and notch scenarios
 
 The toolchain is pinned in `rust-toolchain.toml` (currently Rust
 1.100.0 plus `clippy` and `rustfmt`; the workflow reads the channel from that file, so the pin has
 one owner). Cargo's registry, git checkouts and `target/` are cached on `Cargo.lock` +
 `rust-toolchain.toml`.
 
-The commands are the same ones a developer runs locally, in the same order:
+The workflow runs the same three verdict commands as `scripts/check-logic.sh`, plus clippy for
+both crates:
 
 ```sh
 cargo fmt --all --check
 cargo clippy -p glance-core --all-targets --locked -- -D warnings
+cargo clippy -p glance-e2e --all-targets --locked -- -D warnings
 cargo test -p glance-core --locked
+cargo test -p glance-e2e --test notch_e2e --locked
 ```
 
 - `fmt` covers the whole workspace, including the macOS crates; formatting needs no compilation,
   so this is the one check that sees every crate.
-- `clippy` treats warnings as errors for `glance-core` and all of its targets (library, unit
-  tests, the integration test binaries). No lint is loosened for CI.
-- `test` runs the library tests, the integration tests and the doc tests: the full `glance-core`
-  suite, with 0 ignored.
+- `clippy` treats warnings as errors for `glance-core` and `glance-e2e`, with all targets (library,
+  unit tests, the integration test binaries). No lint is loosened for CI.
+- `test -p glance-core` runs the library tests, the integration tests and the doc tests: the full
+  `glance-core` suite, with 0 ignored.
+- `test -p glance-e2e --test notch_e2e` runs the 45 whole-notch Scenarios on `CoreNotchDriver`
+  over `FakePlatform` (45 tests, under 10 ms measured 2026-12-08). No app, window, screen or real
+  input is involved. The target is named explicitly and `GLANCE_E2E_DRIVER` is pinned to `core`
+  for the step, so no live or windowed suite can be selected by an inherited environment variable
+  or by a future `--all-targets`.
 - `--locked` fails the job when `Cargo.lock` is stale instead of silently re-resolving. A
   dependency change must commit the updated lock file.
 
-On a warm local target dir the three commands take a few seconds; a cold Linux build of the pinned
-Rune crates is the bulk of the CI time, which is what the cache is for.
+On a warm local target dir the commands finish in a few seconds (the three-command logic verdict
+measured 2.3 s with no edit on 2026-12-08); a cold Linux build of the pinned Rune crates is the
+bulk of the CI time, which is what the cache is for.
+
+### Logic verdict locally
+
+`scripts/check-logic.sh` is the local counterpart of the `rust` job for a logic change. It runs
+the three verdict commands (format, `glance-core`, `notch_e2e`) with the same flags, prints every
+test name and diff to the terminal, and closes with one timed line:
+
+```text
+LOGIC VERDICT: PASS in 2.3s
+```
+
+The format check overlaps the core-test build; when either fails, the notch suite is not started.
+The verdict line names the first failure in logic order and the command exits with that step's
+status:
+
+```text
+LOGIC VERDICT: FAIL in 5.3s (cargo test -p glance-core --locked)
+```
+
+The script clears `GLANCE_E2E_DRIVER` to `core` for the same reason the CI step pins it: a parent
+shell that exported `live` must not turn the logic verdict into a live app run.
+
+`bash scripts/tests/check-logic.test.sh` replaces cargo with a fake that records the exact
+invocations and can fail one step. It proves the contract without compiling: the three named
+targets, one timed verdict, failing test names kept visible, the first failure in logic order and
+the `core` driver switch. CI runs the fixture before the toolchain install.
+
+The stress walk is not part of this command. `notch_stress` is `#[ignore]` and takes
+`GLANCE_STRESS_SECS` as a whole number of seconds, so one seed already costs about 1.4 s and a
+small fixed set of three costs about 3.4 s. A code edit already takes 6.8 to 7.0 s on the Linux
+host measured 2026-12-08, so the stress walk would push a logic change past 10 s. It remains the
+explicit soak documented in `crates/glance-e2e/README.md`.
 
 ## Randomised state-machine walks
 
@@ -106,6 +147,7 @@ Covered on Linux by this workflow:
 | Crate | Covered | Notes |
 |---|---|---|
 | `glance-core` | yes | fmt, clippy (all targets) and the full test suite |
+| `glance-e2e` | yes | fmt, clippy (all targets) and the 45 pure notch Scenarios (`notch_e2e`) |
 | formatting of every crate | yes | `cargo fmt --all --check` |
 
 Not covered, and why:
@@ -115,13 +157,14 @@ Not covered, and why:
 | `glance-macos` | AppKit, IOKit and EventKit through objc2; the crate does not compile on Linux |
 | `glance-ui` | needs Rune's macOS renderer and, on Linux, the temporary Rune `sctk-adwaita` patch that must not be committed (workspace notes) |
 | `glance-app` | depends on `glance-macos` and `glance-ui`; macOS entrypoint, harness and gate live here |
-| `glance-e2e` | builds on Linux and its headless core-driver suite passes (45 tests measured 2026-12-06), but three of its five test targets are whole-file `#![cfg(target_os = "macos")]` live-app suites and `notch_stress` is `#[ignore]` by design. A candidate next job once #102 lands |
+| `glance-e2e` live targets | `live_window`, `notch_mouse_events` and `hour_media_live` are whole-file `#![cfg(target_os = "macos")]` live-app suites; `notch_stress` is `#[ignore]` and takes whole seconds, so it stays a deliberate soak. CI names only `--test notch_e2e` |
 | live / hidden / visible tiers, release gate, memory ceilings, captures | need the Mac, real windows, real input or the app bundle; the release gate still runs there |
 | clippy and tests of the macOS crates | run on the Mac (brief gates: `cargo clippy --workspace --all-targets`, `cargo test`) |
 
-So a green run proves: the pure core is formatted, lint-clean and passes its full test suite
-(including the six-seed walks) on Linux. It says nothing about the macOS crates or the release
-gate; those remain manual until the Mac runner exists.
+So a green run proves: the pure core and the pure notch scenarios are formatted, lint-clean and
+pass their full suites (including the six-seed core walks) on Linux. It says nothing about the
+macOS crates, the live notch driver or the release gate; those remain manual until the Mac runner
+exists.
 
 ## Dependencies and authentication
 
@@ -177,6 +220,26 @@ Expected: the `rust` job fails at `cargo test -p glance-core`, the log names
 `ci_gate_fails_on_a_deliberate_red`, and the PR check is red. Close the PR and delete the branch
 afterwards. A push to `renewal/integration` directly would also run (and fail) the same job, but a
 pull request keeps the integration branch clean.
+
+## Verifying the notch gate fails
+
+Break a rule the notch scenarios depend on and run the local command:
+
+```sh
+# crates/glance-core/src/machine.rs: NotchConfig::default().hover_delay 100 ms -> 500 ms
+./scripts/check-logic.sh
+# LOGIC VERDICT: FAIL ... (cargo test -p glance-core --locked)
+# the log names default_edge_hover_delay_is_100_ms
+
+GLANCE_E2E_DRIVER=core cargo test -p glance-e2e --test notch_e2e --locked
+# also exits 101; the log names the whole-notch scenarios that depend on the delay
+```
+
+The branch for #159 observed this on 2026-12-08: the local command exited 101 at the core step,
+`cargo test -p glance-e2e --test notch_e2e --locked` exited 101, and the notch log named
+`a_wake_armed_inside_the_band_synthesizes_a_hover_after_the_debounce` among others. `fmt` and both
+clippy commands stayed green, so the failure came from the test steps. The change was reverted and
+never committed.
 
 ## Verifying the docs gate fails
 

@@ -29,10 +29,10 @@ def bundle(root: Path, name: str, bundle_id: str, executable: bytes, version="1.
     return app
 
 
-def run(dev, prod, out):
+def run(dev, prod, out, *extra):
     return subprocess.run(
         [sys.executable, str(SCRIPT), "--dev-app", str(dev), "--prod-app", str(prod),
-         "--out", str(out)],
+         "--out", str(out), *extra],
         capture_output=True, text=True, check=False,
     )
 
@@ -64,6 +64,24 @@ class AppIdentityTest(unittest.TestCase):
             self.assertNotEqual(run(dev, prod2, out2).returncode, 0)
             data = json.loads(out2.read_text())
             self.assertIn("CFBundleShortVersionString", data["unexpected_plist_diff"])
+
+
+    def test_dev_pair_compares_the_proved_and_measured_builds(self):
+        # --final --visible-only: "Glance Dev" (proved) and dist/Glance.app (measured) are two
+        # dev bundles; the production comparison stays the default.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proved = bundle(root, "Glance Dev", "com.heyimteee.glance.dev", b"same-code")
+            measured = bundle(root, "Glance", "com.heyimteee.glance.dev", b"same-code")
+            out = root / "id.json"
+            result = run(proved, measured, out, "--pair", "dev-dev")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            data = json.loads(out.read_text())
+            self.assertTrue(data["passed"])
+            self.assertEqual(data["pair"], "dev-dev")
+
+            different = bundle(root, "Glance2", "com.heyimteee.glance.dev", b"other-code")
+            self.assertNotEqual(run(proved, different, root / "bad.json", "--pair", "dev-dev").returncode, 0)
 
 
 if __name__ == "__main__":

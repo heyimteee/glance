@@ -52,6 +52,14 @@ ceiling (13-F6, 13-F7, 10-F2, 11-F4, 11-F21).
    the certification record instead of restating a limit. Removing fragile Settings machinery
    that costs milliseconds is measured and brought to the user before acceptance.
 
+Amendment 2026-12-08 (FAST-135, user approval "go with everything"): the hidden memory stage
+leaves the gate; it never certified a ceiling anyway. The memory and latency rules, sample
+windows, ceilings and what counts as a failure are unchanged, and the visible record still
+certifies. `--final --visible-only` verifies that record and proves the hidden tier from stored
+verdicts instead of re-running it. The visible Settings stage runs at the **shipped window
+level**: no `GLANCE_SETTINGS_ABOVE_DISCORD` and no peer-level override. The record stores
+`visible_memory.window_level = shipped`, and `check` refuses a record from an override run.
+
 ## Consequences
 
 - A gate run either matches `release.toml` or fails; an exception is visible in one place with
@@ -76,7 +84,14 @@ ceiling (13-F6, 13-F7, 10-F2, 11-F4, 11-F21).
 - `crates/glance-core/tests/regression_guards.rs::reg_179_switch_and_preview_ceilings_stay_user_approved`
   fails if the Media 17/1 and Preview 18/3 values are edited without this ADR.
 - `tools/vsession/tests/test_final_verifies_record.py` proves `--final` verifies the record
-  without an away run and refuses an environment ceiling (REG-197).
+  without an away run and refuses an environment ceiling (REG-197), and that
+  `--final --visible-only` refuses a hidden or recalibrating combination and requires the
+  stored proof before anything visible.
+- `scripts/tests/test_visible_only.py` proves on Linux that the visible-only path starts the
+  visible memory stage and no hidden gate/soak, and that a failed proof starts nothing.
+- `tools/vsession/tests/test_calibration.py` proves the visible log needs `GATE done`, every
+  certified number (first switch, preview, idle) and the shipped window level; a missing or
+  `None` number is refused on write and on check.
 - `tools/vsession/tests/test_memory_tier.sh` proves a hidden memory failure stays in the
   evidence as deferred, is never reported as `memory_passed`, and that a >10 MB hidden delta
   does not pass or fail the comparison; `scripts/vsession-memory-overhead.py` records the
@@ -85,6 +100,15 @@ ceiling (13-F6, 13-F7, 10-F2, 11-F4, 11-F21).
 - `reg_147` and `reg_187` keep the exception and hidden-memory rules honest until the new gate
   replaces them.
 - A stale ceiling in README/CHANGELOG is a `check-docs.sh` failure once that script lands.
+
+## Visible Settings at the shipped level
+
+The visible Settings stage is the one that certifies. It runs `scripts/gate-settings.sh` with the
+shipped window levels, not with `GLANCE_SETTINGS_ABOVE_DISCORD`/`GLANCE_PEER_LEVEL`: the override
+would hold the panel at the harness level in every state and hide the real level change that the
+latency checks measure. `away.window-order` and `away.final` follow the same rule. The hidden
+Settings stage remains structural evidence only, and its timing half is deferred to this visible
+stage.
 
 ## Links
 

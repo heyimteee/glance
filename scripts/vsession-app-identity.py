@@ -3,7 +3,9 @@
 
 The final gate never launches the production bundle. It compares the two executables after
 `codesign --remove-signature` (sha256) and requires Info.plist to differ only in bundle
-id/name keys. A mismatch refuses certification.
+id/name keys. A mismatch refuses certification. `--pair dev-dev` compares the fixed test app
+with the measured release build, which both carry a `.dev` bundle id; the default still
+requires the second app to be the production bundle.
 """
 import argparse
 import hashlib
@@ -57,6 +59,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--dev-app", required=True)
     parser.add_argument("--prod-app", required=True)
+    parser.add_argument("--pair", choices=("dev-production", "dev-dev"), default="dev-production")
     parser.add_argument("--out", default=None)
     args = parser.parse_args()
     dev = Path(args.dev_app).resolve()
@@ -69,8 +72,13 @@ def main() -> int:
     prod_plist, prod_exe = app_info(prod)
     if not str(dev_plist.get("CFBundleIdentifier", "")).startswith("com.heyimteee.glance.dev"):
         return _fail("dev app bundle id is not a .dev id", args.out)
-    if prod_plist.get("CFBundleIdentifier") != "com.heyimteee.glance":
-        return _fail("production app bundle id is not the production id", args.out)
+    if args.pair == "dev-production":
+        if prod_plist.get("CFBundleIdentifier") != "com.heyimteee.glance":
+            return _fail("production app bundle id is not the production id", args.out)
+    elif not str(prod_plist.get("CFBundleIdentifier", "")).startswith(
+        "com.heyimteee.glance.dev"
+    ):
+        return _fail("second app bundle id is not a .dev id", args.out)
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         (work / "dev").mkdir()
@@ -86,6 +94,7 @@ def main() -> int:
     passed = dev_hash == prod_hash and not unexpected
     payload = {
         "passed": passed,
+        "pair": args.pair,
         "dev": {"app": str(dev), "bundle": dev_plist.get("CFBundleIdentifier"),
                 "executable_sha256": dev_hash},
         "production": {"app": str(prod), "bundle": prod_plist.get("CFBundleIdentifier"),

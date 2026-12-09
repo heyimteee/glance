@@ -11,14 +11,21 @@ stale environment, a changed tool binary, a changed protocol, failed result, mis
 or tampered file. It also stores the approved ceilings from `release.toml` (ADR 0006) and
 their digest; a changed ceiling refuses the record with the changed key, so `--final`
 cannot verify evidence measured against different limits. Memory is stored as one contract:
-the visible `settings-visible.log` certifies, the hidden measurement stays
+the visible `settings-visible.log` certifies, the hidden measurement (when present) stays
 `deferred-to-visible` with its measured offset, and `check` prints which tier certified.
+
+Schema 6 (FAST-135, user approval 2026-12-08): the away run keeps at least ten real-cursor
+rounds; the old-build REG-154 confirmation and the duplicate hidden Settings gate leave the
+record. `real-reg154.txt` and `settings-hidden/*` are accepted as extra evidence when the
+fallback bundle still produces them, but they are not required. The hidden chain, the oracle
+(real-current) and the visible Settings log remain required and are parsed here.
 A legacy app-bound record is refused and must be re-recorded with
 `scripts/vsession-away-bundle.sh --user-approved-away <token>`.
 """
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -31,8 +38,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import release_ceilings  # noqa: E402
 import vsession_memory_tier  # noqa: E402
 
-# Bumped when the record shape changes (schema 4 records predate the memory-tier binding).
-SCHEMA = 5
+# Bumped when the record shape changes (schema 5 records predate the FAST-135 evidence set).
+SCHEMA = 6
 # Bump when the snapshot/act/wait protocol or the record's interface changes.
 PROTOCOL = 2
 TOOL_BINARIES = {
@@ -43,16 +50,24 @@ TOOL_BINARIES = {
     "peer": "tools/vsession/peer/dist/GlancePeer.app/Contents/MacOS/GlancePeer",
     "real_gate": "tools/vsession/build/real-input-gate",
 }
+# Required by schema 6. The oracle (real-current), the visible Settings log and the hidden
+# chain are what the record certifies. The hidden chain is produced before the user leaves.
 EVIDENCE = (
     "real-current.txt",
-    "real-reg154.txt",
     "settings-visible.log",
+    "hidden-chain.json",
+)
+# FAST-135 removed the old-build REG-154 confirmation and the duplicate hidden Settings gate
+# from the away run. The fallback bundle still produces these; accept and parse them when
+# present, but never require them.
+OPTIONAL_EVIDENCE = (
+    "real-reg154.txt",
     "settings-hidden/gate.log",
     "settings-hidden/load.log",
     "settings-hidden/summary.json",
     "settings-compare.json",
-    "hidden-chain.json",
 )
+REQUIRED_CURRENT_ROUNDS = 10
 REQUIRED_CHECKS = (
     "gear_opens_settings",
     "menu_opens_settings",
@@ -271,12 +286,18 @@ def parse_real_current(text: str):
         <= 1.5
     )
     windows_ok = bool(restored and restored.group(5) == "true" and restored.group(6) == "true")
-    passed = runs > 0 and all(
-        count == runs
-        for count in (keeps, takes, click, row2, row0, tab, esc, gear, menu)
-    ) and cursor_ok and windows_ok
+    passed = (
+        runs >= REQUIRED_CURRENT_ROUNDS
+        and all(
+            count == runs
+            for count in (keeps, takes, click, row2, row0, tab, esc, gear, menu)
+        )
+        and cursor_ok
+        and windows_ok
+    )
     return {
         "passed": passed,
+        "required_runs": REQUIRED_CURRENT_ROUNDS,
         "runs": runs,
         "keeps": keeps,
         "takes": takes,
@@ -347,38 +368,136 @@ def parse_settings_gate(text: str, hidden=False, ceilings=None):
     closed_ceiling = ceilings.get("settings.memory.closed_mb")
     open_floor = ceilings.get("settings.memory.open_floor_mb")
     closed_floor = ceilings.get("settings.memory.closed_floor_mb")
-    if None in (open_ceiling, closed_ceiling, open_floor, closed_floor):
-        raise CalibrationError("the committed Settings memory ranges are missing")
+    # Every range is required (ADR 0006, #176): a missing floor is refused by name, never
+    # defaulted, because a floor invented in code would silently move the goal.
+    missing_ranges = [
+        name
+        for name, value in (
+            ("settings.memory.open_mb", open_ceiling),
+            ("settings.memory.open_floor_mb", open_floor),
+            ("settings.memory.closed_mb", closed_ceiling),
+            ("settings.memory.closed_floor_mb", closed_floor),
+        )
+        if value is None
+    ]
+    if missing_ranges:
+        raise CalibrationError(
+            "the committed Settings memory ranges are missing: "
+            + ", ".join(missing_ranges)
+        )
+
+    def number(pattern):
+        match = re.search(pattern, text, re.M)
+        if not match:
+            return None
+        try:
+            value = float(match.group(1))
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(value) or value < 0:
+            return None
+        return value
+
+    switches = {}
+    for tab, visible, dropped in re.findall(
+        r"^GATE switch tab=(\d+) .*? visible_ms=(\d+) dropped_frames=(\d+)", text, re.M
+    ):
+        switches[int(tab)] = {
+            "visible_ms": float(visible),
+            "dropped_frames": float(dropped),
+        }
+    preview = re.search(
+        r"^GATE toggle .*? visible_ms=(\d+) .*? frame_gaps=(\d+)", text, re.M
+    )
+    idle = {}
+    for pane, pct in re.findall(r"^GATE idle pane=(\d+) cpu_pct=([\d.]+)", text, re.M):
+        try:
+            value = float(pct)
+        except ValueError:
+            continue
+        if math.isfinite(value) and value >= 0:
+            idle[int(pane)] = value
+    numbers = {
+        "open_ms": number(r"^GATE open_ms=(\d+) first_frame_ms="),
+        "first_frame_ms": number(r"^GATE open_ms=\d+ first_frame_ms=(\d+)"),
+        "first_switch_ms": switches.get(1, {}).get("visible_ms"),
+        "first_switch_dropped": switches.get(1, {}).get("dropped_frames"),
+        "tab2_visible_ms": switches.get(2, {}).get("visible_ms"),
+        "tab2_dropped": switches.get(2, {}).get("dropped_frames"),
+        "tab0_visible_ms": switches.get(0, {}).get("visible_ms"),
+        "tab0_dropped": switches.get(0, {}).get("dropped_frames"),
+        "preview_ms": float(preview.group(1)) if preview else None,
+        "preview_dropped": float(preview.group(2)) if preview else None,
+        "idle_cpu_max": max(idle.values()) if idle else None,
+        "memory_open_mb": number(r"^GATE memory_open_mb=([\d.]+)"),
+        "close10_mb": number(r"^GATE close10_mb=([\d.]+)"),
+    }
+    done = bool(re.search(r"^GATE done$", text, re.M))
+    level = re.search(r"^GATE level_open level=Some\((\d+)\) expected=(\d+)", text, re.M)
+    shipped_level = bool(
+        level and int(level.group(1)) == 0 and int(level.group(2)) == 0
+    )
+    idle_ok = set(idle) == {0, 1, 2}
+    numbers_ok = done and idle_ok and all(
+        value is not None for value in numbers.values()
+    )
+    # The range verdict needs a number: an empty or truncated log has nothing to classify, so
+    # it never certifies memory. Both memory numbers and `GATE done` are required (#176 keeps
+    # the floor report; item 19 keeps memory_passed from defaulting to true).
+    open_verdict = (
+        release_ceilings.classify(numbers["memory_open_mb"], open_floor, open_ceiling)
+        if numbers["memory_open_mb"] is not None
+        else None
+    )
+    after_verdict = (
+        release_ceilings.classify(numbers["close10_mb"], closed_floor, closed_ceiling)
+        if numbers["close10_mb"] is not None
+        else None
+    )
+    memory_ok = (
+        done
+        and open_verdict is not None
+        and after_verdict is not None
+        and open_verdict != "over"
+        and after_verdict != "over"
+    )
+    # The visible Settings gate is the memory and timing certifier. Every measurement failure
+    # blocks except the known v1.3.4 target7 cycle residual, so a graphics failure cannot be
+    # stored as a pass either.
+    for failure in memory_failures:
+        if not failure.startswith("target7 cycle="):
+            memory_ok = False
     result = {
-        "passed": "GATE PASS" in text and not failures,
-        "memory_passed": True,
+        # Start from not passed. Every field below needs evidence: GATE PASS, no contract
+        # failure, GATE done, every certified number present and valid, memory within its
+        # approved floor-maximum range.
+        "passed": (
+            "GATE PASS" in text
+            and not failures
+            and numbers_ok
+            and memory_ok
+            and shipped_level
+        ),
+        "gate_pass": "GATE PASS" in text,
+        "shipped_level": shipped_level,
+        "memory_passed": memory_ok,
         "memory_tier": "visible",
-        "memory_failures": [],
+        "memory_failures": memory_failures,
         "failures": failures,
-        "open_ms": int(open_match.group(1)) if open_match else None,
-        "first_frame_ms": int(open_match.group(2)) if open_match else None,
-        "open_mb": float(memory.group(1)) if memory else None,
+        "done": done,
+        "numbers_ok": numbers_ok,
+        "numbers": numbers,
+        "open_ms": numbers["open_ms"],
+        "first_frame_ms": numbers["first_frame_ms"],
+        "open_mb": numbers["memory_open_mb"],
         "open_floor_mb": open_floor,
         "open_max_mb": open_ceiling,
-        "open_verdict": None,
-        "after_mb": float(close.group(1)) if close else None,
+        "open_verdict": open_verdict,
+        "after_mb": numbers["close10_mb"],
         "after_floor_mb": closed_floor,
         "after_max_mb": closed_ceiling,
-        "after_verdict": None,
+        "after_verdict": after_verdict,
     }
-    if result["open_mb"] is not None:
-        result["open_verdict"] = release_ceilings.classify(
-            result["open_mb"], open_floor, open_ceiling
-        )
-        if result["open_verdict"] == "over":
-            result["memory_passed"] = False
-    if result["after_mb"] is not None:
-        result["after_verdict"] = release_ceilings.classify(
-            result["after_mb"], closed_floor, closed_ceiling
-        )
-        if result["after_verdict"] == "over":
-            result["memory_passed"] = False
-    result["passed"] = result["passed"] and result["memory_passed"]
     return result
 
 
@@ -450,7 +569,7 @@ def parse_load(path: Path):
     busy = int(values.get("busy_samples", 0))
     sustained = samples > 0 and busy / samples >= 0.5
     values["sustained_busy"] = sustained
-    values["passed"] = not sustained
+    values["passed"] = samples > 0 and not sustained
     return values
 
 
@@ -475,28 +594,45 @@ def parse_ab(path: Path):
     }
 
 
+def evidence_files(run_dir: Path):
+    """Required files that exist and optional files the fallback bundle still produced."""
+    missing = [name for name in EVIDENCE if not (run_dir / name).is_file()]
+    present = [name for name in EVIDENCE if (run_dir / name).is_file()]
+    present.extend(
+        name for name in OPTIONAL_EVIDENCE if (run_dir / name).is_file()
+    )
+    return present, missing
+
+
 def collect_evidence(run_dir: Path, ceilings):
-    required = list(EVIDENCE)
-    missing = [name for name in required if not (run_dir / name).is_file()]
+    required, missing = evidence_files(run_dir)
     if missing:
         return None, f"missing evidence files: {missing}"
     visible_text = _read(run_dir / "settings-visible.log")
-    hidden_text = _read(run_dir / "settings-hidden/gate.log")
+    hidden_path = run_dir / "settings-hidden/gate.log"
+    hidden_text = _read(hidden_path) if hidden_path.is_file() else ""
     results = {
         "real_current": parse_real_current(_read(run_dir / "real-current.txt")),
-        "real_reg154": parse_real_reg154(_read(run_dir / "real-reg154.txt")),
         "settings_visible": parse_settings_gate(visible_text, ceilings=ceilings),
-        "settings_hidden": parse_settings_gate(
-            hidden_text, hidden=True, ceilings=ceilings
-        ),
-        # Same-build hidden and visible logs are the paired measurement. Hidden is deferred;
-        # the visible log certifies (ADR 0006 section 5).
+        # The hidden log is optional (FAST-135); when the fallback bundle produced it, keep its
+        # measurements as deferred evidence. The visible log is always the certifier.
         "memory": vsession_memory_tier.describe_hidden_memory(hidden_text, visible_text),
-        "hidden_summary": parse_hidden_summary(run_dir / "settings-hidden/summary.json"),
-        "settings_compare": parse_compare(run_dir / "settings-compare.json"),
         "hidden_chain": parse_hidden_chain(run_dir / "hidden-chain.json"),
-        "hidden_load": parse_load(run_dir / "settings-hidden/load.log"),
     }
+    if hidden_path.is_file():
+        results["settings_hidden"] = parse_settings_gate(
+            hidden_text, hidden=True, ceilings=ceilings
+        )
+    if (run_dir / "settings-hidden/summary.json").is_file():
+        results["hidden_summary"] = parse_hidden_summary(
+            run_dir / "settings-hidden/summary.json"
+        )
+    if (run_dir / "settings-compare.json").is_file():
+        results["settings_compare"] = parse_compare(run_dir / "settings-compare.json")
+    if (run_dir / "settings-hidden/load.log").is_file():
+        results["hidden_load"] = parse_load(run_dir / "settings-hidden/load.log")
+    if (run_dir / "real-reg154.txt").is_file():
+        results["real_reg154"] = parse_real_reg154(_read(run_dir / "real-reg154.txt"))
     return results, None
 
 
@@ -522,11 +658,41 @@ def apply_ab(results, ab):
 
 
 def evidence_failures(results):
-    required = ("real_current", "real_reg154", "hidden_chain")
+    # real-reg154 and the hidden Settings gate are optional (FAST-135); when the fallback bundle
+    # produced them they stay in the record as extra evidence but do not decide the record.
+    required = ("real_current", "hidden_chain")
     failures = [name for name in required if not results.get(name, {}).get("passed")]
     visible = results.get("settings_visible") or {}
+    if not visible.get("done"):
+        failures.append("settings_visible_done")
+    if not visible.get("numbers_ok"):
+        failures.append("settings_visible_numbers")
     if not visible.get("memory_passed"):
         failures.append("settings_visible_memory")
+    known_only = bool(visible.get("failures")) and all(
+        failure.startswith("target5 pane=")
+        or failure.startswith("target7 cycle=")
+        or vsession_memory_tier.is_memory_failure(failure)
+        for failure in visible.get("failures") or []
+    )
+    if not visible.get("gate_pass") and not known_only:
+        failures.append("settings_visible_pass")
+    if not visible.get("shipped_level"):
+        failures.append("settings_visible_level")
+    # The visible Settings gate is the certifier now that the away run no longer runs the
+    # duplicate hidden gate. Any contract failure stops the record, except the two known
+    # v1.3.4 exceptions (target5 pane and target7 cycle).
+    blocking = [
+        failure
+        for failure in visible.get("failures") or []
+        if not (
+            failure.startswith("target5 pane=")
+            or failure.startswith("target7 cycle=")
+            or vsession_memory_tier.is_memory_failure(failure)
+        )
+    ]
+    if blocking:
+        failures.append("settings_visible_contract")
     return failures
 
 
@@ -551,6 +717,7 @@ def main() -> int:
     # The live app is reported beside the recorded provenance; it is never a key.
     check_parser.add_argument("--app-commit", default=None)
     check_parser.add_argument("--app-code-sha256", default=None)
+    check_parser.add_argument("--require-live-app", action="store_true")
 
     write_parser = sub.add_parser("write")
     _add_key_arguments(write_parser)
@@ -598,7 +765,14 @@ def main() -> int:
             )
         return 1
     if args.command == "check":
-        return check(root, key, ceilings, args.app_commit, args.app_code_sha256)
+        return check(
+            root,
+            key,
+            ceilings,
+            args.app_commit,
+            args.app_code_sha256,
+            args.require_live_app,
+        )
     if args.command == "write":
         return write(
             root,
@@ -653,7 +827,7 @@ def _missing_record(root, key, path):
     return 1
 
 
-def check(root, key, ceilings, live_commit=None, live_code=None):
+def check(root, key, ceilings, live_commit=None, live_code=None, require_live=False):
     path = record_path(root, key)
     if not path.is_file():
         return _missing_record(root, key, path)
@@ -708,6 +882,26 @@ def check(root, key, ceilings, live_commit=None, live_code=None):
     if not provenance.get("app_commit") or not provenance.get("app_code_sha256"):
         print("calibration required: record has no app provenance", file=sys.stderr)
         return 1
+    if require_live:
+        if not live_commit or not live_code:
+            print(
+                "calibration required: --require-live-app needs --app-commit and "
+                "--app-code-sha256",
+                file=sys.stderr,
+            )
+            return 1
+        if (
+            provenance.get("app_commit") != live_commit
+            or provenance.get("app_code_sha256") != live_code
+        ):
+            print(
+                "calibration required: the recorded app is not the app being proved "
+                f"(record {str(provenance.get('app_commit'))[:12]}/"
+                f"{str(provenance.get('app_code_sha256'))[:12]}, live "
+                f"{live_commit[:12]}/{live_code[:12]})",
+                file=sys.stderr,
+            )
+            return 1
     evidence = record.get("evidence") or []
     if not evidence:
         print("calibration required: record has no evidence", file=sys.stderr)
@@ -748,6 +942,47 @@ def check(root, key, ceilings, live_commit=None, live_code=None):
         return 1
     if not visible_memory.get("passed"):
         print("calibration required: visible memory did not pass", file=sys.stderr)
+        return 1
+    visible_evidence = parsed.get("settings_visible") or {}
+    if visible_memory.get("timing") != visible_evidence.get("numbers"):
+        print(
+            "calibration required: visible Settings numbers changed or are missing",
+            file=sys.stderr,
+        )
+        return 1
+    # The range fields are part of the proof (#176). A record that lost a floor, a maximum or
+    # a verdict, or stored one the evidence does not produce, is refused instead of printed as
+    # a pass; a None range is never accepted as "no reading to judge".
+    for field in (
+        "open_mb",
+        "open_floor_mb",
+        "open_max_mb",
+        "open_verdict",
+        "after_mb",
+        "after_floor_mb",
+        "after_max_mb",
+        "after_verdict",
+    ):
+        if visible_memory.get(field) is None:
+            print(
+                f"calibration required: visible memory {field} is missing",
+                file=sys.stderr,
+            )
+            return 1
+        if visible_memory.get(field) != visible_evidence.get(field):
+            print(
+                f"calibration required: visible memory {field} changed",
+                file=sys.stderr,
+            )
+            return 1
+    if visible_memory.get("gate_done") is not True:
+        print("calibration required: visible Settings log has no GATE done", file=sys.stderr)
+        return 1
+    if visible_memory.get("window_level") != "shipped":
+        print(
+            "calibration required: visible Settings stage did not run at the shipped window level",
+            file=sys.stderr,
+        )
         return 1
     memory = parsed.get("memory") or {}
     if memory.get("tier") != "deferred-to-visible" or memory.get("certified") is not False:
@@ -818,7 +1053,8 @@ def write(root, key, ceilings, run_dir, app_commit, code_sha, ab_path):
         shutil.rmtree(evidence_dir)
     evidence_dir.mkdir(parents=True)
     evidence = []
-    for name in EVIDENCE:
+    present, _missing = evidence_files(run_dir)
+    for name in present:
         source = run_dir / name
         destination = evidence_dir / name
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -838,12 +1074,20 @@ def write(root, key, ceilings, run_dir, app_commit, code_sha, ab_path):
             file=sys.stderr,
         )
         return 1
-    load = results["hidden_load"]
-    timing_certified = (
-        not load.get("sustained_busy")
-        and (results.get("settings_hidden") or {}).get("passed", False)
-        and (results.get("settings_compare") or {}).get("passed", False)
-    )
+    load = results.get("hidden_load") or {}
+    hidden = results.get("settings_hidden") or {}
+    compare = results.get("settings_compare") or {}
+    # The visible Settings gate is the timing and memory certifier (ADR 0006). When the fallback
+    # bundle also produced the hidden comparison, keep its pair check as the old extra condition;
+    # the new path has no hidden Settings gate and does not need one.
+    timing_certified = bool(visible.get("passed"))
+    if results.get("settings_hidden") is not None or results.get("settings_compare") is not None:
+        timing_certified = (
+            timing_certified
+            and not load.get("sustained_busy")
+            and hidden.get("passed", False)
+            and compare.get("passed", False)
+        )
     if ab and ab.get("passed"):
         timing_certified = True
     app = {"app_commit": app_commit, "app_code_sha256": code_sha}
@@ -860,7 +1104,7 @@ def write(root, key, ceilings, run_dir, app_commit, code_sha, ab_path):
         },
         "evidence": evidence,
         "results": results,
-        "settings": results["settings_compare"],
+        "settings": results.get("settings_compare") or {},
         "memory": {
             "certified_by": "visible",
             "hidden": memory,
@@ -879,6 +1123,13 @@ def write(root, key, ceilings, run_dir, app_commit, code_sha, ab_path):
             "after_floor_mb": visible.get("after_floor_mb"),
             "after_max_mb": visible.get("after_max_mb"),
             "after_verdict": visible.get("after_verdict"),
+            "first_switch_ms": (visible.get("numbers") or {}).get("first_switch_ms"),
+            "preview_ms": (visible.get("numbers") or {}).get("preview_ms"),
+            "idle_cpu_max": (visible.get("numbers") or {}).get("idle_cpu_max"),
+            "timing": visible.get("numbers") or {},
+            "gate_done": bool(visible.get("done")),
+            "numbers_ok": bool(visible.get("numbers_ok")),
+            "window_level": "shipped" if visible.get("shipped_level") else "override",
             "source": "settings-visible.log",
         },
         "ab_evidence": ab,
