@@ -143,6 +143,27 @@ fn prepare_writes_a_manifest_that_unlocks_the_away_run() {
         .map(|command| command.env["GLANCE_APP_NAME"].as_str())
         .collect();
     assert_eq!(production, ["GlanceProduction"]);
+
+    // The hidden chain must run through the shipped focus path (--no-settings-qa, no
+    // --activation-debug), never through GLANCE_SETTINGS_QA_DIR (#175).
+    let chain = executor
+        .commands
+        .iter()
+        .find(|command| {
+            command.program.ends_with("vsession-scenario")
+                && command.args.first().map(String::as_str) == Some("chain")
+        })
+        .expect("prepare ran the hidden chain");
+    assert!(
+        chain.args.iter().any(|arg| arg == "--no-settings-qa"),
+        "prepare hidden chain must pass --no-settings-qa: {:?}",
+        chain.args
+    );
+    assert!(
+        !chain.args.iter().any(|arg| arg == "--activation-debug"),
+        "prepare hidden chain must not pass --activation-debug: {:?}",
+        chain.args
+    );
 }
 
 /// `app.commit-plan` is checked against the app preparation just built, not against the facts

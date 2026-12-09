@@ -56,3 +56,24 @@ fn the_real_input_keyboard_guard_and_user_return_are_present() {
         "the real-input events are not tagged"
     );
 }
+
+#[test]
+fn the_hidden_chain_uses_the_shipped_no_settings_qa_focus_path() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let main = std::fs::read_to_string(root.join("tools/vsession/scenario/Sources/main.swift"))
+        .expect("scenario main.swift");
+    let scenarios =
+        std::fs::read_to_string(root.join("tools/vsession/scenario/Sources/Scenarios.swift"))
+            .expect("scenario Scenarios.swift");
+    assert!(
+        main.contains("settingsQa: settingsQa")
+            && main.contains("--no-settings-qa cannot be combined with --activation-debug"),
+        "scenario main.swift must forward settingsQa and reject --activation-debug with --no-settings-qa"
+    );
+    assert!(
+        scenarios.contains("settings_open_stays_non_key")
+            && scenarios.contains("click_makes_settings_key")
+            && scenarios.contains("ensureInactiveForUserOpen"),
+        "Scenarios.swift must assert non-key open while inactive and key handover after click (#175)"
+    );
+}

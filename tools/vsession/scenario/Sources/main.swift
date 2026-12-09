@@ -40,6 +40,10 @@ func scenarioCLI() throws {
     let app = option("--app")
     let sessionPath = option("--session")
     let activationDebug = option("--activation-debug")
+    let settingsQa = !arguments.contains("--no-settings-qa")
+    if !settingsQa && activationDebug != nil {
+        throw fail("--no-settings-qa cannot be combined with --activation-debug")
+    }
     let visible = arguments.contains("--visible")
     if visible {
         guard let approval = option("--user-approved-away"), !approval.isEmpty,
@@ -77,7 +81,7 @@ func scenarioCLI() throws {
                                    pixelRule: !arguments.contains("--no-pixel"),
                                    extraEnv: extraEnv,
                                    shelfText: option("--shelf-text"),
-                                   settingsQa: !arguments.contains("--no-settings-qa"))
+                                   settingsQa: settingsQa)
         started = true
     } else {
         throw fail("scenario needs --app or --session")
@@ -89,11 +93,10 @@ func scenarioCLI() throws {
         var summaries: [[String: Any]] = []
         var totalPass = 0, totalFail = 0
         for scenario in order {
-            let runner = VSRunner(session: session)
-            // Close Settings and park the virtual pointer before the next real-path scenario.
-            _ = try? runner.driver.key(53, flags: [])
-            _ = try? runner.driver.move(to: CGPoint(x: 900, y: 600), steps: 8)
-            runner.sleep(0.35)
+            let runner = VSRunner(session: session, settingsQa: settingsQa)
+            // Close Settings, park the virtual pointer, and (on the shipped non-QA path) put
+            // another app back in front before the next real-path scenario.
+            runner.prepareForNextChainedScenario()
             _ = scenarioNamed(scenario, runner)
             let required = scenarioPaths[scenario] ?? []
             let missing = required.subtracting(runner.paths)
@@ -115,7 +118,7 @@ func scenarioCLI() throws {
         exit(totalFail == 0 ? 0 : 1)
     }
 
-    let runner = VSRunner(session: session)
+    let runner = VSRunner(session: session, settingsQa: settingsQa)
     let known = scenarioNamed(name, runner)
     if !known { throw fail("unknown scenario: \(name)") }
 

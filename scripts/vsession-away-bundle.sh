@@ -128,7 +128,7 @@ tail -12 "$OUT/fidelity.txt" | tee -a "$LOG"
 
 stamp "4/9 hidden chained matrix (functional reference for the real runs)"
 CHAIN_RC=0
-"$S" chain --app "$FIXED" --activation-debug immediate --id "away-hidden-chain" \
+"$S" chain --app "$FIXED" --no-settings-qa --id "away-hidden-chain" \
     > "$OUT/hidden-chain.json" 2>&1 || CHAIN_RC=$?
 echo "HIDDEN_CHAIN rc=$CHAIN_RC" | tee -a "$LOG"
 grep -E '"pass" :|"fail" :' "$OUT/hidden-chain.json" | tail -4 | tee -a "$LOG"

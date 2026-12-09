@@ -200,7 +200,7 @@ while [ "$valid_runs" -lt "$RUNS" ]; do
     fi
     if [ "$shape" = "chained" ]; then
         tag="$next_run-chain"
-        if run_one "$tag" "$S" chain --app "$APP" --activation-debug immediate \
+        if run_one "$tag" "$S" chain --app "$APP" --no-settings-qa \
             --id "soak-$tag"; then rc=0; else rc=$?; fi
         kind=$(classify_run "$OUT/$tag.txt" "$rc")
         case "$kind" in
@@ -220,7 +220,7 @@ while [ "$valid_runs" -lt "$RUNS" ]; do
     else
         for sc in hidden-flow reg027 reg076 menu-settings; do
             tag="$next_run-fresh-$sc"
-            if run_one "$tag" "$S" "$sc" --app "$APP" --activation-debug immediate \
+            if run_one "$tag" "$S" "$sc" --app "$APP" --no-settings-qa \
                 --id "soak-$tag"; then rc=0; else rc=$?; fi
             kind=$(classify_run "$OUT/$tag.txt" "$rc")
             case "$kind" in
