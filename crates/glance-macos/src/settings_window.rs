@@ -3645,9 +3645,10 @@ impl SettingsWindowController {
         gate::trace_mark("wbk_refresh_begin");
         if tab == SettingsTab::MemoryAndPerformance && !self.ivars().session.borrow().is_measuring()
         {
-            self.ivars().session.borrow_mut().refresh_telemetry();
-            self.apply_snapshot();
-            self.publish_status();
+            // Never sample (or seed the alloc-gate baseline from the malloc zones) on
+            // this main-thread turn: the rapid deadline runs the full sample on the
+            // telemetry worker, and its response applies and coalesces the redraw.
+            self.ivars().session.borrow_mut().schedule_rapid_sample(now);
             self.schedule_timer();
         }
         gate::trace_mark("wbk_refresh_end");
@@ -3832,7 +3833,9 @@ impl SettingsWindowController {
             );
             session.model_mut().sync_media_helper(request.media_helper);
             let now = self.now();
-            session.open_on_tab(request.tab, now);
+            // Deferred like the first open: reopening onto Memory must not run a full
+            // sample (procwatch + malloc-zone seeding) on the main thread.
+            session.open_on_tab_deferred(request.tab, now);
         }
         self.attach_page(tab_index(request.tab));
         self.select_row(tab_index(request.tab));

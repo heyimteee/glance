@@ -3,10 +3,11 @@
 //! OFF must never underflow the session counters.
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use glance_core::alloc_gate::{
-    AllocCountingGuard, AllocGate, global_gate, is_alloc_counting_enabled,
-    set_alloc_counting_enabled,
+    AllocCountingGuard, AllocGate, gated_heap_live_bytes, global_gate, is_alloc_counting_enabled,
+    seed_alloc_counting_baseline, set_alloc_counting_enabled,
 };
 use glance_core::config::AppConfig;
 use glance_core::platform::SettingsTab;
@@ -266,5 +267,77 @@ fn global_gate_drives_only_from_settings_memory_visibility() {
     assert!(set_alloc_counting_enabled(true));
     assert!(is_alloc_counting_enabled());
     assert!(set_alloc_counting_enabled(false));
+    assert!(!is_alloc_counting_enabled());
+}
+
+/// Wave-4 away fix: the Memory tab switch turn must only flip the gate. No zone
+/// seeding and no sampler run happen on the switching (main) thread; the baseline
+/// is seeded later by the telemetry worker's first full sample, where
+/// `baseline = zone_live - delta_now` keeps the displayed heap exact.
+#[test]
+fn memory_switch_defers_seeding_to_worker_first_sample() {
+    use std::sync::Arc;
+
+    use glance_core::settings::{SettingsSession, TelemetryPlan};
+    use glance_core::telemetry::MemoryTelemetry;
+
+    let _lock = GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&calls);
+    let mut session = SettingsSession::new(AppConfig::default()).with_telemetry_sampler(Arc::new(
+        move |_phase, _seq| {
+            counter.fetch_add(1, Ordering::Relaxed);
+            MemoryTelemetry::default()
+        },
+    ));
+    session.open_on_tab_deferred(SettingsTab::General, 0.0);
+    assert!(!is_alloc_counting_enabled());
+
+    assert!(session.select_tab_presampled(SettingsTab::MemoryAndPerformance, 1.0));
+    assert!(
+        is_alloc_counting_enabled(),
+        "switch flips counting ON (AtomicBool only)"
+    );
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        0,
+        "switch turn must not run the sampler (no zone walk on main)"
+    );
+    assert_eq!(
+        gated_heap_live_bytes(),
+        None,
+        "switch turn must not seed the baseline"
+    );
+
+    session.schedule_rapid_sample(1.0);
+    assert_eq!(
+        session.telemetry_due(1.0, true),
+        Some(TelemetryPlan::Full),
+        "deferred rapid sample is due as a Full worker plan"
+    );
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        0,
+        "planning the sample must not run it on the caller thread"
+    );
+    assert_eq!(gated_heap_live_bytes(), None);
+
+    // Worker first sample: session traffic (including a free of an alloc made
+    // while OFF, which legitimately drives the delta negative) is already in
+    // the counters when the zone figure lands.
+    let gate = global_gate();
+    gate.record_alloc(100);
+    gate.record_dealloc(180);
+    assert_eq!(gate.snapshot().live_delta_bytes, -80);
+    assert!(seed_alloc_counting_baseline(10_000));
+    assert_eq!(
+        gated_heap_live_bytes(),
+        Some(10_000),
+        "baseline = zone_live - delta_now, so heap == zone_live at the seed instant"
+    );
+    gate.record_alloc(50);
+    assert_eq!(gated_heap_live_bytes(), Some(10_050));
+
+    session.handle_close();
     assert!(!is_alloc_counting_enabled());
 }

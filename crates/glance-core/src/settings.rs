@@ -1497,6 +1497,18 @@ impl SettingsSession {
         }
     }
 
+    /// Schedules one full sample as a rapid deadline without sampling on the calling
+    /// thread. The telemetry worker runs it and seeds the allocation-counting baseline
+    /// from the malloc zone there, so a main-thread caller (tab switch, window keying)
+    /// only flips the gate and never pays the zone walk (away tab-2 commit budget).
+    pub fn schedule_rapid_sample(&mut self, now: f64) {
+        if self.model.should_poll_telemetry() {
+            self.measuring_footprint = false;
+            let due = self.rapid_sample_due.map_or(now, |due| due.min(now));
+            self.rapid_sample_due = Some(due);
+        }
+    }
+
     /// Re-arms the 1 Hz refresh when the Memory pane becomes the key window.
     pub fn enable_auto_refresh(&mut self, now: f64) {
         if self.model.should_poll_telemetry() {
