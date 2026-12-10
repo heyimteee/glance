@@ -776,17 +776,32 @@ fn compact_native_layers_detach_on_expand_and_dormant_and_reattach_on_collapse()
     step_seconds(&mut rt, 0.6);
     assert!(rt.state.native_compact_media_active());
 
-    // Expand: the native compact wing detaches before the shell grows over the Rune fallback.
+    // Expand (REG-T185-1 crossfade): the native compact wing does not snap off on the
+    // click. It stays at its steady frame while it fades out in place in sync with the
+    // Rune compact wings (opacity carried on every `ShowCompact`), and detaches only
+    // once the fade reaches 0 (the first 35% of the grow), before the expanded seek
+    // row owns the native layer.
     rt.update(|state, tx| {
         let _ = state.dispatch(PlatformEvent::NotchClicked, tx);
     });
-    assert!(!rt.state.native_compact_media_active());
-    assert_eq!(rt.state.music_visuals_compact_left_opacity(), 1.0);
+    assert!(
+        rt.state.native_compact_media_active(),
+        "the native compact wing must stay during the compact->expanded crossfade"
+    );
+    assert_eq!(rt.state.music_visuals_compact_left_opacity(), 0.0);
     assert_eq!(rt.state.next_media_time_deadline(), None);
     assert!(matches!(
         native_updates(&log).last(),
-        Some(MediaTimeUpdate::Hide)
+        Some(MediaTimeUpdate::ShowCompact { opacity: 1.0, .. })
     ));
+    // Step past the crossfade (fade ends ~0.13 s into the 0.36 s grow, plus priming):
+    // the native compact wing has detached and the Rune fallback is restored.
+    step_seconds(&mut rt, 0.4);
+    assert!(
+        !rt.state.native_compact_media_active(),
+        "the native compact wing must detach once the crossfade reaches 0"
+    );
+    assert_eq!(rt.state.music_visuals_compact_left_opacity(), 1.0);
     step_seconds(&mut rt, 0.8);
     assert!(
         rt.state.native_media_time_active(),
