@@ -34,9 +34,12 @@ graphics_mb = 0.0
 
 [settings.latency]
 # The user-approved Media first-switch and Preview ceilings.
+# Preview visible latency is 28 ms only as a temporary exception (ADR 0006 amendment
+# 2026-12-10, #120): the `.lazy_gpu(true)` cold-first-Preview trade-off, accepted by the
+# user on 2026-12-10 until v1.5.0 removes Rune/Metal. Preview gaps stay <= 3.
 first_switch_ms = 17
 first_switch_drops = 1
-preview_ms = 18
+preview_ms = 28
 preview_drops = 3
 # Stricter stage budgets the Settings gate already enforces for the same switch.
 first_switch_commit_ms = 10

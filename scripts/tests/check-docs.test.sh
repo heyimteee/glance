@@ -97,7 +97,7 @@ graphics_mb = 0.0
 [settings.latency]
 first_switch_ms = 17
 first_switch_drops = 1
-preview_ms = 18
+preview_ms = 28
 preview_drops = 3
 
 [notch.memory]
@@ -186,7 +186,7 @@ MD
 4. **The approved values are**:
    - Settings memory: **28-33 MB open / 24.4-29.4 MB closed / 0 MB graphics**.
    - Settings media first switch: **≤ 17 ms and ≤ 1 dropped frame**.
-   - Settings Preview: **≤ 18 ms and ≤ 3 dropped frames**.
+   - Settings Preview: **≤ 28 ms and ≤ 3 dropped frames**.
    - Notch memory: **Deep Dormant 18-23 MB / Warm Dormant 22-27 MB / Compact Pill 30-35 MB /
      Expanded Notch 46-51 MB**.
 MD

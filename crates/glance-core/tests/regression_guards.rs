@@ -1985,8 +1985,8 @@ fn reg_179_switch_and_preview_ceilings_stay_user_approved() {
         "Media first-switch dropped-frame ceiling was loosened without a user decision"
     );
     assert_eq!(
-        COMMITTED.settings_preview_ms, 18,
-        "Preview visible ceiling was loosened above 18 ms"
+        COMMITTED.settings_preview_ms, 28,
+        "Preview visible ceiling was loosened above 28 ms"
     );
     assert_eq!(
         COMMITTED.settings_preview_drops, 3,

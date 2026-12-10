@@ -42,7 +42,7 @@ ceiling (13-F6, 13-F7, 10-F2, 11-F4, 11-F21).
    what the gate reads):
    - Settings memory: **28-33 MB open / 24.4-29.4 MB closed / 0 MB graphics**.
    - Settings media first switch: **≤ 17 ms and ≤ 1 dropped frame**.
-   - Settings Preview: **≤ 18 ms and ≤ 3 dropped frames**.
+   - Settings Preview: **≤ 28 ms and ≤ 3 dropped frames**.
    - Notch memory: **Deep Dormant 18-23 MB / Warm Dormant 22-27 MB / Compact Pill 30-35 MB /
      Expanded Notch 46-51 MB** (warmed Deep Dormant 30-35 MB).
 5. **Tier honesty.** Hidden-tier memory is **deferred** to the visible tier, never filtered or
@@ -82,7 +82,7 @@ level**: no `GLANCE_SETTINGS_ABOVE_DISCORD` and no peer-level override. The reco
   constants equal the file; `tools/vsession/tests/test_release_ceilings.py` proves the shell
   parser reads the same file and maps every gate stage to it.
 - `crates/glance-core/tests/regression_guards.rs::reg_179_switch_and_preview_ceilings_stay_user_approved`
-  fails if the Media 17/1 and Preview 18/3 values are edited without this ADR.
+  fails if the Media 17/1 and Preview 28/3 values are edited without this ADR.
 - `tools/vsession/tests/test_final_verifies_record.py` proves `--final` verifies the record
   without an away run and refuses an environment ceiling (REG-197), and that
   `--final --visible-only` refuses a hidden or recalibrating combination and requires the
@@ -158,3 +158,17 @@ ranges and are unchanged.
 
 Nothing else changes. #176 stays open: it finds and removes the extra open-Settings memory, and
 the floor remains its goal.
+
+## Amendment 2026-12-10: Preview visible latency 28 ms (temporary, #120)
+
+The user accepted the #120 `.lazy_gpu(true)` cold-first-Preview trade-off on 2026-12-10
+(10:48 +07), verbatim: "i accept. we will replace this completely on 1.5.0 nevertheless, so
+its cool."
+
+`settings.latency.preview_ms` in `release.toml` therefore moves from 18 ms to **28 ms** as a
+Preview-only, temporary exception until v1.5.0 removes Rune/Metal. Preview dropped frames
+stay **≤ 3**, and every other ceiling is unchanged: Media first switch ≤ 17 ms / ≤ 1 dropped
+frame, Tab 2 (standard switch) 9 ms / 0 drops, all memory ranges and floors, and graphics
+0 MB. When v1.5.0 removes Rune/Metal this exception expires and the Preview ceiling is
+revisited under a new user decision; it does not become the standing Preview ceiling by
+default.

@@ -29,7 +29,7 @@ first_switch_commit_ms = 10
 standard_switch_ms = 9
 standard_switch_commit_ms = 9
 standard_switch_drops = 0
-preview_ms = 18
+preview_ms = 28
 preview_drops = 3
 
 [notch.memory]
@@ -51,6 +51,7 @@ warmed_deep_dormant_floor_mb = 30.0
 // REG-197: see docs/regressions.md
 fn committed_ceilings_match_the_user_approved_set() {
     // The approval recorded in ADR 0006 on 2026-12-08: floor - maximum, maximum = floor + 5.
+    // Preview visible latency was amended to 28 ms (temporary until v1.5.0) on 2026-12-10 (#120).
     assert_eq!(COMMITTED.settings_open_floor_mb, 28.0);
     assert_eq!(COMMITTED.settings_open_mb, 33.0);
     assert_eq!(COMMITTED.settings_closed_floor_mb, 24.4);
@@ -58,7 +59,7 @@ fn committed_ceilings_match_the_user_approved_set() {
     assert_eq!(COMMITTED.settings_graphics_mb, 0.0);
     assert_eq!(COMMITTED.settings_first_switch_ms, 17);
     assert_eq!(COMMITTED.settings_first_switch_drops, 1);
-    assert_eq!(COMMITTED.settings_preview_ms, 18);
+    assert_eq!(COMMITTED.settings_preview_ms, 28);
     assert_eq!(COMMITTED.settings_preview_drops, 3);
     assert_eq!(COMMITTED.notch_deep_dormant_floor_mb, 18.0);
     assert_eq!(COMMITTED.notch_deep_dormant_mb, 23.0);

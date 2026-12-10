@@ -49,7 +49,7 @@ class ReleaseCeilingsTest(unittest.TestCase):
         self.assertEqual(ceilings["settings.memory.graphics_mb"], 0.0)
         self.assertEqual(ceilings["settings.latency.first_switch_ms"], 17)
         self.assertEqual(ceilings["settings.latency.first_switch_drops"], 1)
-        self.assertEqual(ceilings["settings.latency.preview_ms"], 18)
+        self.assertEqual(ceilings["settings.latency.preview_ms"], 28)
         self.assertEqual(ceilings["settings.latency.preview_drops"], 3)
         self.assertEqual(ceilings["notch.memory.deep_dormant_mb"], 23.0)
         self.assertEqual(ceilings["notch.memory.deep_dormant_floor_mb"], 18.0)
