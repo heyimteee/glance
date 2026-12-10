@@ -278,3 +278,7 @@ harness = false
 [[test]]
 name = "settings_key_policy_live"
 harness = false
+
+[[test]]
+name = "window_pin"
+harness = false
