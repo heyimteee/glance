@@ -2622,10 +2622,10 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
                 // The first media click must act while Glance is inactive: pin AppKit's
                 // `acceptsFirstMouse` on the overlay view instead of trusting the winit default.
                 let _ = glance_macos::window::pin_overlay_first_mouse(created.window_number);
-                // #184 (REG-T184-2): the overlay view refuses first responder so keying the
-                // panel never activates a text input context (AutoFill spawn); the panel
-                // forwards Shelf keys to the view instead.
-                let _ = glance_macos::window::pin_overlay_key_forwarding(created.window_number);
+                // #184 (REG-T184-2/REG-T184-3): the same pin makes the overlay view's
+                // inputContext return nil, so keying the panel never activates a text
+                // input context (AutoFill spawn) while Shelf keys keep native
+                // first-responder delivery. The panel window's isa is untouched.
             }
         }
     });
@@ -2660,7 +2660,6 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
             install_overlay_drop_target(&overlay, Some(window_number));
             let _ = glance_macos::media_time::install_media_time_overlay(Some(window_number));
             let _ = glance_macos::window::pin_overlay_first_mouse(Some(window_number));
-            let _ = glance_macos::window::pin_overlay_key_forwarding(Some(window_number));
         }
         // The native elapsed/seek layer is pure AppKit: the sink captures no Rune handle, so
         // it cannot form a state/overlay reference cycle, and it returns whether the layer

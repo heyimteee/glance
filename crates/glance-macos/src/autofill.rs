@@ -12,13 +12,15 @@
 //!   On its own this does *not* stop the helper spawning (REG-T184-2): TextInputUI
 //!   connects to the helper and creates its one-time-code accelerator as soon as a text
 //!   input context activates, with the key already `true`.
-//! - **Overlay first responder** (the layer that stops the spawn): Rune's panel takes the
+//! - **Overlay input context** (the layer that stops the spawn): Rune's panel takes the
 //!   keys for Shelf gestures via `makeFirstResponder:` on winit's content view, which
-//!   implements `NSTextInputClient`. [`crate::window::pin_overlay_first_mouse`] therefore also
-//!   pins that view instance to refuse first responder, so no text input context ever
-//!   activates for the notch, and [`crate::window::pin_overlay_key_forwarding`] makes the key
-//!   panel forward `keyDown:`/`keyUp:`/`flagsChanged:` to the content view — the exact
-//!   delivery the view already received with IME disallowed. See
+//!   implements `NSTextInputClient`. [`crate::window::pin_overlay_first_mouse`] therefore
+//!   pins that view instance so its `inputContext` returns `nil`: AppKit then never
+//!   creates an `NSTextInputContext` for the notch, while the view keeps native
+//!   first-responder `keyDown:`/`keyUp:`/`flagsChanged:` delivery. The panel window's
+//!   runtime class is never replaced (REG-T184-3: AppKit KVO-swizzles live windows
+//!   internally, and rc2's panel-level class replacement broke `-[NSWindow dealloc]`);
+//!   the pin is guarded against already-KVO-swizzled views. See
 //!   `glance_core::autofill` for the policy.
 //! - **Per-field**: every `NSTextField` Glance creates is a non-editable, non-selectable
 //!   label with an explicit `nil` content type (see [`disable_autofill_for_text_field`]). No
@@ -30,7 +32,7 @@
 //! (Settings close), and Tab navigation are routed by Rune/windows and by the Settings
 //! window's own guarded `keyDown:`/`performKeyEquivalent:` handlers, none of which depend
 //! on a field being editable or on AutoFill menu items existing. Shelf keys reach the
-//! notch view through the panel forwarding above rather than first-responder delivery.
+//! notch view through its native first-responder delivery above.
 
 /// The documented app-default key gating heuristic one-time-code AutoFill.
 pub use glance_core::autofill::REQUIRES_CONTENT_TYPE_KEY as AUTOFILL_REQUIRES_CONTENT_TYPE_KEY;

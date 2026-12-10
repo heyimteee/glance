@@ -2351,3 +2351,54 @@ fn reg_191_hidden_enforcer_is_throttled() {
         "the run-loop observer must throttle idle enforcement"
     );
 }
+
+/// The overlay panel (a live `NSWindow`) must never have its runtime class
+/// replaced, and the one remaining content-view class replacement must be
+/// preceded by the real-isa KVO guard (rc2 `-[NSWindow dealloc]` crash,
+/// REG-T184-3). The forbidden tokens are assembled at runtime so this guard
+/// does not trip its own scan of the macOS sources.
+// REG-T184-3: see docs/regressions.md
+#[test]
+fn reg_t184_3_panel_never_isa_swizzled_and_kvo_guard_precedes_set_class() {
+    let panel_class = ["Glance", "Panel", "Keys"].concat();
+    let panel_pin = ["pin_overlay_key", "_forwarding"].concat();
+    let panel_set = ["set_class(&", "panel"].concat();
+    let mut files = Vec::new();
+    walk(
+        &workspace_root().join("crates/glance-macos/src"),
+        &["rs"],
+        &mut files,
+    );
+    assert!(!files.is_empty(), "macOS source walk found no files");
+    for file in &files {
+        let source = std::fs::read_to_string(file).unwrap_or_default();
+        for forbidden in [&panel_class, &panel_pin, &panel_set] {
+            assert!(
+                !source.contains(forbidden.as_str()),
+                "{} must not contain {forbidden}: a live NSWindow/NSPanel isa \
+                 must never be replaced (REG-T184-3)",
+                file.display()
+            );
+        }
+    }
+    let window = read("crates/glance-macos/src/window.rs");
+    assert!(
+        window.contains("object_getClass") && window.contains("NSKVONotifying_"),
+        "window.rs must read the real isa and name the KVO subclass prefix"
+    );
+    let pin_body = window
+        .split("fn pin_first_mouse_on_view")
+        .nth(1)
+        .and_then(|tail| tail.split("pub fn pin_overlay_first_mouse").next())
+        .expect("pin_first_mouse_on_view body");
+    let guard_at = pin_body
+        .find("isa_safe_for_set_class")
+        .expect("pin must consult the KVO-safety guard");
+    let set_at = pin_body
+        .find("AnyObject::set_class(")
+        .expect("pin must keep its single guarded class replacement");
+    assert!(
+        guard_at < set_at,
+        "the KVO-safety guard must run before AnyObject::set_class"
+    );
+}
