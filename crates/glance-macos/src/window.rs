@@ -463,6 +463,22 @@ mod imp {
         Bool::YES
     }
 
+    /// `-[NSView acceptsFirstResponder]` override refusing first responder (#184,
+    /// REG-T184-2). The overlay content view is winit's `NSTextInputClient`; letting it
+    /// become first responder in the key panel activated a text input context and
+    /// spawned `AutoFill (Glance)` (see `glance_core::autofill`). Key input reaches the
+    /// view through the panel forwarding installed by [`pin_overlay_key_forwarding`].
+    extern "C-unwind" fn refuses_first_responder(
+        _view: &AnyObject,
+        _cmd: objc2::runtime::Sel,
+    ) -> Bool {
+        if glance_core::autofill::overlay_view_accepts_first_responder() {
+            Bool::YES
+        } else {
+            Bool::NO
+        }
+    }
+
     fn first_mouse_subclass(superclass: &'static AnyClass) -> Option<&'static AnyClass> {
         if let Some((class, pinned_superclass)) = FIRST_MOUSE_CLASS.get() {
             // Never apply a subclass built for another superclass: `set_class` would be UB.
@@ -481,6 +497,10 @@ mod imp {
                 objc2::sel!(acceptsFirstMouse:),
                 accepts_first_mouse as extern "C-unwind" fn(_, _, _) -> _,
             );
+            builder.add_method(
+                objc2::sel!(acceptsFirstResponder),
+                refuses_first_responder as extern "C-unwind" fn(_, _) -> _,
+            );
         }
         let class = builder.register();
         if FIRST_MOUSE_CLASS.set((class, superclass)).is_err() {
@@ -493,8 +513,12 @@ mod imp {
     ///
     /// Rune's winit view already defaults to true, but the first media click while Glance is
     /// inactive is an acceptance criterion, so Glance pins it explicitly instead of relying on
-    /// a dependency default. The runtime subclass is scoped to the overlay view (Settings keeps
-    /// native first-click behavior) and adds no ivars. Returns whether the pin holds.
+    /// a dependency default. The same subclass instance also refuses first responder
+    /// (#184, REG-T184-2): the view implements `NSTextInputClient`, so becoming first
+    /// responder in the key panel activated a text input context and spawned the
+    /// `AutoFill (Glance)` helper. The runtime subclass is scoped to the overlay view
+    /// (Settings keeps native first-click and first-responder behavior) and adds no
+    /// ivars. Returns whether the pin holds.
     pub fn pin_overlay_first_mouse(window_number: Option<u32>) -> bool {
         let Some(view) = overlay_content_view(window_number) else {
             return false;
@@ -528,14 +552,157 @@ mod imp {
             .get()
             .is_some_and(|(class, _)| std::ptr::eq(*class, view.class()))
     }
+
+    /// Runtime subclass state for the panel key forwarding: `(subclass, superclass)`.
+    /// Registered once per process.
+    static PANEL_KEY_CLASS: OnceLock<(&'static AnyClass, &'static AnyClass)> = OnceLock::new();
+
+    /// Forwards one key event from the key panel to its content view (#184, REG-T184-2).
+    fn forward_panel_key(panel: &AnyObject, forward: impl Fn(&AnyObject)) {
+        // SAFETY: `contentView` is a plain readback on the main thread returning a live view
+        // or null while the panel has no content view; forwarding sends one object argument.
+        let view: *mut AnyObject = unsafe { objc2::msg_send![panel, contentView] };
+        if view.is_null() {
+            return;
+        }
+        // SAFETY: `view` was just checked non-null and is retained by the panel's contentView.
+        forward(unsafe { &*view });
+    }
+
+    extern "C-unwind" fn panel_key_down(
+        panel: &AnyObject,
+        _cmd: objc2::runtime::Sel,
+        event: &AnyObject,
+    ) {
+        crate::objc_guard::guarded_void("overlay_panel_key_down", || {
+            forward_panel_key(panel, |view| {
+                // SAFETY: `keyDown:` takes one live event object and returns void.
+                let _: () = unsafe { objc2::msg_send![view, keyDown: event] };
+            });
+        });
+    }
+
+    extern "C-unwind" fn panel_key_up(
+        panel: &AnyObject,
+        _cmd: objc2::runtime::Sel,
+        event: &AnyObject,
+    ) {
+        crate::objc_guard::guarded_void("overlay_panel_key_up", || {
+            forward_panel_key(panel, |view| {
+                // SAFETY: `keyUp:` takes one live event object and returns void.
+                let _: () = unsafe { objc2::msg_send![view, keyUp: event] };
+            });
+        });
+    }
+
+    extern "C-unwind" fn panel_flags_changed(
+        panel: &AnyObject,
+        _cmd: objc2::runtime::Sel,
+        event: &AnyObject,
+    ) {
+        crate::objc_guard::guarded_void("overlay_panel_flags_changed", || {
+            forward_panel_key(panel, |view| {
+                // SAFETY: `flagsChanged:` takes one live event object and returns void.
+                let _: () = unsafe { objc2::msg_send![view, flagsChanged: event] };
+            });
+        });
+    }
+
+    fn panel_key_subclass(superclass: &'static AnyClass) -> Option<&'static AnyClass> {
+        if let Some((class, pinned_superclass)) = PANEL_KEY_CLASS.get() {
+            // Never apply a subclass built for another superclass: `set_class` would be UB.
+            return std::ptr::eq(*pinned_superclass, superclass).then_some(*class);
+        }
+        let name = CString::new(format!(
+            "GlancePanelKeys{}",
+            superclass.name().to_string_lossy()
+        ))
+        .ok()?;
+        let mut builder = ClassBuilder::new(&name, superclass)?;
+        // SAFETY: each key method takes one object argument and returns void; the
+        // subclass adds no ivars, so the instance layout is unchanged.
+        unsafe {
+            builder.add_method(
+                objc2::sel!(keyDown:),
+                panel_key_down as extern "C-unwind" fn(_, _, _) -> _,
+            );
+            builder.add_method(
+                objc2::sel!(keyUp:),
+                panel_key_up as extern "C-unwind" fn(_, _, _) -> _,
+            );
+            builder.add_method(
+                objc2::sel!(flagsChanged:),
+                panel_flags_changed as extern "C-unwind" fn(_, _, _) -> _,
+            );
+        }
+        let class = builder.register();
+        if PANEL_KEY_CLASS.set((class, superclass)).is_err() {
+            // Another caller registered the same subclass between the get and the set.
+        }
+        PANEL_KEY_CLASS.get().map(|(class, _)| *class)
+    }
+
+    /// Makes the overlay panel forward key events to its content view (#184, REG-T184-2).
+    ///
+    /// The content view refuses first responder (see [`pin_overlay_first_mouse`]), so when
+    /// Rune keys the panel for a Shelf gesture the panel itself is first responder and
+    /// AppKit delivers `keyDown:`/`keyUp:`/`flagsChanged:` here. Forwarding to the content
+    /// view reproduces the delivery winit had as first responder — with IME disallowed it
+    /// queued the same keyboard events without `interpretKeyEvents:` — without ever
+    /// activating a text input context for the `NSTextInputClient` view. The runtime
+    /// subclass is scoped to the overlay panel instance (Settings keeps native key
+    /// routing) and adds no ivars. Returns whether the pin holds.
+    pub fn pin_overlay_key_forwarding(window_number: Option<u32>) -> bool {
+        if !glance_core::autofill::overlay_panel_forwards_keys_to_content_view() {
+            return false;
+        }
+        let Some(mtm) = MainThreadMarker::new() else {
+            return false;
+        };
+        let Some(panel) = resolve_window(mtm, window_number) else {
+            return false;
+        };
+        let current = panel.class();
+        if let Some((class, superclass)) = PANEL_KEY_CLASS.get() {
+            if std::ptr::eq(*class, current) {
+                return true;
+            }
+            if !std::ptr::eq(*superclass, current) {
+                return false;
+            }
+        }
+        let Some(class) = panel_key_subclass(current) else {
+            return false;
+        };
+        // SAFETY: `class` is a runtime subclass of the panel's current class with no extra
+        // ivars and compatible key-method overrides; see `AnyObject::set_class`.
+        unsafe {
+            AnyObject::set_class(&panel, class);
+        }
+        true
+    }
+
+    /// Whether the overlay panel carries the key-forwarding pin.
+    pub fn overlay_key_forwarding_pinned(window_number: Option<u32>) -> bool {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return false;
+        };
+        let Some(panel) = resolve_window(mtm, window_number) else {
+            return false;
+        };
+        PANEL_KEY_CLASS
+            .get()
+            .is_some_and(|(class, _)| std::ptr::eq(*class, panel.class()))
+    }
 }
 
 #[cfg(target_os = "macos")]
 pub use imp::{
     OverlayKeyModifiers, OverlayMouseKind, OverlayWindowStatus, capture_window_png,
     deactivate_glance, enable_settings_window_movement, enable_window_movement,
-    main_screen_visible_origin, move_window_by, overlay_first_mouse_pinned, overlay_window_status,
-    pin_overlay_first_mouse, resync_overlay_pointer_if_inside, schedule_overlay_mouse,
+    main_screen_visible_origin, move_window_by, overlay_first_mouse_pinned,
+    overlay_key_forwarding_pinned, overlay_window_status, pin_overlay_first_mouse,
+    pin_overlay_key_forwarding, resync_overlay_pointer_if_inside, schedule_overlay_mouse,
     schedule_resync_overlay_pointer, send_overlay_key, send_overlay_mouse, window_frame,
     window_movement_flags,
 };
@@ -663,6 +830,16 @@ pub fn pin_overlay_first_mouse(_window_number: Option<u32>) -> bool {
 
 #[cfg(not(target_os = "macos"))]
 pub fn overlay_first_mouse_pinned(_window_number: Option<u32>) -> bool {
+    false
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn pin_overlay_key_forwarding(_window_number: Option<u32>) -> bool {
+    false
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn overlay_key_forwarding_pinned(_window_number: Option<u32>) -> bool {
     false
 }
 
