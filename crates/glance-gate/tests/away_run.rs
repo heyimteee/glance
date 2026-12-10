@@ -178,6 +178,31 @@ fn the_user_glance_policy_quits_only_when_the_approval_allows_it() {
 }
 
 #[test]
+fn a_glance_production_instance_is_quit_and_reopened_by_its_bundle() {
+    // The installed executable is GlanceProduction; its pid is quit exactly and its bundle
+    // (`/Applications/Glance.app`) is what the background reopen names.
+    let running = RunningUserGlance {
+        pid: 35449,
+        executable: PathBuf::from("/Applications/Glance.app/Contents/MacOS/GlanceProduction"),
+    };
+    let state = UserGlanceState::Running(running.clone());
+    let allowed = approval().allowing_quitting_user_glance();
+    assert_eq!(
+        plan_user_glance(&state, &allowed).expect("allowed"),
+        UserGlancePlan::QuitAndReopen
+    );
+    assert_eq!(quit_command(&running).args, vec!["35449"]);
+    assert_eq!(
+        reopen_command(&running).args,
+        vec!["-g", "-a", "/Applications/Glance.app"]
+    );
+    assert_eq!(
+        running.app_bundle(),
+        Some(PathBuf::from("/Applications/Glance.app"))
+    );
+}
+
+#[test]
 fn the_polite_quit_and_background_reopen_never_use_a_kill() {
     let running = production_glance();
     let quit = quit_command(&running);
@@ -1026,7 +1051,7 @@ fn a_failed_preflight_refuses_before_the_users_glance_is_inspected() {
         failure: glance_gate::preflight::PreflightFailure::Environment,
         spec: glance_gate::preflight::PreflightSpec::CommandIfMissing {
             probe: "/definitely/missing".to_owned(),
-            command: support::command("/bin/false"),
+            command: support::command(support::false_program()),
         },
     };
     let plan = glance_gate::plan::plan(

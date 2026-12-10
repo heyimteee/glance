@@ -122,6 +122,108 @@ fn discord_is_found_by_bundle_path_or_by_its_command_name() {
 }
 
 #[test]
+fn the_production_glance_executable_is_found_by_its_bundle() {
+    use glance_gate::plan::AwayApproval;
+    use glance_gate::user_app::{
+        UserGlancePlan, UserGlanceState, parse_running_glance, plan_user_glance, reopen_command,
+    };
+
+    let ps = " 35449 /Applications/Glance.app/Contents/MacOS/GlanceProduction --flag\n\
+              13 /Users/tristan/dev/glance-v13/phase2/dist/GlanceProduction.app/Contents/MacOS/GlanceProduction\n";
+    let state = parse_running_glance(ps, std::path::Path::new("/Applications/Glance.app"));
+    let UserGlanceState::Running(running) = &state else {
+        panic!("GlanceProduction from /Applications is the user's Glance: {state:?}");
+    };
+    assert_eq!(running.pid, 35449);
+    assert_eq!(
+        running.app_bundle(),
+        Some(std::path::PathBuf::from("/Applications/Glance.app"))
+    );
+    assert_eq!(
+        reopen_command(running).args,
+        vec!["-g", "-a", "/Applications/Glance.app"]
+    );
+    let allowed = AwayApproval::new_at("the user said away", 1_766_000_000_000)
+        .expect("approval")
+        .allowing_quitting_user_glance();
+    assert_eq!(
+        plan_user_glance(&state, &allowed).expect("allowed"),
+        UserGlancePlan::QuitAndReopen
+    );
+    // The classic executable name still matches identically.
+    assert_eq!(
+        parse_running_glance(
+            " 12 /Applications/Glance.app/Contents/MacOS/Glance\n",
+            std::path::Path::new("/Applications/Glance.app")
+        ),
+        UserGlanceState::Running(glance_gate::user_app::RunningUserGlance {
+            pid: 12,
+            executable: std::path::PathBuf::from("/Applications/Glance.app/Contents/MacOS/Glance"),
+        })
+    );
+    for line in [
+        " 13 /Users/tristan/dev/glance-v13/phase2/dist/GlanceProduction.app/Contents/MacOS/GlanceProduction\n",
+        " 14 /Applications/Other.app/Contents/MacOS/Other\n",
+        " 15 /Applications/Glance.app/Contents/MacOS/sub/GlanceProduction\n",
+    ] {
+        assert_eq!(
+            parse_running_glance(line, std::path::Path::new("/Applications/Glance.app")),
+            UserGlanceState::NotRunning,
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn the_bundle_executable_name_is_read_best_effort_from_the_plist() {
+    use glance_gate::rehearse::facts::{Fact, bundle_executable};
+
+    let root = std::env::temp_dir().join(format!("glance-gate-bundle-exe-{}", std::process::id()));
+    let app = root.join("Glance.app");
+    std::fs::create_dir_all(app.join("Contents")).expect("bundle Contents");
+    // No plist yet: Missing, which the user-app inspector treats as "any direct child".
+    assert_eq!(bundle_executable(&app), Fact::Missing);
+    std::fs::write(
+        app.join("Contents/Info.plist"),
+        "<plist><dict><key>CFBundleExecutable</key><string>GlanceProduction</string></dict></plist>\n",
+    )
+    .expect("plist");
+    assert_eq!(
+        bundle_executable(&app),
+        Fact::Known("GlanceProduction".to_owned())
+    );
+    drop(std::fs::remove_dir_all(&root));
+}
+
+#[test]
+fn the_portable_true_and_false_programs_exist_and_exit_as_named() {
+    // macOS 27 has /usr/bin/true|false but no /bin/true|false; Linux has both. The helper
+    // picks /usr/bin when present, so this runs unchanged on either host.
+    let true_program = support::true_program();
+    let false_program = support::false_program();
+    assert!(
+        std::path::Path::new(true_program).exists(),
+        "{true_program}"
+    );
+    assert!(
+        std::path::Path::new(false_program).exists(),
+        "{false_program}"
+    );
+    let true_status = std::process::Command::new(true_program)
+        .status()
+        .expect("true runs");
+    assert!(true_status.success(), "true exits 0: {true_status}");
+    let false_status = std::process::Command::new(false_program)
+        .status()
+        .expect("false runs");
+    assert_eq!(
+        false_status.code(),
+        Some(1),
+        "false exits 1: {false_status}"
+    );
+}
+
+#[test]
 fn a_playing_video_is_another_process_display_assertion_not_caffeinate() {
     let video = "\n   pid 999(QuickTime Player): [0x1] 00:01:00 PreventUserIdleDisplaySleep named: \"video\"\n";
     assert!(parse_assertions(Some(video)).video_playing);

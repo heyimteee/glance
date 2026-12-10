@@ -239,7 +239,7 @@ fn an_unknown_new_scenario_is_selected_by_both_areas() {
 fn stage_command(stage: &glance_gate::stage::Stage) -> glance_gate::stage::CommandSpec {
     match &stage.action {
         Action::Command { command } | Action::Scenario { command, .. } => command.clone(),
-        Action::Check { .. } => glance_gate::stage::CommandSpec::new("/bin/true"),
+        Action::Check { .. } => glance_gate::stage::CommandSpec::new(support::true_program()),
     }
 }
 

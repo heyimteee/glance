@@ -508,7 +508,7 @@ fn first_with_no_check_inside_the_budget_is_not_a_pass() {
     let mut table = one_stage_table(&host, "hidden.consistency");
     table.stages[0].cost_ms = 30_000;
     table.stages[0].action = Action::Command {
-        command: command("/bin/true"),
+        command: command(support::true_program()),
     };
     let mut req = request();
     req.first = true;
@@ -745,7 +745,7 @@ fn hidden_stage(host: &Host, id: &str, cost_ms: u64, likelihood: u8) -> Stage {
         allowed_exit_codes: Vec::new(),
         stdout_path: None,
         action: Action::Command {
-            command: CommandSpec::new("/bin/true"),
+            command: CommandSpec::new(support::true_program()),
         },
     }
 }
