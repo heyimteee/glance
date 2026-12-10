@@ -10,12 +10,13 @@ use glance_core::media::{
 };
 use glance_core::media_time::{
     COMPACT_SYNTH_BARS, COMPACT_SYNTH_KEYFRAMES, CompactMediaGeometry, CompactMediaTimeStyle,
-    CompactSynth, MediaTimeFrame, MediaTimeGeometry, MediaTimeStyle,
+    CompactSynth, MediaTimeFrame, MediaTimeGeometry, MediaTimeStyle, MediaTimeUpdate,
     NATIVE_MEDIA_TIME_MIN_DELAY_SECS, NATIVE_MEDIA_TIME_SCRUB_TICK_SECS,
     NATIVE_MEDIA_TIME_TICK_SECS, TRACK_END_SETTLE_SECS, TrackEndProbeGuard,
     UNKNOWN_MEDIA_TIME_TEXT, clamp_elapsed_to_duration, clamp_playback_rate,
     compact_first_colon_cell, next_compact_tick, next_label_second, next_update_due,
 };
+use glance_core::presentation::ShellCrossfade;
 
 fn track(state: PlaybackState, position_secs: f64) -> MediaTrack {
     MediaTrack {
@@ -714,4 +715,69 @@ fn compact_first_colon_cell_is_none_without_a_colon_or_font() {
     assert!(compact_first_colon_cell("28", 9.0, 0.0, 40.0, true).is_none());
     assert!(compact_first_colon_cell("0:28", 0.0, 0.0, 40.0, true).is_none());
     assert!(compact_first_colon_cell("0:28", f32::NAN, 0.0, 40.0, true).is_none());
+}
+
+// REG-T185-1: see docs/regressions.md
+#[test]
+fn native_compact_fade_steps_are_distinct_updates_carrying_the_crossfade_opacity() {
+    // The native timer/synth view must fade in sync with the Rune compact wings during the
+    // compact -> expanded open. The UI deduplicates native updates by value, so every fade
+    // step (same geometry/frame, new opacity) must compare unequal or the native view would
+    // snap from 1 to hidden instead of fading in place.
+    let frame = MediaTimeFrame {
+        elapsed_secs: 36.0,
+        duration_secs: 243.0,
+        progress: 36.0 / 243.0,
+        elapsed_known: true,
+        duration_known: true,
+        elapsed_text: "0:36".into(),
+        duration_text: "4:03".into(),
+        playing: true,
+        playback_rate: 1.0,
+    };
+    let geometry = CompactMediaGeometry::synth_only(Rect::new(128.0, 12.0, 11.5, 13.0));
+    let show = |opacity: f32| MediaTimeUpdate::ShowCompact {
+        style: CompactMediaTimeStyle::default(),
+        geometry,
+        frame: frame.clone(),
+        synth: CompactSynth::for_track("spotify:track:midnight-city", true, false),
+        time_visible: true,
+        opacity,
+    };
+
+    let mut previous: Option<MediaTimeUpdate> = None;
+    for step in 0..=10_u32 {
+        let progress = step as f32 / 10.0 * glance_core::presentation::COMPACT_FADE_END_PROGRESS;
+        let expected = ShellCrossfade::open(progress, false).compact_opacity;
+        let update = show(expected);
+        match &update {
+            MediaTimeUpdate::ShowCompact {
+                opacity,
+                geometry: g,
+                ..
+            } => {
+                assert_eq!(
+                    *opacity, expected,
+                    "progress={progress}: the native update must carry the crossfade opacity"
+                );
+                assert_eq!(
+                    *g, geometry,
+                    "progress={progress}: the native fade must not move the compact geometry"
+                );
+            }
+            other => panic!("expected ShowCompact, got {other:?}"),
+        }
+        if let Some(previous) = &previous {
+            assert_ne!(
+                &update, previous,
+                "progress={progress}: each fade step must be a distinct native update"
+            );
+        }
+        previous = Some(update);
+    }
+    assert_eq!(
+        show(1.0),
+        show(1.0),
+        "steady-state duplicates still deduplicate"
+    );
 }

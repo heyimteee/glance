@@ -184,6 +184,8 @@ pub struct MediaTimeOverlaySnapshot {
     /// The shared expanded text layers' current strings (diagnostic for blank-label races).
     pub elapsed_string: String,
     pub duration_string: String,
+    /// The view's current alpha (compact crossfade value; 1.0 outside the fade window).
+    pub alpha: f32,
 }
 
 static INSTALLED: AtomicBool = AtomicBool::new(false);
@@ -365,6 +367,8 @@ mod imp {
         /// Whether the compact clock is shown. False in the minimal pill: the synth bars keep
         /// animating but no time layer is visible and no label timer is armed.
         compact_time_visible: Cell<bool>,
+        /// Last compact crossfade opacity applied to the view alpha (1.0 in steady state).
+        compact_opacity: Cell<f32>,
         duration: Retained<CATextLayer>,
         fill: Retained<CALayer>,
         thumb: Retained<CALayer>,
@@ -497,6 +501,7 @@ mod imp {
                 compact_glyph_text: RefCell::new(String::new()),
                 compact_text_nudge: Cell::new(0.0),
                 compact_time_visible: Cell::new(true),
+                compact_opacity: Cell::new(1.0),
                 duration,
                 fill,
                 thumb,
@@ -643,6 +648,11 @@ mod imp {
             set_text(&ivars.elapsed, &frame.elapsed_text);
             set_text(&ivars.duration, &frame.duration_text);
 
+            // The expanded row is never crossfaded: clear any compact fade alpha.
+            if ivars.compact_opacity.get() != 1.0 {
+                self.setAlphaValue(1.0);
+                ivars.compact_opacity.set(1.0);
+            }
             self.setHidden(false);
             CATransaction::commit();
 
@@ -813,6 +823,7 @@ mod imp {
             frame: &MediaTimeFrame,
             synth: &CompactSynth,
             time_visible: bool,
+            opacity: f32,
         ) {
             let mode_changed = !self.ivars().compact.get();
             let style_changed = self.ivars().compact_style.borrow().as_ref() != Some(style);
@@ -821,6 +832,15 @@ mod imp {
             let text_changed = self.ivars().frame.borrow().as_ref() != Some(frame);
             let synth_changed = self.ivars().synth.borrow().as_ref() != Some(synth);
             let time_visibility_changed = self.ivars().compact_time_visible.get() != time_visible;
+            // A fade step changes only the view alpha: no layer is re-framed (geometry is
+            // byte-identical), so it must not disturb the #154 steady-state layout work.
+            let opacity = if opacity.is_finite() {
+                opacity.clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let opacity_changed =
+                (self.ivars().compact_opacity.get() - opacity).abs() > f32::EPSILON;
 
             let row = geometry.native_frame();
             // SAFETY: the view is attached to the live panel's content view on the main thread.
@@ -865,7 +885,8 @@ mod imp {
                 || frame_drifted
                 || text_changed
                 || synth_changed
-                || time_visibility_changed;
+                || time_visibility_changed
+                || opacity_changed;
             if needs_transaction {
                 CATransaction::begin();
                 CATransaction::setDisableActions(true);
@@ -1005,6 +1026,13 @@ mod imp {
                 self.apply_synth(style, synth);
             }
 
+            if opacity_changed {
+                // Inside the actions-disabled transaction: the UI steps this at display
+                // cadence during the ~126 ms crossfade, so the view alpha tracks the Rune
+                // wings exactly, in place, with no geometry or layer churn.
+                self.setAlphaValue(f64::from(opacity));
+                ivars.compact_opacity.set(opacity);
+            }
             if self.isHidden() {
                 self.setHidden(false);
             }
@@ -1126,6 +1154,11 @@ mod imp {
             self.ivars().slash.setHidden(true);
             self.stop_synth();
             self.ivars().compact.set(false);
+            // A hidden view must never retain a mid-fade alpha for its next show.
+            if self.ivars().compact_opacity.get() != 1.0 {
+                self.setAlphaValue(1.0);
+                self.ivars().compact_opacity.set(1.0);
+            }
             self.setHidden(true);
             VISIBLE.store(false, Ordering::Relaxed);
             COMPACT.store(false, Ordering::Relaxed);
@@ -1790,7 +1823,8 @@ mod imp {
                     frame,
                     synth,
                     time_visible,
-                } => view.apply_compact(&style, &geometry, &frame, &synth, time_visible),
+                    opacity,
+                } => view.apply_compact(&style, &geometry, &frame, &synth, time_visible, opacity),
             }
             true
         })
@@ -1934,6 +1968,7 @@ mod imp {
                         .count(),
                     elapsed_string: layer_string(&ivars.elapsed),
                     duration_string: layer_string(&ivars.duration),
+                    alpha: view.alphaValue() as f32,
                 }
             })
         })

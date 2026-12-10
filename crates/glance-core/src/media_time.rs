@@ -756,12 +756,17 @@ pub enum MediaTimeUpdate {
     ///
     /// `time_visible` is false in the minimal layout: the native layer keeps animating the
     /// three synth bars but hides every clock piece and arms no label timer.
+    ///
+    /// `opacity` is `1.0` in steady state; during the compact -> expanded crossfade it carries
+    /// the shared fade value so the native timer/synth fade in place in sync with the Rune
+    /// wings instead of snapping off. Geometry never changes with opacity.
     ShowCompact {
         style: CompactMediaTimeStyle,
         geometry: CompactMediaGeometry,
         frame: MediaTimeFrame,
         synth: CompactSynth,
         time_visible: bool,
+        opacity: f32,
     },
     Hide,
 }

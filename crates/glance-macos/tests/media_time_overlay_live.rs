@@ -264,6 +264,7 @@ fn main() {
         frame: frame(36.0, 36.0 / 243.0),
         synth: CompactSynth::for_track("am-42", true, false),
         time_visible: true,
+        opacity: 1.0,
     }));
     let snapshot = media_time_overlay_snapshot().expect("compact swatch snapshot");
     assert_eq!(snapshot.font_size, 8.5);
@@ -322,6 +323,7 @@ fn main() {
         frame: hour_frame.clone(),
         synth: CompactSynth::for_track("am-42", true, false),
         time_visible: true,
+        opacity: 1.0,
     }));
     let compact_hour = media_time_overlay_snapshot().expect("compact hour frame");
     assert!(compact_hour.elapsed_hidden, "compact glyphs own the clock");
@@ -344,6 +346,7 @@ fn main() {
         frame: frame(37.0, 37.0 / 243.0),
         synth: CompactSynth::for_track("am-42", true, false),
         time_visible: true,
+        opacity: 1.0,
     }));
     let snapshot = media_time_overlay_snapshot().expect("compact again");
     assert_eq!(
@@ -453,6 +456,7 @@ fn main() {
         frame: frame(36.0, 36.0 / 243.0),
         synth: playing_synth,
         time_visible: true,
+        opacity: 1.0,
     }));
     let expected_row = compact_geometry.native_frame();
     for height in [52.0_f64, 220.0, 52.0] {
@@ -473,6 +477,7 @@ fn main() {
         frame: frame(36.0, 36.0 / 243.0),
         synth: playing_synth,
         time_visible: true,
+        opacity: 1.0,
     }));
     let snapshot = media_time_overlay_snapshot().expect("compact snapshot");
     assert!(snapshot.visible && !snapshot.hidden && snapshot.compact);
@@ -553,6 +558,7 @@ fn main() {
             frame: frame(elapsed, (elapsed / 243.0) as f32),
             synth: playing_synth,
             time_visible: true,
+            opacity: 1.0,
         }));
     }
     let snapshot = media_time_overlay_snapshot().expect("compact after ticks");
@@ -570,6 +576,7 @@ fn main() {
         frame: unknown.clone(),
         synth: playing_synth,
         time_visible: true,
+        opacity: 1.0,
     }));
     let snapshot = media_time_overlay_snapshot().expect("compact unknown elapsed");
     assert!(snapshot.compact);
@@ -587,6 +594,7 @@ fn main() {
         frame: frame(136.0, 136.0 / 243.0),
         synth: reduced,
         time_visible: true,
+        opacity: 1.0,
     }));
     let snapshot = media_time_overlay_snapshot().expect("reduced compact snapshot");
     assert_eq!(snapshot.animating_bars, 0, "Reduce Motion stops the loop");
@@ -615,6 +623,7 @@ fn main() {
         },
         synth: paused,
         time_visible: true,
+        opacity: 1.0,
     }));
     let snapshot = media_time_overlay_snapshot().expect("paused compact snapshot");
     assert_eq!(snapshot.animating_bars, 0);

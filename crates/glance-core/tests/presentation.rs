@@ -1,3 +1,4 @@
+use glance_core::config::CompactPillLayout;
 use glance_core::display::{NotchDimensions, NotchGeometry, Rect};
 use glance_core::motion::{MotionSpec, MotionSpeed};
 use glance_core::platform::PlatformCommand;
@@ -387,4 +388,212 @@ fn the_passive_monitor_arms_with_the_collapse_instead_of_after_it() {
             height: 38.0,
         }
     ));
+}
+
+/// Steady compact core rect (shoulders excluded) centered in the 680 pt canvas: the exact
+/// screen rect the compact wings occupy before and after the transition.
+fn steady_compact_core_rect(dims: NotchDimensions) -> Rect {
+    let hit = dims.hit_rect_in_canvas(NotchDimensions::OVERLAY_CANVAS_WIDTH);
+    Rect::new(
+        hit.x + dims.top_corner_radius,
+        0.0,
+        dims.core_width,
+        dims.height,
+    )
+}
+
+// REG-T185-1: see docs/regressions.md
+#[test]
+fn compact_to_expanded_crossfade_keeps_compact_put_and_never_overlaps_expanded() {
+    let geometry = NotchGeometry::macbook_pro_default();
+    for layout in [CompactPillLayout::Full, CompactPillLayout::Minimal] {
+        let compact_dims = NotchDimensions::compact_pill_for_layout(geometry, layout);
+        let steady = steady_compact_core_rect(compact_dims);
+        let mut presentation = ShellPresentation::default();
+        presentation.begin_expand_from_compact_pill(compact_dims, expanded(), 10.0);
+
+        // Priming frame: compact content is still fully present at its exact steady screen
+        // rect; the expanded body must not be visible yet.
+        let priming = presentation.crossfade(10.0, false);
+        assert_eq!(
+            priming.compact_opacity, 1.0,
+            "{layout:?}: priming must keep compact fully visible"
+        );
+        assert_eq!(
+            priming.expanded_opacity, 0.0,
+            "{layout:?}: priming must not show expanded content over the compact wings"
+        );
+        assert_eq!(
+            presentation.compact_core_rect(NotchDimensions::OVERLAY_CANVAS_WIDTH),
+            Some(steady),
+            "{layout:?}: the priming compact rect must be the steady compact rect"
+        );
+
+        presentation.advance(10.0, false);
+        let grown = presentation.advance(10.0 + PRIME_RETARGET_SECS, true);
+        assert!(grown.shape_advanced);
+        let grow_start = 10.0 + PRIME_RETARGET_SECS;
+        let duration = f64::from(MotionSpec::STANDARD.notch_enter.duration);
+
+        let mut prev_compact = 1.0_f32;
+        let mut prev_expanded = 0.0_f32;
+        for step in 0..=100_u32 {
+            let progress = step as f32 / 100.0;
+            let now = grow_start + f64::from(progress) * duration;
+            let crossfade = presentation.crossfade(now, false);
+
+            // Zero horizontal shift: the compact core rect (and therefore every wing element
+            // laid out inside it) stays at its exact steady screen coordinates, centre fixed
+            // on the canvas centre, at every progress value.
+            let rect = presentation
+                .compact_core_rect(NotchDimensions::OVERLAY_CANVAS_WIDTH)
+                .expect("compact rect during the open crossfade");
+            assert_eq!(
+                rect, steady,
+                "{layout:?} progress={progress}: compact wings must not move"
+            );
+            assert!(
+                (rect.x + rect.width * 0.5 - NotchDimensions::OVERLAY_CANVAS_WIDTH * 0.5).abs()
+                    < 1e-4,
+                "{layout:?} progress={progress}: compact centre must stay on the canvas centre"
+            );
+
+            // Compact fades monotonically 1 -> 0 and is gone by the fade-end progress.
+            assert!(
+                crossfade.compact_opacity <= prev_compact + 1e-6,
+                "{layout:?} progress={progress}: compact opacity must not rise"
+            );
+            prev_compact = crossfade.compact_opacity;
+            assert!(
+                (0.0..=1.0).contains(&crossfade.compact_opacity),
+                "{layout:?} progress={progress}: compact opacity out of range"
+            );
+            if progress >= glance_core::presentation::COMPACT_FADE_END_PROGRESS {
+                assert_eq!(
+                    crossfade.compact_opacity, 0.0,
+                    "{layout:?} progress={progress}: compact must be fully faded by fade end"
+                );
+            }
+
+            // Expanded fades in monotonically only after compact reached 0: the two are
+            // never both visible at any progress value (zero collision invariant).
+            assert!(
+                crossfade.expanded_opacity >= prev_expanded - 1e-6,
+                "{layout:?} progress={progress}: expanded opacity must not fall"
+            );
+            prev_expanded = crossfade.expanded_opacity;
+            if progress <= glance_core::presentation::COMPACT_FADE_END_PROGRESS {
+                assert_eq!(
+                    crossfade.expanded_opacity, 0.0,
+                    "{layout:?} progress={progress}: expanded must stay hidden while compact fades"
+                );
+            }
+            assert!(
+                crossfade.compact_opacity == 0.0 || crossfade.expanded_opacity == 0.0,
+                "{layout:?} progress={progress}: compact and expanded must never overlap"
+            );
+        }
+
+        let settled = presentation.crossfade(grow_start + duration, false);
+        assert_eq!(settled.compact_opacity, 0.0);
+        assert_eq!(settled.expanded_opacity, 1.0);
+    }
+}
+
+// REG-T185-1: see docs/regressions.md
+#[test]
+fn compact_to_expanded_under_reduce_motion_is_an_immediate_clean_switch() {
+    let geometry = NotchGeometry::macbook_pro_default();
+    for layout in [CompactPillLayout::Full, CompactPillLayout::Minimal] {
+        let compact_dims = NotchDimensions::compact_pill_for_layout(geometry, layout);
+        let mut presentation = ShellPresentation::default();
+        presentation.set_motion(MotionSpec::reduced());
+        presentation.begin_expand_from_compact_pill(compact_dims, expanded(), 10.0);
+
+        // At every sampled instant (priming included) Reduce Motion has already switched:
+        // compact gone, expanded present, never both visible, no slide window at all.
+        for now in [10.0, 10.0 + PRIME_RETARGET_SECS, 10.05, 11.0] {
+            let crossfade = presentation.crossfade(now, true);
+            assert_eq!(
+                crossfade.compact_opacity, 0.0,
+                "{layout:?} now={now}: Reduce Motion must not fade compact over time"
+            );
+            assert_eq!(
+                crossfade.expanded_opacity, 1.0,
+                "{layout:?} now={now}: Reduce Motion must show expanded at once"
+            );
+        }
+        // The shell itself settles directly on the expanded target (existing cf5b98b path).
+        assert_eq!(
+            presentation.dimensions_for_motion(true),
+            Some(expanded()),
+            "{layout:?}: Reduce Motion skips the priming frame"
+        );
+    }
+}
+
+// REG-T185-1: see docs/regressions.md
+#[test]
+fn expanded_to_compact_crossfade_never_overlaps_and_lands_on_the_compact_rect() {
+    let geometry = NotchGeometry::macbook_pro_default();
+    for layout in [CompactPillLayout::Full, CompactPillLayout::Minimal] {
+        let compact_dims = NotchDimensions::compact_pill_for_layout(geometry, layout);
+        let steady = steady_compact_core_rect(compact_dims);
+        let mut presentation = ShellPresentation::default();
+        presentation.begin_expand(compact_dims, expanded(), 0.0);
+        presentation.advance(0.0, false);
+        presentation.advance(PRIME_RETARGET_SECS, true);
+        assert!(presentation.begin_collapse(expanded(), compact_dims, 20.0));
+
+        let settle = MotionSpec::STANDARD.collapse_settle_secs;
+        let mut prev_expanded = 1.0_f32;
+        let mut prev_compact = 0.0_f32;
+        for step in 0..=100_u32 {
+            let progress = step as f32 / 100.0;
+            let now = 20.0 + f64::from(progress) * settle;
+            let crossfade = presentation.crossfade(now, false);
+
+            let rect = presentation
+                .compact_core_rect(NotchDimensions::OVERLAY_CANVAS_WIDTH)
+                .expect("compact landing rect during the collapse crossfade");
+            assert_eq!(
+                rect, steady,
+                "{layout:?} progress={progress}: the compact landing rect must not move"
+            );
+            assert!(
+                crossfade.expanded_opacity <= prev_expanded + 1e-6,
+                "{layout:?} progress={progress}: expanded must fade out monotonically"
+            );
+            prev_expanded = crossfade.expanded_opacity;
+            assert!(
+                crossfade.compact_opacity >= prev_compact - 1e-6,
+                "{layout:?} progress={progress}: compact must fade in monotonically"
+            );
+            prev_compact = crossfade.compact_opacity;
+            assert!(
+                crossfade.compact_opacity == 0.0 || crossfade.expanded_opacity == 0.0,
+                "{layout:?} progress={progress}: collapse must never show both contents"
+            );
+            if progress >= 0.5 {
+                assert_eq!(
+                    crossfade.expanded_opacity, 0.0,
+                    "{layout:?} progress={progress}: expanded must be gone by mid-collapse"
+                );
+            }
+            if progress <= 0.5 {
+                assert_eq!(
+                    crossfade.compact_opacity, 0.0,
+                    "{layout:?} progress={progress}: compact must stay hidden until expanded clears"
+                );
+            }
+        }
+        let landed = presentation.crossfade(20.0 + settle, false);
+        assert_eq!(landed.compact_opacity, 1.0);
+        assert_eq!(landed.expanded_opacity, 0.0);
+
+        // Reduce Motion collapse: immediate clean switch to compact values.
+        let reduced = presentation.crossfade(20.0, true);
+        assert_eq!(reduced.compact_opacity, 1.0);
+        assert_eq!(reduced.expanded_opacity, 0.0);
+    }
 }
