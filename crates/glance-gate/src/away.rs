@@ -197,7 +197,7 @@ pub fn plan_away(host: &Host, request: &AwayRequest) -> Result<AwayPlan, PlanErr
                     0,
                     "the dry run names the fact a real away run must resolve",
                     Action::Command {
-                        command: CommandSpec::new("/bin/true"),
+                        command: CommandSpec::new(portable_true_program()),
                     },
                 ),
                 reason: format!("the dry run has no {name}; a real run must resolve it"),
@@ -1117,6 +1117,17 @@ fn command_with_env(program: &str, args: &[&str], env: &[(&str, String)]) -> Com
     command
 }
 
+/// `/usr/bin/true` where it exists (macOS 27 has no `/bin/true`), else `/bin/true`. The
+/// synthetic deferred stages below carry this program; they are never executed in a dry run,
+/// but a real execution must still resolve on both hosts.
+fn portable_true_program() -> &'static str {
+    if std::path::Path::new("/usr/bin/true").exists() {
+        "/usr/bin/true"
+    } else {
+        "/bin/true"
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn synthetic_stage(
     id: &str,
@@ -1475,7 +1486,7 @@ pub fn diagnostic_plan(plan: &Plan) -> Plan {
             RECORD_MS + FINAL_MS,
             "a resumed run is diagnosis only; it can never write a record or certify a release",
             Action::Command {
-                command: CommandSpec::new("/bin/true"),
+                command: CommandSpec::new(portable_true_program()),
             },
         ),
         reason: "the run used --resume; the away certification is one uninterrupted run".to_owned(),

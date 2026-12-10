@@ -7,10 +7,54 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::plan::AwayApproval;
+use crate::rehearse::facts::Fact;
 use crate::stage::CommandSpec;
 
 /// The production app path the shell scripts refuse to drive.
 pub const PRODUCTION_PREFIX: &str = "/Applications/";
+
+/// The configured user-app bundle: `$GLANCE_USER_APP` when set and non-empty, else the
+/// production `/Applications/Glance.app`. Tests point it at a temporary Applications tree.
+pub fn configured_app_path() -> PathBuf {
+    match std::env::var_os("GLANCE_USER_APP") {
+        Some(value) if !value.is_empty() => PathBuf::from(value),
+        _ => PathBuf::from("/Applications/Glance.app"),
+    }
+}
+
+/// The `Contents/MacOS` directory for a bundle path, a `Contents/MacOS` path, or (legacy
+/// callers) a full executable path directly inside `Contents/MacOS`.
+fn macos_dir_for(path: &Path) -> PathBuf {
+    if path.file_name().is_some_and(|name| name == "MacOS") {
+        return path.to_path_buf();
+    }
+    if let Some(parent) = path.parent()
+        && parent.file_name().is_some_and(|name| name == "MacOS")
+    {
+        return parent.to_path_buf();
+    }
+    path.join("Contents/MacOS")
+}
+
+/// True when `executable` is a single-component executable directly inside
+/// `{app}/Contents/MacOS` — any name (`Glance`, `GlanceProduction`, whatever
+/// `CFBundleExecutable` names), never a subdirectory and never a sibling bundle.
+pub fn is_direct_bundle_executable(executable: &Path, app: &Path) -> bool {
+    let macos = macos_dir_for(app);
+    executable
+        .parent()
+        .is_some_and(|parent| parent == macos.as_path())
+        && executable.file_name().is_some_and(|name| !name.is_empty())
+}
+
+/// True when a `ps` command string's first token (its executable; arguments are ignored) is a
+/// direct bundle executable of `app`.
+pub fn command_runs_bundle_executable(command: &str, app: &Path) -> bool {
+    let Some(executable) = command.split_whitespace().next() else {
+        return false;
+    };
+    is_direct_bundle_executable(Path::new(executable), app)
+}
 
 /// A running Glance instance.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -144,9 +188,10 @@ pub trait UserGlance {
     fn reopen(&mut self, running: &RunningUserGlance) -> Result<(), UserGlanceError>;
 }
 
-/// The macOS adapter. It finds the production executable by an exact command path, asks that
-/// app to quit, waits for the exact pid to exit, and reopens the same app bundle in the
-/// background. It never calls `kill` with a terminating signal.
+/// The macOS adapter. It finds the production executable as a direct child of the configured
+/// bundle's `Contents/MacOS` (preferring the bundle's `CFBundleExecutable` name when its plist
+/// is readable), asks that app to quit, waits for the exact pid to exit, and reopens the same
+/// app bundle in the background. It never calls `kill` with a terminating signal.
 pub struct SystemUserGlance {
     app_path: PathBuf,
     helper: PathBuf,
@@ -157,9 +202,7 @@ pub struct SystemUserGlance {
 
 impl SystemUserGlance {
     pub fn new() -> Self {
-        let app_path = std::env::var_os("GLANCE_USER_APP")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/Applications/Glance.app"));
+        let app_path = configured_app_path();
         Self {
             app_path,
             helper: quit_helper_path(),
@@ -177,8 +220,20 @@ impl SystemUserGlance {
         }
     }
 
-    fn executable(&self) -> PathBuf {
-        self.app_path.join("Contents/MacOS/Glance")
+    /// The bundle's `CFBundleExecutable`, best-effort: a missing/unreadable plist (Linux, tests)
+    /// yields `None` and matching falls back to any direct child. Never an error.
+    fn bundle_executable_name(&self) -> Option<String> {
+        match crate::rehearse::facts::bundle_executable(&self.app_path) {
+            Fact::Known(name)
+                if !name.is_empty()
+                    && Path::new(&name)
+                        .file_name()
+                        .is_some_and(|file| file == name.as_str()) =>
+            {
+                Some(name)
+            }
+            _ => None,
+        }
     }
 }
 
@@ -198,9 +253,10 @@ impl UserGlance for SystemUserGlance {
         if !output.status.success() {
             return Err(UserGlanceError::harness("ps failed"));
         }
-        Ok(parse_running_glance(
+        Ok(parse_running_glance_preferred(
             &String::from_utf8_lossy(&output.stdout),
-            &self.executable(),
+            &self.app_path,
+            self.bundle_executable_name().as_deref(),
         ))
     }
 
@@ -410,10 +466,26 @@ fn bounded_output(
         .map_err(UserGlanceError::harness)
 }
 
-/// Find the exact production executable in `ps -axo pid=,command=` output. The first token is
-/// the executable; arguments are ignored.
-pub fn parse_running_glance(output: &str, expected: &Path) -> UserGlanceState {
-    let expected = expected.to_string_lossy();
+/// Find the user's Glance in `ps -axo pid=,command=` output: any single-component executable
+/// directly under `{app}/Contents/MacOS`, whatever `CFBundleExecutable` names it. The first
+/// token of each line is the executable; arguments are ignored, so a process that merely
+/// mentions the bundle path as an argument never matches. `app` may be the bundle path, its
+/// `Contents/MacOS` directory, or (legacy callers) a full executable path inside `MacOS`.
+/// When several direct children run, the first line wins — quit then targets that one pid
+/// only; no multi-instance behaviour is invented.
+pub fn parse_running_glance(output: &str, app: &Path) -> UserGlanceState {
+    parse_running_glance_preferred(output, app, None)
+}
+
+/// [`parse_running_glance`] with a preferred executable name (the bundle's
+/// `CFBundleExecutable`): a running direct child with that name wins over earlier lines, and
+/// any other direct child still matches when the name is absent or not running.
+fn parse_running_glance_preferred(
+    output: &str,
+    app: &Path,
+    preferred: Option<&str>,
+) -> UserGlanceState {
+    let mut candidates: Vec<RunningUserGlance> = Vec::new();
     for line in output.lines() {
         let line = line.trim_start();
         let Some((pid, rest)) = line.split_once(char::is_whitespace) else {
@@ -422,15 +494,28 @@ pub fn parse_running_glance(output: &str, expected: &Path) -> UserGlanceState {
         let Ok(pid) = pid.parse::<u32>() else {
             continue;
         };
-        let executable = rest.split_whitespace().next().unwrap_or_default();
-        if executable == expected {
-            return UserGlanceState::Running(RunningUserGlance {
-                pid,
-                executable: PathBuf::from(executable),
-            });
+        let Some(executable) = rest.split_whitespace().next() else {
+            continue;
+        };
+        let executable = PathBuf::from(executable);
+        if is_direct_bundle_executable(&executable, app) {
+            candidates.push(RunningUserGlance { pid, executable });
         }
     }
-    UserGlanceState::NotRunning
+    if let Some(name) = preferred
+        && let Some(running) = candidates.iter().find(|running| {
+            running
+                .executable
+                .file_name()
+                .is_some_and(|file| file == name)
+        })
+    {
+        return UserGlanceState::Running(running.clone());
+    }
+    match candidates.into_iter().next() {
+        Some(running) => UserGlanceState::Running(running),
+        None => UserGlanceState::NotRunning,
+    }
 }
 
 /// `kill(pid, 0)` only checks existence; it delivers no signal.
@@ -474,6 +559,161 @@ mod tests {
         assert!(!quit.args.iter().any(|arg| arg.contains("tell application")));
         assert_eq!(quit.args, vec!["4242"]);
         assert!(quit.program.ends_with("quit-glance"));
+    }
+
+    #[test]
+    fn the_glance_production_executable_is_the_running_user_glance() {
+        // The installed app's executable is whatever CFBundleExecutable names; on the user's
+        // machine that is GlanceProduction, not Glance (PID 35449 during v136-rc1-away1).
+        let output = " 35449 /Applications/Glance.app/Contents/MacOS/GlanceProduction --flag\n\
+                      13 /Users/tristan/dev/glance-v13/phase2/dist/GlanceProduction.app/Contents/MacOS/GlanceProduction\n";
+        let state = parse_running_glance(output, Path::new("/Applications/Glance.app"));
+        assert_eq!(
+            state,
+            UserGlanceState::Running(RunningUserGlance {
+                pid: 35449,
+                executable: PathBuf::from(
+                    "/Applications/Glance.app/Contents/MacOS/GlanceProduction"
+                ),
+            })
+        );
+        let UserGlanceState::Running(running) = &state else {
+            panic!("GlanceProduction is running");
+        };
+        assert_eq!(
+            running.app_bundle(),
+            Some(PathBuf::from("/Applications/Glance.app"))
+        );
+        assert_eq!(quit_command(running).args, vec!["35449"]);
+        assert_eq!(
+            reopen_command(running).args,
+            vec!["-g", "-a", "/Applications/Glance.app"]
+        );
+        let allowed = AwayApproval::new_at("the user said away", 1_766_000_000_000)
+            .expect("approval")
+            .allowing_quitting_user_glance();
+        assert_eq!(
+            plan_user_glance(&state, &allowed).expect("allowed"),
+            UserGlancePlan::QuitAndReopen
+        );
+    }
+
+    #[test]
+    fn the_glance_executable_matches_by_bundle_and_by_legacy_executable_argument() {
+        let output = " 12 /Applications/Glance.app/Contents/MacOS/Glance\n";
+        let expected = UserGlanceState::Running(RunningUserGlance {
+            pid: 12,
+            executable: PathBuf::from("/Applications/Glance.app/Contents/MacOS/Glance"),
+        });
+        assert_eq!(
+            parse_running_glance(output, Path::new("/Applications/Glance.app")),
+            expected
+        );
+        // Callers that pass the full executable path (the pre-fix convention) keep working.
+        assert_eq!(
+            parse_running_glance(
+                " 35449 /Applications/Glance.app/Contents/MacOS/GlanceProduction\n",
+                Path::new("/Applications/Glance.app/Contents/MacOS/Glance")
+            ),
+            UserGlanceState::Running(RunningUserGlance {
+                pid: 35449,
+                executable: PathBuf::from(
+                    "/Applications/Glance.app/Contents/MacOS/GlanceProduction"
+                ),
+            })
+        );
+    }
+
+    #[test]
+    fn only_a_direct_child_of_the_configured_bundle_is_the_user_glance() {
+        let bundle = Path::new("/tmp/glance-user-app-test/Applications/Glance.app");
+        let macos = "/tmp/glance-user-app-test/Applications/Glance.app/Contents/MacOS";
+        // A configured (non-/Applications) bundle: any direct child name matches.
+        assert_eq!(
+            parse_running_glance(&format!(" 42 {macos}/GlanceNext\n"), bundle),
+            UserGlanceState::Running(RunningUserGlance {
+                pid: 42,
+                executable: PathBuf::from(format!("{macos}/GlanceNext")),
+            })
+        );
+        for line in [
+            // A dev build outside /Applications is never the user's production app.
+            " 7 /Users/tristan/dev/glance-v13/phase2/dist/GlanceProduction.app/Contents/MacOS/GlanceProduction\n"
+                .to_owned(),
+            // An unrelated app in the same parent directory.
+            " 8 /tmp/glance-user-app-test/Applications/Other.app/Contents/MacOS/Other\n".to_owned(),
+            // A subdirectory of MacOS is not a direct child.
+            format!(" 9 {macos}/sub/GlanceProduction\n"),
+            // The bundle named only as another process's argument (first token is the exe).
+            format!(" 10 /usr/bin/editor {macos}/GlanceProduction\n"),
+            // A sibling whose path merely starts with the bundle's text.
+            " 11 /tmp/glance-user-app-test/Applications/Glance.app-evil/Contents/MacOS/GlanceProduction\n"
+                .to_owned(),
+        ] {
+            assert_eq!(
+                parse_running_glance(&line, bundle),
+                UserGlanceState::NotRunning,
+                "{line}"
+            );
+        }
+        assert_eq!(
+            parse_running_glance(
+                " 7 /Users/tristan/dev/glance-v13/phase2/dist/GlanceProduction.app/Contents/MacOS/GlanceProduction\n",
+                Path::new("/Applications/Glance.app")
+            ),
+            UserGlanceState::NotRunning
+        );
+    }
+
+    #[test]
+    fn the_bundle_executable_name_is_preferred_but_never_required() {
+        let output = " 1 /Applications/Glance.app/Contents/MacOS/GlanceProduction\n\
+                      2 /Applications/Glance.app/Contents/MacOS/Glance\n";
+        let app = Path::new("/Applications/Glance.app");
+        // No plist answer: the first direct child wins.
+        assert_eq!(
+            parse_running_glance_preferred(output, app, None),
+            UserGlanceState::Running(RunningUserGlance {
+                pid: 1,
+                executable: PathBuf::from(
+                    "/Applications/Glance.app/Contents/MacOS/GlanceProduction"
+                ),
+            })
+        );
+        // The plist names Glance: that process wins over the earlier line.
+        assert_eq!(
+            parse_running_glance_preferred(output, app, Some("Glance")),
+            UserGlanceState::Running(RunningUserGlance {
+                pid: 2,
+                executable: PathBuf::from("/Applications/Glance.app/Contents/MacOS/Glance"),
+            })
+        );
+        // A name that is not running falls back to the first direct child, never to nothing.
+        assert_eq!(
+            parse_running_glance_preferred(output, app, Some("GlanceMissing")),
+            UserGlanceState::Running(RunningUserGlance {
+                pid: 1,
+                executable: PathBuf::from(
+                    "/Applications/Glance.app/Contents/MacOS/GlanceProduction"
+                ),
+            })
+        );
+        assert!(is_direct_bundle_executable(
+            Path::new("/Applications/Glance.app/Contents/MacOS/GlanceProduction"),
+            app
+        ));
+        assert!(!is_direct_bundle_executable(
+            Path::new("/Applications/Glance.app/Contents/MacOS"),
+            app
+        ));
+        assert!(!command_runs_bundle_executable(
+            "/usr/bin/editor /Applications/Glance.app/Contents/MacOS/GlanceProduction",
+            app
+        ));
+        assert!(command_runs_bundle_executable(
+            "/Applications/Glance.app/Contents/MacOS/GlanceProduction --flag",
+            app
+        ));
     }
 
     #[test]

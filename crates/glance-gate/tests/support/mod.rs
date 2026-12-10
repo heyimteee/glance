@@ -71,6 +71,24 @@ pub fn host_with(root: PathBuf, home: PathBuf, os: HostOs) -> Host {
     }
 }
 
+/// `/usr/bin/true` where it exists (macOS 27 has no `/bin/true`), else `/bin/true`.
+pub fn true_program() -> &'static str {
+    if Path::new("/usr/bin/true").exists() {
+        "/usr/bin/true"
+    } else {
+        "/bin/true"
+    }
+}
+
+/// `/usr/bin/false` where it exists (macOS 27 has no `/bin/false`), else `/bin/false`.
+pub fn false_program() -> &'static str {
+    if Path::new("/usr/bin/false").exists() {
+        "/usr/bin/false"
+    } else {
+        "/bin/false"
+    }
+}
+
 pub fn command(program: &str) -> CommandSpec {
     CommandSpec {
         program: program.to_owned(),
@@ -113,7 +131,7 @@ pub fn stage(id: &str, tier: Tier, phase: Phase, likelihood: u8, cost_ms: u64) -
         stdout_path: None,
         evidence: Vec::new(),
         action: Action::Command {
-            command: command("/bin/true"),
+            command: command(true_program()),
         },
     }
 }

@@ -131,7 +131,7 @@ fn the_progress_file_creates_a_missing_parent() {
                 "one",
                 1,
                 glance_gate::stage::Action::Command {
-                    command: glance_gate::stage::CommandSpec::new("/bin/true"),
+                    command: glance_gate::stage::CommandSpec::new(fixture::true_program()),
                 },
                 None,
             )],
