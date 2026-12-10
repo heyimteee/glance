@@ -4,6 +4,7 @@ use std::time::Duration;
 use glance_core::display::{NotchDimensions, NotchGeometry};
 use glance_core::machine::{NotchConfig, NotchPhase};
 use glance_core::platform::{PlatformCommand, PlatformEvent};
+use glance_ui::music::{KEY_COMPACT_META, KEY_COMPACT_SPECTRUM};
 use glance_ui::notch_shell::{
     KEY_NOTCH_CONTENT, KEY_NOTCH_CORE, KEY_NOTCH_EXPANDED_BODY, KEY_NOTCH_SILHOUETTE,
     NotchShellState, on_key, poll, view,
@@ -777,5 +778,50 @@ fn an_explicit_park_stays_parked_when_the_monitor_rearms_inside() {
         rt.state.machine().phase(),
         NotchPhase::DeepDormant,
         "ForceDeepDormant must not synthesize an open under a parked cursor"
+    );
+}
+
+// REG-T185-1: see docs/regressions.md
+#[test]
+fn compact_wings_stay_at_their_steady_rect_while_fading_out_on_hover_expand() {
+    let (mut rt, _) = make_runtime();
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::MediaActivityChanged { active: true }, tx);
+    });
+    step_seconds(&mut rt, 0.3);
+    assert_eq!(rt.state.machine().phase(), NotchPhase::CompactPill);
+    let meta_steady = element_rect(&rt, KEY_COMPACT_META);
+    let spectrum_steady = element_rect(&rt, KEY_COMPACT_SPECTRUM);
+
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::ToggleNotch, tx);
+    });
+
+    // Sample the whole grow: whenever the compact wings are presented, their rects must be
+    // identical to steady state (zero horizontal slide) while they fade in place.
+    let mut saw_fading_compact = false;
+    for _ in 0..120 {
+        rt.frame(1.0 / 120.0);
+        if let Some((meta, _)) = rt.presented(KEY_COMPACT_META) {
+            saw_fading_compact = true;
+            rect_approx(meta, meta_steady, 0.6);
+            rect_approx(
+                element_rect(&rt, KEY_COMPACT_SPECTRUM),
+                spectrum_steady,
+                0.6,
+            );
+        }
+    }
+    assert!(
+        saw_fading_compact,
+        "the compact wings must stay presented, fading in place, during the grow"
+    );
+    assert!(
+        rt.presented(KEY_COMPACT_META).is_none(),
+        "the compact wings must be gone once the notch has expanded"
+    );
+    assert!(
+        rt.presented(KEY_NOTCH_CONTENT).is_some(),
+        "the expanded content must be present once settled"
     );
 }

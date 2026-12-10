@@ -15,6 +15,91 @@ use crate::platform::PlatformCommand;
 /// One display frame; the priming commit schedules its retarget one frame later.
 pub const PRIME_RETARGET_SECS: f64 = 1.0 / 120.0;
 
+/// Open progress at which the compact pill has fully faded out.
+///
+/// The compact wings fade in place over the first 35% of the shell grow (about 126 ms at
+/// Balanced speed on the 0.36 s `notch_enter` spring); the expanded body only becomes visible
+/// after that point, so the two contents never paint at the same time.
+pub const COMPACT_FADE_END_PROGRESS: f32 = 0.35;
+
+/// Collapse progress at which the expanded body has fully faded out.
+///
+/// On the reverse transition the expanded body fades over the first half of the collapse
+/// settle and the compact wings fade in over the second half, again never overlapping.
+pub const COLLAPSE_EXPANDED_FADE_END_PROGRESS: f32 = 0.5;
+
+/// Opacities of the compact wings and the expanded body at one transition instant.
+///
+/// Neither value ever translates its content: positions come from the fixed compact and
+/// expanded rects, and only these fades change during a transition. At every progress value
+/// at least one of the two opacities is exactly `0.0`, so the contents cannot collide.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShellCrossfade {
+    /// Opacity of the compact left/right wings (Rune elements and the native layer alike).
+    pub compact_opacity: f32,
+    /// Opacity of the expanded body.
+    pub expanded_opacity: f32,
+}
+
+impl ShellCrossfade {
+    /// Compact -> expanded at open `progress` (`0` = compact settled, `1` = expanded settled).
+    ///
+    /// Compact fades monotonically `1 -> 0` over `0..=COMPACT_FADE_END_PROGRESS`; expanded
+    /// stays at `0` until compact is gone, then fades monotonically `0 -> 1` to the end.
+    /// Under Reduce Motion the switch is immediate at every progress value.
+    pub fn open(progress: f32, reduced_motion: bool) -> Self {
+        if reduced_motion {
+            return Self {
+                compact_opacity: 0.0,
+                expanded_opacity: 1.0,
+            };
+        }
+        let progress = clamp01(progress);
+        let compact_opacity = 1.0 - clamp01(progress / COMPACT_FADE_END_PROGRESS);
+        let expanded_opacity = if progress <= COMPACT_FADE_END_PROGRESS {
+            0.0
+        } else {
+            clamp01((progress - COMPACT_FADE_END_PROGRESS) / (1.0 - COMPACT_FADE_END_PROGRESS))
+        };
+        Self {
+            compact_opacity,
+            expanded_opacity,
+        }
+    }
+
+    /// Expanded -> compact at collapse `progress` (`0` = expanded settled, `1` = compact landed).
+    ///
+    /// Expanded fades monotonically `1 -> 0` over the first half; compact stays at `0` until
+    /// expanded has cleared, then fades monotonically `0 -> 1` to the landing instant.
+    /// Under Reduce Motion the switch is immediate at every progress value.
+    pub fn close(progress: f32, reduced_motion: bool) -> Self {
+        if reduced_motion {
+            return Self {
+                compact_opacity: 1.0,
+                expanded_opacity: 0.0,
+            };
+        }
+        let progress = clamp01(progress);
+        let expanded_opacity = 1.0 - clamp01(progress / COLLAPSE_EXPANDED_FADE_END_PROGRESS);
+        let compact_opacity = clamp01(
+            (progress - COLLAPSE_EXPANDED_FADE_END_PROGRESS)
+                / (1.0 - COLLAPSE_EXPANDED_FADE_END_PROGRESS),
+        );
+        Self {
+            compact_opacity,
+            expanded_opacity,
+        }
+    }
+}
+
+fn clamp01(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
 /// Visible stage of the shell presentation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ShellPresentationMode {
@@ -63,6 +148,9 @@ pub struct ShellPresentation {
     growth_settled: bool,
     /// Shared springs and presentation gates for the active speed / Reduce Motion setting.
     motion: MotionSpec,
+    /// The grow started from the compact pill (music wings on screen), so the open crossfade
+    /// applies. Dormant/closed entrances keep the immediate body mount.
+    from_compact_pill: bool,
 }
 
 impl Default for ShellPresentation {
@@ -76,6 +164,7 @@ impl Default for ShellPresentation {
             grow_started_at: 0.0,
             growth_settled: true,
             motion: MotionSpec::STANDARD,
+            from_compact_pill: false,
         }
     }
 }
@@ -140,12 +229,111 @@ impl ShellPresentation {
         // honoured for a custom spec, but never mounts content on a still-closed shell.
         self.content_ready = self.motion.content_mount_delay_secs <= 0.0;
         self.growth_settled = false;
+        self.from_compact_pill = false;
         if already_visible {
             self.mode = ShellPresentationMode::Growing;
         } else {
             // `advance` will not retarget until a view has rendered `from`; see `advance`.
             self.mode = ShellPresentationMode::Priming;
         }
+    }
+
+    /// Starts an entrance from the compact pill: like [`Self::begin_expand`], but the compact
+    /// wings stay on screen at their exact steady rect while they fade out in place, and the
+    /// expanded body only becomes visible once they have cleared (see [`ShellCrossfade`]).
+    pub fn begin_expand_from_compact_pill(
+        &mut self,
+        from: NotchDimensions,
+        to: NotchDimensions,
+        now: f64,
+    ) {
+        self.begin_expand(from, to, now);
+        self.from_compact_pill = true;
+    }
+
+    /// Whether the current entrance started from the compact pill.
+    pub const fn from_compact_pill(&self) -> bool {
+        self.from_compact_pill
+    }
+
+    /// Open progress (`0..=1`) of the current grow at `now`, measured from the frame that
+    /// actually started the spring (after the priming frame, exactly like the settle deadline).
+    ///
+    /// Priming is progress `0` (the grow has not started); a zero-duration spring (Reduce
+    /// Motion) is already at `1`.
+    pub fn open_progress(&self, now: f64) -> f32 {
+        match self.mode {
+            ShellPresentationMode::Priming => 0.0,
+            ShellPresentationMode::Growing => {
+                let duration = f64::from(self.motion.notch_enter.duration);
+                if duration <= 0.0 {
+                    1.0
+                } else {
+                    clamp01(((now - self.grow_started_at) / duration) as f32)
+                }
+            }
+            ShellPresentationMode::Collapsing | ShellPresentationMode::Idle => 1.0,
+        }
+    }
+
+    /// Collapse progress (`0..=1`) at `now`; a zero settle (Reduce Motion) is already at `1`.
+    pub fn collapse_progress(&self, now: f64) -> f32 {
+        if self.motion.collapse_settle_secs <= 0.0 {
+            1.0
+        } else {
+            clamp01(((now - self.started_at) / self.motion.collapse_settle_secs) as f32)
+        }
+    }
+
+    /// Compact/expanded opacities at `now` under the user's motion preference.
+    ///
+    /// Entrances that did not start from the compact pill keep the established behaviour
+    /// (expanded body visible from the first frame, no compact content to fade).
+    pub fn crossfade(&self, now: f64, reduced_motion: bool) -> ShellCrossfade {
+        match self.mode {
+            ShellPresentationMode::Priming | ShellPresentationMode::Growing => {
+                if self.from_compact_pill {
+                    ShellCrossfade::open(self.open_progress(now), reduced_motion)
+                } else {
+                    ShellCrossfade {
+                        compact_opacity: 0.0,
+                        expanded_opacity: 1.0,
+                    }
+                }
+            }
+            ShellPresentationMode::Collapsing => {
+                ShellCrossfade::close(self.collapse_progress(now), reduced_motion)
+            }
+            ShellPresentationMode::Idle => ShellCrossfade {
+                compact_opacity: 0.0,
+                expanded_opacity: 1.0,
+            },
+        }
+    }
+
+    /// The compact core rect (shoulders excluded) in a canvas of `canvas_width`, at the exact
+    /// screen position the compact wings occupy in steady state.
+    ///
+    /// During a compact-sourced grow this is the `from` rect for the whole transition; during
+    /// a collapse it is the `to` (landing) rect. It never depends on `now`, so wing elements
+    /// pinned inside it cannot shift while the shell springs around them.
+    pub fn compact_core_rect(&self, canvas_width: f32) -> Option<Rect> {
+        let dims = match self.mode {
+            ShellPresentationMode::Priming | ShellPresentationMode::Growing
+                if self.from_compact_pill =>
+            {
+                self.from
+            }
+            ShellPresentationMode::Collapsing => self.to,
+            _ => return None,
+        };
+        let hit = dims.hit_rect_in_canvas(canvas_width);
+        Some(Rect::new(
+            hit.x + dims.top_corner_radius,
+            hit.y,
+            dims.core_width,
+            dims.height,
+        ))
     }
 
     /// Starts a collapse toward `to`, which is rendered immediately while the overlay keeps
@@ -161,6 +349,7 @@ impl ShellPresentation {
         // Keep the body mounted while the shell shrinks. It is laid out at the expanded size
         // and clipped to the shrinking core, so it stays put instead of sliding right.
         self.growth_settled = true;
+        self.from_compact_pill = false;
         self.mode = ShellPresentationMode::Collapsing;
         true
     }
@@ -170,6 +359,7 @@ impl ShellPresentation {
         self.mode = ShellPresentationMode::Idle;
         self.content_ready = false;
         self.growth_settled = true;
+        self.from_compact_pill = false;
     }
 
     /// Advances one frame and reports the work that became due.

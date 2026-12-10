@@ -50,6 +50,9 @@ pub const KEY_NOTCH_PANE_DIVIDER: &str = "notch-pane-divider";
 /// The expanded body's fixed-size frame, centered in the growing/shrinking shell and clipped
 /// to it so the content never spills or slides sideways.
 pub const KEY_NOTCH_EXPANDED_BODY: &str = "notch-expanded-body";
+/// The compact wings pinned at their exact steady rect during the compact<->expanded
+/// crossfade, outside the flexing core so they fade in place with zero horizontal shift.
+pub const KEY_NOTCH_COMPACT_FADE_OVERLAY: &str = "notch-compact-fade-overlay";
 pub const KEY_NOTCH_DROP_READY_RIM: &str = "notch-drop-ready-rim";
 pub const KEY_NOTCH_SETTINGS_BTN: &str = "notch-settings-btn";
 /// The one matched Home/Shelf underline that flies between the two tab slots.
@@ -114,6 +117,9 @@ pub struct NotchShellState {
     prime_frame_mark: u64,
     /// Last Reduce Motion value observed by `view`; read by dispatch/collapse/spectrum paths.
     reduced_motion: Cell<bool>,
+    /// Last timeline instant observed by `poll`/`dispatch`/`on_layout_tx`; `view` reads it to
+    /// place the compact<->expanded crossfade (the `Cx` passed to `view` carries no clock).
+    last_now: Cell<f64>,
     /// Collapse commands held until the shell has shrunk into its target shape.
     deferred_collapse: Vec<PlatformCommand>,
     /// Closed shell held for one settled frame before an explicit park hides the overlay.
@@ -160,6 +166,7 @@ impl NotchShellState {
             frames_built: Cell::new(0),
             prime_frame_mark: 0,
             reduced_motion: Cell::new(false),
+            last_now: Cell::new(0.0),
             deferred_collapse: Vec::new(),
             park_settle_frames: 0,
             park_settle_dims: None,
@@ -203,6 +210,7 @@ impl NotchShellState {
             frames_built: Cell::new(0),
             prime_frame_mark: 0,
             reduced_motion: Cell::new(false),
+            last_now: Cell::new(0.0),
             deferred_collapse: Vec::new(),
             park_settle_frames: 0,
             park_settle_dims: None,
@@ -300,19 +308,37 @@ impl NotchShellState {
         self.music_visuals.compact_left_opacity()
     }
 
+    /// The compact<->expanded crossfade at the last observed timeline instant.
+    fn crossfade_now(&self) -> glance_core::presentation::ShellCrossfade {
+        self.presentation
+            .crossfade(self.last_now.get(), self.reduced_motion.get())
+    }
+
     /// Whether this frame should hand the compact left wing to the native layer.
     ///
-    /// True only for a settled compact pill with a track, a native sink and no battery alert or
-    /// full-screen auto-hide. The presentation must be idle: during an expand/collapse the Rune
-    /// fallback owns the wing until the shell lands.
+    /// True for a settled compact pill with a track, a native sink and no battery alert or
+    /// full-screen auto-hide. During a compact-sourced grow the native layer additionally
+    /// stays visible at its exact steady frame while it fades out in sync with the Rune
+    /// wings (opacity carried on every `ShowCompact`); once the fade reaches `0` the generic
+    /// refresh hides it. Collapses keep the established behaviour: the native wing returns
+    /// when the shell lands, at full opacity, over the Rune fallback that faded in.
     pub fn native_compact_media_visible(&self) -> bool {
-        self.native_media_time_sink.is_some()
-            && self.machine.is_compact_pill()
+        if self.native_media_time_sink.is_none()
+            || self.machine.battery().has_active_alert()
+            || self.machine.is_fullscreen_auto_hidden()
+            || self.machine.media().track().is_none()
+        {
+            return false;
+        }
+        if self.machine.is_compact_pill()
             && self.machine.automatic_music_pill_enabled()
-            && !self.machine.battery().has_active_alert()
-            && !self.machine.is_fullscreen_auto_hidden()
             && !self.presentation.is_visible()
-            && self.machine.media().track().is_some()
+        {
+            return true;
+        }
+        self.presentation.from_compact_pill()
+            && (self.presentation.is_priming() || self.presentation.is_growing())
+            && self.crossfade_now().compact_opacity > 0.0
     }
 
     /// Whether the native compact left wing accepted the last frame (Rune wing hidden).
@@ -329,8 +355,20 @@ impl NotchShellState {
         let mut spectrum = self.native_compact_spectrum?;
         // Anchor both the synth bars and the clock row to the pill's authoritative vertical centre
         // (`dims.height * 0.5`) rather than Rune's transient `on_layout_tx` y (which can report a
-        // stale ceiling/floor offset during a track change or collapse/resize frame).
-        let pill_centre = self.machine.dimensions().height * 0.5;
+        // stale ceiling/floor offset during a track change or collapse/resize frame). During a
+        // compact-sourced grow the machine already reports expanded dimensions, so the centre
+        // comes from the pinned compact rect instead — the same steady centre either way.
+        let pill_centre = match self
+            .presentation
+            .compact_core_rect(NotchDimensions::OVERLAY_CANVAS_WIDTH)
+        {
+            Some(rect)
+                if self.presentation.from_compact_pill() || self.presentation.is_collapsing() =>
+            {
+                rect.y + rect.height * 0.5
+            }
+            _ => self.machine.dimensions().height * 0.5,
+        };
         spectrum.y = pill_centre - spectrum.height * 0.5;
         if self.machine.app_config().compact_pill_layout == CompactPillLayout::Minimal {
             return Some(CompactMediaGeometry::synth_only(spectrum));
@@ -375,6 +413,7 @@ impl NotchShellState {
     }
 
     fn on_compact_layout_changed(&mut self, tx: &mut Tx) {
+        self.last_now.set(tx.clock());
         self.refresh_native_media_time(tx.clock(), true);
         if let Some(due) = self.next_media_time_due {
             tx.wake_at(due);
@@ -534,6 +573,15 @@ impl NotchShellState {
         let synth = CompactSynth::for_track(&track_id, playing, self.reduced_motion.get());
         let mut style = self.native_compact_style.clone();
         style.font_size = geometry.font_size;
+        // Steady state is fully opaque; only a compact-sourced grow carries a fade value, so
+        // the native timer/synth dim in place with the Rune wings instead of snapping off.
+        let opacity = if self.presentation.is_visible() && self.presentation.from_compact_pill() {
+            self.presentation
+                .crossfade(now, self.reduced_motion.get())
+                .compact_opacity
+        } else {
+            1.0
+        };
         let update = MediaTimeUpdate::ShowCompact {
             style,
             geometry,
@@ -541,6 +589,7 @@ impl NotchShellState {
             synth,
             time_visible: self.machine.app_config().compact_pill_layout
                 != CompactPillLayout::Minimal,
+            opacity,
         };
         if force || self.native_media_time_last.as_ref() != Some(&update) {
             let accepted = sink(update.clone());
@@ -932,6 +981,7 @@ impl NotchShellState {
     /// Dispatches one [`PlatformEvent`] through [`NotchMachine`], scheduling one-shot
     /// Rune clock wakes for timers and forwarding platform commands to the installed sink.
     pub fn dispatch(&mut self, event: PlatformEvent, tx: &mut Tx) -> bool {
+        self.last_now.set(tx.clock());
         let prev_phase = self.machine.phase();
         let prev_dims = self.machine.dimensions();
         let prev_geom = self.machine.geometry();
@@ -1124,8 +1174,21 @@ impl NotchShellState {
             self.park_settle_dims = None;
             let now = tx.clock();
             self.wake_trace.begin_if_idle(prev_phase, now);
-            self.presentation
-                .begin_expand(prev_dims, self.machine.dimensions(), now);
+            // A music compact pill crossfades in place (wings pinned at their steady rect,
+            // expanded body held until they clear); every other entrance keeps the immediate
+            // body mount. A battery-alert pill is not the music wings, so it is excluded.
+            let from_compact_music =
+                prev_phase == NotchPhase::CompactPill && !self.machine.battery().has_active_alert();
+            if from_compact_music {
+                self.presentation.begin_expand_from_compact_pill(
+                    prev_dims,
+                    self.machine.dimensions(),
+                    now,
+                );
+            } else {
+                self.presentation
+                    .begin_expand(prev_dims, self.machine.dimensions(), now);
+            }
             if self.presentation.is_priming() {
                 // A poll may run before Rune renders this commit; the mark proves the frame
                 // that renders `from` happened before `advance` may retarget to the grow.
@@ -1358,6 +1421,7 @@ impl NotchShellState {
     /// while visible and actively playing (zero wakes and zero GPU submits when paused/dormant).
     pub fn poll_timers(&mut self, now: f64, tx: &mut Tx) -> bool {
         const EPS: f64 = 1e-6;
+        self.last_now.set(now);
         let mut changed = false;
 
         // Reduce Motion may change while the shell is already awake. `view` records it in the
@@ -1411,6 +1475,20 @@ impl NotchShellState {
             if let Some(due) = self.next_media_time_due {
                 tx.wake_at(due);
             }
+            changed = true;
+        }
+
+        // Compact -> expanded crossfade: step the native timer/synth opacity with the Rune
+        // wings for the first ~35% of the grow, at display cadence, only while the fade
+        // window is open. This is bounded transition work (the shell spring is animating
+        // anyway); steady compact playing still arms no Rune wake at all.
+        if self.presentation.from_compact_pill()
+            && (self.presentation.is_priming() || self.presentation.is_growing())
+            && !reduced_motion
+            && self.presentation.open_progress(now) < 1.0
+        {
+            self.refresh_native_media_time(now, true);
+            tx.wake_at(now + 1.0 / 120.0);
             changed = true;
         }
 
@@ -1679,6 +1757,29 @@ pub fn view(state: &NotchShellState, cx: &mut Cx<NotchShellState>) -> El {
             });
     let show_compact_body = !expanded && !state.presentation.is_visible() && park_settle.is_none();
 
+    // Compact<->expanded crossfade: only a compact-sourced grow, or a collapse landing on
+    // the music compact pill, crossfades. The wings stay pinned at their exact steady rect
+    // (never inside the flexing core) while the expanded body is leaf-dimmed by the same
+    // step; at every progress at least one side is exactly 0, so nothing slides or collides.
+    let battery_alert = state.machine.battery().has_active_alert();
+    let collapse_to_compact = state.presentation.is_collapsing()
+        && state.machine.phase() == NotchPhase::CompactPill
+        && !battery_alert;
+    let crossfade_applies = (state.presentation.from_compact_pill()
+        && (state.presentation.is_priming() || state.presentation.is_growing())
+        && !battery_alert)
+        || collapse_to_compact;
+    let crossfade = if crossfade_applies {
+        state
+            .presentation
+            .crossfade(state.last_now.get(), reduced_motion)
+    } else {
+        glance_core::presentation::ShellCrossfade {
+            compact_opacity: 0.0,
+            expanded_opacity: 1.0,
+        }
+    };
+
     let top_r = dims.top_corner_radius;
     let bottom_r = dims.bottom_corner_radius;
     let shell_spring = if park_settle.is_some() {
@@ -1716,7 +1817,13 @@ pub fn view(state: &NotchShellState, cx: &mut Cx<NotchShellState>) -> El {
         core = core.border_sides([0.0, 1.0, 1.0, 1.0], theme::notch::hairline());
     }
     if show_expanded_body {
-        let body = expanded_body_frame(state, motion, reduced_motion, body_during_collapse);
+        let body = expanded_body_frame(
+            state,
+            motion,
+            reduced_motion,
+            body_during_collapse,
+            crossfade.expanded_opacity,
+        );
         core = core.child(body);
     } else if show_compact_body {
         if state.machine.battery().has_active_alert() {
@@ -1774,6 +1881,22 @@ pub fn view(state: &NotchShellState, cx: &mut Cx<NotchShellState>) -> El {
         .items_center()
         .justify_start()
         .child(silhouette);
+    if crossfade_applies
+        && crossfade.compact_opacity > 0.0
+        && let Some(rect) = state
+            .presentation
+            .compact_core_rect(NotchDimensions::OVERLAY_CANVAS_WIDTH)
+    {
+        root = root.child(
+            el().key(KEY_NOTCH_COMPACT_FADE_OVERLAY)
+                .pin(Some(rect.x), Some(rect.y), None, None)
+                .w(rect.width)
+                .h(rect.height)
+                .transition(Transition::none())
+                .child(music::compact_pill_view(state))
+                .dim(crossfade.compact_opacity),
+        );
+    }
     if expanded {
         root = root.on_window_focus(|s: &mut NotchShellState, focused, tx| {
             if !focused {
@@ -1855,6 +1978,7 @@ fn expanded_body_frame(
     motion: MotionSpec,
     reduced_motion: bool,
     inert: bool,
+    expanded_opacity: f32,
 ) -> El {
     let target = NotchDimensions::expanded();
     // The priming frame draws the body 5 pt low; the retarget frame moves it to 0 and the
@@ -1881,6 +2005,12 @@ fn expanded_body_frame(
         .offset_motion(motion.content_reveal)
         .transition(Transition::none())
         .child(body);
+    if expanded_opacity < 1.0 {
+        // Compact crossfade only: leaf-dim every paint (no group layer, no layout change)
+        // so the body stays mounted at its fixed rect but invisible until the compact
+        // wings have fully faded. Non-crossfade entrances never reach this branch.
+        frame = frame.dim(expanded_opacity);
+    }
     if inert {
         frame = frame.inert();
     }
