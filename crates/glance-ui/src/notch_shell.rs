@@ -1893,7 +1893,11 @@ pub fn view(state: &NotchShellState, cx: &mut Cx<NotchShellState>) -> El {
                 .w(rect.width)
                 .h(rect.height)
                 .transition(Transition::none())
-                .child(music::compact_pill_view(state))
+                // Land the wings' entrance at once (presence 1 from the first frame, like
+                // the expanded body's `instant_changes` mount below): the crossfade's
+                // `dim` alone must drive their opacity, or Rune's default 0.3 s enter
+                // fade would multiply it and snap the wings near-invisible at the click.
+                .child(music::compact_pill_view(state).instant_changes())
                 .dim(crossfade.compact_opacity),
         );
     }

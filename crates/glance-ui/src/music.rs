@@ -25,8 +25,8 @@ use glance_core::motion::MotionSpec;
 use glance_core::platform::PlatformEvent;
 use glance_core::telemetry::set_artwork_rgba_bytes;
 use rune::{
-    Color, Cursor, Drag, El, Live, LiveText, Phase, Pixels, SurfaceFit, Tx, col, el, memo, row,
-    spacer, text,
+    Color, Cursor, Drag, El, Live, LiveText, Phase, Pixels, SurfaceFit, Transition, Tx, col, el,
+    memo, row, spacer, text,
 };
 
 use crate::notch_shell::NotchShellState;
@@ -666,8 +666,15 @@ pub fn compact_pill_view(state: &NotchShellState) -> El {
             .child(time_cluster)
     };
 
+    // No presence transition on the subtree root: when the whole pill leaves (the
+    // compact->expanded crossfade takes over in the pinned overlay, or the shell
+    // parks), the wings must unmount in the same frame instead of playing Rune's
+    // default 0.24 s exit fade while their parented rect slides with the flexing
+    // core (the REG-T185-1 left-slide ghost). Descendants keep their own mount
+    // fades when the pill itself first appears.
     let mut root = row()
         .key("notch-compact-inner")
+        .transition(Transition::none())
         .label(
             media
                 .track()
