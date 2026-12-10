@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod alloc_gate;
+pub mod autofill;
 pub mod background;
 pub mod battery;
 pub mod calendar;
