@@ -238,6 +238,22 @@ static BOOL vp_command(NSString *line, NSDictionary **result) {
         uint32_t wid = (uint32_t)[tokens[1] longLongValue];
         if (gSky.get_tags) gSky.get_tags(gSky.main_cid(), wid, tags, 64);
         out[@"result"] = @{ @"window": @(wid), @"tags0": @(tags[0]), @"tags1": @(tags[1]) };
+    } else if ([verb isEqualToString:@"inject-cg"] && tokens.count >= 3) {
+        // In-process delivery for off-console (Stage) sessions: the driver serialises the exact
+        // CGEvent it would have posted with CGEventPostToPid, plus its source tag (serialisation
+        // does not keep kCGEventSourceUserData).
+        int64_t tag = [tokens[1] longLongValue];
+        NSData *data = [[NSData alloc] initWithBase64EncodedString:tokens[2] options:0];
+        CGEventRef event = data ? CGEventCreateFromData(NULL, (__bridge CFDataRef)data) : NULL;
+        if (event) {
+            BOOL posted = vp_inject_event(event, tag);
+            out[@"result"] = @{ @"type": @(CGEventGetType(event)), @"posted": @(posted) };
+            ok = posted;
+            CFRelease(event);
+        } else {
+            ok = NO;
+            out[@"error"] = @"bad_event_data";
+        }
     } else if ([verb isEqualToString:@"windows"]) {
         NSMutableArray *windows = [NSMutableArray array];
         for (NSWindow *window in NSApp.windows) {

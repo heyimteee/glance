@@ -86,7 +86,57 @@ static BOOL vp_is_mouse(NSEventType type) {
     }
 }
 
+BOOL vp_inject_inproc(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *value = getenv("GLANCE_VINJECT");
+        cached = (value && strcmp(value, "inproc") == 0) ? 1 : 0;
+    }
+    return cached == 1;
+}
+
+static NSMutableDictionary<NSNumber *, NSNumber *> *gInjectedTags;
+
+BOOL vp_inject_event(CGEventRef event, int64_t tag) {
+    static uint64_t last = 0;
+    uint64_t stamp = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (stamp <= last) stamp = last + 1000;   // strictly increasing, 1 us apart at least
+    last = stamp;
+    CGEventRef copy = CGEventCreateCopy(event);
+    if (!copy) return NO;
+    CGEventSetTimestamp(copy, stamp);
+    NSEvent *ns = [NSEvent eventWithCGEvent:copy];
+    CFRelease(copy);
+    if (!ns) {
+        vp_log_event(@"inject_failed", @{ @"reason": @"eventWithCGEvent" });
+        return NO;
+    }
+    if (!gInjectedTags) gInjectedTags = [NSMutableDictionary dictionary];
+    if (gInjectedTags.count > 4096) [gInjectedTags removeAllObjects];   // never grows unbounded
+    gInjectedTags[@(ns.timestamp)] = @(tag);
+    [NSApp postEvent:ns atStart:NO];
+    return YES;
+}
+
+void vp_post_self(CGEventRef event) {
+    if (vp_inject_inproc() &&
+        vp_inject_event(event, CGEventGetIntegerValueField(event, kCGEventSourceUserData))) {
+        return;
+    }
+    CGEventPostToPid(getpid(), event);
+}
+
 static int64_t vp_event_tag(NSEvent *event) {
+    // An event this process injected itself carries its tag in the side table: AppKit's
+    // CGEvent -> NSEvent -> queue round trip does not preserve kCGEventSourceUserData.
+    if (gInjectedTags.count) {
+        NSNumber *key = @(event.timestamp);
+        NSNumber *injected = gInjectedTags[key];
+        if (injected) {
+            [gInjectedTags removeObjectForKey:key];
+            return injected.longLongValue;
+        }
+    }
     CGEventRef cg = event.CGEvent;
     return cg ? CGEventGetIntegerValueField(cg, kCGEventSourceUserData) : 0;
 }
@@ -150,7 +200,7 @@ static void vp_repost_mouse(NSEventType type, CGPoint topLeftPoint, NSWindow *wi
     CGEventSetLocation(out, topLeftPoint);
     vp_set_window_fields(out, window, topLeftPoint);
     CGEventSetIntegerValueField(out, kCGEventSourceUserData, VP_TAG_LOCAL);
-    CGEventPostToPid(getpid(), out);
+    vp_post_self(out);
     CFRelease(out);
 }
 
@@ -168,7 +218,7 @@ static void vp_repost_scroll(NSEvent *event, CGPoint topLeftPoint, NSWindow *win
     if (local) {
         [window sendEvent:local];
     } else {
-        CGEventPostToPid(getpid(), out);
+        vp_post_self(out);
     }
     CFRelease(out);
 }

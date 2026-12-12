@@ -52,6 +52,22 @@ func sendCommand(_ session: VSSession, _ line: String, timeout: Double = 8.0) th
     return object
 }
 
+/// Fire-and-forget FIFO command (ordering is kept by the single FIFO reader). Used for injected
+/// input, where waiting for each `cmd_done` would distort the driver's step timing.
+func sendCommandNoWait(_ session: VSSession, _ line: String) {
+    let seqURL = URL(fileURLWithPath: session.runDir).appendingPathComponent("cmd.seq")
+    let old = (try? String(contentsOf: seqURL, encoding: .utf8)).flatMap { UInt64($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? 0
+    let id = old + 1
+    try? "\(id)".write(to: seqURL, atomically: true, encoding: .utf8)
+    let fd = open(session.fifoPath, O_WRONLY | O_NONBLOCK)
+    guard fd >= 0 else { return }
+    let payload = "\(id) \(line)\n"
+    payload.withCString { pointer in
+        _ = write(fd, pointer, strlen(pointer))
+    }
+    close(fd)
+}
+
 func startSession(appPath: String, id: String, hidden: Bool, dylib: String,
                   activationDebug: String? = nil, tracking: Bool = true,
                   pixelRule: Bool = true, extraEnv: [String: String] = [:],
@@ -135,6 +151,15 @@ func startSession(appPath: String, id: String, hidden: Bool, dylib: String,
     }
     environment["HOME"] = home.path
     environment["GLANCE_DATA_DIR"] = dataDir.path
+    // A Stage test session runs on a notch-less virtual display; the simulated notch describes
+    // that host display (harness builds only), so it is the one GLANCE_ variable passed through.
+    if let simulatedNotch = ProcessInfo.processInfo.environment["GLANCE_SIMULATED_NOTCH"] {
+        environment["GLANCE_SIMULATED_NOTCH"] = simulatedNotch
+    }
+    // Stage sessions: deliver driver input in-process (see VSDriver.deliver).
+    if ProcessInfo.processInfo.environment["VSESSION_INJECT"] == "inproc" {
+        environment["GLANCE_VINJECT"] = "inproc"
+    }
     // Harness placement: QA_DIR also keeps the overlay's QA lifecycle (the prototype's working
     // setup). The activation scenario opts into the old activation path explicitly. A scenario
     // that must exercise the shipped Settings focus path passes `settingsQa: false`: the QA

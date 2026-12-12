@@ -12,4 +12,15 @@ BOOL vp_events_install(void);
 NSPoint vp_virtual_location(void);
 NSUInteger vp_virtual_buttons(void);
 
+// Delivers a tagged event to this process. Normally CGEventPostToPid(getpid()); with
+// GLANCE_VINJECT=inproc (a Stage test session: macOS drops CGEventPostToPid for apps whose
+// session is not on the console) it goes through this app's own event queue instead, where the
+// dequeue hook handles it exactly like a posted event. Main thread only.
+void vp_post_self(CGEventRef event);
+BOOL vp_inject_inproc(void);
+// Posts `event` through this app's own queue with source tag `tag`. AppKit's CGEvent -> NSEvent ->
+// queue round trip keeps neither kCGEventSourceUserData nor a timestamp, so each injected event
+// gets a unique timestamp and the dequeue hook looks its tag up by that. Main thread only.
+BOOL vp_inject_event(CGEventRef event, int64_t tag);
+
 #endif

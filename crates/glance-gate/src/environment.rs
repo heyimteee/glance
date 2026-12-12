@@ -20,6 +20,10 @@ const ALLOWLIST_EXACT: &[&str] = &[
     "RUSTUP_HOME",
     "CARGO_TARGET_DIR",
     "CARGO_BUILD_JOBS",
+    // Stage host description (a hidden macOS test session on a notch-less virtual display):
+    "GLANCE_STAGE",
+    "VSESSION_INJECT",
+    "GLANCE_SIMULATED_NOTCH",
 ];
 
 /// Allowlisted values that can change what a stage observes, so they are key inputs.
@@ -28,6 +32,11 @@ const ALLOWLIST_EXACT: &[&str] = &[
 /// virtual-session cache path the scripts check. `LANG`/`LC_*` can change locale-sensitive
 /// output. `DEVELOPER_DIR` selects the Xcode toolchain, and `CARGO_HOME`/`RUSTUP_HOME`/
 /// `CARGO_TARGET_DIR` select the Rust toolchain and artifacts a script builds with.
+///
+/// `GLANCE_STAGE`, `VSESSION_INJECT` and `GLANCE_SIMULATED_NOTCH` describe a Stage host (input
+/// delivered in-process because macOS drops CGEventPostToPid off-console; a simulated notch on a
+/// virtual display). They change what a stage observes, so a pass stored on the console never
+/// stands in for a Stage run and vice versa.
 ///
 /// `USER`, `LOGNAME`, `SHELL`, `TMPDIR` and `CARGO_BUILD_JOBS` are passed but not keyed: they
 /// change identity, a temp location or build parallelism, not the pass/fail a stage observes.
@@ -38,6 +47,9 @@ const KEYED_EXACT: &[&str] = &[
     "CARGO_HOME",
     "RUSTUP_HOME",
     "CARGO_TARGET_DIR",
+    "GLANCE_STAGE",
+    "VSESSION_INJECT",
+    "GLANCE_SIMULATED_NOTCH",
 ];
 
 /// Names reported once when dropped. `RUNE_*`/`DYLD_*` and everything else are dropped silently.
