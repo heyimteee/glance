@@ -129,13 +129,12 @@ void vp_post_self(CGEventRef event) {
 static int64_t vp_event_tag(NSEvent *event) {
     // An event this process injected itself carries its tag in the side table: AppKit's
     // CGEvent -> NSEvent -> queue round trip does not preserve kCGEventSourceUserData.
+    // Entries are not removed on lookup: the same event can pass both dequeue hooks (the public
+    // call runs through the private twin), and both passes must see the same tag. Timestamps are
+    // unique per injected event; the table is cleared when it exceeds its bound.
     if (gInjectedTags.count) {
-        NSNumber *key = @(event.timestamp);
-        NSNumber *injected = gInjectedTags[key];
-        if (injected) {
-            [gInjectedTags removeObjectForKey:key];
-            return injected.longLongValue;
-        }
+        NSNumber *injected = gInjectedTags[@(event.timestamp)];
+        if (injected) return injected.longLongValue;
     }
     CGEventRef cg = event.CGEvent;
     return cg ? CGEventGetIntegerValueField(cg, kCGEventSourceUserData) : 0;
