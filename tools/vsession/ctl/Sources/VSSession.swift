@@ -247,7 +247,16 @@ func startSession(appPath: String, id: String, hidden: Bool, dylib: String,
         try? stopSession(session)
         throw fail("app has no window after 12 s")
     }
-    let preflight = try sendCommand(session, "preflight", timeout: 10)
+    // The first window is often the status item; the hidden notch window can follow a moment
+    // later (seen in Stage sessions). Retry preflight briefly so that race is not a failure; a
+    // window that never arrives still fails after the deadline.
+    var preflight = try sendCommand(session, "preflight", timeout: 10)
+    let preflightDeadline = Date().addingTimeInterval(6)
+    while ((preflight["result"] as? [String: Any])?["ok"] as? Bool) != true,
+          Date() < preflightDeadline {
+        Thread.sleep(forTimeInterval: 0.5)
+        preflight = try sendCommand(session, "preflight", timeout: 10)
+    }
     guard let result = preflight["result"] as? [String: Any],
           (result["ok"] as? Bool) == true else {
         try? stopSession(session)
