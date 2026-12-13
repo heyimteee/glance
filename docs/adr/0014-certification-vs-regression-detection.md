@@ -1,6 +1,6 @@
 # ADR 0014 — Certification vs regression detection for gate performance
 
-- Status: Proposed. Needs the owner's approval: it changes what a Stage Host's gate certifies.
+- Status: Accepted (owner approved 2026-12-14). Implementation in progress on PR #185.
   No ceiling in `release.toml` changes.
 - Date: 2026-12-14
 - Ticket: PR #185 (Stage Host)

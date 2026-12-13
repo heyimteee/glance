@@ -66,7 +66,7 @@ pub(super) fn artifact_paths(check: &ArtifactCheck) -> Vec<PathBuf> {
         | ArtifactCheck::HiddenMemoryDeferred { compare: path }
         | ArtifactCheck::Contains { path, .. } => vec![PathBuf::from(path)],
         ArtifactCheck::VisibleSettingsOutcome { log, .. }
-        | ArtifactCheck::SettingsVerdict { log } => vec![PathBuf::from(log)],
+        | ArtifactCheck::SettingsVerdict { log, .. } => vec![PathBuf::from(log)],
         ArtifactCheck::SettingsCompareDeferred { path } => vec![PathBuf::from(path)],
         ArtifactCheck::HiddenSettingsSummary { summary, gate_log } => {
             vec![PathBuf::from(summary), PathBuf::from(gate_log)]

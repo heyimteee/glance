@@ -45,6 +45,9 @@ pub const REAL_CURSOR_ROUND_MS: u64 = 23_800;
 
 const SETTINGS_VISIBLE_MS: u64 = 194_000;
 const WINDOW_ORDER_MS: u64 = 10_000;
+/// ADR 0014 A/B: 2 warm-up + 24 pairs of two ~25 s quick runs, plus the baseline build when it is
+/// not cached. The timeout allows the one-time extension to 60 pairs.
+const SETTINGS_AB_MS: u64 = 1_500_000;
 const ORACLE_MS: u64 = 30_000;
 const PEER_TIE_MS: u64 = 30_000;
 const FIDELITY_MS: u64 = 30_000;
@@ -465,6 +468,7 @@ fn away_stages(host: &Host, request: &AwayRequest, facts: &AwayFacts, out: &str)
         "GATE done is present and every GATE fail is the two known from v1.3.4",
         ArtifactCheck::SettingsVerdict {
             log: format!("{out}/settings-visible.log"),
+            relative_timing: host.profile == crate::plan::HostProfile::Stage,
         },
         FailureClass::Product,
     ));
@@ -531,6 +535,46 @@ fn away_stages(host: &Host, request: &AwayRequest, facts: &AwayFacts, out: &str)
         FailureClass::Harness,
     ));
 
+    if host.profile == crate::plan::HostProfile::Stage {
+        // ADR 0014: a Stage Host's timing verdict is a paired A/B against the baseline build.
+        stages.push(
+            draft(
+                "away.settings.ab",
+                "Settings timing and memory vs the baseline (paired A/B)",
+                Tier::Visible,
+                StageGroup::AwaySettings,
+                7,
+                SETTINGS_AB_MS,
+                4,
+                "the candidate's Settings timings and open memory are not worse than the baseline \
+                 build's beyond the ADR 0014 thresholds, measured interleaved in this session",
+                &[],
+                false,
+                command_with_env(
+                    &host.root.join("scripts/gate-ab-stage.sh").to_string_lossy(),
+                    &[&fixed, &format!("{out}/settings-ab")],
+                    &exported,
+                ),
+            )
+            .inputs(vec![
+                Input::Script("scripts/gate-ab-stage.sh".to_owned()),
+                Input::Script("scripts/gate-ab.sh".to_owned()),
+                Input::Script("scripts/gate-ab-build.sh".to_owned()),
+                Input::Script("scripts/gate_ab_stats.py".to_owned()),
+                Input::App(AppRole::Fixed),
+            ])
+            .stdout(Some(format!("{out}/settings-ab.txt")))
+            .evidence(format!("{out}/settings-ab/verdict.json"))
+            .unstorable("a paired comparison measured in this session")
+            .failure_class(FailureClass::Product)
+            // 2: usage/harness, 4: too few valid pairs, 65: the baseline cannot measure itself.
+            .exit_class(2, FailureClass::Harness)
+            .exit_class(4, FailureClass::Harness)
+            .exit_class(65, FailureClass::Harness)
+            .timeout(SETTINGS_AB_MS * 3)
+            .build(),
+        );
+    }
     stages.push(focus_stage(
         "away.focus.start",
         "record the front app baseline",

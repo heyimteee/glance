@@ -690,7 +690,7 @@ fn no_visible_measurement_runs_with_the_settings_level_override() {
 }
 
 #[test]
-fn a_stage_host_leaves_out_the_users_quiet_window_and_keeps_every_other_away_stage() {
+fn a_stage_host_swaps_certification_for_the_paired_ab_and_keeps_every_other_away_stage() {
     let console = away_plan();
     let mut stage_host = host(HostOs::MacOs);
     stage_host.profile = glance_gate::plan::HostProfile::Stage;
@@ -698,10 +698,38 @@ fn a_stage_host_leaves_out_the_users_quiet_window_and_keeps_every_other_away_sta
     assert!(staged.plan.stage("away.quiet").is_none());
     let mut expected: Vec<&str> = ids(&console)
         .into_iter()
-        .filter(|id| *id != "away.quiet")
+        .filter(|id| !matches!(*id, "away.quiet" | "away.record.calibration" | "away.final"))
+        .chain(["away.settings.ab"])
         .collect();
     let mut got = ids(&staged);
     expected.sort_unstable();
     got.sort_unstable();
     assert_eq!(got, expected);
+}
+
+#[test]
+fn only_a_stage_host_judges_settings_timing_relatively() {
+    use glance_gate::stage::ArtifactCheck;
+    let relative = |plan: &glance_gate::away::AwayPlan| match &plan
+        .plan
+        .stage("away.settings.check")
+        .expect("check")
+        .stage
+        .action
+    {
+        glance_gate::stage::Action::Check {
+            check:
+                ArtifactCheck::SettingsVerdict {
+                    relative_timing, ..
+                },
+            ..
+        } => *relative_timing,
+        other => panic!("unexpected action {other:?}"),
+    };
+    assert!(!relative(&away_plan()));
+    let mut stage_host = host(HostOs::MacOs);
+    stage_host.profile = glance_gate::plan::HostProfile::Stage;
+    assert!(relative(
+        &plan_away(&stage_host, &request()).expect("stage plan")
+    ));
 }

@@ -308,6 +308,16 @@ pub const STAGE_HOST_NOT_APPLICABLE: &[(&str, &str)] = &[
          occludes differently (REG-157 positive stage still runs)",
     ),
     (
+        "away.record.calibration",
+        "writes the release calibration record; a Stage Host does not certify a release, the \
+         reference host does (ADR 0014)",
+    ),
+    (
+        "away.final",
+        "certifies the release against the absolute ceilings; only the reference host's physical \
+         panel certifies (ADR 0014; the Stage Host judges timing by away.settings.ab)",
+    ),
+    (
         "away.quiet",
         "waits for the console user to stop touching the input devices; a Stage host's session \
          has no user (the console user's input never reaches it), and its listen-only detector \

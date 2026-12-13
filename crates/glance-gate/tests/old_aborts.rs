@@ -129,6 +129,7 @@ fn the_old_document_aborts_have_a_typed_check_that_fails() {
             "away.settings.check",
             ArtifactCheck::SettingsVerdict {
                 log: "settings.log".to_owned(),
+                relative_timing: false,
             },
             documents("settings.log", "GATE done\nGATE fail=latency tab=slow\n"),
             "settings_unknown_latency_tab_slow",
