@@ -75,9 +75,9 @@ interleaved, with an effect-size threshold and a significance test.
 ## Consequences
 
 - A slow or busy Stage Host can no longer fail a release, and a fast one can no longer pass one.
-- A Stage regression run costs ~26 pairs of the measured stage (the visible Settings gate is
-  ~3.3 min a run, so the stage should get a shorter scenario for A/B: open, switch, Preview,
-  close, ~20 s a repetition, ~20 min per verdict).
+- A Stage regression run costs 26 pairs of a quick Settings run (`GLANCE_GATE_AB=1`: open,
+  first switch, Preview, close): measured 12 s a repetition, 9.5 min per 24-pair verdict, plus
+  the baseline build when it is not cached.
 - Two builds must coexist: a `Baseline` app role beside `Fixed`, a from-ref build in its own
   worktree/target, both launched alternately in one session (`single_session`, ADR 0013).
 - `scripts/vsession-ab.py` (paired bootstrap CI + Mann-Whitney) and `scripts/vsession-fair-ab.py`
@@ -94,6 +94,17 @@ interleaved, with an effect-size threshold and a significance test.
   a red proof: a candidate deliberately slowed by 15% fails the Stage verdict, an A/A run passes.
 - Every Stage A/B prints one record per metric (baseline median, candidate median, median ratio,
   CI95, p, verdict), kept with the gate evidence and never merged into the certification record.
+
+## Evidence (2026-12-14, Stage Host, visible tier, 24 pairs each)
+
+| Comparison | Verdict | `pane_raster` ratio, CI95, p | Other primaries |
+| --- | --- | --- | --- |
+| A/A (candidate vs itself) | pass | 0.995, [0.956, 1.094], 0.42 | all pass |
+| candidate vs `slow-raster` canary (+18% raster work) | regression | 1.17, [1.074, 1.27], 3.9e-6 | all pass |
+
+The canary's main-thread CPU ratio (advisory) was 1.20, the injected work. Over the same night
+the same build's absolute `pane_raster` ranged 7.3-12.6 ms between sessions; paired, it held at
+0.995.
 
 ## Links
 
