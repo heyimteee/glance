@@ -194,7 +194,13 @@ impl Host {
                 dylib: root.join("tools/vsession/build/vpointer.dylib"),
                 ctl: root.join("tools/vsession/build/vsessionctl"),
                 scenario: root.join("tools/vsession/build/vsession-scenario"),
-                focusprobe: home.join("dev/glance-v13/focusprobe"),
+                // A Stage host has no hand-placed probe in its home; it uses the repo build
+                // (tools/vsession/ctl/build.sh, from tools/vsession/prototype/focusprobe.swift).
+                focusprobe: if HostProfile::detect() == HostProfile::Stage {
+                    root.join("tools/vsession/build/focusprobe")
+                } else {
+                    home.join("dev/glance-v13/focusprobe")
+                },
                 canary_identity: root.join("scripts/vsession-canary-identity.sh"),
                 hidden_consistency: root.join("scripts/vsession-hidden-consistency.sh"),
                 settings_seam: root.join("scripts/vsession-settings-seam.sh"),

@@ -511,8 +511,11 @@ echo "==> Running Apple M4 v1.3.5 memory release gate (${MODE}) against ${APP_BI
 
 # Keep display/idle sleep awake during automated gate sampling so macOS battery App Nap /
 # display dim does not stall Apple Silicon AGXMetalG16G background pool reclamation.
+# A Stage host (GLANCE_STAGE=1, a hidden test session) must not hold a display assertion: it is
+# machine-wide and would keep the console user's display awake. Stage's job runner already holds
+# an idle-sleep assertion (caffeinate -i) for the job's lifetime.
 CAFFEINATE_PID=""
-if command -v caffeinate >/dev/null 2>&1; then
+if [ "${GLANCE_STAGE:-}" != "1" ] && command -v caffeinate >/dev/null 2>&1; then
   caffeinate -di &
   CAFFEINATE_PID=$!
 fi
