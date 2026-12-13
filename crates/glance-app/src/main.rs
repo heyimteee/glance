@@ -6898,6 +6898,14 @@ fn spawn_gate_settings_harness(
             });
             let stages = stages_rx.recv_timeout(Duration::from_secs(5)).unwrap_or_default();
             log(format!("GATE build_stages={stages:?}"));
+            // Main-thread CPU per stage (same order): wall >> CPU means the stage waited
+            // (presentation, WindowServer), CPU ~ wall means it computed.
+            let (cpu_tx, cpu_rx) = mpsc::channel();
+            glance_macos::settings_window::qa_schedule_main(move || {
+                let _ = cpu_tx.send(glance_macos::settings_window::gate::build_stage_cpu());
+            });
+            let stage_cpu = cpu_rx.recv_timeout(Duration::from_secs(5)).unwrap_or_default();
+            log(format!("GATE build_stages_cpu={stage_cpu:?}"));
             for (name, us) in &stages {
                 // Chrome construction is a <=4 ms unit. Window/pane realization, first display
                 // and layout phases run in their own turns and are held to the <=8 ms
