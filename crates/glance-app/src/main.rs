@@ -6363,8 +6363,8 @@ fn spawn_close_memory_harness(app: rune::AppHandle<()>) {
     use std::sync::mpsc;
     use std::time::Duration;
 
-    let path = std::env::var("GLANCE_GATE_OUT")
-        .unwrap_or_else(|_| String::from("/tmp/glance-close-memory.log"));
+    let path =
+        std::env::var("GLANCE_GATE_OUT").unwrap_or_else(|_| harness_tmp("glance-close-memory.log"));
     let log = move |line: String| {
         if let Ok(mut file) = std::fs::OpenOptions::new()
             .create(true)
@@ -6454,8 +6454,8 @@ fn spawn_shell_probe(app: rune::AppHandle<()>) {
     use std::sync::mpsc;
     use std::time::Duration;
 
-    let path = std::env::var("GLANCE_GATE_OUT")
-        .unwrap_or_else(|_| String::from("/tmp/glance-shell-probe.log"));
+    let path =
+        std::env::var("GLANCE_GATE_OUT").unwrap_or_else(|_| harness_tmp("glance-shell-probe.log"));
     let log = move |tag: &str| {
         let metrics = glance_macos::memory::current_process_metrics();
         let mb = metrics
@@ -6522,7 +6522,7 @@ fn spawn_gate_settings_harness(
         .position(|arg| arg == "--gate-out")
         .and_then(|index| args.get(index + 1))
         .cloned()
-        .unwrap_or_else(|| String::from("/tmp/glance-gate-settings.log"));
+        .unwrap_or_else(|| harness_tmp("glance-gate-settings.log"));
     if let Ok(mut file) = std::fs::File::create(&path) {
         let _ = writeln!(file, "GATE start pid={}", std::process::id());
     }
@@ -6807,7 +6807,7 @@ fn spawn_gate_settings_harness(
                 log(format!("GATE ca_open {}", ca_report("open")));
             }
             let vmmap = |tag: &str| {
-                let path = format!("/tmp/glance-vmmap-{tag}.txt");
+                let path = harness_tmp(&format!("glance-vmmap-{tag}.txt"));
                 if let Ok(file) = std::fs::File::create(&path) {
                     let _ = std::process::Command::new("/usr/bin/vmmap")
                         .arg(std::process::id().to_string())
@@ -6861,13 +6861,19 @@ fn spawn_gate_settings_harness(
             // Live layout audit against the audited v1.3.2 titlebar band. Runs on the real panel
             // after it has been displayed; the capture is the window's own theme frame with the
             // traffic lights, no other app's pixels.
+            // Layout captures go to this account's own temp dir: a fixed /tmp path is owned by
+            // whichever account wrote it first, and a Stage test account could not overwrite it.
+            let layout_capture = |name: &str| -> String {
+                std::env::temp_dir().join(name).to_string_lossy().into_owned()
+            };
             let layout_audit = |tag: &'static str,
-                                capture: Option<&'static str>|
+                                capture: Option<String>|
              -> glance_macos::settings_window::GateLayoutAudit {
                 let (layout_tx, layout_rx) = mpsc::channel();
                 glance_macos::settings_window::qa_schedule_main(move || {
                     let _ = layout_tx.send(glance_macos::settings_window::gate_layout_audit(
-                        tag, capture,
+                        tag,
+                        capture.as_deref(),
                     ));
                 });
                 layout_rx
@@ -6879,7 +6885,7 @@ fn spawn_gate_settings_harness(
             };
             let audit = layout_audit(
                 "open",
-                Some("/tmp/glance-settings-layout-open.png"),
+                Some(layout_capture("glance-settings-layout-open.png")),
             );
             log(format!("GATE layout {}", audit.report));
             failures.extend(audit.failures);
@@ -6946,12 +6952,13 @@ fn spawn_gate_settings_harness(
             ));
             trace_dump("open");
             let _pane_sample = if std::env::var_os("GLANCE_GATE_PANE_SAMPLE").is_some() {
+                let pane_sample_path = harness_tmp("glance-pane-sample.txt");
                 let child = std::process::Command::new("/usr/bin/sample")
                     .arg(std::process::id().to_string())
-                    .args(["3", "1", "-file", "/tmp/glance-pane-sample.txt"])
+                    .args(["3", "1", "-file", pane_sample_path.as_str()])
                     .spawn()
                     .ok();
-                log(String::from("GATE pane_sample=/tmp/glance-pane-sample.txt"));
+                log(format!("GATE pane_sample={pane_sample_path}"));
                 child
             } else {
                 None
@@ -7037,10 +7044,10 @@ fn spawn_gate_settings_harness(
                 let switch_sample = if tab == 1
                     && std::env::var_os("GLANCE_GATE_SWITCH_SAMPLE").is_some()
                 {
-                    let path = "/tmp/glance-switch-sample.txt";
+                    let path = harness_tmp("glance-switch-sample.txt");
                     let child = std::process::Command::new("/usr/bin/sample")
                         .arg(std::process::id().to_string())
-                        .args(["2", "1", "-file", path])
+                        .args(["2", "1", "-file", path.as_str()])
                         .spawn()
                         .ok();
                     std::thread::sleep(Duration::from_millis(60));
@@ -7239,9 +7246,9 @@ fn spawn_gate_settings_harness(
             std::thread::sleep(Duration::from_millis(1000));
             main(Box::new(move || {
                 let _ = if hidden {
-                    glance_macos::settings_window::qa_capture_own("/tmp/glance-toggle.png")
+                    glance_macos::settings_window::qa_capture_own(&harness_tmp("glance-toggle.png"))
                 } else {
-                    glance_macos::settings_window::qa_capture("/tmp/glance-toggle.png")
+                    glance_macos::settings_window::qa_capture(&harness_tmp("glance-toggle.png"))
                 };
             }));
             let (hit_tx, hit_rx) = mpsc::channel();
@@ -7371,13 +7378,13 @@ fn spawn_gate_settings_harness(
                 let _ = glance_macos::settings_window::gate::click_sidebar(0);
             }));
             std::thread::sleep(Duration::from_secs(wait_secs(10)));
-            let path = "/tmp/glance-general-idle.txt";
+            let path = harness_tmp("glance-general-idle.txt");
             let _ = std::process::Command::new("/usr/bin/sample")
                 .arg(std::process::id().to_string())
                 .arg("3")
                 .arg("1")
                 .arg("-file")
-                .arg(path)
+                .arg(&path)
                 .status();
             log(format!("GATE idle_sample path={path}"));
             // Settled open: the layer-only build never acquires the accelerated-CG renderer, so
@@ -7403,7 +7410,7 @@ fn spawn_gate_settings_harness(
             std::thread::sleep(Duration::from_millis(400));
             let audit = layout_audit(
                 "resized-860x620",
-                Some("/tmp/glance-settings-layout-resized.png"),
+                Some(layout_capture("glance-settings-layout-resized.png")),
             );
             log(format!("GATE layout {}", audit.report));
             failures.extend(audit.failures);
@@ -7436,8 +7443,8 @@ fn spawn_gate_settings_harness(
             log(format!(
                 "GATE vmmap tag=close2s path={close2s_vmmap} graphics_mb={close2s_graphics:.2}"
             ));
-            let heap_path = "/tmp/glance-heap-close2s.txt";
-            if let Ok(file) = std::fs::File::create(heap_path) {
+            let heap_path = harness_tmp("glance-heap-close2s.txt");
+            if let Ok(file) = std::fs::File::create(&heap_path) {
                 let _ = std::process::Command::new("/usr/bin/heap")
                     .arg(std::process::id().to_string())
                     .arg("-sortBySize")
@@ -7783,7 +7790,7 @@ fn spawn_focus_ab_harness(settings_slot: SettingsWindowSlot, app: rune::AppHandl
     let runs: usize = arg("--ab-runs")
         .and_then(|value| value.parse().ok())
         .unwrap_or(20);
-    let path = arg("--ab-out").unwrap_or_else(|| String::from("/tmp/glance-focus-ab.log"));
+    let path = arg("--ab-out").unwrap_or_else(|| harness_tmp("glance-focus-ab.log"));
     if let Ok(mut file) = std::fs::File::create(&path) {
         let _ = writeln!(
             file,
@@ -8038,4 +8045,15 @@ fn main() {
     if RELEASE_GATE_FAILED.load(Ordering::Relaxed) {
         std::process::exit(1);
     }
+}
+
+/// Harness scratch files go to this account's own temp dir (`TMPDIR` is per user on macOS): a
+/// fixed `/tmp` path is owned by whichever account wrote it first, so a Stage test account could
+/// not overwrite one left by a console run.
+#[cfg_attr(not(feature = "harness"), allow(dead_code))]
+fn harness_tmp(name: &str) -> String {
+    std::env::temp_dir()
+        .join(name)
+        .to_string_lossy()
+        .into_owned()
 }
