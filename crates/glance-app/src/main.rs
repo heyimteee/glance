@@ -6608,6 +6608,8 @@ fn spawn_gate_settings_harness(
 
             std::thread::sleep(Duration::from_secs(6));
             let fast = std::env::var_os("GLANCE_GATE_FAST").is_some();
+            // Paired A/B quick mode (ADR 0014): primary metrics only, no ceilings.
+            let ab = std::env::var("GLANCE_GATE_AB").ok().as_deref() == Some("1");
             let wait_secs = |secs: u64| if fast { secs.min(2) } else { secs };
             let hidden = std::env::var("GLANCE_VHIDDEN").ok().as_deref() == Some("1")
                 || std::env::var("GLANCE_GATE_HIDDEN").ok().as_deref() == Some("1");
@@ -6817,8 +6819,10 @@ fn spawn_gate_settings_harness(
                 }
                 path
             };
-            let baseline_vmmap = vmmap("baseline");
-            log(format!("GATE vmmap tag=baseline path={baseline_vmmap}"));
+            if !ab {
+                let baseline_vmmap = vmmap("baseline");
+                log(format!("GATE vmmap tag=baseline path={baseline_vmmap}"));
+            }
             let graphics_mb = |path: &str| vmmap_graphics_mb(path).unwrap_or(0.0);
             let mut graphics_checks: Vec<(String, f64)> = Vec::new();
             let mut failures: Vec<String> = Vec::new();
@@ -6883,13 +6887,15 @@ fn spawn_gate_settings_harness(
                         report: format!("tag={tag} audit_timeout"),
                     })
             };
-            let audit = layout_audit(
-                "open",
-                Some(layout_capture("glance-settings-layout-open.png")),
-            );
-            log(format!("GATE layout {}", audit.report));
-            failures.extend(audit.failures);
-            harness_step!("open");
+            if !ab {
+                let audit = layout_audit(
+                    "open",
+                    Some(layout_capture("glance-settings-layout-open.png")),
+                );
+                log(format!("GATE layout {}", audit.report));
+                failures.extend(audit.failures);
+                harness_step!("open");
+            }
             // Staged chrome build: every stage must be a bounded unit (<= 4 ms), and the
             // 8 ms tick detector above covers the gap between stages.
             let (stages_tx, stages_rx) = mpsc::channel();
@@ -7008,11 +7014,14 @@ fn spawn_gate_settings_harness(
             }
             // vmmap inspects the process and can briefly stall it, so take the first-frame
             // graphics sample after the after-open gap window has been read.
-            let open_first_vmmap = vmmap("open-first");
-            let open_first_graphics = graphics_mb(&open_first_vmmap);
-            log(format!(
-                "GATE open_first_graphics_mb={open_first_graphics:.2} vmmap={open_first_vmmap}"
-            ));
+            let mut open_first_graphics: f64 = 0.0;
+            if !ab {
+                let open_first_vmmap = vmmap("open-first");
+                open_first_graphics = graphics_mb(&open_first_vmmap);
+                log(format!(
+                    "GATE open_first_graphics_mb={open_first_graphics:.2} vmmap={open_first_vmmap}"
+                ));
+            }
 
             // vmmap suspends the task; let the main queue drain before measuring a click,
             // otherwise the first switch inherits a 10 ms pre-handler stall that is not ours.
@@ -7042,6 +7051,9 @@ fn spawn_gate_settings_harness(
             notch_stats("idle_before_switch");
             let idle_notch_presents = overlay.surface_stats().totals.presents;
             let mut switches: Vec<(usize, u64, u64, u64, u64)> = Vec::new();
+            let mut ab_switch_visible: Option<u64> = None;
+            let mut ab_switch_commit: Option<u64> = None;
+            let mut ab_switch_changed: Option<u64> = None;
             if let Some(ms) = std::env::var("GLANCE_GATE_SWITCH_DELAY_MS")
                 .ok()
                 .and_then(|value| value.parse::<u64>().ok())
@@ -7117,6 +7129,11 @@ fn spawn_gate_settings_harness(
                     frame_at.saturating_sub(send_start)
                 };
                 let commit = frame_at.saturating_sub(send_end);
+                if tab == 1 {
+                    ab_switch_visible = Some(visible);
+                    ab_switch_commit = Some(commit);
+                    ab_switch_changed = changed_at;
+                }
                 // USER-ACCEPTED EXCEPTION (v1.3.3 review P2-6): the first Media switch is the
                 // window's first non-General unhide (compositor + first-click dispatch), ~1-2
                 // frames. The user accepted 17 ms / 1 dropped frame for tab 1 and that ceiling
@@ -7208,13 +7225,17 @@ fn spawn_gate_settings_harness(
                     log(String::from("GATE switch_sample=/tmp/glance-switch-sample.txt"));
                 }
                 let pane_mb = footprint_mb().unwrap_or(0.0);
-                let pane_vmmap = vmmap(&format!("open-tab{tab}"));
-                let pane_graphics = graphics_mb(&pane_vmmap);
-                graphics_checks.push((format!("open-tab{tab}"), pane_graphics));
-                log(format!(
-                    "GATE pane_mb tab={tab} mb={pane_mb:.2} graphics_mb={pane_graphics:.2}"
-                ));
-                log(format!("GATE vmmap tag=open-tab{tab} path={pane_vmmap}"));
+                if ab {
+                    log(format!("GATE pane_mb tab={tab} mb={pane_mb:.2}"));
+                } else {
+                    let pane_vmmap = vmmap(&format!("open-tab{tab}"));
+                    let pane_graphics = graphics_mb(&pane_vmmap);
+                    graphics_checks.push((format!("open-tab{tab}"), pane_graphics));
+                    log(format!(
+                        "GATE pane_mb tab={tab} mb={pane_mb:.2} graphics_mb={pane_graphics:.2}"
+                    ));
+                    log(format!("GATE vmmap tag=open-tab{tab} path={pane_vmmap}"));
+                }
                 switches.push((
                     tab,
                     visible,
@@ -7224,6 +7245,9 @@ fn spawn_gate_settings_harness(
                 ));
                 harness_step!(format!("switch-{tab}"));
                 std::thread::sleep(Duration::from_millis(120));
+                if ab {
+                    break;
+                }
             }
 
             // Toggle: the motion preview on General is visible and does not persist config.
@@ -7245,20 +7269,28 @@ fn spawn_gate_settings_harness(
                 glance_macos::settings_window::qa_scroll(true);
             }));
             std::thread::sleep(Duration::from_millis(120));
-            let audit = layout_audit("scrolled", None);
-            log(format!("GATE layout {}", audit.report));
-            failures.extend(audit.failures);
+            if !ab {
+                let audit = layout_audit("scrolled", None);
+                log(format!("GATE layout {}", audit.report));
+                failures.extend(audit.failures);
+            }
             main(Box::new(|| {
                 let _ = glance_macos::settings_window::qa_scroll_control_into_view("motion-preview");
             }));
             std::thread::sleep(Duration::from_millis(1000));
-            main(Box::new(move || {
-                let _ = if hidden {
-                    glance_macos::settings_window::qa_capture_own(&harness_tmp("glance-toggle.png"))
-                } else {
-                    glance_macos::settings_window::qa_capture(&harness_tmp("glance-toggle.png"))
-                };
-            }));
+            if !ab {
+                main(Box::new(move || {
+                    let _ = if hidden {
+                        glance_macos::settings_window::qa_capture_own(
+                            &harness_tmp("glance-toggle.png"),
+                        )
+                    } else {
+                        glance_macos::settings_window::qa_capture(
+                            &harness_tmp("glance-toggle.png"),
+                        )
+                    };
+                }));
+            }
             let (hit_tx, hit_rx) = mpsc::channel();
             glance_macos::settings_window::qa_schedule_main(move || {
                 let _ = hit_tx.send(glance_macos::settings_window::qa_hit_test_control(
@@ -7305,8 +7337,108 @@ fn spawn_gate_settings_harness(
                 toggle_frame.saturating_sub(toggle_sent_ms),
                 toggle_stats.frame_gaps, toggle_stats.max_frame_gap_ms
             ));
-            // Let the preview animation finish before measuring idle CPU.
-            std::thread::sleep(Duration::from_millis(1200));
+            // Let the preview animation finish before measuring idle CPU. AB mode
+            // measures no idle CPU, so it does not pay this settle.
+            if !ab {
+                std::thread::sleep(Duration::from_millis(1200));
+            }
+
+            // Paired A/B quick finish (ADR 0014): the three primary measurements are
+            // done (open stages above, first switch, Preview toggle). Emit them as one
+            // machine-readable line, close Settings the normal way, and quit through
+            // the same `GATE done` marker the scripts wait for. No ceiling/GATE fail
+            // lines are emitted in this mode; a structurally broken run is reported
+            // as GATE_AB_INVALID so the driver discards the repetition.
+            if ab {
+                let mut invalid: Vec<&str> = Vec::new();
+                if !opened || first == 0 || shown == 0 || stages.is_empty() {
+                    invalid.push("settings_did_not_open");
+                }
+                if ab_switch_visible.is_none()
+                    || ab_switch_visible == Some(9999)
+                    || ab_switch_changed.is_none()
+                {
+                    invalid.push("switch_timeout");
+                }
+                if preview_enabled && (!preview || toggle_visible == 9999) {
+                    invalid.push("preview_toggle_timeout");
+                }
+                if invalid.is_empty() {
+                    let stage_max =
+                        |entries: &[(&'static str, u64)], name: &str| -> Option<u64> {
+                            entries
+                                .iter()
+                                .filter(|(entry_name, _)| *entry_name == name)
+                                .map(|(_, us)| *us)
+                                .max()
+                        };
+                    let mut object = serde_json::Map::new();
+                    for (key, stage) in [
+                        ("pane_raster_us", "pane_raster"),
+                        ("pane_layout_us", "pane_layout"),
+                        ("pane_build_us", "pane_build"),
+                    ] {
+                        if let Some(us) = stage_max(&stages, stage) {
+                            let _ = object.insert(
+                                String::from(key),
+                                serde_json::Value::from(us),
+                            );
+                        }
+                    }
+                    for (key, stage) in [
+                        ("pane_raster_cpu_us", "pane_raster"),
+                        ("pane_layout_cpu_us", "pane_layout"),
+                        ("pane_build_cpu_us", "pane_build"),
+                    ] {
+                        if let Some(us) = stage_max(&stage_cpu, stage) {
+                            let _ = object.insert(
+                                String::from(key),
+                                serde_json::Value::from(us),
+                            );
+                        }
+                    }
+                    if let Some(visible) = ab_switch_visible {
+                        let _ = object.insert(
+                            String::from("switch_visible_ms"),
+                            serde_json::Value::from(visible),
+                        );
+                    }
+                    if let Some(commit) = ab_switch_commit {
+                        let _ = object.insert(
+                            String::from("switch_commit_ms"),
+                            serde_json::Value::from(commit),
+                        );
+                    }
+                    if preview_enabled && toggle_visible != 9999 {
+                        let _ = object.insert(
+                            String::from("preview_visible_ms"),
+                            serde_json::Value::from(toggle_visible),
+                        );
+                    }
+                    if open_first_mb > 0.0 {
+                        let _ = object.insert(
+                            String::from("open_first_mb"),
+                            serde_json::Value::from(open_first_mb),
+                        );
+                    }
+                    let json = serde_json::to_string(&serde_json::Value::Object(object))
+                        .unwrap_or_else(|_| String::from("{}"));
+                    log(format!("GATE_AB {json}"));
+                } else {
+                    log(format!("GATE_AB_INVALID reason={}", invalid.join(",")));
+                }
+                let close_at = Instant::now();
+                main(Box::new(glance_macos::settings_window::close_active));
+                while close_at.elapsed() < Duration::from_secs(5) {
+                    if !glance_macos::settings_window::is_open() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                log(String::from("GATE done"));
+                app.quit();
+                return;
+            }
 
             let (level_tx, level_rx) = mpsc::channel();
             glance_macos::settings_window::qa_schedule_main(move || {

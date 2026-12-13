@@ -118,6 +118,8 @@ if [[ "$HIDDEN" -eq 1 ]]; then
     echo "==> Hidden peer pid $(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["pid"])' "$PEER_OUT") bundle $PEER_BUNDLE"
     FAST_ENV=()
     if [[ -n "${GLANCE_GATE_FAST:-}" ]]; then FAST_ENV=(--env GLANCE_GATE_FAST=1); fi
+    AB_ENV=()
+    if [[ "${GLANCE_GATE_AB:-}" == "1" ]]; then AB_ENV=(--env GLANCE_GATE_AB=1); fi
     QA_ENV=()
     if [[ "${GLANCE_HIDDEN_NO_QA:-0}" == "1" ]]; then QA_ENV=(--env GLANCE_SETTINGS_QA_DIR=); fi
     if [[ "${GLANCE_HIDDEN_NO_DIAG:-0}" == "1" ]]; then
@@ -132,7 +134,7 @@ if [[ "$HIDDEN" -eq 1 ]]; then
     # rule this gate now asserts.
     START=$("$V" start --app "$APP" --id gate-settings-hidden --no-settings-qa \
         --env "GLANCE_GATE_PEER_BUNDLE=$PEER_BUNDLE" \
-        --env GLANCE_GATE_HIDDEN=1 ${FAST_ENV[@]+"${FAST_ENV[@]}"} ${QA_ENV[@]+"${QA_ENV[@]}"} \
+        --env GLANCE_GATE_HIDDEN=1 ${FAST_ENV[@]+"${FAST_ENV[@]}"} ${AB_ENV[@]+"${AB_ENV[@]}"} ${QA_ENV[@]+"${QA_ENV[@]}"} \
         ${FOCUS_ENV[@]+"${FOCUS_ENV[@]}"} \
         --arg --glance-harness=gate-settings --arg --gate-out --arg "$OUT") || {
         echo "error: hidden session failed to start" >&2; exit 1; }
@@ -150,21 +152,38 @@ if [[ "$HIDDEN" -eq 1 ]]; then
     cleanup_hidden
     [[ -f "$OUT" ]] || { echo "error: hidden gate wrote no log" >&2; exit 1; }
     RC=0
-    AB_ARG=()
-    if [[ -n "${GLANCE_AB_EVIDENCE:-}" ]]; then AB_ARG=(--ab-evidence "$GLANCE_AB_EVIDENCE"); fi
-    python3 "$ROOT/scripts/vsession-gate-classify.py" --gate "$OUT" --load "$LOAD" \
-        --out "$TMP/summary.json" ${AB_ARG[@]+"${AB_ARG[@]}"} || RC=$?
+    if [[ "${GLANCE_GATE_AB:-}" == "1" ]]; then
+        # Quick paired A/B (ADR 0014): no ceilings and no full-run summary to classify;
+        # the run is valid only if it emitted GATE_AB and not GATE_AB_INVALID.
+        if grep -q "^GATE_AB_INVALID" "$OUT" 2>/dev/null || ! grep -q "^GATE_AB " "$OUT" 2>/dev/null; then
+            echo "error: hidden gate AB run invalid or missing GATE_AB (see $OUT)" >&2
+            RC=1
+        fi
+    else
+        AB_ARG=()
+        if [[ -n "${GLANCE_AB_EVIDENCE:-}" ]]; then AB_ARG=(--ab-evidence "$GLANCE_AB_EVIDENCE"); fi
+        python3 "$ROOT/scripts/vsession-gate-classify.py" --gate "$OUT" --load "$LOAD" \
+            --out "$TMP/summary.json" ${AB_ARG[@]+"${AB_ARG[@]}"} || RC=$?
+    fi
     ARTIFACTS="${GLANCE_GATE_ARTIFACTS:-}"
     if [[ -z "$ARTIFACTS" ]]; then
         ARTIFACTS="$(evidence_new_run hidden gate-settings)"
     fi
     mkdir -p "$ARTIFACTS"
-    cp "$OUT" "$LOAD" "$TMP/summary.json" "$ARTIFACTS/" 2>/dev/null || true
+    if [[ "${GLANCE_GATE_AB:-}" == "1" ]]; then
+        cp "$OUT" "$LOAD" "$ARTIFACTS/" 2>/dev/null || true
+    else
+        cp "$OUT" "$LOAD" "$TMP/summary.json" "$ARTIFACTS/" 2>/dev/null || true
+    fi
     echo "gate-settings artifacts: $ARTIFACTS"
     echo
     grep -E "GATE (PASS|FAIL|fail=|LOAD|frontmost|open_ms|switch |toggle |preview_ca_commit|idle |memory_open|close[0-9]+_mb|graphics_max_mb)" "$OUT" | tail -40 || true
-    DEFERRED=$(python3 -c 'import json,sys; print(len((json.load(open(sys.argv[1])).get("memory_deferred") or [])))' "$TMP/summary.json" 2>/dev/null || echo "?")
-    echo "GATE_MEMORY certified=none tier=hidden deferred=visible memory_deferred=${DEFERRED} (hidden measures memory; only the visible tier certifies)"
+    if [[ "${GLANCE_GATE_AB:-}" == "1" ]]; then
+        grep -E "^GATE_AB( |_INVALID)" "$OUT" || true
+    else
+        DEFERRED=$(python3 -c 'import json,sys; print(len((json.load(open(sys.argv[1])).get("memory_deferred") or [])))' "$TMP/summary.json" 2>/dev/null || echo "?")
+        echo "GATE_MEMORY certified=none tier=hidden deferred=visible memory_deferred=${DEFERRED} (hidden measures memory; only the visible tier certifies)"
+    fi
     rm -rf "$TMP"
     exit "$RC"
 fi
@@ -383,9 +402,11 @@ fi
 rm -f "${OUT}" "${OUT}.raw"
 ABOVE_ENV=()
 if [[ "${GLANCE_SETTINGS_ABOVE_DISCORD:-0}" == "1" ]]; then ABOVE_ENV=(--env GLANCE_SETTINGS_ABOVE_DISCORD=1); fi
+AB_ENV=()
+if [[ "${GLANCE_GATE_AB:-}" == "1" ]]; then AB_ENV=(--env GLANCE_GATE_AB=1); fi
 launch_gate_app() {
 open -W -n --env "GLANCE_DATA_DIR=${GLANCE_DATA_DIR}" \
-    --env "GLANCE_GATE_PEER_BUNDLE=${PEER_BUNDLE}" ${ABOVE_ENV[@]+"${ABOVE_ENV[@]}"} \
+    --env "GLANCE_GATE_PEER_BUNDLE=${PEER_BUNDLE}" ${ABOVE_ENV[@]+"${ABOVE_ENV[@]}"} ${AB_ENV[@]+"${AB_ENV[@]}"} \
     --stdout "${OUT}.raw" --stderr "${OUT}.raw" "${APP}" \
     --args --glance-harness=gate-settings --gate-out "${OUT}" ${SHELL_ARG}
 }
@@ -410,8 +431,21 @@ wait "$GATE_OPEN_PID" || OPEN_RC=$?
 echo
 cat "${OUT}" 2>/dev/null || true
 echo
-echo "GATE_MEMORY certified=visible tier=visible (the visible Settings gate is the memory certifier; release.toml ceilings apply)"
+if [[ "${GLANCE_GATE_AB:-}" != "1" ]]; then
+    echo "GATE_MEMORY certified=visible tier=visible (the visible Settings gate is the memory certifier; release.toml ceilings apply)"
+fi
 [ "$PEER_PID" -gt 0 ] && kill "$PEER_PID" 2>/dev/null || true
+if [[ "${GLANCE_GATE_AB:-}" == "1" ]]; then
+    # Quick paired A/B (ADR 0014): no certification ceilings were applied, so do not
+    # require the full-run GATE PASS marker; require GATE_AB and no GATE_AB_INVALID.
+    if grep -q "^GATE_AB_INVALID" "${OUT}" 2>/dev/null || ! grep -q "^GATE_AB " "${OUT}" 2>/dev/null; then
+        echo "gate-settings: FAIL (AB invalid or missing GATE_AB)"
+        grep "^GATE_AB_INVALID" "${OUT}" 2>/dev/null || true
+        exit 1
+    fi
+    echo "gate-settings: PASS (AB quick run; no certification ceilings applied)"
+    exit 0
+fi
 if grep -q "^GATE PASS" "${OUT}" 2>/dev/null; then
     echo "gate-settings: PASS"
     exit 0
