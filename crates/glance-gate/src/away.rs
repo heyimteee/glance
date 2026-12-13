@@ -2040,7 +2040,18 @@ fn finish_away(
             }
         })
         .collect();
-    let certification_planned = request.plan.stages.iter().any(|p| p.stage.certification);
+    // A Stage Host detects regressions; it never certifies a release (ADR 0014), so its passing
+    // verdict stands as a regression verdict and is not turned into "not certified".
+    let stage_host = request.plan.host.profile == crate::plan::HostProfile::Stage;
+    if stage_host {
+        notes.push(
+            "Stage Host: a regression verdict (paired A/B and absolute invariants); it does not \
+             certify a release, which only the reference host's physical panel does (ADR 0014)"
+                .to_owned(),
+        );
+    }
+    let certification_planned =
+        !stage_host && request.plan.stages.iter().any(|p| p.stage.certification);
     let started_unix = clock.unix_ms().saturating_sub(report.elapsed_ms);
     let certification_problems = if !request.diagnostic && certification_planned {
         certification_problems(request, &report, started_unix)
