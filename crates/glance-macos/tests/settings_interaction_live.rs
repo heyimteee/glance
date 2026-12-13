@@ -1057,7 +1057,33 @@ fn main() {
         settings_window::open_or_focus(request, false, Some((-10_000.0, -10_000.0)))
             .expect("open native Settings off-screen without focus");
         spin(0.3);
+        wait_page_ready(tab);
         (sink, config)
+    }
+
+    /// Waits until Settings is open and every control the requested pane declares is attached,
+    /// instead of assuming a fixed delay is enough: a Stage test session (hidden macOS session on
+    /// a virtual display) builds the staged page slower than the console, and a scenario that
+    /// clicked right after the fixed 0.3 s found no control. On timeout it returns and lets the
+    /// scenario's own assertions report what is missing.
+    fn wait_page_ready(tab: SettingsTab) {
+        let expected = settings_window::qa_tab_controls(tab);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let missing: Vec<&str> = expected
+                .iter()
+                .copied()
+                .filter(|id| control_with_id(id).is_none())
+                .collect();
+            if settings_window::is_open() && missing.is_empty() {
+                return;
+            }
+            if std::time::Instant::now() >= deadline {
+                eprintln!("settings page not ready after 5 s: missing {missing:?}");
+                return;
+            }
+            spin(0.05);
+        }
     }
 
     fn open(tab: SettingsTab) -> (Sink, AppConfig) {

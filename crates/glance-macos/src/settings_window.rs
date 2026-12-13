@@ -4726,6 +4726,11 @@ pub fn qa_display_titles() -> Vec<String> {
         .collect()
 }
 
+/// QA-only: the interactive controls one pane declares (the geometry check's roster for it).
+pub fn qa_tab_controls(tab: SettingsTab) -> &'static [&'static str] {
+    pages::expected_controls(tab)
+}
+
 /// QA-only: every identifier the panes declare as an interactive control, de-duplicated across
 /// panes. This is the same roster the geometry check verifies, so the live inventory tests assert
 /// against the product's typed seam instead of a second hand-kept list.
