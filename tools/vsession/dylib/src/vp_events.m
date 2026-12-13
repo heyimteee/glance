@@ -96,6 +96,15 @@ BOOL vp_inject_inproc(void) {
 }
 
 static NSMutableDictionary<NSNumber *, NSNumber *> *gInjectedTags;
+// inject-cg runs on the command FIFO's reader thread (a modal menu tracking loop can hold the main
+// thread for as long as it waits for these very events); the dequeue hook reads on main.
+static NSLock *gInjectedLock;
+
+static NSLock *vp_injected_lock(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ gInjectedLock = [NSLock new]; });
+    return gInjectedLock;
+}
 
 BOOL vp_inject_event(CGEventRef event, int64_t tag) {
     static uint64_t last = 0;
@@ -111,9 +120,12 @@ BOOL vp_inject_event(CGEventRef event, int64_t tag) {
         vp_log_event(@"inject_failed", @{ @"reason": @"eventWithCGEvent" });
         return NO;
     }
+    [vp_injected_lock() lock];
     if (!gInjectedTags) gInjectedTags = [NSMutableDictionary dictionary];
     if (gInjectedTags.count > 4096) [gInjectedTags removeAllObjects];   // never grows unbounded
     gInjectedTags[@(ns.timestamp)] = @(tag);
+    [vp_injected_lock() unlock];
+    // Documented as safe from secondary threads.
     [NSApp postEvent:ns atStart:NO];
     return YES;
 }
@@ -132,10 +144,10 @@ static int64_t vp_event_tag(NSEvent *event) {
     // Entries are not removed on lookup: the same event can pass both dequeue hooks (the public
     // call runs through the private twin), and both passes must see the same tag. Timestamps are
     // unique per injected event; the table is cleared when it exceeds its bound.
-    if (gInjectedTags.count) {
-        NSNumber *injected = gInjectedTags[@(event.timestamp)];
-        if (injected) return injected.longLongValue;
-    }
+    [vp_injected_lock() lock];
+    NSNumber *injected = gInjectedTags.count ? gInjectedTags[@(event.timestamp)] : nil;
+    [vp_injected_lock() unlock];
+    if (injected) return injected.longLongValue;
     CGEventRef cg = event.CGEvent;
     return cg ? CGEventGetIntegerValueField(cg, kCGEventSourceUserData) : 0;
 }

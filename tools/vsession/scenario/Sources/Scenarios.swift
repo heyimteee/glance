@@ -24,10 +24,10 @@ enum ScenarioPath: String {
     case activationRequest = "activation-request"
     case settingsScroll = "settings-scroll"
     case shelfPasteHotkey = "shelf-paste-hotkey"
-    /// Stage host only: a real HID-level click on the status item through Stage's local viewer.
-    case stageStatusItemClick = "stage-status-item-click"
-    /// Stage host only: real keyboard type-select of the menu item, then Return.
-    case stageMenuKeyboardSelect = "stage-menu-keyboard-select"
+    /// Stage host only: the status item's own button pressed in-process (opens the real menu).
+    case statusItemInProcessPress = "status-item-in-process-press"
+    /// Stage host only: type-select of the menu item, then Return, with the driver's tagged keys.
+    case menuKeyboardSelect = "menu-keyboard-select"
 }
 
 let scenarioSetupDirect: [String: [String]] = [:]
@@ -50,16 +50,13 @@ let scenarioPaths: [String: Set<ScenarioPath>] = [
 ]
 
 /// A Stage host (`GLANCE_STAGE=1`): a hidden macOS test session with no Accessibility grant, so
-/// the system-hosted status menu cannot be pressed or read through AX. Its menu path is driven
-/// with real HID-level input through Stage's local viewer (`stage-input`) instead.
+/// the system-hosted status menu cannot be pressed or read through AX there.
 let stageHost = ProcessInfo.processInfo.environment["GLANCE_STAGE"] == "1"
-let stageInputBinary = ProcessInfo.processInfo.environment["STAGE_INPUT"]
-    ?? "/Users/Shared/glance-lab/apps/stage-input"
 
 /// The user paths a scenario must exercise on this host.
 func declaredPaths(_ scenario: String) -> Set<ScenarioPath> {
     if stageHost && scenario == "menu-settings" {
-        return [.stageStatusItemClick, .stageMenuKeyboardSelect]
+        return [.statusItemInProcessPress, .menuKeyboardSelect]
     }
     return scenarioPaths[scenario] ?? []
 }
@@ -609,39 +606,28 @@ final class VSRunner {
         return (visible, f, right, visible ? "" : "outside right menu-bar area")
     }
 
-    /// Stage host: click this app's status item (its on-screen menu-bar window, layer 25) with a
-    /// real click, then type-select "Settings" in the open menu and press Return, all through
-    /// Stage's local viewer. No AX, no direct menu action.
+    /// Stage host: no Accessibility grant exists, and the hidden-tier dylib drops real input that
+    /// reaches this app (a real click on the status item lands on its in-app status-bar window).
+    /// So the status item's own button is pressed in-process (`status-press`: opens the real
+    /// menu, invokes no item; the in-process counterpart of the console's AX press), then the item
+    /// is chosen with the driver's tagged keys: type-select "settings", Return. No direct action.
     func openSettingsViaStageStatusMenu() -> Bool {
-        guard FileManager.default.isExecutableFile(atPath: stageInputBinary) else {
-            check("stage_input_available", false, ["path": stageInputBinary])
-            return false
+        let press = command("status-press")
+        let pressed = ((press["result"] as? [String: Any])?["pressed"] as? Bool) ?? false
+        record(.statusItemInProcessPress)
+        Thread.sleep(forTimeInterval: 0.8)
+        // US virtual key codes for "settings" (type-select is case-insensitive), then Return.
+        let typeSelect: [UInt16] = [1, 14, 17, 17, 34, 45, 5, 1]
+        var keysOK = true
+        for code in typeSelect {
+            if (try? driver.key(code, flags: [])) == nil { keysOK = false }
+            Thread.sleep(forTimeInterval: 0.05)
         }
-        let items = windowList(pid: session.pid, onscreenOnly: true).filter {
-            $0.layer == 25 && $0.bounds.minY < 40 && $0.bounds.width > 0
-        }
-        guard let item = items.max(by: { $0.bounds.minX < $1.bounds.minX }) else {
-            check("setup_status_menu_opened", false, [
-                "reason": "no on-screen status item window",
-                "windows": windowList(pid: session.pid, onscreenOnly: false).map { $0.object },
-            ])
-            return false
-        }
-        let (clickRC, clickOut) = run(stageInputBinary,
-                                      ["click", "\(item.bounds.midX)", "\(item.bounds.midY)"])
-        record(.stageStatusItemClick)
-        let opened = waitFor(2.0) { self.statusMenuWindows() > 0 }
-        check("setup_status_menu_opened", opened, [
-            "stage_input_rc": clickRC, "output": clickOut, "status_item": item.object,
-            "menu_windows": statusMenuWindows(),
-        ])
-        guard opened else { return false }
         Thread.sleep(forTimeInterval: 0.3)
-        let (typeRC, typeOut) = run(stageInputBinary, ["type", "Settings"])
-        let (keyRC, keyOut) = run(stageInputBinary, ["key", "Return"])
-        record(.stageMenuKeyboardSelect)
-        check("stage_menu_item_selected", typeRC == 0 && keyRC == 0,
-              ["type_rc": typeRC, "key_rc": keyRC, "output": typeOut + keyOut])
+        if (try? driver.key(36, flags: [])) == nil { keysOK = false }
+        record(.menuKeyboardSelect)
+        check("stage_status_menu_sequence_delivered", pressed && keysOK,
+              ["status_press": press["result"] ?? "?", "tagged_keys_ok": keysOK])
         return waitFor(3.0) { self.settingsOpen() }
     }
 

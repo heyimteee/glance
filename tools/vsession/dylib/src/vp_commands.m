@@ -166,6 +166,8 @@ static BOOL vp_command(NSString *line, NSDictionary **result) {
         out[@"result"] = @{ @"pressed": @(vp_ax_press(needle)) };
     } else if ([verb isEqualToString:@"ax-hit"] && tokens.count >= 3) {
         out[@"result"] = vp_ax_hit([tokens[1] doubleValue], [tokens[2] doubleValue]);
+    } else if ([verb isEqualToString:@"status-press"]) {
+        out[@"result"] = @{ @"pressed": @(vp_status_press()) };
     } else if ([verb isEqualToString:@"menu-action"] && tokens.count >= 2) {
         NSString *needle = [[tokens subarrayWithRange:NSMakeRange(1, tokens.count - 1)]
             componentsJoinedByString:@" "];
@@ -306,7 +308,14 @@ void vp_commands_install(void) {
                 NSString *line = [[NSString stringWithUTF8String:buffer]
                     stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
                 if (!line.length) continue;
-                dispatch_sync(dispatch_get_main_queue(), ^{ vp_command_line(line); });
+                // Injected input must not wait for the main thread: a modal menu tracking loop
+                // holds it until exactly these events arrive. Everything else runs on main.
+                if ([line rangeOfString:@" inject-cg "].location != NSNotFound ||
+                    [line hasPrefix:@"inject-cg "]) {
+                    vp_command_line(line);
+                } else {
+                    dispatch_sync(dispatch_get_main_queue(), ^{ vp_command_line(line); });
+                }
             }
             fclose(file);
         }
