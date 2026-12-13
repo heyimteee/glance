@@ -3,6 +3,9 @@
 import AppKit
 import ApplicationServices
 func axFocusedApp() -> String {
+    // Untrusted (no Accessibility grant): the AX call would raise a privacy prompt that steals
+    // the front app. AXIsProcessTrusted() never prompts.
+    guard AXIsProcessTrusted() else { return "untrusted" }
     let sys = AXUIElementCreateSystemWide()
     var v: CFTypeRef?
     guard AXUIElementCopyAttributeValue(sys, kAXFocusedApplicationAttribute as CFString, &v) == .success else { return "?" }

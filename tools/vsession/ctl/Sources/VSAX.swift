@@ -128,6 +128,10 @@ func axFocused(_ pid: Int32) -> [String: Any] {
 }
 
 func axSystemFocusedApplication() -> String {
+    // Without an Accessibility grant (a Stage test account) the AX call below raises a system
+    // privacy prompt that becomes the front app and disturbs the very focus being observed.
+    // AXIsProcessTrusted() never prompts.
+    guard AXIsProcessTrusted() else { return "untrusted" }
     let system = AXUIElementCreateSystemWide()
     var value: CFTypeRef?
     guard AXUIElementCopyAttributeValue(system, kAXFocusedApplicationAttribute as CFString, &value) == .success,
