@@ -552,7 +552,7 @@ fn away_stages(host: &Host, request: &AwayRequest, facts: &AwayFacts, out: &str)
                 false,
                 command_with_env(
                     &host.root.join("scripts/gate-ab-stage.sh").to_string_lossy(),
-                    &[&fixed, &format!("{out}/settings-ab")],
+                    &[&fixed, "--out", &format!("{out}/settings-ab")],
                     &merged(
                         &exported,
                         // The baseline ref is part of the stage's key: a different baseline is a

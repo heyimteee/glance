@@ -524,7 +524,10 @@ impl Walk<'_> {
             .stages
             .iter()
             .find(|planned| planned.stage.id == "away.record.calibration");
-        if self.request.scope == Scope::Away && record.is_none() {
+        // A Stage Host does not certify a release (ADR 0014): its away plan has no record stage
+        // by design (`STAGE_HOST_NOT_APPLICABLE`).
+        let certifies = self.request.plan.host.profile != crate::plan::HostProfile::Stage;
+        if self.request.scope == Scope::Away && record.is_none() && certifies {
             self.finding(
                 "plan.record-missing",
                 "the away plan has no calibration record stage".to_owned(),

@@ -3,14 +3,15 @@
 # from GLANCE_GATE_AB_BASE_REF (default origin/main, the last certified release line) and run the
 # paired A/B against the candidate app the away run measured.
 #
-#   scripts/gate-ab-stage.sh CANDIDATE_APP OUT_DIR
+#   scripts/gate-ab-stage.sh CANDIDATE_APP --out OUT_DIR
 #
 # Exit codes are gate-ab.sh's; 65 also when the baseline cannot be built or predates the A/B
 # harness (a baseline older than ADR 0014 cannot measure itself the same way).
 set -u
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-CANDIDATE=${1:?usage: gate-ab-stage.sh CANDIDATE_APP OUT_DIR}
-OUT=${2:?usage: gate-ab-stage.sh CANDIDATE_APP OUT_DIR}
+CANDIDATE=${1:?usage: gate-ab-stage.sh CANDIDATE_APP --out OUT_DIR}
+[ "${2:-}" = "--out" ] && [ -n "${3:-}" ] || { echo "usage: gate-ab-stage.sh CANDIDATE_APP --out OUT_DIR" >&2; exit 2; }
+OUT=$3
 REF=${GLANCE_GATE_AB_BASE_REF:-origin/main}
 mkdir -p "$OUT"
 echo "baseline ref: $REF"
