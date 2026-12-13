@@ -538,6 +538,17 @@ fn plan_summary(plan: &Plan) {
     );
 }
 
+fn print_not_applicable(host: &glance_gate::plan::Host) {
+    let entries = glance_gate::catalog::not_applicable_stages(host);
+    if entries.is_empty() {
+        return;
+    }
+    println!("not applicable on this host (Stage):");
+    for (id, reason) in entries {
+        println!("  - {id}: {reason}");
+    }
+}
+
 fn print_plan(plan: &Plan) {
     plan_summary(plan);
     println!("preflight:");
@@ -545,6 +556,7 @@ fn print_plan(plan: &Plan) {
         println!("  - {}: {}", check.id, check.description);
     }
     print_deferred(&plan.deferred);
+    print_not_applicable(&plan.host);
     println!("stages:");
     for planned in &plan.stages {
         let stage = &planned.stage;
@@ -1562,6 +1574,12 @@ fn print_report(report: &Report, journal_path: &std::path::Path) {
             "dropped environment: {} (not declared by any stage)",
             report.dropped_env.join(", ")
         );
+    }
+    if glance_gate::plan::HostProfile::detect() == glance_gate::plan::HostProfile::Stage {
+        println!("not applicable on this host (Stage):");
+        for (prefix, reason) in glance_gate::catalog::STAGE_HOST_NOT_APPLICABLE {
+            println!("  - {prefix}*: {reason}");
+        }
     }
     println!("preflight:");
     for outcome in &report.preflight {
