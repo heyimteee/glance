@@ -372,6 +372,18 @@ impl Options {
                 approval
             });
         }
+        // A Stage host is a hidden test account: its visible work happens in a session nobody
+        // watches, so "the user is away" holds by construction. The approval is synthesized at
+        // planning time (freshness checks still apply) and is never allowed to quit a user Glance.
+        if self.approval.is_none()
+            && glance_gate::plan::HostProfile::detect() == glance_gate::plan::HostProfile::Stage
+        {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_millis() as u64)
+                .unwrap_or(0);
+            return AwayApproval::new_at("stage-host", now_ms).map_err(|error| error.to_string());
+        }
         let token = self
             .approval
             .clone()

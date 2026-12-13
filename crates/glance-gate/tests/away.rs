@@ -688,3 +688,20 @@ fn no_visible_measurement_runs_with_the_settings_level_override() {
         );
     }
 }
+
+#[test]
+fn a_stage_host_leaves_out_the_users_quiet_window_and_keeps_every_other_away_stage() {
+    let console = away_plan();
+    let mut stage_host = host(HostOs::MacOs);
+    stage_host.profile = glance_gate::plan::HostProfile::Stage;
+    let staged = plan_away(&stage_host, &request()).expect("stage away plan");
+    assert!(staged.plan.stage("away.quiet").is_none());
+    let mut expected: Vec<&str> = ids(&console)
+        .into_iter()
+        .filter(|id| *id != "away.quiet")
+        .collect();
+    let mut got = ids(&staged);
+    expected.sort_unstable();
+    got.sort_unstable();
+    assert_eq!(got, expected);
+}

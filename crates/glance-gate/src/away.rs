@@ -210,7 +210,8 @@ pub fn plan_away(host: &Host, request: &AwayRequest) -> Result<AwayPlan, PlanErr
         }
     }
 
-    let stages = away_stages(host, request, &facts, &out);
+    let mut stages = away_stages(host, request, &facts, &out);
+    stages.retain(|stage| crate::catalog::not_applicable(host, &stage.id).is_none());
     let table = StageTable {
         preflight: preflight(host, &request.settings),
         stages,

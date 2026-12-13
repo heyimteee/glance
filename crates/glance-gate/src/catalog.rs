@@ -301,11 +301,19 @@ fn from_row(host: &Host, row: &Row) -> Vec<Stage> {
 /// hiding windows below the user's wallpaper needs it; a Stage session hides nothing from a
 /// user, and its occlusion differs (with the override off the gear still opened there, so the
 /// negative cannot fail for the reason it names). The positive REG-157 stage still runs.
-pub const STAGE_HOST_NOT_APPLICABLE: &[(&str, &str)] = &[(
-    "scenario.reg157.negative.",
-    "proves the console hiding mechanism's occlusion override; a Stage host hides nothing and \
-     occludes differently (REG-157 positive stage still runs)",
-)];
+pub const STAGE_HOST_NOT_APPLICABLE: &[(&str, &str)] = &[
+    (
+        "scenario.reg157.negative.",
+        "proves the console hiding mechanism's occlusion override; a Stage host hides nothing and \
+         occludes differently (REG-157 positive stage still runs)",
+    ),
+    (
+        "away.quiet",
+        "waits for the console user to stop touching the input devices; a Stage host's session \
+         has no user (the console user's input never reaches it), and its listen-only detector \
+         needs an Input Monitoring grant the test account does not have",
+    ),
+];
 
 /// Why `id` does not run on `host`, if it does not.
 pub fn not_applicable(host: &Host, id: &str) -> Option<&'static str> {

@@ -105,7 +105,32 @@ pub fn parse_screen_lock(output: Option<&str>) -> bool {
     !(value.starts_with("No") || value.starts_with("<false/>"))
 }
 
+/// The lock state of one account's own session, from `ioreg -n Root -d 1`'s `IOConsoleUsers`
+/// (one dictionary per logged-in session). A Stage host judges its own hidden session, not the
+/// console's. A missing session or unreadable output is locked.
+pub fn parse_session_lock(output: Option<&str>, uid: u32) -> bool {
+    let Some(output) = output else {
+        return true;
+    };
+    let Some(users) = output.find("IOConsoleUsers").map(|index| &output[index..]) else {
+        return true;
+    };
+    let needle = format!("\"kCGSSessionUserIDKey\"={uid}");
+    for session in users.split('{').skip(1) {
+        let session = session.split('}').next().unwrap_or_default();
+        let ours = session.split(',').any(|field| field.trim() == needle);
+        if ours {
+            return parse_screen_lock(Some(&format!("IOConsoleUsers {session}")));
+        }
+    }
+    true
+}
+
 pub struct SystemGuard {
+    /// A Stage host (a hidden test account, `GLANCE_STAGE=1`): the console user's Discord,
+    /// devices, screen lock, playing video and HID input are another session's and cannot be
+    /// disturbed by this one, so visible/away samples judge only this session's own lock.
+    stage_host: bool,
     root: PathBuf,
     watcher_dir: PathBuf,
     ps: PathBuf,
@@ -136,6 +161,7 @@ impl SystemGuard {
             std::process::id()
         ));
         Self {
+            stage_host: crate::plan::HostProfile::detect() == crate::plan::HostProfile::Stage,
             root,
             watcher_dir,
             ps: PathBuf::from("/bin/ps"),
@@ -185,6 +211,21 @@ impl SystemGuard {
             return Err(GuardError::new("unrecognized pmset output"));
         }
         Ok(parse_assertions(Some(&text)))
+    }
+
+    fn own_session_locked(&self) -> Result<bool, GuardError> {
+        let output = bounded_output(&self.ioreg.to_string_lossy(), &["-n", "Root", "-d", "1"])
+            .map_err(GuardError::new)?;
+        if !output.status.success() {
+            return Err(GuardError::new("ioreg failed"));
+        }
+        #[allow(unsafe_code)]
+        // SAFETY: getuid has no preconditions and cannot fail.
+        let uid = unsafe { libc::getuid() };
+        Ok(parse_session_lock(
+            Some(&String::from_utf8_lossy(&output.stdout)),
+            uid,
+        ))
     }
 
     fn screen_locked(&self) -> Result<bool, GuardError> {
@@ -391,6 +432,23 @@ impl Guard for SystemGuard {
 
     fn sample(&mut self, sample: GuardSample) -> Result<GuardSnapshot, GuardError> {
         let watcher = self.watcher();
+        if self.stage_host
+            && matches!(
+                sample,
+                GuardSample::AwayStart | GuardSample::VisibleStart | GuardSample::Visible
+            )
+        {
+            return Ok(GuardSnapshot {
+                discord_process: None,
+                microphone: DeviceUse::Idle,
+                camera: DeviceUse::Idle,
+                screen_locked: self.own_session_locked()?,
+                video_playing: false,
+                real_input_since_last: false,
+                hidden_watcher: watcher,
+                hid_idle: None,
+            });
+        }
         match sample {
             GuardSample::HiddenWatch => Ok(GuardSnapshot {
                 discord_process: None,
@@ -469,6 +527,20 @@ impl Guard for SystemGuard {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_stage_session_lock_is_read_from_its_own_console_users_entry() {
+        let two = r#"+-o Root  <class IORegistryEntry>
+    "IOConsoleLocked" = No
+    "IOConsoleUsers" = ({"kCGSSessionOnConsoleKey"=No,"kCGSSessionUserNameKey"="glance-stage","kCGSSessionUserIDKey"=502,"CGSSessionScreenIsLocked"=Yes},{"kCGSSessionOnConsoleKey"=Yes,"kCGSSessionUserNameKey"="tristan","kCGSSessionUserIDKey"=501})"#;
+        assert!(super::parse_session_lock(Some(two), 502));
+        assert!(!super::parse_session_lock(Some(two), 501));
+        assert!(
+            super::parse_session_lock(Some(two), 503),
+            "a missing session is locked"
+        );
+        assert!(super::parse_session_lock(None, 502));
+    }
+
     use super::*;
     use std::time::{Duration, Instant};
 
