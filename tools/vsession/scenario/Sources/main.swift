@@ -95,7 +95,7 @@ func scenarioCLI() throws {
             _ = try? runner.driver.move(to: CGPoint(x: 900, y: 600), steps: 8)
             runner.sleep(0.35)
             _ = scenarioNamed(scenario, runner)
-            let required = scenarioPaths[scenario] ?? []
+            let required = declaredPaths(scenario)
             let missing = required.subtracting(runner.paths)
             runner.check("declared_paths_exercised", missing.isEmpty,
                          ["missing": missing.map { $0.rawValue },
@@ -119,7 +119,7 @@ func scenarioCLI() throws {
     let known = scenarioNamed(name, runner)
     if !known { throw fail("unknown scenario: \(name)") }
 
-    let required = scenarioPaths[name] ?? []
+    let required = declaredPaths(name)
     let missing = required.subtracting(runner.paths)
     runner.check("declared_paths_exercised", missing.isEmpty,
                  ["missing": missing.map { $0.rawValue },
