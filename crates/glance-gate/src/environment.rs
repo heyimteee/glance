@@ -20,6 +20,8 @@ const ALLOWLIST_EXACT: &[&str] = &[
     "RUSTUP_HOME",
     "CARGO_TARGET_DIR",
     "CARGO_BUILD_JOBS",
+    // Scratch root for scripts that default to /tmp/opencode (a temp location, not keyed).
+    "GLANCE_TMP_ROOT",
     // Stage host description (a hidden macOS test session on a notch-less virtual display):
     "GLANCE_STAGE",
     "VSESSION_INJECT",

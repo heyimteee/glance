@@ -67,7 +67,7 @@ fi
 # shows anything; the repo peer is placed in the below-wallpaper band and the driver models
 # frontmost=peer. Load is sampled continuously so a contended run is reported, not hidden.
 if [[ "$HIDDEN" -eq 1 ]]; then
-    TMP=$(mktemp -d /tmp/opencode/vsession-gate-settings.XXXXXX)
+    TMP=$(mktemp -d ${GLANCE_TMP_ROOT:-/tmp/opencode}/vsession-gate-settings.XXXXXX)
     OUT="${GLANCE_GATE_OUT:-$TMP/gate-settings.log}"
     # The app ignores a log it cannot open, and an old log would already say "GATE done".
     mkdir -p "$(dirname "$OUT")"; rm -f "$OUT"
@@ -292,7 +292,7 @@ trap 'cleanup; exit 130' INT
 # Real-input certification: opt-in, moves the real cursor, quits Helium and the user's Glance.
 # The user must have explicitly allowed this run. Preflight is inside the driver.
 if [[ "${1:-}" == "--real-input" ]]; then
-    mkdir -p /tmp/opencode
+    mkdir -p ${GLANCE_TMP_ROOT:-/tmp/opencode}
     # Build and exercise the exact bundle this run will drive. The driver asserts the running
     # executable's SHA-256 against the binary just built, so a stale ~/Applications copy can
     # never certify a different binary.
@@ -308,13 +308,13 @@ if [[ "${1:-}" == "--real-input" ]]; then
     fi
     PEER_APP="${ROOT}/tools/vsession/peer/dist/GlancePeer.app"
     "${ROOT}/tools/vsession/peer/build.sh" >/dev/null
-    xcrun swiftc -O "${ROOT}/scripts/real_input_gate.swift" -o /tmp/opencode/glance-real-input-gate
+    xcrun swiftc -O "${ROOT}/scripts/real_input_gate.swift" -o ${GLANCE_TMP_ROOT:-/tmp/opencode}/glance-real-input-gate
     exec env \
         GLANCE_REAL_INPUT_APP="${REAL_APP}" \
         GLANCE_REAL_INPUT_PEER_APP="${PEER_APP}" \
         GLANCE_REAL_INPUT_BUNDLE_ID="${GLANCE_BUNDLE_ID}" \
         GLANCE_REAL_INPUT_BUILD_ID="${BUILD_ID}" \
-        /tmp/opencode/glance-real-input-gate --user-approved-away "$APPROVAL" "${2:-20}"
+        ${GLANCE_TMP_ROOT:-/tmp/opencode}/glance-real-input-gate --user-approved-away "$APPROVAL" "${2:-20}"
 fi
 SHELL_ARG=""
 if [[ "${1:-}" == "--shell" ]]; then
