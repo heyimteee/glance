@@ -1,0 +1,103 @@
+# ADR 0014 — Certification vs regression detection for gate performance
+
+- Status: Proposed. Needs the owner's approval: it changes what a Stage Host's gate certifies.
+  No ceiling in `release.toml` changes.
+- Date: 2026-12-14
+- Ticket: PR #185 (Stage Host)
+- Related: [ADR 0006](0006-ceilings-policy.md), [ADR 0010](0010-harness-architecture.md),
+  [ADR 0013](0013-parallel-hidden-lanes.md); Glossary: **Stage Host**, **Gate**, **Stage**
+
+## Context
+
+The gate holds UI timing and memory to absolute ceilings (ADR 0006: `release.toml`, plus the
+hardcoded build-stage budgets in the Settings harness, e.g. `pane_raster`/`pane_layout`/
+`pane_build` <= 8000 us). Those numbers describe the owner's physical panel.
+
+A Stage Host runs the gate in a second macOS account with a virtual display. The same build there
+measured (visible Settings gate, `away.settings.visible`, 2026-12-13/14):
+
+| Session | `pane_raster` wall (ms) | Notes |
+| --- | --- | --- |
+| Stage, 5 runs, evening | 10.4, 10.5, 10.5, 10.7, 12.6 | fails 8 ms in 5/5 |
+| Stage, 3 runs, App Nap disabled | 9.7, 10.3, 11.4 | App Nap ruled out |
+| Stage, 3 runs, later | 7.3, 8.0, 8.5 | same build |
+| Stage, 3 runs, with CPU time | 9.4 / 8.5 / 9.0 wall, 8.0 / 7.9 / 8.3 CPU | CPU 85-93% of wall |
+| Console, v1.3.5 record (hidden) | 6.3-7.9 | reference |
+
+Main-thread CPU time (`GATE build_stages_cpu`, `StageClock`) tracks wall time (layout ~100%,
+raster 85-93%): the stage computes, it does not wait on the virtual display. The slowdown is
+CPU speed that varies run to run (core placement, frequency, load from the console user's
+session), which a non-admin process can neither observe nor control. The same build therefore
+moves ~70% between Stage sessions. No fixed ceiling can be both strict and stable there:
+loosened to pass (raster ~13.5 ms) it hides real regressions; kept at 8 ms it fails good builds.
+
+Mature projects keep two separate lanes (Chromium Pinpoint, Mozilla Perfherder/PerfCompare,
+WebKit perf bots, rustc-perf): absolute budgets only on defined reference hardware, and everyday
+regression detection as a relative, paired comparison of baseline and candidate on one machine,
+interleaved, with an effect-size threshold and a significance test.
+
+## Decision
+
+1. **Certification stays absolute, on the reference host.** Only a console run on the owner's
+   physical panel certifies a release against `release.toml` and the harness budgets, as today.
+   The Stage plan keeps the release-time "shadow" check on the real panel (hidden, a few
+   minutes) for exactly this. `--final` semantics are unchanged.
+2. **A Stage Host detects regressions; it does not certify timing.** Its timing verdict is a
+   paired A/B of a baseline build against the candidate in one session:
+   - Baseline: the last certified release build (default), or the merge base for a branch;
+     built from that ref in its own worktree and target dir, recorded by commit and bundle hash.
+   - Order: 2 warm-up pairs discarded, then 24 pairs, ABBA (the arm that goes first alternates),
+     a fresh app launch per repetition, the seeded order recorded.
+   - Primary metrics, fixed in advance: `pane_raster`, `pane_layout`, `pane_build` (max per
+     run), first switch `visible_ms`, Preview `visible_ms`, `open_first_mb`. Everything else is
+     reported, not gated.
+   - Statistic per metric: median of the per-pair ratios candidate/baseline, a bootstrap 95% CI
+     over pairs (10 000 resamples, fixed seed) and a Wilcoxon signed-rank p-value.
+   - Fail (time): median ratio >= 1.10, CI lower bound > 1.00 and p < 0.05. Inconclusive (ratio
+     >= 1.05, or the CI straddles 1.00 with a median ratio >= 1.10): extend once to 60 pairs and
+     decide on the pooled set; no further extension.
+   - Fail (memory): median ratio >= 1.05 and median delta >= 1.5 MB, CI excluding 1.00.
+   - Gross sanity only: an absolute value above 2.5x its certification budget fails as a broken
+     build or harness, not as a regression.
+3. **Machine-independent checks are absolute on every host.** Counts and invariants keep their
+   current verdicts everywhere: notch presents/redraws/wakes deltas, dropped-frame counts, window
+   moves, calendar rechecks, retained controllers/workers, fd delta, artwork/shelf byte peaks,
+   graphics 0 MB, and the structural checks (levels, layout audit, handover order). Counters to
+   add next: layout passes, views laid out, pixels rasterized, allocations per open and per
+   switch.
+4. **What each host certifies.** Console (reference): the release contract on the real panel.
+   Stage Host: "the candidate is not slower or larger than the baseline beyond the thresholds in
+   this session, and every machine-independent check holds"; nothing about the physical panel.
+5. **Calibrating the thresholds.** A weekly A/A run (baseline against itself, same protocol) must
+   pass; if it fails, the harness or thresholds are wrong, not the code. Thresholds change only
+   with the owner's approval, like ceilings (ADR 0006).
+
+## Consequences
+
+- A slow or busy Stage Host can no longer fail a release, and a fast one can no longer pass one.
+- A Stage regression run costs ~26 pairs of the measured stage (the visible Settings gate is
+  ~3.3 min a run, so the stage should get a shorter scenario for A/B: open, switch, Preview,
+  close, ~20 s a repetition, ~20 min per verdict).
+- Two builds must coexist: a `Baseline` app role beside `Fixed`, a from-ref build in its own
+  worktree/target, both launched alternately in one session (`single_session`, ADR 0013).
+- `scripts/vsession-ab.py` (paired bootstrap CI + Mann-Whitney) and `scripts/vsession-fair-ab.py`
+  (alternating launches) are the starting point; the `relative-ab` evidence shape read by
+  `vsession-gate-classify.py`/`vsession-calibration.py` is replaced by the per-metric record
+  below, with those readers updated in the same change.
+- `KNOWN_SETTINGS_FAILURES` does not apply to the Stage verdict: a known absolute failure is
+  identical in both arms.
+
+## How enforced
+
+- Unit tests for the statistic (seeded bootstrap, Wilcoxon, threshold edges, the one-time
+  extension), a catalog test that the A/B stage declares `single_session` and both app roles, and
+  a red proof: a candidate deliberately slowed by 15% fails the Stage verdict, an A/A run passes.
+- Every Stage A/B prints one record per metric (baseline median, candidate median, median ratio,
+  CI95, p, verdict), kept with the gate evidence and never merged into the certification record.
+
+## Links
+
+- Chromium Pinpoint / perf trybots: https://chromium.googlesource.com/chromium/src/+/HEAD/docs/speed/perf_trybots.md
+- Mozilla PerfCompare: https://firefox-source-docs.mozilla.org/testing/perfdocs/perfcompare.html
+- WebKit performance tests: https://trac.webkit.org/wiki/Performance%20Tests
+- rustc-perf collector: https://github.com/rust-lang/rustc-perf/blob/main/collector/README.md

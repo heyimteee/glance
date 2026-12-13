@@ -19,6 +19,7 @@ that contradicts an ADR must amend the ADR in the same change.
 | [0011](0011-diagnostic-log.md) | One structured, bounded, privacy-aware diagnostic log | Accepted | 2026-12-06 |
 | [0012](0012-documentation-authority.md) | Documentation is authoritative; one source per checkable fact | Accepted | 2026-12-06 |
 | [0013](0013-parallel-hidden-lanes.md) | Parallel hidden lanes: typed resources, session slots and one guard sampler | Proposed; runner side built, off by default | 2026-12-08 |
+| [0014](0014-certification-vs-regression-detection.md) | Certification vs regression detection for gate performance (Stage Host) | Proposed; awaiting the owner's approval | 2026-12-14 |
 
 The next free number is **0014**. A new ADR uses the title form
 `# ADR NNNN — Short decision`, carries `- Status:`, `- Date:` and the ticket or spec that decided
