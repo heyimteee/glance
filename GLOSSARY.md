@@ -532,6 +532,18 @@ open. A stage is not a phase, and not the core's `Step`.
   (ADR 0006).
 - **Avoid:** phase, step (the core transition), check (one assertion inside a stage).
 
+### Stage Host
+
+A Mac the gate runs on from a second, non-admin macOS account whose session nobody watches
+(the internal Stage tool, `heyimteee/stage`). `GLANCE_STAGE=1` marks it. The visible and
+real-cursor tiers run there without the user being away: the approval is synthesized, guards
+judge only that session, and real input comes from Stage's `stage-input`. Its display is
+virtual (120 Hz, simulated notch), so it cannot certify the physical panel.
+
+- **Code:** `HostProfile::Stage` in `crates/glance-gate/src/plan.rs`;
+  `STAGE_HOST_NOT_APPLICABLE` in `crates/glance-gate/src/catalog.rs`.
+- **Avoid:** "a stage" for the host (a **Stage** is a gate step), test account, twin.
+
 ### Lane
 
 One of up to four execution tracks a Gate plan can use. A lane is an output of the scheduler,
