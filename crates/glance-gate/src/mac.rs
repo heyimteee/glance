@@ -386,8 +386,11 @@ impl SystemGuard {
             return Ok(());
         }
         let watcher = self.watcher_dir.join("hidden-watch");
+        // The watcher outlives this run: start it in its own directory so it never pins the
+        // checkout it was started from (a checkout replace must not orphan its cwd).
         let child = Command::new(&watcher)
             .args(["--interval", "0.1", "--seconds", "43200"])
+            .current_dir(&self.watcher_dir)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .stdin(Stdio::null())

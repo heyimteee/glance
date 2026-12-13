@@ -976,6 +976,13 @@ if stageHost {
 }
 let cursor = CGEvent(source: nil)?.location ?? .zero
 print("REAL preflight post_event_access=\(!stageHost) cursor=\(cursor.x),\(cursor.y)")
+if stageHost {
+    // Connect now, before the app launches and before any coordinate is read: a Screen Sharing
+    // connection adds its own menu-bar item, which shifts every status item to its left. The
+    // one connection then stays open for the whole run, so the menu bar layout cannot change.
+    stageSend("move \(stagePoint(cursor))")
+    print("REAL stage_input connected (menu bar layout settled before launch)")
+}
 
 let userGlanceWasRunning = running("com.heyimteee.glance") != nil
 let heliumWasRunning = running("net.imput.helium") != nil
