@@ -1091,6 +1091,10 @@ func allUserWindowMap() -> [Int: UserWindow] {
               let b = window[kCGWindowBounds as String] as? [String: Any],
               let x = b["X"] as? Double, let y = b["Y"] as? Double,
               let w = b["Width"] as? Double, let h = b["Height"] as? Double else { continue }
+        // On a Stage host our own stage-input connection puts up Screen Sharing's indicator
+        // (SSMenuAgent's "screen is being controlled" popover), which then closes by itself.
+        // It is not a user window there; on the console it is never ignored.
+        if stageHost, (window[kCGWindowOwnerName as String] as? String) == "SSMenuAgent" { continue }
         records.append(WindowRecord(number: number, ownerPID: owner,
                                     ownerIsWindowServer: processIsWindowServer(owner),
                                     layer: layer, onscreen: on,
