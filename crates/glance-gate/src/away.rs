@@ -553,7 +553,16 @@ fn away_stages(host: &Host, request: &AwayRequest, facts: &AwayFacts, out: &str)
                 command_with_env(
                     &host.root.join("scripts/gate-ab-stage.sh").to_string_lossy(),
                     &[&fixed, &format!("{out}/settings-ab")],
-                    &exported,
+                    &merged(
+                        &exported,
+                        // The baseline ref is part of the stage's key: a different baseline is a
+                        // different comparison.
+                        &[(
+                            "GLANCE_GATE_AB_BASE_REF",
+                            std::env::var("GLANCE_GATE_AB_BASE_REF")
+                                .unwrap_or_else(|_| String::from("origin/main")),
+                        )],
+                    ),
                 ),
             )
             .inputs(vec![
