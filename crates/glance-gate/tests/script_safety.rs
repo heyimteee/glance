@@ -17,8 +17,11 @@ fn the_level_order_click_is_tagged_and_checks_the_window_owner_first() {
         text.contains("eventSourceUserData"),
         "the click is not tagged for the listen-only detector"
     );
+    // The owner lookup skips dock-or-above system chrome (30fb23a); it must still be the
+    // topmost window containing the click point.
     assert!(
-        text.contains("onScreenWindows().first(where: { $0.bounds.contains(clickPoint) })"),
+        text.contains("onScreenWindows().first(where: {")
+            && text.contains("$0.bounds.contains(clickPoint)"),
         "the click point's WindowServer owner is not checked"
     );
     assert!(
