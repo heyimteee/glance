@@ -95,6 +95,24 @@ interleaved, with an effect-size threshold and a significance test.
 - Every Stage A/B prints one record per metric (baseline median, candidate median, median ratio,
   CI95, p, verdict), kept with the gate evidence and never merged into the certification record.
 
+## Amendment 1 — close-cycle growth (2026-12-14, owner approved)
+
+On a Stage Host the footprint after closing Settings swings ~6 MB between identical runs
+(first close 22.75-29.06 MB over five runs) and grows 1.5-2.8 MB across three close cycles in
+about one run in four, while the console's archived runs never exceeded +1 MB. The absolute growth
+checks (`target7 cycle=`, `target7 three_cycle_growth`) therefore fail at random there.
+
+- On a Stage Host those two failures are evidence; the paired A/B judges growth instead: the quick
+  run closes Settings, settles (malloc trim + 2 s), then reopens and closes it three times with the
+  same settle, reporting `close_first_mb` (ratio rule, as `open_first_mb`) and `close_growth_mb`
+  (last close minus first).
+- `close_growth_mb` is judged by the paired difference in MB, not a ratio (it sits near 0):
+  regression when the median difference >= 1.0 MB (the full gate's own per-cycle threshold), its
+  bootstrap CI95 lower bound > 0 and the Wilcoxon p < 0.05; inconclusive at >= 0.5 MB.
+- Retained controllers/telemetry workers after close and graphics memory stay absolute on every
+  host. The console's checks are unchanged.
+- Red proof: `tools/gate-ab/canaries/leak-close.patch` (600 KB of written memory leaked per close).
+
 ## Evidence (2026-12-14, Stage Host, visible tier, 24 pairs each)
 
 | Comparison | Verdict | `pane_raster` ratio, CI95, p | Other primaries |

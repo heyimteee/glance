@@ -309,12 +309,16 @@ pub fn is_known_settings_failure(text: &str) -> bool {
         .any(|known| text.starts_with(known))
 }
 
-/// A Settings failure that measures machine speed or absolute memory, which a Stage Host judges
-/// relatively (ADR 0014): stage/switch/Preview/open timings, main-thread blocks and the absolute
-/// open/after footprint. Cycle growth, structural, count and invariant failures are not.
+/// A Settings failure a Stage Host judges relatively (ADR 0014 and its amendment): timings,
+/// main-thread blocks, the absolute open/after footprint, and close-cycle footprint growth (the
+/// paired A/B measures `close_growth_mb`). Retained controllers/workers, graphics memory,
+/// structural, count and invariant failures are not.
 pub fn is_stage_relative_failure(text: &str) -> bool {
-    if text.contains("growth") || text.contains("cycle=") {
-        return false;
+    let close_growth = text.starts_with("target7 ")
+        && (text.contains("three_cycle_growth=")
+            || (text.contains("cycle=") && text.contains("closed_mb=")));
+    if close_growth {
+        return true;
     }
     let timing = text.split_whitespace().any(|field| {
         let key = field.split('=').next().unwrap_or_default();
@@ -420,10 +424,13 @@ mod tests {
         assert!(rel("target2 preview visible_ms=21 gaps=1 ceilings=18/3"));
         assert!(rel("target3 tab=0 main_block_ms=1 hard-ceiling=0"));
         assert!(rel("target7 open_mb=34.00 ceiling=33.00"));
-        assert!(!rel("target7 cycle=2 closed_mb=28.99 first_close=26.09"));
-        assert!(!rel(
+        assert!(rel("target7 cycle=2 closed_mb=28.99 first_close=26.09"));
+        assert!(rel(
             "target7 three_cycle_growth=2.78 first_close=26.09 last=28.88"
         ));
+        assert!(!rel("target7 controllers_after_close=1"));
+        assert!(!rel("target7 telemetry_workers_after_close=1"));
+        assert!(!rel("target7 graphics tag=close2s mb=54.90 ceiling=0.00"));
         assert!(!rel("target4 moves=1"));
         assert!(!rel("target8 layout=open clipped_row"));
         assert!(!rel("target3 order_front_stage_missing"));

@@ -7421,19 +7421,97 @@ fn spawn_gate_settings_harness(
                             serde_json::Value::from(open_first_mb),
                         );
                     }
+                    // Close-cycle growth (ADR 0014 amendment): close, then three reopen/close
+                    // cycles through the full gate's own calls, with the same short settle in
+                    // both A/B arms; growth is the last close against the first. A cycle that
+                    // does not open leaves the growth out rather than guess.
+                    let close_settled = || -> f64 {
+                        let close_at = Instant::now();
+                        main(Box::new(glance_macos::settings_window::close_active));
+                        while close_at.elapsed() < Duration::from_secs(5) {
+                            if !glance_macos::settings_window::is_open() {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        glance_macos::memory::request_malloc_trim(0);
+                        std::thread::sleep(Duration::from_millis(2000));
+                        footprint_mb().unwrap_or(0.0)
+                    };
+                    let first_close = close_settled();
+                    let mut last_close = first_close;
+                    let mut cycles_ok = first_close > 0.0;
+                    for _cycle in 1..=3 {
+                        if !cycles_ok {
+                            break;
+                        }
+                        let cycle_peer = peer_bundle.clone();
+                        main(Box::new(move || {
+                            glance_macos::focus::activate_bundle(&cycle_peer);
+                        }));
+                        std::thread::sleep(Duration::from_millis(200));
+                        let opened = {
+                            let (tx, rx) = mpsc::channel();
+                            glance_macos::settings_window::qa_schedule_main(move || {
+                                let opened = STATUS_ITEM.with(|slot| {
+                                    slot.borrow().as_ref().is_some_and(|controller| {
+                                        controller.qa_open_settings_menu()
+                                    })
+                                });
+                                let _ = tx.send(opened);
+                            });
+                            rx.recv_timeout(Duration::from_secs(20)).unwrap_or(false)
+                        };
+                        let wait_cycle = Instant::now();
+                        let mut ready =
+                            settings_status(&settings_slot).is_some_and(|s| s.is_ready());
+                        while !ready && wait_cycle.elapsed() < Duration::from_secs(6) {
+                            ready = settings_status(&settings_slot).is_some_and(|s| s.is_ready());
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        std::thread::sleep(Duration::from_millis(400));
+                        if !opened || !ready {
+                            cycles_ok = false;
+                            break;
+                        }
+                        last_close = close_settled();
+                        cycles_ok = last_close > 0.0;
+                    }
+                    if cycles_ok {
+                        let _ = object.insert(
+                            String::from("close_first_mb"),
+                            serde_json::Value::from(first_close),
+                        );
+                        let _ = object.insert(
+                            String::from("close_growth_mb"),
+                            serde_json::Value::from(last_close - first_close),
+                        );
+                    }
+                    let _ = object.insert(
+                        String::from("controllers_after_close"),
+                        serde_json::Value::from(
+                            glance_macos::settings_window::live_controllers(),
+                        ),
+                    );
+                    let _ = object.insert(
+                        String::from("telemetry_workers_after_close"),
+                        serde_json::Value::from(
+                            glance_macos::settings_window::live_telemetry_workers(),
+                        ),
+                    );
                     let json = serde_json::to_string(&serde_json::Value::Object(object))
                         .unwrap_or_else(|_| String::from("{}"));
                     log(format!("GATE_AB {json}"));
                 } else {
                     log(format!("GATE_AB_INVALID reason={}", invalid.join(",")));
-                }
-                let close_at = Instant::now();
-                main(Box::new(glance_macos::settings_window::close_active));
-                while close_at.elapsed() < Duration::from_secs(5) {
-                    if !glance_macos::settings_window::is_open() {
-                        break;
+                    let close_at = Instant::now();
+                    main(Box::new(glance_macos::settings_window::close_active));
+                    while close_at.elapsed() < Duration::from_secs(5) {
+                        if !glance_macos::settings_window::is_open() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
                     }
-                    std::thread::sleep(Duration::from_millis(5));
                 }
                 log(String::from("GATE done"));
                 app.quit();

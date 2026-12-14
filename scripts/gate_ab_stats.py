@@ -37,7 +37,12 @@ TIME_METRICS = (
     "preview_visible_ms",
 )
 MEMORY_METRIC = "open_first_mb"
-PRIMARY_METRICS = TIME_METRICS + (MEMORY_METRIC,)
+# Ratio-judged memory: open footprint and the footprint after the first close.
+MEMORY_METRICS = (MEMORY_METRIC, "close_first_mb")
+# Difference-judged memory (ADR 0014 amendment): growth across three close cycles sits near 0 MB,
+# so it is compared as the paired difference candidate - baseline in MB, not as a ratio.
+DELTA_METRICS = ("close_growth_mb",)
+PRIMARY_METRICS = TIME_METRICS + MEMORY_METRICS + DELTA_METRICS
 PRIMARY_SET = frozenset(PRIMARY_METRICS)
 
 # Certification budgets for the gross-sanity check (ADR 0006 / harness budgets).
@@ -48,6 +53,8 @@ BUDGETS = {
     "switch_visible_ms": 17,
     "preview_visible_ms": 18,
     "open_first_mb": 33,
+    "close_first_mb": 29.4,
+    "close_growth_mb": 2,
 }
 GROSS_SANITY_FACTOR = 2.5
 
@@ -286,6 +293,54 @@ def memory_metric_verdict(median_ratio, median_delta, ci95):
     return "pass"
 
 
+def delta_metric_verdict(median_delta, ci95, p_value):
+    """Growth (MB) judged by the paired difference: +1 MB over three cycles is the full gate's own
+    per-cycle threshold, here required consistently against the baseline."""
+    if median_delta >= 1.0 and ci95[0] > 0.0 and p_value < 0.05:
+        return "regression"
+    if median_delta >= 0.5:
+        return "inconclusive"
+    return "pass"
+
+
+def _delta_record(metric, pairs, seed, iterations):
+    deltas = []
+    baselines = []
+    candidates = []
+    for pair in pairs:
+        b = pair["baseline"].get(metric)
+        c = pair["candidate"].get(metric)
+        if b is None or c is None:
+            continue
+        baselines.append(b)
+        candidates.append(c)
+        deltas.append(c - b)
+    if not deltas:
+        return _empty_record(True)
+    median_delta = statistics.median(deltas)
+    ci95 = bootstrap_median_ci(deltas, seed=seed, iterations=iterations)
+    p_value = wilcoxon_p(deltas)
+    candidate_median = statistics.median(candidates)
+    if candidate_median > GROSS_SANITY_FACTOR * BUDGETS[metric]:
+        verdict = "broken"
+    elif len(deltas) < MIN_PAIRS:
+        verdict = "insufficient"
+    else:
+        verdict = delta_metric_verdict(median_delta, ci95, p_value)
+    return {
+        "primary": True,
+        "kind": "delta",
+        "n_pairs": len(deltas),
+        "baseline_median": statistics.median(baselines),
+        "candidate_median": candidate_median,
+        "median_ratio": None,
+        "ci95": ci95,
+        "wilcoxon_p": p_value,
+        "median_delta": median_delta,
+        "verdict": verdict,
+    }
+
+
 def _metric_values(pairs, metric):
     """(baselines, candidates, ratios, deltas) over pairs with both arms.
 
@@ -332,6 +387,8 @@ def _empty_record(primary):
 
 
 def _metric_record(metric, pairs, seed, iterations):
+    if metric in DELTA_METRICS:
+        return _delta_record(metric, pairs, seed, iterations)
     primary = metric in PRIMARY_SET
     baselines, candidates, ratios, deltas = _metric_values(pairs, metric)
     if not ratios:
@@ -349,7 +406,7 @@ def _metric_record(metric, pairs, seed, iterations):
         verdict = "advisory"
     elif len(ratios) < MIN_PAIRS:
         verdict = "insufficient"
-    elif metric == MEMORY_METRIC:
+    elif metric in MEMORY_METRICS:
         verdict = memory_metric_verdict(median_ratio, median_delta, ci95)
     else:
         verdict = time_metric_verdict(median_ratio, ci95, p_value)
@@ -458,7 +515,7 @@ def print_table(result):
             f"{name:24} {record['n_pairs']:>4} "
             f"{_format(record['baseline_median']):>12} "
             f"{_format(record['candidate_median']):>12} "
-            f"{_format(record['median_ratio']):>8} {ci95:>20} "
+            f"{_format(record['median_ratio']) if record.get('kind') != 'delta' else ('d' + _format(record['median_delta'])):>8} {ci95:>20} "
             f"{_format(record['wilcoxon_p']):>8}  {record['verdict']}"
         )
 
