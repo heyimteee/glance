@@ -31,7 +31,7 @@ BASE = {
     "preview_visible_ms": 12,
     "open_first_mb": 33.0,
     "close_first_mb": 24.0,
-    "close_growth_mb": 0.2,
+    "close_heap_growth_kb": 40.0,
 }
 
 
@@ -447,41 +447,49 @@ if __name__ == "__main__":
     unittest.main()
 
 
-class CloseGrowthDeltaTests(unittest.TestCase):
-    """ADR 0014 amendment: close-cycle growth judged by the paired difference in MB."""
+class CloseHeapGrowthDeltaTests(unittest.TestCase):
+    """ADR 0014 amendment 1: live-heap growth over close cycles, judged by the paired difference."""
 
-    def _rows(self, extra, noise=0.3, n=24, seed=3):
+    def _verdict(self, extra_kb, noise_kb=60.0, seed=3):
         import random as _random
         r = _random.Random(seed)
         rows = []
-        for p in range(n):
+        for p in range(24):
             for arm in ("baseline", "candidate"):
-                growth = r.gauss(0.2, noise) + (extra if arm == "candidate" else 0.0)
-                m = {"pane_raster_us": 9000, "pane_layout_us": 8000, "pane_build_us": 7000,
-                     "switch_visible_ms": 10, "preview_visible_ms": 20, "open_first_mb": 26.0,
-                     "close_first_mb": 24.0, "close_growth_mb": growth}
+                growth = r.gauss(40.0, noise_kb) + (extra_kb if arm == "candidate" else 0.0)
+                m = dict(BASE)
+                m["close_heap_growth_kb"] = growth
                 rows.append({"pair": p, "arm": arm, "order": 0 if arm == "baseline" else 1,
                              "warmup": False, "metrics": m})
-        return gab.parse_rows(rows)
-
-    def _verdict(self, extra, **kw):
-        pairs = self._rows(extra, **kw)
-        return gab.evaluate_pairs(pairs, seed=1, max_pairs=24)
+        return gab.evaluate_pairs(gab.parse_rows(rows), seed=1, max_pairs=24)
 
     def test_no_extra_growth_passes(self):
-        result = self._verdict(0.0)
-        self.assertEqual(result["metrics"]["close_growth_mb"]["verdict"], "pass")
-        self.assertEqual(result["metrics"]["close_growth_mb"]["kind"], "delta")
+        record = self._verdict(0.0)["metrics"]["close_heap_growth_kb"]
+        self.assertEqual(record["verdict"], "pass")
+        self.assertEqual(record["kind"], "delta")
 
-    def test_a_consistent_extra_1_5_mb_is_a_regression(self):
-        result = self._verdict(1.5)
-        self.assertEqual(result["metrics"]["close_growth_mb"]["verdict"], "regression")
+    def test_the_leak_canary_size_is_a_regression(self):
+        # leak-close: 600 KB per close over three measured cycles.
+        result = self._verdict(1800.0)
+        self.assertEqual(result["metrics"]["close_heap_growth_kb"]["verdict"], "regression")
         self.assertEqual(result["overall"], "regression")
 
-    def test_occasional_noise_alone_is_not_a_regression(self):
-        result = self._verdict(0.0, noise=1.0)
-        self.assertNotEqual(result["metrics"]["close_growth_mb"]["verdict"], "regression")
+    def test_noise_alone_is_not_a_regression(self):
+        record = self._verdict(0.0, noise_kb=300.0)["metrics"]["close_heap_growth_kb"]
+        self.assertNotEqual(record["verdict"], "regression")
 
     def test_growth_far_above_its_budget_is_broken(self):
-        result = self._verdict(8.0)
-        self.assertEqual(result["metrics"]["close_growth_mb"]["verdict"], "broken")
+        record = self._verdict(9000.0)["metrics"]["close_heap_growth_kb"]
+        self.assertEqual(record["verdict"], "broken")
+
+    def test_footprint_growth_is_reported_not_gated(self):
+        import random as _random
+        r = _random.Random(5)
+        rows = []
+        for p in range(24):
+            for arm in ("baseline", "candidate"):
+                m = dict(BASE)
+                m["close_growth_mb"] = r.gauss(-10.0, 3.0)
+                rows.append({"pair": p, "arm": arm, "order": 0, "warmup": False, "metrics": m})
+        result = gab.evaluate_pairs(gab.parse_rows(rows), seed=1, max_pairs=24)
+        self.assertEqual(result["metrics"]["close_growth_mb"]["verdict"], "advisory")

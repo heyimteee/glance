@@ -102,13 +102,17 @@ On a Stage Host the footprint after closing Settings swings ~6 MB between identi
 about one run in four, while the console's archived runs never exceeded +1 MB. The absolute growth
 checks (`target7 cycle=`, `target7 three_cycle_growth`) therefore fail at random there.
 
-- On a Stage Host those two failures are evidence; the paired A/B judges growth instead: the quick
-  run closes Settings, settles (malloc trim + 2 s), then reopens and closes it three times with the
-  same settle, reporting `close_first_mb` (ratio rule, as `open_first_mb`) and `close_growth_mb`
-  (last close minus first).
-- `close_growth_mb` is judged by the paired difference in MB, not a ratio (it sits near 0):
-  regression when the median difference >= 1.0 MB (the full gate's own per-cycle threshold), its
-  bootstrap CI95 lower bound > 0 and the Wilcoxon p < 0.05; inconclusive at >= 0.5 MB.
+- On a Stage Host those two failures are evidence; the paired A/B judges growth instead. The quick
+  run closes Settings and settles (malloc trim + 2 s), then reopens and closes it four times with
+  the same settle. It reports `close_first_mb` (ratio rule, as `open_first_mb`) and the leak
+  signal `close_heap_growth_kb`: the live Rust heap (the counting allocator) after cycle 4 minus
+  after cycle 1, so one-time warm caches are excluded.
+- `close_heap_growth_kb` is judged by the paired difference, not a ratio (it sits near 0):
+  regression when the median difference >= 512 KB, its bootstrap CI95 lower bound > 0 and the
+  Wilcoxon p < 0.05; inconclusive at >= 256 KB.
+- Footprint growth (`close_growth_mb`) is reported, not gated. The first version gated it and the
+  red proof showed why that fails: 2 s after the first close the footprint was still ~10 MB above
+  later closes in both arms (lazy release and compression), so a 1.8 MB leak passed unseen.
 - Retained controllers/telemetry workers after close and graphics memory stay absolute on every
   host. The console's checks are unchanged.
 - Red proof: `tools/gate-ab/canaries/leak-close.patch` (600 KB of written memory leaked per close).

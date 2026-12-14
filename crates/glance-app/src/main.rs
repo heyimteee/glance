@@ -7421,11 +7421,13 @@ fn spawn_gate_settings_harness(
                             serde_json::Value::from(open_first_mb),
                         );
                     }
-                    // Close-cycle growth (ADR 0014 amendment): close, then three reopen/close
-                    // cycles through the full gate's own calls, with the same short settle in
-                    // both A/B arms; growth is the last close against the first. A cycle that
-                    // does not open leaves the growth out rather than guess.
-                    let close_settled = || -> f64 {
+                    // Close-cycle growth (ADR 0014 amendment 1): close, then four reopen/close
+                    // cycles through the full gate's own calls with the same short settle in both
+                    // A/B arms. The leak signal is the live Rust heap (the counting allocator),
+                    // measured from the close after cycle 1 (one-time warm caches excluded) to the
+                    // close after cycle 4; the footprint, which lazy release and compression move by
+                    // megabytes, is reported beside it. A cycle that does not open leaves both out.
+                    let close_settled = || -> (f64, i64) {
                         let close_at = Instant::now();
                         main(Box::new(glance_macos::settings_window::close_active));
                         while close_at.elapsed() < Duration::from_secs(5) {
@@ -7436,12 +7438,15 @@ fn spawn_gate_settings_harness(
                         }
                         glance_macos::memory::request_malloc_trim(0);
                         std::thread::sleep(Duration::from_millis(2000));
-                        footprint_mb().unwrap_or(0.0)
+                        (
+                            footprint_mb().unwrap_or(0.0),
+                            procwatch::alloc::heap().map_or(-1, |heap| heap.live),
+                        )
                     };
                     let first_close = close_settled();
-                    let mut last_close = first_close;
-                    let mut cycles_ok = first_close > 0.0;
-                    for _cycle in 1..=3 {
+                    let mut closes = vec![first_close];
+                    let mut cycles_ok = first_close.0 > 0.0;
+                    for _cycle in 1..=4 {
                         if !cycles_ok {
                             break;
                         }
@@ -7474,17 +7479,25 @@ fn spawn_gate_settings_harness(
                             cycles_ok = false;
                             break;
                         }
-                        last_close = close_settled();
-                        cycles_ok = last_close > 0.0;
+                        let closed = close_settled();
+                        cycles_ok = closed.0 > 0.0 && closed.1 >= 0;
+                        closes.push(closed);
                     }
-                    if cycles_ok {
+                    if first_close.0 > 0.0 {
                         let _ = object.insert(
                             String::from("close_first_mb"),
-                            serde_json::Value::from(first_close),
+                            serde_json::Value::from(first_close.0),
                         );
+                    }
+                    if cycles_ok && closes.len() == 5 {
+                        let (warm, last) = (closes[1], closes[4]);
                         let _ = object.insert(
                             String::from("close_growth_mb"),
-                            serde_json::Value::from(last_close - first_close),
+                            serde_json::Value::from(last.0 - warm.0),
+                        );
+                        let _ = object.insert(
+                            String::from("close_heap_growth_kb"),
+                            serde_json::Value::from((last.1 - warm.1) as f64 / 1024.0),
                         );
                     }
                     let _ = object.insert(

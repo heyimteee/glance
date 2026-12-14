@@ -10,10 +10,10 @@ build, interleaved in one session. Absolute ceilings certify only on the referen
 | `scripts/gate_ab_stats.py` | The verdict: median pair ratio, bootstrap CI95, Wilcoxon signed-rank, ADR thresholds |
 | `scripts/gate-ab-stage.sh` | `away.settings.ab` on a Stage Host: builds the baseline from `GLANCE_GATE_AB_BASE_REF` (default `origin/main`) and runs the A/B |
 | `canaries/slow-raster.patch` | Red proof: +18% busy work on every page raster; an A/B against it must report a regression on `pane_raster` |
-| `canaries/leak-close.patch` | Red proof: leaks 600 KB of written memory per Settings close; an A/B against it must report a regression on `close_growth_mb` |
+| `canaries/leak-close.patch` | Red proof: leaks 600 KB of written memory per Settings close; an A/B against it must report a regression on `close_heap_growth_kb` |
 
 Both arms must speak the A/B harness (`GATE_AB` line). A baseline older than ADR 0014 cannot
 measure itself the same way; the stage then fails as a harness error (exit 65) and says so.
 
 Proofs: A/A (an arm against itself) must pass; candidate vs `slow-raster` must fail on
-`pane_raster`; candidate vs `leak-close` must fail on `close_growth_mb`.
+`pane_raster`; candidate vs `leak-close` must fail on `close_heap_growth_kb`.

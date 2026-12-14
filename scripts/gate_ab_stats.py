@@ -39,9 +39,13 @@ TIME_METRICS = (
 MEMORY_METRIC = "open_first_mb"
 # Ratio-judged memory: open footprint and the footprint after the first close.
 MEMORY_METRICS = (MEMORY_METRIC, "close_first_mb")
-# Difference-judged memory (ADR 0014 amendment): growth across three close cycles sits near 0 MB,
-# so it is compared as the paired difference candidate - baseline in MB, not as a ratio.
-DELTA_METRICS = ("close_growth_mb",)
+# Difference-judged memory (ADR 0014 amendment 1): live Rust heap growth (KB) from the close
+# after the first reopen cycle to the close after the fourth. It sits near 0, so it is compared as
+# the paired difference candidate - baseline, not as a ratio. (Footprint growth, close_growth_mb,
+# moves by megabytes with lazy release and compression and is reported, not gated.)
+DELTA_METRICS = ("close_heap_growth_kb",)
+# Per delta metric: (regression at median difference >=, inconclusive at >=).
+DELTA_THRESHOLDS = {"close_heap_growth_kb": (512.0, 256.0)}
 PRIMARY_METRICS = TIME_METRICS + MEMORY_METRICS + DELTA_METRICS
 PRIMARY_SET = frozenset(PRIMARY_METRICS)
 
@@ -54,7 +58,7 @@ BUDGETS = {
     "preview_visible_ms": 18,
     "open_first_mb": 33,
     "close_first_mb": 29.4,
-    "close_growth_mb": 2,
+    "close_heap_growth_kb": 2048,
 }
 GROSS_SANITY_FACTOR = 2.5
 
@@ -293,12 +297,13 @@ def memory_metric_verdict(median_ratio, median_delta, ci95):
     return "pass"
 
 
-def delta_metric_verdict(median_delta, ci95, p_value):
-    """Growth (MB) judged by the paired difference: +1 MB over three cycles is the full gate's own
-    per-cycle threshold, here required consistently against the baseline."""
-    if median_delta >= 1.0 and ci95[0] > 0.0 and p_value < 0.05:
+def delta_metric_verdict(median_delta, ci95, p_value, thresholds=(512.0, 256.0)):
+    """Growth judged by the paired difference: a consistent extra growth of at least the
+    regression threshold against the baseline, with CI95 above 0 and p < 0.05."""
+    regression, inconclusive = thresholds
+    if median_delta >= regression and ci95[0] > 0.0 and p_value < 0.05:
         return "regression"
-    if median_delta >= 0.5:
+    if median_delta >= inconclusive:
         return "inconclusive"
     return "pass"
 
@@ -326,7 +331,7 @@ def _delta_record(metric, pairs, seed, iterations):
     elif len(deltas) < MIN_PAIRS:
         verdict = "insufficient"
     else:
-        verdict = delta_metric_verdict(median_delta, ci95, p_value)
+        verdict = delta_metric_verdict(median_delta, ci95, p_value, DELTA_THRESHOLDS[metric])
     return {
         "primary": True,
         "kind": "delta",
