@@ -541,7 +541,9 @@ judge only that session, and real input comes from Stage's `stage-input`. Its di
 virtual (120 Hz, simulated notch), so it cannot certify the physical panel.
 
 - **Code:** `HostProfile::Stage` in `crates/glance-gate/src/plan.rs`;
-  `STAGE_HOST_NOT_APPLICABLE` in `crates/glance-gate/src/catalog.rs`.
+  `STAGE_HOST_NOT_APPLICABLE` in `crates/glance-gate/src/catalog.rs`; how to run it and what it
+  proves: `docs/gates-stage-host.md`; timing there is regression detection, not certification
+  (ADR 0014).
 - **Avoid:** "a stage" for the host (a **Stage** is a gate step), test account, twin.
 
 ### Lane
