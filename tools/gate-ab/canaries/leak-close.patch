@@ -1,14 +1,16 @@
 diff --git a/crates/glance-macos/src/settings_window.rs b/crates/glance-macos/src/settings_window.rs
-index 53193e3..bdb4003 100644
+index 53193e3..a263c26 100644
 --- a/crates/glance-macos/src/settings_window.rs
 +++ b/crates/glance-macos/src/settings_window.rs
-@@ -4576,6 +4576,9 @@ pub fn close_active() {
+@@ -4576,6 +4576,11 @@ pub fn close_active() {
              WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()));
          if let Some(controller) = controller {
              controller.close();
 +            // CANARY leak-close (tools/gate-ab/canaries/leak-close.patch): leaks 600 KB of
-+            // written memory per Settings close. Never in the product source.
-+            let _ = Box::leak(vec![1u8; 600 * 1024].into_boxed_slice());
++            // written memory per Settings close. black_box keeps the optimizer from eliding the
++            // unused allocation (the first version of this canary was compiled away). Never in
++            // the product source.
++            std::hint::black_box(Box::leak(vec![1u8; 600 * 1024].into_boxed_slice()));
          }
      } else {
          schedule_main(close_active);
