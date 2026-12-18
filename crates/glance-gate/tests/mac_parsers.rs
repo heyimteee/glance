@@ -175,6 +175,7 @@ fn the_hidden_watcher_stops_on_stop_and_comes_back_on_restart() {
         .with_commands(&safe.ps, &safe.pmset, &safe.ioreg);
     guard.stop_watcher().expect("stop");
     assert!(dir.join("STOP").exists());
+    assert!(!dir.join("watch.pid").exists());
     assert_ne!(
         glance_gate::mac::watcher_health(&dir),
         glance_gate::guard::WatcherHealth::Healthy

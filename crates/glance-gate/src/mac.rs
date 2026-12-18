@@ -348,7 +348,8 @@ impl SystemGuard {
         let stop = self.watcher_dir.join("STOP");
         std::fs::write(&stop, b"stop\n")
             .map_err(|error| GuardError::new(format!("write {}: {error}", stop.display())))?;
-        let pid = std::fs::read_to_string(self.watcher_dir.join("watch.pid"))
+        let pid_file = self.watcher_dir.join("watch.pid");
+        let pid = std::fs::read_to_string(&pid_file)
             .ok()
             .and_then(|text| text.trim().parse::<i32>().ok());
         let Some(pid) = pid else {
@@ -356,6 +357,18 @@ impl SystemGuard {
         };
         for _ in 0..20 {
             if !pid_alive(pid) {
+                // Remove the gone watcher's pid file: a stale pid could later match an unrelated
+                // process reusing that macOS PID while visible stages run.
+                match std::fs::remove_file(&pid_file) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(GuardError::new(format!(
+                            "remove {}: {error}",
+                            pid_file.display()
+                        )));
+                    }
+                }
                 return Ok(());
             }
             std::thread::sleep(std::time::Duration::from_millis(500));
