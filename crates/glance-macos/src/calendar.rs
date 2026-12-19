@@ -41,8 +41,8 @@ mod imp {
     };
 
     use crate::calendar_auth::{
-        CalendarBackend, CalendarService, CalendarWorkerMessage, EventSink, GrantKind, StatusProbe,
-        TrustedCalendarGrants,
+        CalendarBackend, CalendarService, CalendarWorkerMessage, EventSink, FetchedWeek, GrantKind,
+        StatusProbe, TrustedCalendarGrants,
     };
 
     const REMINDER_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
@@ -306,7 +306,21 @@ mod imp {
             week: CalendarWeekRequest,
             trusted: TrustedCalendarGrants,
         ) {
-            deliver_week_snapshot(store.store(), &self.sink, week, trusted);
+            if let Some(fetched) = self.fetch_week_result(store, week, trusted) {
+                (self.sink)(PlatformEvent::CalendarUpdated {
+                    snapshot: fetched.snapshot,
+                    now_epoch_secs: fetched.now_epoch_secs,
+                });
+            }
+        }
+
+        fn fetch_week_result(
+            &mut self,
+            store: &EventKitStore,
+            week: CalendarWeekRequest,
+            trusted: TrustedCalendarGrants,
+        ) -> Option<FetchedWeek> {
+            Some(query_week(store.store(), week, trusted))
         }
 
         fn set_reminder_completed(
@@ -572,12 +586,11 @@ mod imp {
         )
     }
 
-    fn deliver_week_snapshot(
+    fn query_week(
         store: &EKEventStore,
-        sink: &EventSink,
         week: CalendarWeekRequest,
         trusted: TrustedCalendarGrants,
-    ) {
+    ) -> FetchedWeek {
         let now = NSDate::now();
         let now_epoch_secs = now.timeIntervalSince1970().floor() as i64;
         let cal = NSCalendar::currentCalendar();
@@ -619,10 +632,10 @@ mod imp {
             items,
             now_epoch_secs,
         );
-        sink(PlatformEvent::CalendarUpdated {
+        FetchedWeek {
             snapshot,
             now_epoch_secs,
-        });
+        }
     }
 
     fn fetch_week_events(

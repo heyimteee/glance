@@ -296,23 +296,20 @@ fn recheck_and_store_change_refresh_the_week_on_screen_not_week_zero() {
     );
     let next_week = WEEK_START_UTC + 7 * DAY;
 
-    // Settings opening re-reads TCC. While the notch shows next week, the refresh that
-    // follows must reload that week, not silently query the current week.
+    // Settings opening re-reads TCC. A recheck whose authorization is unchanged must not
+    // query a week at all (it is authorization-status-only), even while showing +1.
     harness.clear_fetches();
     harness.service.recheck_auth();
+    thread::sleep(Duration::from_millis(120));
+    harness.pump();
     assert!(
-        harness.wait_for(Duration::from_secs(2), |harness| !harness
-            .fetches()
-            .is_empty()),
-        "the recheck must refresh a week"
-    );
-    assert_eq!(
-        harness.fetches(),
-        vec![next_week],
-        "a recheck while showing +1 must fetch +1, not week 0"
+        harness.fetches().is_empty(),
+        "an unchanged recheck must not query any week: {:?}",
+        harness.fetches()
     );
 
-    // The same rule for an EventKit store change, which coalesces but must keep the week.
+    // An EventKit store change flows through the core machine, which dispatches one refresh
+    // for the displayed week (not week 0).
     harness.clear_fetches();
     harness
         .store_tx()

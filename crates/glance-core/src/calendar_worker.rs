@@ -8,7 +8,10 @@
 //! re-exports this module, so production and tests share one policy.
 //!
 //! Invariants:
+//! - One [`CalendarShared`] cell owns the authorization truth, the desired absolute week and
+//!   its monotonic request generation, and the in-flight query for both service and worker.
 //! - A passive status read is published only when it actually changed.
+//! - A recheck reads authorization status only; it never fetches a week.
 //! - A user-initiated request always reports the current status and always fetches when
 //!   authorized, so a click can never be a silent no-op after a cached/stale state.
 //! - A passive refresh can upgrade to authorized, and always publishes a Denied downgrade;
@@ -17,11 +20,13 @@
 //!   EventKit stores used before a grant do not see calendar data until they are reset.
 //! - Sequential prompts: events first, reminders only from the events completion. A completion
 //!   always clears its own in-flight latch, and a later explicit request re-arms.
+//! - Store changes are forwarded to the core state machine; the worker never fetches through
+//!   a private store-change path.
 
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use crate::calendar::{CalendarAuthStatus, CalendarWeekRequest};
+use crate::calendar::{CalendarAuthStatus, CalendarWeekRequest, CalendarWeekSnapshot};
 use crate::diag::{self, Level};
 use crate::platform::PlatformEvent;
 use crate::worker::{WorkerConfig, WorkerHandle};
@@ -92,8 +97,11 @@ pub enum CalendarWorkerMessage {
     Init,
     /// User clicked the permission CTA: re-read TCC, then prompt or fetch.
     RequestAccess,
-    /// Re-read TCC and load one week if authorized.
-    Refresh { week: CalendarWeekRequest },
+    /// Load one week for the request generation set in [`CalendarShared`].
+    Refresh {
+        week: CalendarWeekRequest,
+        generation: u64,
+    },
     /// Lightweight TCC read without touching a store (emitted while expanding unauthorized).
     Recheck,
     /// `EKEventStoreChangedNotification` observed on the current store.
@@ -104,6 +112,13 @@ pub enum CalendarWorkerMessage {
     SetReminderCompleted { id: String, completed: bool },
     /// Tear down the worker and release the store (and its observer).
     Shutdown,
+}
+
+/// A fetched week returned by a backend for generation gating in the worker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FetchedWeek {
+    pub snapshot: CalendarWeekSnapshot,
+    pub now_epoch_secs: i64,
 }
 
 /// EventKit operations needed by [`CalendarWorker`], injectable for deterministic tests.
@@ -125,6 +140,9 @@ pub trait CalendarBackend {
 
     /// Fetches one week from `store` and publishes `CalendarUpdated`.
     ///
+    /// Kept as the publish-through-sink seam for driver-agnostic fakes. Backends that return
+    /// [`Self::fetch_week_result`] let the worker drop stale generations before publishing.
+    ///
     /// `trusted` carries per-entity grants reported by `GrantCompleted { granted: true }` in
     /// this process so the backend can still query granted entities while macOS TCC caches
     /// `NotDetermined`.
@@ -134,6 +152,18 @@ pub trait CalendarBackend {
         week: CalendarWeekRequest,
         trusted: TrustedCalendarGrants,
     );
+
+    /// Returns a fetched week to the worker instead of publishing it directly, so the worker
+    /// can discard a response whose generation is no longer the latest desired week.
+    fn fetch_week_result(
+        &mut self,
+        store: &Self::Store,
+        week: CalendarWeekRequest,
+        trusted: TrustedCalendarGrants,
+    ) -> Option<FetchedWeek> {
+        self.fetch_week(store, week, trusted);
+        None
+    }
 
     /// Persists a reminder completion through `store`; `false` when the save failed.
     fn set_reminder_completed(&mut self, store: &Self::Store, id: &str, completed: bool) -> bool;
@@ -156,53 +186,169 @@ pub trait CalendarBackend {
     fn schedule_recheck(&self, _delay: Duration) {}
 }
 
-/// Monotonic "last published status" shared by the main-thread service and its worker.
+/// The desired week and its monotonic request generation.
 ///
-/// Both can read TCC during a grant, so a single cell keeps `CalendarAuthChanged` limited to
-/// real transitions regardless of which side observed the change first.
-#[derive(Clone, Debug, Default)]
-pub struct PublishedAuth {
-    last: Arc<Mutex<Option<CalendarAuthStatus>>>,
+/// `request` is absolute (`WeekStart`) as soon as the platform has resolved the week; the
+/// generation makes latest-wins coalescing explicit so out-of-order responses can be dropped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DesiredWeek {
+    pub request: CalendarWeekRequest,
+    pub generation: u64,
 }
 
-impl PublishedAuth {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct InFlightQuery {
+    generation: u64,
+    week: CalendarWeekRequest,
+}
+
+#[derive(Debug)]
+struct SharedInner {
+    /// Single authorization truth shared by service, worker, and backend observations.
+    auth_status: Option<CalendarAuthStatus>,
+    /// True when a prompt completion granted access in this process (stored with the truth so
+    /// a stale `NotDetermined` TCC read cannot downgrade an applied grant).
+    auth_trusted: bool,
+    /// Per-entity trusted grants from prompt completions in this process.
+    trusted_grants: TrustedCalendarGrants,
+    desired: DesiredWeek,
+    in_flight: Option<InFlightQuery>,
+}
+
+/// One owner for the calendar service's auth truth, desired absolute week + generation, and
+/// in-flight query. Shared by [`CalendarService`] (main thread) and [`CalendarWorker`].
+#[derive(Clone, Debug)]
+pub struct CalendarShared {
+    inner: Arc<Mutex<SharedInner>>,
+}
+
+impl Default for CalendarShared {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CalendarShared {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            inner: Arc::new(Mutex::new(SharedInner {
+                auth_status: None,
+                auth_trusted: false,
+                trusted_grants: TrustedCalendarGrants::default(),
+                desired: DesiredWeek {
+                    request: CalendarWeekRequest::Today,
+                    generation: 0,
+                },
+                in_flight: None,
+            })),
+        }
     }
 
-    /// Returns the currently published status, if any.
-    pub fn current(&self) -> Option<CalendarAuthStatus> {
-        self.last.lock().ok().and_then(|guard| *guard)
+    fn lock(&self) -> std::sync::MutexGuard<'_, SharedInner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Publishes `status` only when it differs from the last published status.
-    ///
-    /// Returns `true` when the event was emitted.
-    pub fn publish(&self, sink: &EventSink, status: CalendarAuthStatus) -> bool {
-        self.publish_inner(sink, status, false)
+    /// The single current authorization truth (`None` before any observation).
+    pub fn auth_status(&self) -> Option<CalendarAuthStatus> {
+        self.lock().auth_status
     }
 
-    /// Publishes `status` even when it equals the last published status.
-    ///
-    /// Used for explicit user actions: the machine may have missed an earlier event (for
-    /// example while the notch was hidden), and a click must always move the UI forward.
-    pub fn publish_force(&self, sink: &EventSink, status: CalendarAuthStatus) -> bool {
-        self.publish_inner(sink, status, true)
+    /// The desired absolute week and its current request generation.
+    pub fn desired(&self) -> DesiredWeek {
+        self.lock().desired
     }
 
-    fn publish_inner(&self, sink: &EventSink, status: CalendarAuthStatus, force: bool) -> bool {
+    pub fn desired_week(&self) -> CalendarWeekRequest {
+        self.lock().desired.request
+    }
+
+    pub fn request_generation(&self) -> u64 {
+        self.lock().desired.generation
+    }
+
+    /// Records a new desired week and bumps the monotonic request generation.
+    pub fn request_week(&self, week: CalendarWeekRequest) -> u64 {
+        let mut inner = self.lock();
+        inner.desired.generation = inner.desired.generation.wrapping_add(1);
+        inner.desired.request = week;
+        inner.desired.generation
+    }
+
+    fn is_in_flight_for(&self, week: CalendarWeekRequest) -> bool {
+        self.lock()
+            .in_flight
+            .is_some_and(|in_flight| in_flight.week == week)
+    }
+
+    fn begin_fetch(&self, generation: u64, week: CalendarWeekRequest) -> bool {
+        let mut inner = self.lock();
+        if inner.desired.generation != generation {
+            return false;
+        }
+        inner.in_flight = Some(InFlightQuery { generation, week });
+        true
+    }
+
+    fn finish_fetch(&self, generation: u64) {
+        let mut inner = self.lock();
+        if inner
+            .in_flight
+            .is_some_and(|in_flight| in_flight.generation == generation)
+        {
+            inner.in_flight = None;
+        }
+    }
+
+    fn is_latest_generation(&self, generation: u64) -> bool {
+        self.lock().desired.generation == generation
+    }
+
+    fn pin_loaded_week(&self, generation: u64, week_start_epoch_secs: i64) {
+        let mut inner = self.lock();
+        if inner.desired.generation == generation
+            && !matches!(inner.desired.request, CalendarWeekRequest::WeekStart(_))
+        {
+            inner.desired.request = CalendarWeekRequest::WeekStart(week_start_epoch_secs);
+        }
+    }
+
+    fn trusted(&self) -> bool {
+        self.lock().auth_trusted
+    }
+
+    fn set_trusted(&self, trusted: bool) {
+        self.lock().auth_trusted = trusted;
+    }
+
+    fn trusted_grants(&self) -> TrustedCalendarGrants {
+        self.lock().trusted_grants
+    }
+
+    fn set_trusted_grants(&self, grants: TrustedCalendarGrants) {
+        self.lock().trusted_grants = grants;
+    }
+
+    fn clear_trusted_grants(&self) {
+        self.lock().trusted_grants = TrustedCalendarGrants::default();
+    }
+
+    /// Updates the single authorization truth and publishes only a real transition unless
+    /// `force` is set (explicit user actions). `Disabled` is never published.
+    fn publish_status(&self, sink: &EventSink, status: CalendarAuthStatus, force: bool) -> bool {
         if status == CalendarAuthStatus::Disabled {
             return false;
         }
-        let Ok(mut last) = self.last.lock() else {
-            return false;
+        let changed = {
+            let mut inner = self.lock();
+            let changed = inner.auth_status != Some(status);
+            if !changed && !force {
+                return false;
+            }
+            inner.auth_status = Some(status);
+            changed
         };
-        let changed = *last != Some(status);
-        if !changed && !force {
-            return false;
-        }
-        *last = Some(status);
-        drop(last);
         diag::event(Level::Info, "calendar.auth_published")
             .field("status", format_args!("{status:?}"))
             .field("force", force)
@@ -216,7 +362,7 @@ impl PublishedAuth {
 /// State machine driving one lazy EventKit worker.
 pub struct CalendarWorker<B: CalendarBackend> {
     backend: B,
-    published: PublishedAuth,
+    shared: CalendarShared,
     sink: EventSink,
     store: Option<B::Store>,
     /// The current store was created before authorization and must be reset before use.
@@ -224,51 +370,20 @@ pub struct CalendarWorker<B: CalendarBackend> {
     events_requested: bool,
     reminders_requested: bool,
     store_generation: u64,
-    /// A prompt completion reported the user allowed even though a later passive TCC read
-    /// still says NotDetermined (the per-process cache/identity case). Keep loading the week;
-    /// a Denied read or an explicit revoke clears it along with `trusted_grants`.
-    auth_trusted: bool,
-    /// Per-entity prompt grants reported as `granted = true` in this process.
-    trusted_grants: TrustedCalendarGrants,
-    /// The week the UI currently wants. Shared with [`CalendarService`] so background
-    /// refreshes (store change, recheck) reload the displayed week instead of week 0.
-    desired: Arc<Mutex<CalendarWeekRequest>>,
 }
 
 impl<B: CalendarBackend> CalendarWorker<B> {
-    pub fn new(
-        backend: B,
-        published: PublishedAuth,
-        sink: EventSink,
-        desired: Arc<Mutex<CalendarWeekRequest>>,
-    ) -> Self {
+    pub fn new(backend: B, shared: CalendarShared, sink: EventSink) -> Self {
         Self {
             backend,
-            published,
+            shared,
             sink,
             store: None,
             pre_grant_store: false,
             events_requested: false,
             reminders_requested: false,
             store_generation: 0,
-            auth_trusted: false,
-            trusted_grants: TrustedCalendarGrants::default(),
-            desired,
         }
-    }
-
-    fn desired_week(&self) -> CalendarWeekRequest {
-        *self
-            .desired
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    fn set_desired_week(&self, week: CalendarWeekRequest) {
-        *self
-            .desired
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = week;
     }
 
     pub fn backend(&self) -> &B {
@@ -289,25 +404,23 @@ impl<B: CalendarBackend> CalendarWorker<B> {
     }
 
     /// Per-entity grants currently trusted from prompt completions in this process.
-    pub const fn trusted_grants(&self) -> TrustedCalendarGrants {
-        self.trusted_grants
+    pub fn trusted_grants(&self) -> TrustedCalendarGrants {
+        self.shared.trusted_grants()
     }
 
     /// Handles one message. Returns `false` when the worker should exit.
     pub fn handle(&mut self, message: CalendarWorkerMessage) -> bool {
         match message {
             CalendarWorkerMessage::Init | CalendarWorkerMessage::Recheck => {
-                self.reconcile();
+                self.reconcile_auth();
             }
-            CalendarWorkerMessage::StoreChanged => {
-                self.reconcile();
-            }
+            CalendarWorkerMessage::StoreChanged => self.on_store_changed(),
             CalendarWorkerMessage::RequestAccess => self.request_access(),
             CalendarWorkerMessage::GrantCompleted { kind, granted } => {
                 self.on_grant_completed(kind, granted);
             }
-            CalendarWorkerMessage::Refresh { week } => {
-                self.refresh(week);
+            CalendarWorkerMessage::Refresh { week, generation } => {
+                self.refresh(week, generation);
             }
             CalendarWorkerMessage::SetReminderCompleted { id, completed } => {
                 if !self.set_reminder_completed(&id, completed) {
@@ -335,50 +448,54 @@ impl<B: CalendarBackend> CalendarWorker<B> {
     }
 
     /// Clears any per-entity trusted grant whose TCC status is now revoked (`Denied` /
-    /// `Disabled`), keeping `auth_trusted` consistent if all prompt-trusted grants were revoked.
+    /// `Disabled`), keeping the trusted grant state consistent if all grants were revoked.
     fn prune_revoked_grants(&mut self) {
-        let had_trusted = self.trusted_grants.any();
+        let mut grants = self.shared.trusted_grants();
+        let had_trusted = grants.any();
         if matches!(
             self.backend.entity_status(GrantKind::Events),
             CalendarAuthStatus::Denied | CalendarAuthStatus::Disabled
         ) {
-            self.trusted_grants.events = false;
+            grants.events = false;
         }
         if matches!(
             self.backend.entity_status(GrantKind::Reminders),
             CalendarAuthStatus::Denied | CalendarAuthStatus::Disabled
         ) {
-            self.trusted_grants.reminders = false;
+            grants.reminders = false;
         }
-        if had_trusted && !self.trusted_grants.any() {
-            self.auth_trusted = false;
+        self.shared.set_trusted_grants(grants);
+        if had_trusted && !grants.any() {
+            self.shared.set_trusted(false);
         }
     }
 
-    /// Re-reads TCC (and the current week when authorized) after init, a recheck or a change.
-    fn reconcile(&mut self) {
+    /// Re-reads TCC only after init, a recheck or a grant settle. Never fetches a week:
+    /// authorization changes flow to the core state machine, which owns refresh dispatch.
+    fn reconcile_auth(&mut self) {
         let status = self.backend.authorization_status();
         self.prune_revoked_grants();
         diag::event(Level::Info, "calendar.recheck")
             .field("status", format_args!("{status:?}"))
-            .field("trusted", self.auth_trusted)
+            .field("trusted", self.shared.trusted())
             .field("store_gen", self.store_generation)
             .emit();
         if status == CalendarAuthStatus::Authorized {
-            self.auth_trusted = true;
+            self.shared.set_trusted(true);
         } else if status == CalendarAuthStatus::Denied || status == CalendarAuthStatus::Disabled {
-            self.auth_trusted = false;
-            self.trusted_grants.clear();
+            self.shared.set_trusted(false);
+            self.shared.clear_trusted_grants();
         }
         // Never publish a passive downgrade of a grant this run already applied.
-        if !(self.auth_trusted && status == CalendarAuthStatus::NotDetermined) {
-            self.published.publish(&self.sink, status);
+        if !(self.shared.trusted() && status == CalendarAuthStatus::NotDetermined) {
+            self.shared.publish_status(&self.sink, status, false);
         }
-        if status == CalendarAuthStatus::Authorized || self.auth_trusted {
-            self.ensure_authorized_store();
-            // A store change or TCC recheck reloads whatever week the notch is showing.
-            self.fetch(self.desired_week());
-        }
+    }
+
+    /// Forwards a coalesced store change to the core state machine. The core owns the
+    /// displayed week and dispatches one refresh; the worker has no private fetch path here.
+    fn on_store_changed(&mut self) {
+        (self.sink)(PlatformEvent::CalendarStoreChanged);
     }
 
     /// Explicit user request: always report status, then fetch (already granted), prompt,
@@ -388,33 +505,31 @@ impl<B: CalendarBackend> CalendarWorker<B> {
         self.prune_revoked_grants();
         diag::event(Level::Info, "calendar.access_requested")
             .field("status", format_args!("{status:?}"))
-            .field("trusted", self.auth_trusted)
+            .field("trusted", self.shared.trusted())
             .field("events_latched", self.events_requested)
             .field("reminders_latched", self.reminders_requested)
             .emit();
         // Force the transition even when the status is unchanged: the machine may have missed
         // the last event, and a silent click is the stuck-CTA bug.
-        let effective_status = if self.auth_trusted && status == CalendarAuthStatus::NotDetermined {
-            CalendarAuthStatus::Authorized
-        } else {
-            status
-        };
-        self.published.publish_force(&self.sink, effective_status);
+        let effective_status =
+            if self.shared.trusted() && status == CalendarAuthStatus::NotDetermined {
+                CalendarAuthStatus::Authorized
+            } else {
+                status
+            };
+        self.shared
+            .publish_status(&self.sink, effective_status, true);
         match status {
             CalendarAuthStatus::Authorized => {
-                self.auth_trusted = true;
+                self.shared.set_trusted(true);
                 self.events_requested = false;
                 self.reminders_requested = false;
-                self.set_desired_week(CalendarWeekRequest::Today);
-                self.ensure_authorized_store();
-                self.fetch(CalendarWeekRequest::Today);
+                self.request_and_fetch(CalendarWeekRequest::Today);
             }
             CalendarAuthStatus::NotDetermined => {
-                if self.auth_trusted {
+                if self.shared.trusted() {
                     // The user already allowed; this click asks for data, not another prompt.
-                    self.set_desired_week(CalendarWeekRequest::Today);
-                    self.ensure_authorized_store();
-                    self.fetch(CalendarWeekRequest::Today);
+                    self.request_and_fetch(CalendarWeekRequest::Today);
                     return;
                 }
                 self.ensure_store();
@@ -430,8 +545,8 @@ impl<B: CalendarBackend> CalendarWorker<B> {
                 }
             }
             CalendarAuthStatus::Denied | CalendarAuthStatus::Disabled => {
-                self.auth_trusted = false;
-                self.trusted_grants.clear();
+                self.shared.set_trusted(false);
+                self.shared.clear_trusted_grants();
             }
         }
     }
@@ -474,11 +589,13 @@ impl<B: CalendarBackend> CalendarWorker<B> {
     }
 
     fn on_grant_completed(&mut self, kind: GrantKind, granted: bool) {
+        let mut grants = self.shared.trusted_grants();
         if granted {
-            self.trusted_grants.grant(kind);
+            grants.grant(kind);
         } else {
-            self.trusted_grants.clear_entity(kind);
+            grants.clear_entity(kind);
         }
+        self.shared.set_trusted_grants(grants);
         self.prune_revoked_grants();
         let observed = self.backend.authorization_status();
         // `granted` is the direct answer to the system prompt. TCC can keep reporting
@@ -489,7 +606,9 @@ impl<B: CalendarBackend> CalendarWorker<B> {
             CalendarAuthStatus::Authorized
         } else if observed == CalendarAuthStatus::Authorized {
             observed
-        } else if observed == CalendarAuthStatus::NotDetermined && self.trusted_grants.any() {
+        } else if observed == CalendarAuthStatus::NotDetermined
+            && self.shared.trusted_grants().any()
+        {
             // The other entity was already granted in this process while TCC caches
             // NotDetermined; denying this prompt must not downgrade that grant.
             CalendarAuthStatus::Authorized
@@ -497,16 +616,17 @@ impl<B: CalendarBackend> CalendarWorker<B> {
             self.backend.wait_for_settled_status()
         };
         if status == CalendarAuthStatus::Denied || status == CalendarAuthStatus::Disabled {
-            self.trusted_grants.clear();
+            self.shared.clear_trusted_grants();
         }
-        self.auth_trusted = status == CalendarAuthStatus::Authorized;
+        self.shared
+            .set_trusted(status == CalendarAuthStatus::Authorized);
         diag::event(Level::Info, "calendar.grant")
             .field("kind", format_args!("{kind:?}"))
             .field("granted", granted)
             .field("observed", format_args!("{observed:?}"))
             .field("applied", format_args!("{status:?}"))
             .emit();
-        self.published.publish(&self.sink, status);
+        self.shared.publish_status(&self.sink, status, false);
         match kind {
             GrantKind::Events => self.events_requested = false,
             GrantKind::Reminders => self.reminders_requested = false,
@@ -514,9 +634,9 @@ impl<B: CalendarBackend> CalendarWorker<B> {
 
         // A store that existed before the prompt does not see the granted data.
         if status == CalendarAuthStatus::Authorized {
-            self.set_desired_week(CalendarWeekRequest::Today);
+            let generation = self.shared.request_week(CalendarWeekRequest::Today);
             self.recreate_store();
-            self.fetch(CalendarWeekRequest::Today);
+            self.fetch(CalendarWeekRequest::Today, generation);
             if granted && observed != CalendarAuthStatus::Authorized {
                 // The daemon may commit the store's data a moment later; re-read and refetch
                 // without another click. This is cheap and one-shot per grant.
@@ -540,43 +660,92 @@ impl<B: CalendarBackend> CalendarWorker<B> {
         }
     }
 
-    fn refresh(&mut self, week: CalendarWeekRequest) {
+    fn request_and_fetch(&mut self, week: CalendarWeekRequest) {
+        let generation = self.shared.request_week(week);
+        self.ensure_authorized_store();
+        self.fetch(week, generation);
+    }
+
+    fn refresh(&mut self, week: CalendarWeekRequest, generation: u64) {
         let status = self.backend.authorization_status();
         self.prune_revoked_grants();
         match status {
             CalendarAuthStatus::Authorized => {
-                self.auth_trusted = true;
-                self.published.publish(&self.sink, status);
+                self.shared.set_trusted(true);
+                self.shared.publish_status(&self.sink, status, false);
             }
             // A revoke is unambiguous and always wins: a passive refresh that kept the old
             // Authorized state would render the empty week the revoked store now returns
             // instead of the permission prompt.
             CalendarAuthStatus::Denied | CalendarAuthStatus::Disabled => {
-                self.auth_trusted = false;
-                self.trusted_grants.clear();
-                self.published.publish(&self.sink, status);
+                self.shared.set_trusted(false);
+                self.shared.clear_trusted_grants();
+                self.shared.publish_status(&self.sink, status, false);
                 return;
             }
             // Only a stale NotDetermined read after a grant may keep fetching (REG-051);
             // without a grant there is nothing to load and no downgrade to publish.
-            CalendarAuthStatus::NotDetermined if !self.auth_trusted => return,
+            CalendarAuthStatus::NotDetermined if !self.shared.trusted() => return,
             CalendarAuthStatus::NotDetermined => {}
         }
-        self.set_desired_week(week);
+        if !self.shared.is_latest_generation(generation) {
+            diag::event(Level::Info, "calendar.query_dropped")
+                .field("generation", generation)
+                .field("latest_generation", self.shared.request_generation())
+                .field("reason", "stale_request")
+                .emit();
+            return;
+        }
         self.ensure_authorized_store();
-        self.fetch(week);
+        self.fetch(week, generation);
     }
 
-    fn fetch(&mut self, week: CalendarWeekRequest) {
-        if let Some(store) = self.store.as_ref() {
-            diag::event(Level::Info, "calendar.fetch")
-                .field("week", format_args!("{week:?}"))
-                .field("store_gen", self.store_generation)
-                .field("trusted_events", self.trusted_grants.events)
-                .field("trusted_reminders", self.trusted_grants.reminders)
-                .emit();
-            self.backend.fetch_week(store, week, self.trusted_grants);
+    fn fetch(&mut self, week: CalendarWeekRequest, generation: u64) {
+        if self.store.is_none() {
+            return;
         }
+        if !self.shared.begin_fetch(generation, week) {
+            diag::event(Level::Info, "calendar.query_dropped")
+                .field("generation", generation)
+                .field("latest_generation", self.shared.request_generation())
+                .field("reason", "stale_request")
+                .emit();
+            return;
+        }
+        diag::event(Level::Info, "calendar.fetch")
+            .field("week", format_args!("{week:?}"))
+            .field("generation", generation)
+            .field("store_gen", self.store_generation)
+            .field("trusted_events", self.shared.trusted_grants().events)
+            .field("trusted_reminders", self.shared.trusted_grants().reminders)
+            .emit();
+        let trusted = self.shared.trusted_grants();
+        let result = {
+            let Some(store) = self.store.as_ref() else {
+                self.shared.finish_fetch(generation);
+                return;
+            };
+            self.backend.fetch_week_result(store, week, trusted)
+        };
+        self.shared.finish_fetch(generation);
+        let Some(fetched) = result else {
+            // Legacy publish-through-sink backend already emitted its snapshot.
+            return;
+        };
+        if !self.shared.is_latest_generation(generation) {
+            diag::event(Level::Info, "calendar.query_dropped")
+                .field("generation", generation)
+                .field("latest_generation", self.shared.request_generation())
+                .field("reason", "stale_generation")
+                .emit();
+            return;
+        }
+        self.shared
+            .pin_loaded_week(generation, fetched.snapshot.week_start_epoch_secs());
+        (self.sink)(PlatformEvent::CalendarUpdated {
+            snapshot: fetched.snapshot,
+            now_epoch_secs: fetched.now_epoch_secs,
+        });
     }
 
     /// Creates the prompt store lazily; it is marked pre-grant while access is not granted.
@@ -616,13 +785,11 @@ impl<B: CalendarBackend> CalendarWorker<B> {
 /// One worker thread plus its channel, shared by the macOS adapter and headless tests.
 pub struct CalendarService<B: CalendarBackend + Send + 'static> {
     sink: EventSink,
-    published: PublishedAuth,
+    shared: CalendarShared,
     probe: StatusProbe,
     supported: bool,
     worker: Option<CalendarWorkerHandle>,
     factory: Option<BackendFactory<B>>,
-    /// The week the UI currently wants, shared with the worker for background refreshes.
-    desired: Arc<Mutex<CalendarWeekRequest>>,
 }
 
 struct CalendarWorkerHandle {
@@ -639,13 +806,30 @@ impl<B: CalendarBackend + Send + 'static> CalendarService<B> {
     ) -> Self {
         Self {
             sink,
-            published: PublishedAuth::new(),
+            shared: CalendarShared::new(),
             probe,
             supported,
             worker: None,
             factory: Some(Box::new(factory)),
-            desired: Arc::new(Mutex::new(CalendarWeekRequest::Today)),
         }
+    }
+
+    /// The single authorization truth owned by this service.
+    pub fn auth_status(&self) -> Option<CalendarAuthStatus> {
+        self.shared.auth_status()
+    }
+
+    /// The desired absolute week and its monotonic request generation.
+    pub fn desired(&self) -> DesiredWeek {
+        self.shared.desired()
+    }
+
+    pub fn desired_week(&self) -> CalendarWeekRequest {
+        self.shared.desired_week()
+    }
+
+    pub fn request_generation(&self) -> u64 {
+        self.shared.request_generation()
     }
 
     /// Returns `true` only after the lazy background worker has been started.
@@ -662,10 +846,11 @@ impl<B: CalendarBackend + Send + 'static> CalendarService<B> {
         if status == CalendarAuthStatus::Authorized {
             self.ensure_worker_started();
         }
-        self.published.publish(&self.sink, status);
+        self.shared.publish_status(&self.sink, status, false);
     }
 
-    /// Lightweight TCC re-read issued when the notch expands without access.
+    /// Lightweight TCC re-read issued when the notch expands without access or Settings
+    /// rechecks authorization. Reads authorization status only and never fetches a week.
     pub fn recheck_auth(&mut self) {
         if self.worker.is_some() {
             self.send(CalendarWorkerMessage::Recheck);
@@ -680,7 +865,7 @@ impl<B: CalendarBackend + Send + 'static> CalendarService<B> {
             self.send(CalendarWorkerMessage::Recheck);
             return;
         }
-        self.published.publish(&self.sink, status);
+        self.shared.publish_status(&self.sink, status, false);
     }
 
     /// Handles the permission CTA. It can never be a dead press:
@@ -694,21 +879,23 @@ impl<B: CalendarBackend + Send + 'static> CalendarService<B> {
             .emit();
         if status == CalendarAuthStatus::Authorized {
             self.ensure_worker_started();
-            self.published.publish_force(&self.sink, status);
-            self.set_desired(CalendarWeekRequest::Today);
+            self.shared.publish_status(&self.sink, status, true);
+            let generation = self.shared.request_week(CalendarWeekRequest::Today);
             self.send(CalendarWorkerMessage::Refresh {
                 week: CalendarWeekRequest::Today,
+                generation,
             });
             return;
         }
         if status == CalendarAuthStatus::Denied || !self.supported {
-            self.published.publish_force(
+            self.shared.publish_status(
                 &self.sink,
                 if self.supported {
                     status
                 } else {
                     CalendarAuthStatus::Denied
                 },
+                true,
             );
             return;
         }
@@ -716,25 +903,30 @@ impl<B: CalendarBackend + Send + 'static> CalendarService<B> {
         self.send(CalendarWorkerMessage::RequestAccess);
     }
 
-    /// Requests one week; passive, never publishes a downgrade.
+    /// Requests one week with latest-wins generation coalescing and in-flight deduplication.
     pub fn refresh(&mut self, week: CalendarWeekRequest) {
-        // Remember the target before it can race a store-change/recheck reconcile.
-        self.set_desired(week);
+        if self.shared.is_in_flight_for(week) {
+            diag::event(Level::Info, "calendar.query")
+                .field("week", format_args!("{week:?}"))
+                .field("generation", self.shared.request_generation())
+                .field("coalesced", true)
+                .emit();
+            return;
+        }
+        let generation = self.shared.request_week(week);
+        diag::event(Level::Info, "calendar.query")
+            .field("week", format_args!("{week:?}"))
+            .field("generation", generation)
+            .field("coalesced", false)
+            .emit();
         if self.worker.is_none() {
             if (self.probe)() == CalendarAuthStatus::Authorized {
                 self.ensure_worker_started();
-                self.send(CalendarWorkerMessage::Refresh { week });
+                self.send(CalendarWorkerMessage::Refresh { week, generation });
             }
             return;
         }
-        self.send(CalendarWorkerMessage::Refresh { week });
-    }
-
-    fn set_desired(&self, week: CalendarWeekRequest) {
-        *self
-            .desired
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = week;
+        self.send(CalendarWorkerMessage::Refresh { week, generation });
     }
 
     pub fn set_reminder_completed(&mut self, id: String, completed: bool) {
@@ -769,8 +961,11 @@ impl<B: CalendarBackend + Send + 'static> CalendarService<B> {
         let event =
             diag::event(Level::Info, "calendar.send").field("message", message_kind(&message));
         match &message {
-            CalendarWorkerMessage::Refresh { week } => {
-                event.field("week", format_args!("{week:?}")).emit();
+            CalendarWorkerMessage::Refresh { week, generation } => {
+                event
+                    .field("week", format_args!("{week:?}"))
+                    .field("generation", *generation)
+                    .emit();
             }
             CalendarWorkerMessage::GrantCompleted { kind, granted } => {
                 event
@@ -805,14 +1000,13 @@ impl<B: CalendarBackend + Send + 'static> CalendarService<B> {
         };
         let (tx, rx) = mpsc::channel::<CalendarWorkerMessage>();
         let backend = factory(tx.clone());
-        let published = self.published.clone();
+        let shared = self.shared.clone();
         let sink = Arc::clone(&self.sink);
-        let desired = Arc::clone(&self.desired);
         let worker = WorkerHandle::spawn(
             WorkerConfig::new("glance-eventkit")
                 .with_shutdown_grace(CALENDAR_WORKER_SHUTDOWN_GRACE),
             move |_token| {
-                let worker = CalendarWorker::new(backend, published, sink, desired);
+                let worker = CalendarWorker::new(backend, shared, sink);
                 run_calendar_worker(rx, worker);
             },
         )
