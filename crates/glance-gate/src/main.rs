@@ -76,7 +76,7 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
 
 fn usage() -> String {
     "usage:
-  glance-gate plan  [--mode hidden|visible|away] [--away-approval TOKEN]
+  glance-gate plan  [--mode hidden|visible|away|shadow] [--away-approval TOKEN]
                     [--away-words WORDS --away-at-ms EPOCH_MS]
                     [--allow-quit-user-glance]
                     [--quiet-seconds N] [--real-cursor-rounds N]
@@ -85,8 +85,11 @@ fn usage() -> String {
                     [--resume RUN_ID] [--lanes N] [--session-slots N]
                     [--session-pointers]
                     [--root DIR] [--app APP] [--run-id ID] [--json]
-  glance-gate run   [same options] [--journal PATH] [--detach]
+  glance-gate run   [same options] [--out DIR] [--journal PATH] [--detach]
                     [--stored-verdicts | --fresh] [--store DIR]
+      shadow mode: `run --mode shadow --out DIR [--app BUNDLE] [--root DIR]` launches the
+      dev-only glance-harness on the real panel with no vsession/dylib injection and no away
+      approval words; `plan --mode shadow` prints its stage table on any OS.
   glance-gate prepare --for away [same plan options] [--json]   (no approval words needed; the
       rehearsal's synthetic permission may cover a running user Glance, but prepare never quits
       or touches it; a real away run and rehearse still enforce approval.scope)
@@ -174,6 +177,7 @@ struct Options {
     quiet_seconds: u64,
     real_cursor_rounds: u32,
     away_out: Option<PathBuf>,
+    out: Option<PathBuf>,
     prepared_dir: Option<PathBuf>,
     detach: bool,
     app_commit: Option<String>,
@@ -209,6 +213,7 @@ impl Options {
             quiet_seconds: glance_gate::away::DEFAULT_QUIET_SECONDS,
             real_cursor_rounds: glance_gate::away::REAL_CURSOR_ROUNDS,
             away_out: None,
+            out: None,
             prepared_dir: std::env::var_os("GLANCE_GATE_PREPARED_DIR").map(PathBuf::from),
             detach: false,
             app_commit: std::env::var("GLANCE_APP_COMMIT").ok(),
@@ -247,6 +252,7 @@ impl Options {
                         "hidden" => Mode::Hidden,
                         "visible" => Mode::Visible,
                         "away" => Mode::Away,
+                        "shadow" => Mode::Shadow,
                         other => return Err(format!("unknown mode {other}")),
                     };
                     index += 2;
@@ -316,6 +322,10 @@ impl Options {
                 }
                 "--away-out" => {
                     options.away_out = Some(PathBuf::from(next("--away-out")?));
+                    index += 2;
+                }
+                "--out" => {
+                    options.out = Some(PathBuf::from(next("--out")?));
                     index += 2;
                 }
                 "--app-commit" => {
@@ -397,7 +407,27 @@ impl Options {
     }
 
     fn host(&self) -> Host {
-        glance_gate::cli::host_for(self.root.clone(), self.app.as_ref().map(PathBuf::from))
+        let app = match &self.app {
+            Some(app) => Some(PathBuf::from(app)),
+            None if self.mode == Mode::Shadow => Some(self.root.join("dist/Glance Dev.app")),
+            None => None,
+        };
+        glance_gate::cli::host_for(self.root.clone(), app)
+    }
+
+    fn shadow_app(&self) -> PathBuf {
+        self.app
+            .as_ref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.root.join("dist/Glance Dev.app"))
+    }
+
+    fn shadow_out(&self) -> PathBuf {
+        self.out.clone().unwrap_or_else(|| {
+            self.root
+                .join("target/glance-gate/shadow")
+                .join(&self.run_id)
+        })
     }
 
     fn approval(&self) -> Result<AwayApproval, String> {
@@ -517,7 +547,11 @@ impl Options {
 fn make_plan(options: &Options) -> Result<(Host, Plan), String> {
     let host = options.host();
     let request = options.request()?;
-    let table = hidden_gate(&host);
+    let table = if options.mode == Mode::Shadow {
+        glance_gate::shadow::shadow_table(&host)
+    } else {
+        hidden_gate(&host)
+    };
     let plan = plan(&table, &request, &host).map_err(|error| error.to_string())?;
     Ok((host, plan))
 }
@@ -1917,6 +1951,9 @@ fn run_command(args: &[String]) -> Result<i32, String> {
                 .to_owned(),
         );
     }
+    if options.mode == Mode::Shadow {
+        return run_shadow_command(&options);
+    }
     let host = options.host();
     if host.os != HostOs::MacOs {
         eprintln!(
@@ -1983,6 +2020,73 @@ fn run_command(args: &[String]) -> Result<i32, String> {
         return Ok(glance_gate::verdict::EXIT_HARNESS);
     }
     Ok(report.exit_code)
+}
+
+fn run_shadow_command(options: &Options) -> Result<i32, String> {
+    if options.detach {
+        return Err("--detach is only available for --mode away".to_owned());
+    }
+    if options.journal.is_some()
+        || options.resume.is_some()
+        || options.stored
+        || options.fresh
+        || options.store.is_some()
+    {
+        return Err(
+            "--mode shadow writes its own shadow-verdict.json under --out; \
+             --journal/--resume/--stored-verdicts/--fresh/--store are not used"
+                .to_owned(),
+        );
+    }
+    let out_dir = options.shadow_out();
+    let app = options.shadow_app();
+    let mut config = glance_gate::shadow::ShadowConfig {
+        root: options.root.clone(),
+        app: app.clone(),
+        out_dir: out_dir.clone(),
+        run_id: options.run_id.clone(),
+        ..glance_gate::shadow::ShadowConfig::new(options.root.clone(), app.clone(), out_dir.clone())
+    };
+    if !options.run_id_explicit
+        && let Ok(value) = std::env::var("STAGE_SHADOW_RUN_ID")
+        && !value.trim().is_empty()
+    {
+        config.run_id = value;
+    }
+    if let Ok(value) = std::env::var("STAGE_SHADOW_HEARTBEAT")
+        && !value.trim().is_empty()
+    {
+        config.heartbeat_path = Some(PathBuf::from(value));
+    }
+    if let Ok(value) = std::env::var("STAGE_SHADOW_BADGE")
+        && !value.trim().is_empty()
+    {
+        config.badge = value;
+    }
+    if let Ok(value) = std::env::var("STAGE_SHADOW_BAND_TOP")
+        && !value.trim().is_empty()
+    {
+        config.band_top = Some(value);
+    }
+    match glance_gate::shadow::ShadowRunner::new(config) {
+        Ok(runner) => {
+            let mut ops = glance_gate::shadow::SystemShadowProcessOps;
+            let report = runner.run(&mut ops);
+            for line in &report.gate_lines {
+                println!("{line}");
+            }
+            Ok(report.exit_code)
+        }
+        Err(error) => {
+            eprintln!("glance-gate: shadow preflight failed: {error}");
+            let report =
+                glance_gate::shadow::preflight_failure_report(&out_dir, &app, &error.to_string());
+            for line in &report.gate_lines {
+                println!("{line}");
+            }
+            Ok(report.exit_code)
+        }
+    }
 }
 
 fn run_away_command(options: &Options, host: &Host) -> Result<i32, String> {
