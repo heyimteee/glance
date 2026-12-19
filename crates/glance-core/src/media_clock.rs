@@ -52,9 +52,24 @@ pub const CONTENT_DURATION_TOLERANCE: Duration = Duration::from_secs(2);
 /// large backward discontinuity is seeking.
 pub const DEFAULT_SEEK_REWIND_TOLERANCE: Duration = Duration::from_secs(2);
 
-/// Slowest/fastest playback rate the local clock will extrapolate (`0.1×..=4×`).
-const MIN_PLAYBACK_RATE: f64 = 0.1;
-const MAX_PLAYBACK_RATE: f64 = 4.0;
+/// Slowest playback rate the shared clock/label policy extrapolates (`0.1×`).
+pub const MIN_PLAYBACK_RATE: f64 = 0.1;
+/// Fastest playback rate the shared clock/label policy extrapolates (`8×`).
+pub const MAX_PLAYBACK_RATE: f64 = 8.0;
+
+/// Clamps a provider playback rate into the single range shared by the clock, the label
+/// schedule and the native compact tick.
+///
+/// Media seconds advance by this rate per wall second. Missing (`0.0`), negative and
+/// non-finite rates fall back to `1×` rather than freezing the clock or arming an
+/// unbounded/zero-length timer.
+pub fn clamp_playback_rate(rate: f64) -> f64 {
+    if rate.is_finite() && rate > 0.0 {
+        rate.clamp(MIN_PLAYBACK_RATE, MAX_PLAYBACK_RATE)
+    } else {
+        1.0
+    }
+}
 
 /// Provider-agnostic description of the content that owns the clock.
 ///
@@ -527,11 +542,7 @@ fn effective_rate(state: PlaybackState, rate: f64) -> f64 {
     if state != PlaybackState::Playing {
         return 0.0;
     }
-    if rate.is_finite() && rate > 0.0 {
-        rate.clamp(MIN_PLAYBACK_RATE, MAX_PLAYBACK_RATE)
-    } else {
-        1.0
-    }
+    clamp_playback_rate(rate)
 }
 
 fn clamp_duration(duration_secs: f64) -> f64 {

@@ -38,9 +38,9 @@ pub const NATIVE_MEDIA_TIME_MIN_DELAY_SECS: f64 = 0.05;
 /// boundary never schedules a second wake in the same second.
 pub const NATIVE_MEDIA_TIME_BOUNDARY_GUARD_SECS: f64 = 0.002;
 /// Slowest playback rate the native cadence divides by (`0.1×`).
-pub const NATIVE_MEDIA_TIME_RATE_MIN: f64 = 0.1;
+pub const NATIVE_MEDIA_TIME_RATE_MIN: f64 = crate::media_clock::MIN_PLAYBACK_RATE;
 /// Fastest playback rate the native cadence divides by (`8×`).
-pub const NATIVE_MEDIA_TIME_RATE_MAX: f64 = 8.0;
+pub const NATIVE_MEDIA_TIME_RATE_MAX: f64 = crate::media_clock::MAX_PLAYBACK_RATE;
 /// Settle delay before the single bounded track-end probe fires (`#183`).
 ///
 /// At the exact end boundary a browser/MediaRemote source may not have
@@ -49,18 +49,13 @@ pub const NATIVE_MEDIA_TIME_RATE_MAX: f64 = 8.0;
 /// single one-shot delay, never a polling interval.
 pub const TRACK_END_SETTLE_SECS: f64 = 0.75;
 
-/// Clamps a provider playback rate into the range the native cadence can schedule.
+/// Clamps a provider playback rate into the one range shared by the clock, the label
+/// schedule and the native compact tick.
 ///
 /// Media seconds advance by this rate per wall second, so the delay to the next whole media
 /// second is divided by it. Missing, paused (`0.0`) and non-finite rates fall back to `1×`
-/// rather than arming an unbounded timer.
-pub fn clamp_playback_rate(playback_rate: f64) -> f64 {
-    if playback_rate.is_finite() && playback_rate > 0.0 {
-        playback_rate.clamp(NATIVE_MEDIA_TIME_RATE_MIN, NATIVE_MEDIA_TIME_RATE_MAX)
-    } else {
-        1.0
-    }
-}
+/// rather than arming an unbounded or zero-length timer.
+pub use crate::media_clock::clamp_playback_rate;
 
 /// Straight sRGB components in `0.0..=1.0` for `CGColor`/`CALayer`.
 #[derive(Clone, Copy, Debug, PartialEq)]
