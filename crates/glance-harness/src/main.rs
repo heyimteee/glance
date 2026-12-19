@@ -155,6 +155,7 @@ fn enter_shadow_mode(config: shadow::ShadowConfig) -> Result<(), i32> {
     let (desktop_level, minimum_level) = glance_macos::shadow_host::shadow_band_levels();
     let window_level =
         shadow::resolve_shadow_window_level(desktop_level, minimum_level, config.band_top_override);
+    glance_macos::shadow_host::set_active_shadow_level(Some(window_level));
     headless::set_shadow_window_level(window_level);
     let spawned = std::thread::Builder::new()
         .name(String::from("glance-shadow-termination"))
@@ -163,6 +164,7 @@ fn enter_shadow_mode(config: shadow::ShadowConfig) -> Result<(), i32> {
                 std::thread::sleep(Duration::from_millis(20));
             }
             heartbeat.stop();
+            glance_macos::shadow_host::set_active_shadow_level(None);
             let (tx, rx) = std::sync::mpsc::channel();
             glance_macos::settings_window::qa_schedule_main(move || {
                 glance_macos::shadow_host::close_shadow_windows();
@@ -176,6 +178,7 @@ fn enter_shadow_mode(config: shadow::ShadowConfig) -> Result<(), i32> {
             std::process::exit(0);
         });
     if let Err(err) = spawned {
+        glance_macos::shadow_host::set_active_shadow_level(None);
         eprintln!("shadow.config_rejected: termination guard unavailable: {err}");
         return Err(2);
     }
@@ -233,12 +236,25 @@ fn run(args: &[String]) -> i32 {
         return shadow_check_command(shadow_config.as_ref());
     }
     #[cfg(target_os = "macos")]
-    if let Some(config) = shadow_config
-        && let Err(code) = enter_shadow_mode(config)
-    {
-        return code;
-    }
+    let _active_shadow = if let Some(config) = shadow_config {
+        if let Err(code) = enter_shadow_mode(config) {
+            return code;
+        }
+        Some(ActiveShadowGuard)
+    } else {
+        None
+    };
     dispatch(args)
+}
+
+#[cfg(target_os = "macos")]
+struct ActiveShadowGuard;
+
+#[cfg(target_os = "macos")]
+impl Drop for ActiveShadowGuard {
+    fn drop(&mut self) {
+        glance_macos::shadow_host::set_active_shadow_level(None);
+    }
 }
 
 fn main() {

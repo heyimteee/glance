@@ -5,7 +5,7 @@
 
 use std::ffi::CStr;
 use std::sync::Once;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 use objc2::MainThreadMarker;
 use objc2_app_kit::{
@@ -14,7 +14,32 @@ use objc2_app_kit::{
 use objc2_core_graphics::{CGWindowLevelForKey, CGWindowLevelKey};
 
 static TERMINATION_REQUESTED: AtomicBool = AtomicBool::new(false);
+static ACTIVE_SHADOW_ENABLED: AtomicBool = AtomicBool::new(false);
+static ACTIVE_SHADOW_LEVEL: AtomicI32 = AtomicI32::new(0);
 static INSTALL_TERMINATION: Once = Once::new();
+
+/// Sets (or clears) the neutral in-process shadow level used by Settings and overlay
+/// configuration. No environment variables are read; production defaults to `None`.
+pub fn set_active_shadow_level(level: Option<i32>) {
+    match level {
+        Some(level) => {
+            ACTIVE_SHADOW_LEVEL.store(level, Ordering::SeqCst);
+            ACTIVE_SHADOW_ENABLED.store(true, Ordering::SeqCst);
+        }
+        None => {
+            ACTIVE_SHADOW_ENABLED.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+/// The active in-process shadow window level, if shadow mode is enabled.
+pub fn active_shadow_level() -> Option<i32> {
+    if ACTIVE_SHADOW_ENABLED.load(Ordering::SeqCst) {
+        Some(ACTIVE_SHADOW_LEVEL.load(Ordering::SeqCst))
+    } else {
+        None
+    }
+}
 
 /// Returns `(kCGDesktopWindowLevel, kCGMinimumWindowLevel)`.
 pub fn shadow_band_levels() -> (i32, i32) {
