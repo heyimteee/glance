@@ -7,7 +7,7 @@ checkable ones in CI.
 
 ## Workspace
 
-Glance is an eight-crate Rust workspace (edition 2024, Rust 1.100). `Cargo.toml` at the repository
+Glance is a nine-crate Rust workspace (edition 2024, Rust 1.100). `Cargo.toml` at the repository
 root is the crate-list authority.
 
 | Crate | Responsibility |
@@ -16,6 +16,7 @@ root is the crate-list authority.
 | `glance-core` | Domain state machines, notch and display geometry, media/playback truth, Shelf, calendar, settings model, data root, diagnostics and the `PlatformBridge` seam with its fake platform. It still borrows Rune's state-machine types and `procwatch` for gauges; #68 and the layering work remove those dependencies. |
 | `glance-macos` | macOS adapters through `objc2`: display, hover, media, calendar, battery, drop, Quick Look, AirDrop, data root and app identity. It also owns the native AppKit Settings window, the Core Animation media-time overlay and the status item. |
 | `glance-ui` | Declarative Rune views: the concave notch shell, compact pill, Home, Shelf and Calendar surfaces. Renderer-independent behaviour is tested through `glance-e2e`, not here. |
+| `glance-ui-native` | Native backends and event-driven surface runtime for the shared pure UI kernel: keyed AppKit control handles, Core Animation layers with exact notch `CGPath`, a headless recording backend and `SurfaceSession` live-binding dispatch. |
 | `glance-app` | Accessory library entrypoint and composition root (`glance_app::run`); the thin `main.rs` calls it and the shipped library carries no harness or scene code. |
 | `glance-harness` | Dev-only harness binary linking the `glance-app` library: scene fixtures, headless/soak/release-gate drivers, live e2e and probes. Ships in no product binary. |
 | `glance-e2e` | Renderer-independent notch parity seam (`NotchDriver`). It is a dev-dependency of `glance-app` and ships in no product binary. |
@@ -26,6 +27,7 @@ Dependency direction today (there are no cycles):
 ```text
 glance-app -> glance-ui, glance-macos, glance-core, glance-e2e (dev)
 glance-ui  -> glance-core
+glance-ui-native -> glance-design, glance-core
 glance-macos -> glance-core
 glance-e2e -> glance-core
 glance-gate -> no product crate (serde/serde_json/libc only)

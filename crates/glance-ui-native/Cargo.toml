@@ -1,0 +1,78 @@
+[package]
+name = "glance-ui-native"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Native AppKit and Core Animation backends plus the event-driven surface runtime for Glance's shared UI foundation."
+
+[dependencies]
+glance-design = { path = "../glance-design" }
+glance-core = { path = "../glance-core" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = { workspace = true }
+objc2 = { workspace = true }
+objc2-foundation = { workspace = true, features = [
+    "std",
+    "bitflags",
+    "block2",
+    "NSArray",
+    "NSGeometry",
+    "NSObject",
+    "NSString",
+    "NSValue",
+] }
+objc2-app-kit = { workspace = true, features = [
+    "std",
+    "bitflags",
+    "block2",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "NSAccessibility",
+    "NSAccessibilityProtocols",
+    "NSButton",
+    "NSButtonCell",
+    "NSCell",
+    "NSColor",
+    "NSControl",
+    "NSPopUpButton",
+    "NSResponder",
+    "NSScrollView",
+    "NSSegmentedControl",
+    "NSSlider",
+    "NSTextField",
+    "NSUserInterfaceItemIdentification",
+    "NSView",
+] }
+objc2-core-foundation = { workspace = true, features = [
+    "std",
+    "bitflags",
+    "block2",
+    "objc2",
+    "CFBase",
+    "CFCGTypes",
+    "CFString",
+] }
+objc2-core-graphics = { workspace = true, features = [
+    "std",
+    "bitflags",
+    "CGColor",
+    "CGGeometry",
+    "CGPath",
+] }
+objc2-quartz-core = { workspace = true, features = [
+    "std",
+    "CABase",
+    "CAAnimation",
+    "CALayer",
+    "CAMediaTiming",
+    "CATextLayer",
+    "CAShapeLayer",
+    "CATransaction",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+] }
+
+[lints]
+workspace = true

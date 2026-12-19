@@ -4,6 +4,7 @@ members = [
     "crates/glance-core",
     "crates/glance-macos",
     "crates/glance-ui",
+    "crates/glance-ui-native",
     "crates/glance-app",
     "crates/glance-harness",
     "crates/glance-e2e",
