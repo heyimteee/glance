@@ -44,7 +44,7 @@ use glance_core::calendar::CalendarAuthStatus;
 use glance_core::config::AppConfig;
 use glance_core::diag::{self, Level};
 use glance_core::display::DisplayGeometry;
-use glance_core::machine::NotchPhase;
+use glance_core::machine::{NotchPhase, SurfaceState};
 use glance_core::media_adapter::MediaHelperInfo;
 use glance_core::platform::SettingsTab;
 use glance_core::settings::{
@@ -1470,7 +1470,12 @@ impl SettingsWindowController {
     /// Builds and shows a window that `open_or_focus` created on a previous turn. The chrome is
     /// built in bounded stages on successive main-queue turns; the initial pane follows the
     /// first frame. Returns without doing anything when the request was cancelled while pending.
-    fn configure_and_show(&self, request: SettingsRequest, focused: bool) -> Result<(), String> {
+    fn configure_and_show(
+        &self,
+        request: SettingsRequest,
+        surface: SurfaceState,
+        focused: bool,
+    ) -> Result<(), String> {
         crate::settings_window::SETTINGS_WORK_MS.store(
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1495,11 +1500,12 @@ impl SettingsWindowController {
             session.set_action_sink(request.action_sink);
             session.set_telemetry_sampler(request.telemetry_sampler);
             session.set_light_sampler(request.light_sampler);
-            session.model_mut().sync_from_notch(
+            session.model_mut().sync_from_notch_with_surface(
                 request.config,
                 request.displays,
                 request.calendar_auth,
                 request.phase,
+                surface,
             );
             session.model_mut().sync_media_helper(request.media_helper);
             let now = self.now();
@@ -3847,15 +3853,16 @@ impl SettingsWindowController {
         gate::trace_mark("show_end");
     }
 
-    fn reopen(&self, request: SettingsRequest, focused: bool) {
+    fn reopen(&self, request: SettingsRequest, surface: SurfaceState, focused: bool) {
         self.invalidate_scheduled_work("window-reopened");
         {
             let mut session = self.ivars().session.borrow_mut();
-            session.model_mut().sync_from_notch(
+            session.model_mut().sync_from_notch_with_surface(
                 request.config,
                 request.displays,
                 request.calendar_auth,
                 request.phase,
+                surface,
             );
             session.model_mut().sync_media_helper(request.media_helper);
             let now = self.now();
@@ -3870,13 +3877,14 @@ impl SettingsWindowController {
         self.show(focused);
     }
 
-    fn sync(&self, state: SettingsSync) {
+    fn sync(&self, state: SettingsSync, surface: SurfaceState) {
         let mut session = self.ivars().session.borrow_mut();
-        session.model_mut().sync_from_notch(
+        session.model_mut().sync_from_notch_with_surface(
             state.config,
             state.displays,
             state.calendar_auth,
             state.phase,
+            surface,
         );
         session.model_mut().sync_media_helper(state.media_helper);
         drop(session);
@@ -4492,8 +4500,27 @@ pub fn schedule_prewarm() {
     }
 }
 
+fn legacy_surface_for_phase(phase: NotchPhase) -> SurfaceState {
+    match phase {
+        NotchPhase::DeepDormant => SurfaceState::Released,
+        NotchPhase::WarmDormant | NotchPhase::CompactPill | NotchPhase::ExpandedNotch => {
+            SurfaceState::Live
+        }
+    }
+}
+
 pub fn open_or_focus(
     request: SettingsRequest,
+    focused: bool,
+    position: Option<(f64, f64)>,
+) -> Result<SettingsWindowStatus, String> {
+    let surface = legacy_surface_for_phase(request.phase);
+    open_or_focus_with_surface(request, surface, focused, position)
+}
+
+pub fn open_or_focus_with_surface(
+    request: SettingsRequest,
+    surface: SurfaceState,
     focused: bool,
     position: Option<(f64, f64)>,
 ) -> Result<SettingsWindowStatus, String> {
@@ -4515,7 +4542,7 @@ pub fn open_or_focus(
         if status.is_open() {
             let scope = controller.schedule_scope();
             scheduler::schedule_keyed_next_turn(scope, KEY_REOPEN, move || {
-                controller.reopen(request, focused);
+                controller.reopen(request, surface, focused);
             });
             return Ok(status);
         }
@@ -4544,7 +4571,7 @@ pub fn open_or_focus(
     let builder = controller.clone();
     let scope = controller.schedule_scope();
     scheduler::schedule_keyed_next_turn(scope, KEY_OPEN_CONFIGURE, move || {
-        if let Err(err) = builder.configure_and_show(request, focused) {
+        if let Err(err) = builder.configure_and_show(request, surface, focused) {
             crate::objc_guard::guarded_void("configure_and_show_failure", || {
                 builder.fail_build(&err);
             });
@@ -4555,9 +4582,15 @@ pub fn open_or_focus(
 
 /// Pushes a live snapshot into an already-open window. A closed/missing window is a no-op.
 pub fn sync(state: SettingsSync) {
+    let surface = legacy_surface_for_phase(state.phase);
+    sync_with_surface(state, surface);
+}
+
+/// Pushes a live snapshot with the explicit surface tier.
+pub fn sync_with_surface(state: SettingsSync, surface: SurfaceState) {
     let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()));
     if let Some(controller) = controller {
-        controller.sync(state);
+        controller.sync(state, surface);
     }
 }
 

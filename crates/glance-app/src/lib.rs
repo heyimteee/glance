@@ -1252,13 +1252,17 @@ mod runtime {
         }
         overlay.update(move |state, _tx| {
             let machine = state.machine();
-            glance_macos::settings_window::sync(glance_macos::settings_window::SettingsSync {
-                config: machine.app_config().clone(),
-                displays: machine.connected_displays().to_vec(),
-                calendar_auth: machine.calendar().auth_status(),
-                phase: machine.phase(),
-                media_helper: machine.media().helper_info().clone(),
-            });
+            let surface = machine.surface_state();
+            glance_macos::settings_window::sync_with_surface(
+                glance_macos::settings_window::SettingsSync {
+                    config: machine.app_config().clone(),
+                    displays: machine.connected_displays().to_vec(),
+                    calendar_auth: machine.calendar().auth_status(),
+                    phase: machine.phase(),
+                    media_helper: machine.media().helper_info().clone(),
+                },
+                surface,
+            );
         });
     }
 
@@ -1400,6 +1404,7 @@ mod runtime {
             let displays = machine.connected_displays().to_vec();
             let cal_auth = machine.calendar().auth_status();
             let phase = machine.phase();
+            let surface = machine.surface_state();
             let media_helper = machine.media().helper_info().clone();
 
             let sink_overlay = action_overlay.clone();
@@ -1536,8 +1541,9 @@ mod runtime {
                 on_focus_change: focus_handler,
                 on_recheck_calendar: Arc::clone(&on_recheck_calendar),
             };
-            match glance_macos::settings_window::open_or_focus(
+            match glance_macos::settings_window::open_or_focus_with_surface(
                 request,
+                surface,
                 open_mode.should_focus(),
                 glance_macos::settings_window::last_position(),
             ) {
