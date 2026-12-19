@@ -1347,11 +1347,9 @@ fn run_away_command(options: &Options, host: &Host) -> Result<i32, String> {
         )
     };
     print_away_report(&report, &journal_path);
-    // Exit 0 means certified, nothing else.
-    Ok(match report.report.exit_code {
-        0 if !report.certified => EXIT_HARNESS,
-        code => code,
-    })
+    // A Stage Host ADR 0014 regression pass exits 0 without certifying; everything else keeps
+    // the certified-or-harness rule.
+    Ok(report.process_exit_code())
 }
 
 /// Start the away run detached from this terminal. `nohup` ignores SIGHUP, so a dead SSH

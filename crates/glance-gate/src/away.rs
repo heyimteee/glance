@@ -1493,6 +1493,9 @@ pub struct AwayReport {
     /// True only when the run passed and was not a diagnostic resume. Warnings are listed.
     pub certified: bool,
     pub diagnostic: bool,
+    /// The run happened on a Stage Host (ADR 0014): a passing non-diagnostic run is a regression
+    /// verdict, not a certification, and exits 0.
+    pub stage_host: bool,
     /// Peer-tie and comparison warnings, named in the final block exactly as the old path did.
     pub warnings: Vec<String>,
     /// Every planned stage that did not produce a verdict: a skipped certification stage, a
@@ -1502,6 +1505,18 @@ pub struct AwayReport {
     pub not_judged: Vec<String>,
     /// Why the positive certification list is not complete. Empty only for a certified run.
     pub certification_problems: Vec<String>,
+}
+
+impl AwayReport {
+    /// Process exit code for the away command: a Stage Host's passing ADR 0014 regression run
+    /// exits 0 without certifying a release; every other uncertified pass stays harness.
+    pub fn process_exit_code(&self) -> i32 {
+        if self.report.exit_code == 0 && !self.certified && !(self.stage_host && !self.diagnostic) {
+            crate::verdict::EXIT_HARNESS
+        } else {
+            self.report.exit_code
+        }
+    }
 }
 
 /// A copy of the plan without the certification tail, for `--resume` diagnosis. The record and
@@ -2163,6 +2178,7 @@ fn finish_away(
         away_ms,
         certified,
         diagnostic: request.diagnostic,
+        stage_host,
         warnings,
         not_run,
         not_judged,
@@ -2249,6 +2265,8 @@ pub fn render_final_block(report: &AwayReport) -> String {
     let mut lines = Vec::new();
     let verdict = if report.certified {
         "PASSED"
+    } else if report.report.verdict.is_pass() && report.stage_host && !report.diagnostic {
+        "STAGE REGRESSION PASS (not certified)"
     } else if report.report.verdict.is_pass() {
         "DIAGNOSTIC ONLY (not certified)"
     } else {
