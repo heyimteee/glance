@@ -14,6 +14,7 @@ use crate::executor::{Executor, Poll, Priority, StopMode};
 use crate::guard::Guard;
 use crate::journal::{Journal, JournalError, JournalEvent};
 use crate::plan::{Host, Plan, PlanError, Request, StageTable, plan as make_plan};
+use crate::preflight::{PreflightCheck, PreflightSpec};
 use crate::run::{POLL_INTERVAL_MS, Report, RunOptions, StoredPolicy, run_with};
 use crate::stage::{AppRole, CommandSpec, Input, Stage, StageGroup, Tier, Tool};
 use crate::stored::StoredVerdicts;
@@ -388,11 +389,12 @@ pub fn plan_for(
         }
     }
 
+    let preflight = quick_preflight(&table.preflight);
     let ordered = if candidates.is_empty() {
         Vec::new()
     } else {
         let candidate_table = StageTable {
-            preflight: table.preflight.clone(),
+            preflight: preflight.clone(),
             stages: candidates,
             deferred: Vec::new(),
         };
@@ -423,7 +425,7 @@ pub fn plan_for(
         None
     } else {
         let final_table = StageTable {
-            preflight: table.preflight.clone(),
+            preflight,
             stages: run_stages,
             deferred: deferred.clone(),
         };
@@ -475,6 +477,17 @@ pub fn plan_for(
         not_run,
         notes,
     })
+}
+
+/// The preflight checks quick keeps. Only the shipped-build guard is dropped: quick deliberately
+/// drives a quick-marked bundle, so `preflight.app.not-quick` would refuse every hidden stage.
+/// Every other app, path, canary and environment check stays intact.
+fn quick_preflight(preflight: &[PreflightCheck]) -> Vec<PreflightCheck> {
+    preflight
+        .iter()
+        .filter(|check| !matches!(check.spec, PreflightSpec::AppNotQuick { .. }))
+        .cloned()
+        .collect()
 }
 
 /// The docs and regression checks are cheap; run them when they read a changed path instead of
@@ -898,7 +911,7 @@ pub fn command(args: &[String]) -> Result<i32, String> {
         return Ok(0);
     };
     let root = request.root.clone();
-    let host = crate::cli::host_for(root.clone(), request.app.clone());
+    let host = crate::cli::host_for(root.clone(), Some(request.app_dir()));
     let workspace = Workspace::for_repo(&root).map_err(|error| error.to_string())?;
     let table = crate::catalog::hidden_gate(&host);
     let mut plan = plan(&request, &workspace, &table, &host).map_err(|error| error.to_string())?;

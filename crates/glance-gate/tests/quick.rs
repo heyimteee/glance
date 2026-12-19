@@ -3,6 +3,7 @@
 mod support;
 
 use std::path::PathBuf;
+use std::process::Command;
 
 use glance_gate::affected::{Workspace, select};
 use glance_gate::catalog::hidden_gate;
@@ -11,6 +12,7 @@ use glance_gate::executor::ExitStatus;
 use glance_gate::guard::Guard;
 use glance_gate::journal::Journal;
 use glance_gate::plan::{AwayApproval, Host, Mode, Request, StageTable, plan};
+use glance_gate::preflight::PreflightSpec;
 use glance_gate::quick::{
     BUILD_MARKER, BUILD_MARKER_VALUE, BuildKind, NotRunReason, QuickObserver, QuickOutcome,
     QuickRequest, QuickStep, SilentObserver, build_kind, plan_for, quick_app_dir,
@@ -825,6 +827,134 @@ fn quick_plan_uses_the_quick_app_for_the_fixed_role() {
             .fixed
             .to_string_lossy()
             .contains("GlanceQuick.app")
+    );
+}
+
+#[test]
+fn quick_plan_strips_only_the_app_not_quick_preflight_check() {
+    let host = host(glance_gate::plan::HostOs::MacOs);
+    let table = real_table(&host);
+    let quick = plan_for(
+        &request(),
+        &real_workspace(),
+        &table,
+        &host,
+        &["crates/glance-ui/src/notch_shell.rs".to_owned()],
+    )
+    .expect("quick plan");
+    let hidden = quick.hidden.as_ref().expect("hidden plan");
+    assert!(!hidden.preflight.iter().any(|check| {
+        check.id == "preflight.app.not-quick"
+            || matches!(check.spec, PreflightSpec::AppNotQuick { .. })
+    }));
+    for id in [
+        "preflight.app.production-path",
+        "preflight.app.exists",
+        "preflight.app.not-running",
+        "preflight.app.bundle-id",
+    ] {
+        assert!(
+            hidden.preflight.iter().any(|check| check.id == id),
+            "{id} must stay in the quick preflight: {:?}",
+            hidden
+                .preflight
+                .iter()
+                .map(|check| check.id.as_str())
+                .collect::<Vec<_>>()
+        );
+    }
+    assert_eq!(hidden.preflight.len(), table.preflight.len() - 1);
+}
+
+#[test]
+fn the_hidden_gate_keeps_the_app_not_quick_preflight_for_non_quick_runs() {
+    let host = host(glance_gate::plan::HostOs::MacOs);
+    let table = hidden_gate(&host);
+    let check = table
+        .preflight
+        .iter()
+        .find(|check| check.id == "preflight.app.not-quick")
+        .expect("the catalog keeps preflight.app.not-quick for non-quick runs");
+    assert_eq!(
+        check.spec,
+        PreflightSpec::AppNotQuick {
+            app: host.app.fixed.to_string_lossy().into_owned(),
+        }
+    );
+}
+
+#[test]
+fn quick_without_app_resolves_to_the_quick_app_in_plan_and_preflight() {
+    let request = request();
+    assert!(request.app.is_none(), "the default request has no --app");
+    let host = glance_gate::cli::host_for(request.root.clone(), Some(request.app_dir()));
+    let table = hidden_gate(&host);
+    let quick = plan_for(
+        &request,
+        &real_workspace(),
+        &table,
+        &host,
+        &["crates/glance-ui/src/notch_shell.rs".to_owned()],
+    )
+    .expect("quick plan");
+    let expected = quick_app_dir(&root());
+    let expected_text = expected.to_string_lossy().into_owned();
+    assert!(!expected.as_os_str().is_empty());
+    assert_eq!(quick.app, expected);
+    let hidden = quick.hidden.as_ref().expect("hidden plan");
+    assert_eq!(hidden.host.app.fixed, expected);
+    let app_check = |id: &str| {
+        hidden
+            .preflight
+            .iter()
+            .find(|check| check.id == id)
+            .unwrap_or_else(|| panic!("{id} missing"))
+    };
+    match &app_check("preflight.app.exists").spec {
+        PreflightSpec::PathExists { path } => assert_eq!(path, &expected_text),
+        other => panic!("preflight.app.exists spec: {other:?}"),
+    }
+    match &app_check("preflight.app.not-running").spec {
+        PreflightSpec::NoRunningAppUnder { app } => assert_eq!(app, &expected_text),
+        other => panic!("preflight.app.not-running spec: {other:?}"),
+    }
+    match &app_check("preflight.app.production-path").spec {
+        PreflightSpec::PathPrefixRefused { path, .. } => assert_eq!(path, &expected_text),
+        other => panic!("preflight.app.production-path spec: {other:?}"),
+    }
+    match &app_check("preflight.app.bundle-id").spec {
+        PreflightSpec::BundleIdNot { app, .. } => assert_eq!(app, &expected_text),
+        other => panic!("preflight.app.bundle-id spec: {other:?}"),
+    }
+}
+
+#[test]
+fn quick_cli_dry_run_without_app_uses_the_quick_app_dir() {
+    let fixture = PathBuf::from("/tmp/opencode/glance-quick-fixture");
+    let output = Command::new(env!("CARGO_BIN_EXE_glance-gate"))
+        .args(["quick", "--dry-run", "--json", "--base", "HEAD", "--root"])
+        .arg(root())
+        .env_remove("VSESSION_FIXED")
+        .env("VSESSION_CANARY027", fixture.join("GlanceCanary027.app"))
+        .env("VSESSION_PRE076", fixture.join("GlanceE2EPre076.app"))
+        .env(
+            "VSESSION_CANARY_ACT",
+            fixture.join("GlanceActivationCanary.app"),
+        )
+        .env("GLANCE_GATE_RELEASE_APP", fixture.join("Glance.app"))
+        .output()
+        .expect("run glance-gate quick --dry-run --json");
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let plan: serde_json::Value = serde_json::from_slice(&output.stdout).expect("quick plan JSON");
+    let expected = quick_app_dir(&root());
+    assert!(!expected.as_os_str().is_empty());
+    assert_eq!(
+        plan["app"].as_str(),
+        Some(expected.to_string_lossy().as_ref())
     );
 }
 

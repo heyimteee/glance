@@ -485,6 +485,15 @@ fn started_ids(journal: &RecordingJournal) -> Vec<String> {
         .collect()
 }
 
+fn wait_for_settings_pid(path: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !path.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(path.exists(), "the slow Settings process did not start");
+    std::thread::sleep(Duration::from_millis(50));
+}
+
 #[test]
 fn prepare_rehearse_and_a_passing_away_run_leave_the_fake_glance_back() {
     let _serial = serial();
@@ -599,10 +608,11 @@ fn discord_appearing_mid_run_stops_within_a_second_and_restores_glance() {
     world.prepare();
     std::fs::write(&world.settings_sleep, "3").expect("slow settings");
     let flag = world.discord_flag.clone();
+    let settings_pid = world.settings_pid.clone();
     let started = Arc::new(AtomicBool::new(false));
     let started_for_thread = started.clone();
     std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(300));
+        wait_for_settings_pid(&settings_pid);
         std::fs::write(&flag, "discord").expect("discord flag");
         started_for_thread.store(true, Ordering::SeqCst);
     });
@@ -638,8 +648,9 @@ fn a_term_to_the_runner_stops_the_children_and_restores_glance() {
     world.start_watcher();
     world.prepare();
     std::fs::write(&world.settings_sleep, "3").expect("slow settings");
-    std::thread::spawn(|| {
-        std::thread::sleep(Duration::from_millis(300));
+    let settings_pid = world.settings_pid.clone();
+    std::thread::spawn(move || {
+        wait_for_settings_pid(&settings_pid);
         // The real ProcessExecutor installs the handler; the run loop takes the pending signal.
         // SAFETY: the runner installed its signal handler; this only records SIGTERM for the
         // run loop and never terminates the test process.

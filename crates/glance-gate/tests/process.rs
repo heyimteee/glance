@@ -325,6 +325,7 @@ fn background_priority_requests_nice_19() {
     assert_eq!(glance_gate::process::BACKGROUND_NICE, 19);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn background_priority_uses_nice_19() {
     let mut executor = fixture_executor(host(HostOs::Linux));
@@ -343,6 +344,27 @@ fn background_priority_uses_nice_19() {
     let stat = executor.output(&handle).expect("stat");
     let fields: Vec<&str> = stat.split_whitespace().collect();
     assert_eq!(fields.get(18).copied(), Some("19"), "stat: {stat}");
+    executor.cleanup_all().expect("cleanup");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn background_priority_uses_nice_19() {
+    let mut executor = fixture_executor(host(HostOs::MacOs));
+    let handle = executor
+        .start(&shell("ps -o nice= -p $$"), Priority::Background)
+        .expect("start");
+    loop {
+        match executor.poll(&handle).expect("poll") {
+            Poll::Running => sleep(Duration::from_millis(5)),
+            Poll::Finished(status) => {
+                assert!(status.is_success());
+                break;
+            }
+        }
+    }
+    let nice = executor.output(&handle).expect("nice");
+    assert_eq!(nice.trim(), "19", "ps nice: {nice:?}");
     executor.cleanup_all().expect("cleanup");
 }
 

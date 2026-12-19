@@ -300,7 +300,7 @@ func startSession(appPath: String, id: String, hidden: Bool, dylib: String,
         }
         return session
     } catch {
-        try? stopSession(session)
+        _ = try? stopSession(session)
         throw error
     }
 }

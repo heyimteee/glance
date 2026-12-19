@@ -140,7 +140,7 @@ func runCommand(_ arguments: [String], sessionSource: VSSessionSource,
             // startSession already preflighted once; if this second
             // command times out, release the just-started session
             // instead of orphaning it (and its slot lock) on exit.
-            try? stopSession(session)
+            _ = try? stopSession(session)
             throw error
         }
         return VSCommandResult(["ok": true, "slot": session.slot,

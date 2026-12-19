@@ -239,7 +239,7 @@ func scenarioCLI() throws {
     // of leaking the session into later runs. Success paths exit()
     // below after their explicit stopSession, bypassing this defer.
     defer {
-        if started { try? stopSession(session, quiet: true) }
+        if started { _ = try? stopSession(session, quiet: true) }
         if let root = dataLaunchTempRoot {
             try? FileManager.default.removeItem(atPath: root)
         }
@@ -266,7 +266,7 @@ func scenarioCLI() throws {
             "setup_direct": scenarioSetupDirect[spec.name] ?? [],
         ]
         printJSON(summary)
-        if started { try? stopSession(session, quiet: true) }
+        if started { _ = try? stopSession(session, quiet: true) }
         if let root = dataLaunchTempRoot {
             try? FileManager.default.removeItem(atPath: root)
         }
@@ -312,7 +312,7 @@ func scenarioCLI() throws {
                    "slot": session.slot,
                    "pass": totalPass, "fail": totalFail, "scenarios": summaries,
                    "setup_direct": scenarioSetupDirect])
-        if started { try? stopSession(session, quiet: true) }
+        if started { _ = try? stopSession(session, quiet: true) }
         if expectFail { exit(totalFail == 0 ? 1 : 0) }
         exit(totalFail == 0 ? 0 : 1)
     }
@@ -341,7 +341,7 @@ func scenarioCLI() throws {
         "setup_direct": scenarioSetupDirect[name] ?? [],
     ]
     printJSON(summary)
-    if started { try? stopSession(session, quiet: true) }
+    if started { _ = try? stopSession(session, quiet: true) }
     if expectFail {
         let failed = runner.checks.filter { !$0.ok }.map { $0.id }
         let missing = expectFailTargets.filter { !failed.contains($0) }

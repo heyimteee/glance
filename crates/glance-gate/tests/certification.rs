@@ -63,7 +63,7 @@ impl World {
 
     fn old_record(&self) {
         let status = std::process::Command::new("touch")
-            .args(["-d", "@1000000000"])
+            .args(["-t", "200109090146"])
             .arg(self.root.join("tools/vsession/calibration/record.json"))
             .status()
             .expect("touch");
