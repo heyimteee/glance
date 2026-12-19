@@ -7,7 +7,7 @@
 use crate::calendar::CalendarAuthStatus;
 use crate::config::{AppConfig, CompactPillLayout, FullscreenAutoHide};
 use crate::display::DisplayGeometry;
-use crate::machine::NotchPhase;
+use crate::machine::{NotchPhase, SurfaceState};
 use crate::media_adapter::{MediaHelperInfo, MediaHelperStatus};
 use crate::motion::{MotionSpec, MotionSpeed, MotionSpeedTier};
 use crate::platform::SettingsTab;
@@ -503,6 +503,7 @@ pub struct SettingsModel {
     displays: Vec<DisplayGeometry>,
     calendar_auth: CalendarAuthStatus,
     notch_phase: NotchPhase,
+    notch_surface: SurfaceState,
     telemetry: MemoryTelemetry,
     media_helper: MediaHelperInfo,
     revision: u64,
@@ -533,6 +534,7 @@ impl SettingsModel {
             displays: Vec::new(),
             calendar_auth,
             notch_phase: NotchPhase::WarmDormant,
+            notch_surface: SurfaceState::Live,
             telemetry: MemoryTelemetry::default(),
             media_helper,
             revision: 0,
@@ -561,6 +563,11 @@ impl SettingsModel {
 
     pub const fn notch_phase(&self) -> NotchPhase {
         self.notch_phase
+    }
+
+    /// Explicit GPU surface tier of the running notch shell.
+    pub const fn surface_state(&self) -> SurfaceState {
+        self.notch_surface
     }
 
     pub const fn telemetry(&self) -> &MemoryTelemetry {
@@ -728,6 +735,11 @@ impl SettingsModel {
     }
 
     /// Synchronizes live state pushed from the running notch overlay into Settings.
+    ///
+    /// Compatibility entry point for hosts that only forward [`NotchPhase`]; it derives the
+    /// closest surface tier from the phase. Callers that have the explicit
+    /// [`SurfaceState`] must pass it through [`Self::sync_from_notch_with_surface`] so the
+    /// budget ledger and phase label reflect a released or prewarmed surface exactly.
     pub fn sync_from_notch(
         &mut self,
         config: AppConfig,
@@ -735,10 +747,29 @@ impl SettingsModel {
         calendar_auth: CalendarAuthStatus,
         phase: NotchPhase,
     ) -> bool {
+        let surface = match phase {
+            NotchPhase::DeepDormant => SurfaceState::Released,
+            NotchPhase::WarmDormant | NotchPhase::CompactPill | NotchPhase::ExpandedNotch => {
+                SurfaceState::Live
+            }
+        };
+        self.sync_from_notch_with_surface(config, displays, calendar_auth, phase, surface)
+    }
+
+    /// Synchronizes live notch state including the explicit [`SurfaceState`] tier.
+    pub fn sync_from_notch_with_surface(
+        &mut self,
+        config: AppConfig,
+        displays: Vec<DisplayGeometry>,
+        calendar_auth: CalendarAuthStatus,
+        phase: NotchPhase,
+        surface: SurfaceState,
+    ) -> bool {
         let changed = self.config != config
             || self.displays != displays
             || self.calendar_auth != calendar_auth
-            || self.notch_phase != phase;
+            || self.notch_phase != phase
+            || self.notch_surface != surface;
         if !changed {
             return false;
         }
@@ -746,7 +777,18 @@ impl SettingsModel {
         self.displays = displays;
         self.calendar_auth = calendar_auth;
         self.notch_phase = phase;
+        self.notch_surface = surface;
         self.telemetry.phase = phase;
+        self.bump_revision();
+        true
+    }
+
+    /// Updates only the explicit surface tier when the notch phase did not change.
+    pub fn sync_surface_state(&mut self, surface: SurfaceState) -> bool {
+        if self.notch_surface == surface {
+            return false;
+        }
+        self.notch_surface = surface;
         self.bump_revision();
         true
     }
@@ -964,22 +1006,36 @@ pub fn memory_presentation(session: &SettingsSession) -> MemoryPresentation {
     let os_runtime = telemetry.os_runtime_non_neg_bytes();
     let health = telemetry.budget_health_for_ceiling(V1MemoryCeilings::SETTINGS_BUDGET_MB);
     let phase = telemetry.phase;
+    let surface = session.model.surface_state();
+    // The explicit GPU surface tier selects the budget ledger first: a released surface sits in
+    // the Deep budget, a prewarmed hidden surface in Warm, and only a live surface follows the
+    // interaction phase (Compact / Expanded / Warm). 03-F4.
+    let active_ledger = match surface {
+        SurfaceState::Released => 0,
+        SurfaceState::Prewarmed => 1,
+        SurfaceState::Live => match phase {
+            NotchPhase::DeepDormant => 0,
+            NotchPhase::WarmDormant => 1,
+            NotchPhase::CompactPill => 2,
+            NotchPhase::ExpandedNotch => 3,
+        },
+    };
     let ledger = [
         LedgerItem {
             label: BUDGET_LEDGER_LABELS[0],
-            active: phase == NotchPhase::DeepDormant,
+            active: active_ledger == 0,
         },
         LedgerItem {
             label: BUDGET_LEDGER_LABELS[1],
-            active: phase == NotchPhase::WarmDormant,
+            active: active_ledger == 1,
         },
         LedgerItem {
             label: BUDGET_LEDGER_LABELS[2],
-            active: phase == NotchPhase::CompactPill,
+            active: active_ledger == 2,
         },
         LedgerItem {
             label: BUDGET_LEDGER_LABELS[3],
-            active: phase == NotchPhase::ExpandedNotch,
+            active: active_ledger == 3,
         },
     ];
     MemoryPresentation {
@@ -994,7 +1050,11 @@ pub fn memory_presentation(session: &SettingsSession) -> MemoryPresentation {
             "Settled after 2.5 s · Refresh re-samples"
         },
         ceiling_label: format!("Budget ≤ {:.0} MB", V1MemoryCeilings::SETTINGS_BUDGET_MB),
-        phase_label: format!("Notch: {}", phase_label(phase)),
+        phase_label: match surface {
+            SurfaceState::Live => format!("Notch: {}", phase_label(phase)),
+            SurfaceState::Released => format!("Notch: {} · GPU released", phase_label(phase)),
+            SurfaceState::Prewarmed => format!("Notch: {} · surface prewarmed", phase_label(phase)),
+        },
         health,
         ratio: if measuring {
             0.0
