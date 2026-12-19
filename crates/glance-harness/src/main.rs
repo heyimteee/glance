@@ -7,6 +7,8 @@
 //! implementation through `glance_app::run_with`. On non-macOS hosts only the pure CLI/scene
 //! surface is compiled and tested.
 
+mod clock_scenarios;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod scenes;
 
 #[cfg(target_os = "macos")]
@@ -23,7 +25,9 @@ pub(crate) struct Invocation {
     pub scene: Option<String>,
     pub snap: Option<String>,
     pub tree: Option<String>,
+    pub clock_scenario: Option<String>,
     pub list_scenes: bool,
+    pub list_clock_scenarios: bool,
     pub help: bool,
 }
 
@@ -40,7 +44,9 @@ pub(crate) fn parse_invocation(args: &[String]) -> Invocation {
                 "--scene" => invocation.scene = iter.next().cloned(),
                 "--snap" => invocation.snap = iter.next().cloned(),
                 "--tree" => invocation.tree = iter.next().cloned(),
+                "--clock-scenario" => invocation.clock_scenario = iter.next().cloned(),
                 "--list-scenes" => invocation.list_scenes = true,
+                "--list-clock-scenarios" => invocation.list_clock_scenarios = true,
                 "--help" | "-h" => invocation.help = true,
                 _ => {}
             }
@@ -55,7 +61,26 @@ fn usage() -> &'static str {
      Harness modes (macOS): release-gate, soak, gate-settings, settings-qa, settings-soak,\n\
      cold-open, close-memory, shell-probe, focus-ab, real-input, pacing, compact-live,\n\
      compact-time, media-time, dormant, wake-autopilot, live-e2e, harness\n\
+     Portable harness mode: clock-scenarios (--clock-scenario <name>, --list-clock-scenarios)\n\
      Headless scenes: --scene <name> --snap <png> --tree <json> (--list-scenes)\n"
+}
+
+/// The portable ManualClock clock-scenario entry point, shared by every host.
+fn clock_scenarios_command(invocation: &Invocation) -> Option<i32> {
+    if invocation.list_clock_scenarios {
+        print!("{}", clock_scenarios::list_names());
+        return Some(0);
+    }
+    if invocation.harness.as_deref() != Some("clock-scenarios") {
+        if invocation.clock_scenario.is_some() {
+            eprintln!("--clock-scenario requires --glance-harness=clock-scenarios");
+            return Some(64);
+        }
+        return None;
+    }
+    let outcome = clock_scenarios::run(invocation.clock_scenario.as_deref());
+    println!("{}", outcome.json);
+    Some(if outcome.ok { 0 } else { 1 })
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -65,6 +90,9 @@ fn dispatch(args: &[String]) -> i32 {
     if invocation.help {
         print!("{}", usage());
         return 0;
+    }
+    if let Some(code) = clock_scenarios_command(&invocation) {
+        return code;
     }
     if invocation.list_scenes {
         for name in scenes::SCENE_NAMES {
@@ -85,6 +113,9 @@ fn dispatch(args: &[String]) -> i32 {
     if invocation.help && std::env::args().len() <= 2 {
         print!("{}", usage());
         return 0;
+    }
+    if let Some(code) = clock_scenarios_command(&invocation) {
+        return code;
     }
     headless::run();
     0
@@ -147,5 +178,21 @@ mod tests {
             dispatch(&args(&["glance-harness", "--scene", "expanded"])),
             1
         );
+    }
+
+    #[test]
+    fn cli_parses_clock_scenario_flags() {
+        let parsed = parse_invocation(&args(&[
+            "glance-harness",
+            "--glance-harness=clock-scenarios",
+            "--clock-scenario",
+            "midnight-rollover",
+        ]));
+        assert_eq!(parsed.harness.as_deref(), Some("clock-scenarios"));
+        assert_eq!(parsed.clock_scenario.as_deref(), Some("midnight-rollover"));
+        assert!(!parsed.list_clock_scenarios);
+
+        let parsed = parse_invocation(&args(&["glance-harness", "--list-clock-scenarios"]));
+        assert!(parsed.list_clock_scenarios);
     }
 }
