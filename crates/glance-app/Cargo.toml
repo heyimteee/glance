@@ -27,6 +27,7 @@ rune = { workspace = true }
 glance-e2e = { path = "../glance-e2e" }
 image = { workspace = true }
 serde_json = { workspace = true }
+toml = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 objc2-core-foundation = { workspace = true, features = ["std", "objc2", "CFCGTypes"] }

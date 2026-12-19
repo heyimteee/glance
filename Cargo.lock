@@ -697,6 +697,7 @@ dependencies = [
  "rune",
  "serde",
  "serde_json",
+ "toml",
 ]
 
 [[package]]

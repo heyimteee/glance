@@ -9,7 +9,6 @@ publish = false
 
 [dependencies]
 glance-core = { path = "../glance-core" }
-procwatch = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 
@@ -33,3 +32,6 @@ name = "notch_stress"
 
 [dev-dependencies]
 image = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+procwatch = { workspace = true }
