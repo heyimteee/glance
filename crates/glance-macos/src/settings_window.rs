@@ -41,19 +41,21 @@ use objc2_foundation::{
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 
 use glance_core::calendar::CalendarAuthStatus;
-use glance_core::config::{AppConfig, CompactPillLayout, FullscreenAutoHide};
+use glance_core::config::AppConfig;
 use glance_core::diag::{self, Level};
 use glance_core::display::DisplayGeometry;
 use glance_core::machine::NotchPhase;
 use glance_core::media_adapter::MediaHelperInfo;
 use glance_core::platform::SettingsTab;
 use glance_core::settings::{
-    APP_VERSION_LABEL, SettingsActionSink, SettingsKeyPhase, SettingsKeyTrigger,
-    SettingsLightSampler, SettingsOpenMode, SettingsSession, SettingsTelemetrySampler,
-    TelemetryPlan, display_selection, memory_presentation, motion_presentation, preview_progress,
-    settings_may_take_keys, tab_from_index, tab_index,
+    APP_VERSION_LABEL, HOVER_DELAY_MS_MAX, HOVER_DELAY_MS_MIN, HOVER_DELAY_STEP_MS,
+    SettingsActionSink, SettingsKeyPhase, SettingsKeyTrigger, SettingsLightSampler,
+    SettingsOpenMode, SettingsSession, SettingsTelemetrySampler, TelemetryPlan, display_selection,
+    memory_presentation, motion_presentation, preview_progress, settings_may_take_keys,
+    tab_from_index, tab_index,
 };
 use glance_core::settings_page_build::{PageBuild, PageBuildPhase, PageBuildTurn};
+use glance_core::settings_registry::{self, SettingId, SettingValue};
 use glance_core::telemetry::phase_label;
 
 use crate::focus;
@@ -896,11 +898,15 @@ define_class!(
         #[unsafe(method(fullscreenChanged:))]
         fn fullscreen_changed(&self, sender: &objc2_app_kit::NSSegmentedControl) {
             crate::objc_guard::guarded_void("fullscreen_changed", || {
-            let policy = match sender.selectedSegment() {
-                0 => FullscreenAutoHide::Never,
-                1 => FullscreenAutoHide::NowPlayingOnly,
-                _ => FullscreenAutoHide::AnyApp,
-            };
+            let descriptor = settings_registry::descriptor(SettingId::FullscreenAutoHide);
+            let policy = usize::try_from(sender.selectedSegment())
+                .ok()
+                .and_then(|index| descriptor.variant_value(index))
+                .and_then(|value| match value {
+                    SettingValue::FullscreenAutoHide(policy) => Some(*policy),
+                    _ => None,
+                })
+                .unwrap_or_else(|| AppConfig::default().fullscreen_auto_hide);
             self.ivars()
                 .session
                 .borrow_mut()
@@ -912,8 +918,15 @@ define_class!(
         #[unsafe(method(hoverChanged:))]
         fn hover_changed(&self, sender: &objc2_app_kit::NSSlider) {
             crate::objc_guard::guarded_void("hover_changed", || {
-            let raw = sender.doubleValue().clamp(0.0, 600.0);
-            let snapped = ((raw / 50.0).round() * 50.0).clamp(0.0, 600.0) as u64;
+            let descriptor = settings_registry::descriptor(SettingId::HoverDelayMs);
+            let (min, max) = descriptor
+                .unsigned_bounds()
+                .unwrap_or((HOVER_DELAY_MS_MIN, HOVER_DELAY_MS_MAX));
+            let min = min as f64;
+            let max = max as f64;
+            let step = descriptor.slider_step().unwrap_or(HOVER_DELAY_STEP_MS) as f64;
+            let raw = sender.doubleValue().clamp(min, max);
+            let snapped = ((raw / step).round() * step).clamp(min, max) as u64;
             sender.setDoubleValue(snapped as f64);
             self.ivars()
                 .session
@@ -926,25 +939,25 @@ define_class!(
         #[unsafe(method(hoverDec:))]
         fn hover_dec(&self, _sender: &objc2_app_kit::NSButton) {
             crate::objc_guard::guarded_void("hover_dec", || {
-            self.nudge_hover(-50.0);
+            self.nudge_hover(-1.0);
             });
         }
 
         #[unsafe(method(hoverInc:))]
         fn hover_inc(&self, _sender: &objc2_app_kit::NSButton) {
             crate::objc_guard::guarded_void("hover_inc", || {
-            self.nudge_hover(50.0);
+            self.nudge_hover(1.0);
             });
         }
 
         #[unsafe(method(dormantChanged:))]
         fn dormant_changed(&self, sender: &objc2_app_kit::NSPopUpButton) {
             crate::objc_guard::guarded_void("dormant_changed", || {
-            let index = usize::try_from(sender.indexOfSelectedItem()).unwrap_or(2);
-            let secs = glance_core::settings::DEEP_DORMANT_PRESETS_SECS
-                .get(index)
-                .copied()
-                .unwrap_or(60);
+            let descriptor = settings_registry::descriptor(SettingId::DeepDormantSecs);
+            let secs = usize::try_from(sender.indexOfSelectedItem())
+                .ok()
+                .and_then(|index| descriptor.preset_value(index))
+                .unwrap_or_else(|| AppConfig::default().deep_dormant_secs);
             self.ivars()
                 .session
                 .borrow_mut()
@@ -956,15 +969,19 @@ define_class!(
         #[unsafe(method(motionChanged:))]
         fn motion_changed(&self, sender: &objc2_app_kit::NSSegmentedControl) {
             crate::objc_guard::guarded_void("motion_changed", || {
-            let tier = match sender.selectedSegment() {
-                0 => glance_core::motion::MotionSpeedTier::Calm,
-                2 => glance_core::motion::MotionSpeedTier::Snappy,
-                _ => glance_core::motion::MotionSpeedTier::Balanced,
-            };
+            let descriptor = settings_registry::descriptor(SettingId::MotionSpeed);
+            let speed = usize::try_from(sender.selectedSegment())
+                .ok()
+                .and_then(|index| descriptor.variant_value(index))
+                .and_then(|value| match value {
+                    SettingValue::MotionSpeed(speed) => Some(*speed),
+                    _ => None,
+                })
+                .unwrap_or_else(|| AppConfig::default().motion_speed);
             self.ivars()
                 .session
                 .borrow_mut()
-                .set_motion_speed_tier(tier);
+                .set_motion_speed(speed.get());
             self.refresh_after_change();
             });
         }
@@ -1018,11 +1035,15 @@ define_class!(
         #[unsafe(method(compactPillLayoutChanged:))]
         fn compact_pill_layout_changed(&self, sender: &objc2_app_kit::NSSegmentedControl) {
             crate::objc_guard::guarded_void("compact_pill_layout_changed", || {
-            let layout = match sender.selectedSegment() {
-                1 => CompactPillLayout::Minimal,
-                2 => CompactPillLayout::None,
-                _ => CompactPillLayout::Full,
-            };
+            let descriptor = settings_registry::descriptor(SettingId::CompactPillLayout);
+            let layout = usize::try_from(sender.selectedSegment())
+                .ok()
+                .and_then(|index| descriptor.variant_value(index))
+                .and_then(|value| match value {
+                    SettingValue::CompactPillLayout(layout) => Some(*layout),
+                    _ => None,
+                })
+                .unwrap_or_else(|| AppConfig::default().compact_pill_layout);
             self.ivars()
                 .session
                 .borrow_mut()
@@ -2446,7 +2467,7 @@ impl SettingsWindowController {
                 .is_some_and(|ui| ui.window.isKeyWindow())
     }
 
-    fn nudge_hover(&self, delta: f64) {
+    fn nudge_hover(&self, direction: f64) {
         let current = self
             .ivars()
             .session
@@ -2454,7 +2475,12 @@ impl SettingsWindowController {
             .model()
             .config()
             .hover_delay_ms;
-        let next = (current as f64 + delta).clamp(0.0, 600.0) as u64;
+        let descriptor = settings_registry::descriptor(SettingId::HoverDelayMs);
+        let (min, max) = descriptor
+            .unsigned_bounds()
+            .unwrap_or((HOVER_DELAY_MS_MIN, HOVER_DELAY_MS_MAX));
+        let step = descriptor.slider_step().unwrap_or(HOVER_DELAY_STEP_MS) as f64;
+        let next = (current as f64 + direction * step).clamp(min as f64, max as f64) as u64;
         self.ivars().session.borrow_mut().set_hover_delay_ms(next);
         self.refresh_after_change();
     }

@@ -40,10 +40,11 @@ use objc2_quartz_core::{
 };
 
 use glance_core::settings::{
-    SettingsKeyAction, SettingsKeyHandover, SettingsKeyPhase, SettingsKeyTrigger, StatusTone,
-    settings_may_take_keys,
+    HOVER_DELAY_MS_MAX, HOVER_DELAY_MS_MIN, SettingsKeyAction, SettingsKeyHandover,
+    SettingsKeyPhase, SettingsKeyTrigger, StatusTone, settings_may_take_keys,
 };
 use glance_core::settings_geometry::SettingsLayoutMode;
+use glance_core::settings_registry::{self, SettingId};
 
 use super::theme::{Ink, Palette, RgbColor, font, medium, mono_font, palette, regular, semibold};
 
@@ -499,7 +500,10 @@ pub fn prewarm_text_system() {
     // card construction. Build and lay out one of each, then drop the registered labels so
     // none of the prewarm survives into Settings memory.
     let popup = NSPopUpButton::new(mtm);
-    let titles: Vec<Retained<NSString>> = ["15 Seconds", "30 Seconds", "1 Minute"]
+    let dormant_labels = settings_registry::descriptor(SettingId::DeepDormantSecs)
+        .option_labels()
+        .unwrap_or_default();
+    let titles: Vec<Retained<NSString>> = dormant_labels
         .iter()
         .map(|item| NSString::from_str(item))
         .collect();
@@ -509,16 +513,22 @@ pub fn prewarm_text_system() {
     let row = setting_row(mtm, "Prewarm", "Warm the row layout", &popup);
     row.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(450.0, 44.0)));
     row.layoutSubtreeIfNeeded();
+    let motion_labels = settings_registry::descriptor(SettingId::MotionSpeed)
+        .option_labels()
+        .unwrap_or_default();
     let segmented = NSSegmentedControl::new(mtm);
-    segmented.setSegmentCount(3);
-    segmented.setLabel_forSegment(&NSString::from_str("Calm"), 0);
-    segmented.setLabel_forSegment(&NSString::from_str("Balanced"), 1);
-    segmented.setLabel_forSegment(&NSString::from_str("Snappy"), 2);
+    segmented.setSegmentCount(motion_labels.len() as isize);
+    for (index, label) in motion_labels.iter().enumerate() {
+        segmented.setLabel_forSegment(&NSString::from_str(label), index as isize);
+    }
     segmented.setFont(Some(&font(11.5, medium())));
     segmented.sizeToFit();
+    let (hover_min, hover_max) = settings_registry::descriptor(SettingId::HoverDelayMs)
+        .unsigned_bounds()
+        .unwrap_or((HOVER_DELAY_MS_MIN, HOVER_DELAY_MS_MAX));
     let slider = NSSlider::new(mtm);
-    slider.setMinValue(0.0);
-    slider.setMaxValue(600.0);
+    slider.setMinValue(hover_min as f64);
+    slider.setMaxValue(hover_max as f64);
     slider.sizeToFit();
     // The first pane scroll view loads overlay-scroller templates; warm and drop one.
     let scroll = page_scroll_shell(mtm);
