@@ -73,6 +73,151 @@ pub enum NotchTab {
     Shelf,
 }
 
+/// Explicit resource tier of the overlay GPU surface.
+///
+/// The three states replace the former pair of hidden booleans (`gpu_released` and
+/// `prewarmed_surface`), whose fourth combination (`released && prewarmed`) was unrepresentable
+/// in reality yet legal in the type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SurfaceState {
+    /// The GPU surface/device is parked or released; nothing can draw until a prewarm/show.
+    Released,
+    /// A hidden surface was created during the reveal delay and is waiting for its show.
+    Prewarmed,
+    /// The surface exists and belongs to the live notch shell (warm, pill or expanded).
+    Live,
+}
+
+impl SurfaceState {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Released => "released",
+            Self::Prewarmed => "prewarmed",
+            Self::Live => "live",
+        }
+    }
+}
+
+/// Independent reasons the notch is currently held revealed.
+///
+/// A set replaces the former overloaded `hovered` boolean and the ad-hoc close-fence flag:
+/// pointer presence, drag/drop, staged paste/drop confirmation, a close fence, an active share,
+/// a temporary preview and an explicit open can hold the notch without pretending to be each
+/// other. Only [`Self::POINTER`] owns the scoped `Cmd+V` shortcut.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct RevealHolds(u8);
+
+impl RevealHolds {
+    pub const NONE: Self = Self(0);
+    /// Real pointer presence accepted as a reveal cause (real entry or synthetic pointer wake).
+    pub const POINTER: Self = Self(1 << 0);
+    /// An active drag/drop session.
+    pub const DROP: Self = Self(1 << 1);
+    /// A Shelf-revealing paste, staged drop or rejection awaiting confirmation.
+    pub const STAGED_CONFIRMATION: Self = Self(1 << 2);
+    /// A native close fence (context menu / popup) suppressing auto-collapse.
+    pub const CLOSE_FENCE: Self = Self(1 << 3);
+    /// An active share session (AirDrop picker/sheet).
+    pub const SHARE_ACTIVE: Self = Self(1 << 4);
+    /// A temporary Settings Preview reveal owned by its one-shot deadline.
+    pub const PREVIEW: Self = Self(1 << 5);
+    /// An explicit tray/keyboard open with no pointer hover.
+    pub const EXPLICIT_OPEN: Self = Self(1 << 6);
+    pub const ALL: Self = Self(0b0111_1111);
+
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    pub const fn intersects(self, other: Self) -> bool {
+        self.0 & other.0 != 0
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub const fn insert(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+
+    pub const fn remove(&mut self, other: Self) {
+        self.0 &= !other.0;
+    }
+}
+
+impl std::fmt::Debug for RevealHolds {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.is_empty() {
+            return formatter.write_str("RevealHolds(NONE)");
+        }
+        formatter.write_str("RevealHolds(")?;
+        let entries = [
+            (Self::POINTER, "POINTER"),
+            (Self::DROP, "DROP"),
+            (Self::STAGED_CONFIRMATION, "STAGED_CONFIRMATION"),
+            (Self::CLOSE_FENCE, "CLOSE_FENCE"),
+            (Self::SHARE_ACTIVE, "SHARE_ACTIVE"),
+            (Self::PREVIEW, "PREVIEW"),
+            (Self::EXPLICIT_OPEN, "EXPLICIT_OPEN"),
+        ];
+        let mut first = true;
+        for (bit, label) in entries {
+            if self.contains(bit) {
+                if !first {
+                    formatter.write_str(" | ")?;
+                }
+                formatter.write_str(label)?;
+                first = false;
+            }
+        }
+        if !first {
+            formatter.write_str(")")?;
+        }
+        Ok(())
+    }
+}
+
+/// Explicit dismissal fence, separate from [`RevealHolds`].
+///
+/// A deliberate dismissal (Escape, explicit toggle-close, Preview deadline) only fences a
+/// pointer that is actually parked on the notch; a real pointer leave, an outside re-arm or a
+/// real entry clears it, while a parked-cursor `PointerWakeArmed` must not.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DismissalFence {
+    #[default]
+    None,
+    /// The pointer was on the notch when it was dismissed; only a real pointer edge or an
+    /// outside re-arm releases it.
+    UntilPointerLeaves,
+}
+
+impl DismissalFence {
+    pub const fn is_active(self) -> bool {
+        matches!(self, Self::UntilPointerLeaves)
+    }
+}
+
+/// Pointer presence in the notch/wake band coupled with its dismissal fence.
+///
+/// `Fenced` can only exist while the pointer is inside, so the illegal `dismissed && !inside`
+/// combination that caused REG-025/REG-T125-2 is not representable.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PointerPresence {
+    #[default]
+    Outside,
+    Inside,
+    Fenced,
+}
+
 /// Configurable interaction and dormancy timings for the notch shell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NotchConfig {
@@ -152,22 +297,19 @@ pub struct NotchMachine {
     app_config: AppConfig,
     phase: NotchPhase,
     active_tab: NotchTab,
-    hovered: bool,
-    /// Actual pointer presence in the notch/wake band, unlike `hovered`, which a pasted
-    /// result also raises to keep the notch open. Only real hover owns `Cmd+V`.
-    pointer_inside: bool,
+    /// Explicit reveal holds (pointer, drop, staged confirmation, close fence, share, preview,
+    /// explicit open). Shared-active/drop/preview bits are projected from their owning state in
+    /// [`Self::reveal_holds`] so they can never desync.
+    holds: RevealHolds,
+    /// Pointer presence in the notch/wake band and its dismissal fence.
+    pointer: PointerPresence,
     drop: DropState,
     /// An AirDrop-zone drop that arrived before the expanded overlay existed; shared as soon
     /// as `expand` has queued the resize/show commands.
     pending_airdrop_drop: Option<Vec<std::path::PathBuf>>,
-    /// Set by a deliberate dismissal (Escape or explicit toggle-close); cleared only by a
-    /// real pointer leave or by re-arming the monitor with the cursor outside the band.
-    dismissed: bool,
-    /// A hidden overlay surface was created during the hover delay and is waiting for the
-    /// expand's `ShowOverlay`; a leave before then parks it again.
-    prewarmed_surface: bool,
+    /// Explicit GPU surface tier (released / prewarmed / live).
+    surface_state: SurfaceState,
     media_active: bool,
-    close_fenced: bool,
     connected_displays: Vec<DisplayGeometry>,
     active_display: Option<DisplayGeometry>,
     active_display_uuid_hint: Option<String>,
@@ -186,8 +328,6 @@ pub struct NotchMachine {
     pending_gpu_release: Option<Attempt>,
     preview_seq: Seq,
     pending_preview: Option<Attempt>,
-    /// The WarmDormant surface/device was released and the next wake must prewarm it again.
-    gpu_released: bool,
     /// The native Settings window is open. The notch hover wake is suspended and the overlay
     /// device is released unless a live compact pill is drawing.
     settings_open: bool,
@@ -232,14 +372,12 @@ impl NotchMachine {
             app_config,
             phase: NotchPhase::WarmDormant,
             active_tab: NotchTab::Home,
-            hovered: false,
-            pointer_inside: false,
+            holds: RevealHolds::NONE,
+            pointer: PointerPresence::Outside,
             drop: DropState::new(),
             pending_airdrop_drop: None,
-            dismissed: false,
-            prewarmed_surface: false,
+            surface_state: SurfaceState::Live,
             media_active: false,
-            close_fenced: false,
             connected_displays: Vec::new(),
             active_display: None,
             active_display_uuid_hint: None,
@@ -258,7 +396,6 @@ impl NotchMachine {
             pending_gpu_release: None,
             preview_seq: Seq::default(),
             pending_preview: None,
-            gpu_released: false,
             settings_open: false,
             calendar,
             media,
@@ -347,13 +484,53 @@ impl NotchMachine {
         self.phase.is_visible()
     }
 
+    /// Whether any pointer/staged reveal hold currently keeps the notch open.
+    ///
+    /// Compatibility accessor for the former overloaded `hovered` flag; new code should read
+    /// [`Self::reveal_holds`] and name the specific cause it cares about.
     pub const fn is_hovered(&self) -> bool {
-        self.hovered
+        self.reveal_holds()
+            .intersects(RevealHolds::POINTER.union(RevealHolds::STAGED_CONFIRMATION))
+    }
+
+    /// The complete explicit set of reasons holding the notch revealed right now.
+    pub const fn reveal_holds(&self) -> RevealHolds {
+        let mut holds = self.holds;
+        if self.drop.is_active() {
+            holds.insert(RevealHolds::DROP);
+        }
+        if self.share.is_active() {
+            holds.insert(RevealHolds::SHARE_ACTIVE);
+        }
+        if self.pending_preview.is_some() {
+            holds.insert(RevealHolds::PREVIEW);
+        }
+        holds
     }
 
     /// Actual pointer presence in the notch/pill band, independent of the hover delay.
     pub const fn is_pointer_inside(&self) -> bool {
-        self.pointer_inside
+        matches!(
+            self.pointer,
+            PointerPresence::Inside | PointerPresence::Fenced
+        )
+    }
+
+    /// The explicit dismissal fence (separate from [`Self::reveal_holds`]).
+    pub const fn dismissal_fence(&self) -> DismissalFence {
+        match self.pointer {
+            PointerPresence::Fenced => DismissalFence::UntilPointerLeaves,
+            PointerPresence::Outside | PointerPresence::Inside => DismissalFence::None,
+        }
+    }
+
+    pub const fn has_dismissal_fence(&self) -> bool {
+        self.dismissal_fence().is_active()
+    }
+
+    /// The explicit overlay GPU surface tier.
+    pub const fn surface_state(&self) -> SurfaceState {
+        self.surface_state
     }
 
     /// Whether the native Settings window is open (hover wake suspended, device released).
@@ -389,17 +566,18 @@ impl NotchMachine {
     }
 
     pub const fn is_close_fenced(&self) -> bool {
-        self.close_fenced || self.share.is_active()
+        self.reveal_holds()
+            .intersects(RevealHolds::CLOSE_FENCE.union(RevealHolds::SHARE_ACTIVE))
     }
 
     /// Whether a hidden surface was prewarmed and is waiting for the hover delay to expire.
     pub const fn has_prewarmed_surface(&self) -> bool {
-        self.prewarmed_surface
+        matches!(self.surface_state, SurfaceState::Prewarmed)
     }
 
     /// Whether the overlay GPU surface is currently released/parked.
     pub const fn is_gpu_released(&self) -> bool {
-        self.gpu_released
+        matches!(self.surface_state, SurfaceState::Released)
     }
 
     /// Whether the machine last observed `SystemWillSleep` without a subsequent wake yet.
@@ -608,14 +786,11 @@ impl NotchMachine {
     /// in-flight timers cleanly.
     pub fn set_phase_for_scene(&mut self, phase: NotchPhase) {
         self.phase = phase;
-        self.hovered = false;
-        self.pointer_inside = false;
+        self.holds = RevealHolds::NONE;
+        self.pointer = PointerPresence::Outside;
         self.shelf_paste_shortcut_registered = false;
         self.drop.clear();
         self.pending_airdrop_drop = None;
-        self.dismissed = false;
-        self.prewarmed_surface = false;
-        self.close_fenced = false;
         self.settings_open = false;
         self.share.set_for_scene(None, None);
         self.display_suspended = false;
@@ -627,12 +802,18 @@ impl NotchMachine {
         self.pending_hover_leave = None;
         self.pending_deep_dormant = None;
         self.pending_gpu_release = None;
-        self.gpu_released = matches!(phase, NotchPhase::DeepDormant);
+        self.pending_preview = None;
+        self.surface_state = if matches!(phase, NotchPhase::DeepDormant) {
+            SurfaceState::Released
+        } else {
+            SurfaceState::Live
+        };
         let _ = self.hover_enter_seq.next();
         let _ = self.synthetic_hover_seq.next();
         let _ = self.hover_leave_seq.next();
         let _ = self.deep_dormant_seq.next();
         let _ = self.gpu_release_seq.next();
+        let _ = self.preview_seq.next();
     }
 
     /// Applies one [`PlatformEvent`] and returns the ordered inline [`Effects`] to execute.
@@ -640,14 +821,18 @@ impl NotchMachine {
     /// Every path goes through [`Self::enforce_hover_wake`] so the one hover invariant cannot be
     /// bypassed by an individual transition.
     pub fn handle(&mut self, event: PlatformEvent) -> Effects<PlatformCommand> {
+        #[cfg(debug_assertions)]
+        let event_debug = format!("{event:?}");
+        #[cfg(not(debug_assertions))]
+        let event_debug = ();
         let effects = self.dispatch_event(event);
-        // The fence only ever exists to stop the cursor that is still parked on the notch from
-        // reopening it. It is meaningful only while the machine believes the pointer is inside;
-        // if it can be set without that belief, a leave the disabled monitor cannot observe
-        // fences hover until an unrelated event (03-F1 / REG-025).
+        // `PointerPresence::Fenced` only exists while the pointer is inside, so the old
+        // `dismissed && !pointer_inside` impossibility is now structural; this still checks the
+        // hold/surface invariants after every transition (03-F1, 03-F4).
         debug_assert!(
-            !self.dismissed || self.pointer_inside,
-            "the dismissal fence must never outlive real pointer presence"
+            self.check_state_invariants().is_ok(),
+            "state invariant violated after {event_debug}: {:?}",
+            self.check_state_invariants()
         );
         self.enforce_hover_wake(effects)
     }
@@ -660,10 +845,59 @@ impl NotchMachine {
     pub fn resync(&mut self, reason: ResyncReason) -> Effects<PlatformCommand> {
         let effects = self.execute_resync(reason, None, None);
         debug_assert!(
-            !self.dismissed || self.pointer_inside,
-            "the dismissal fence must never outlive real pointer presence"
+            self.check_state_invariants().is_ok(),
+            "state invariant violated after resync: {:?}",
+            self.check_state_invariants()
         );
         self.enforce_hover_wake(effects)
+    }
+
+    /// Structural state invariants checked after every transition in debug/test builds.
+    fn check_state_invariants(&self) -> Result<(), &'static str> {
+        let holds = self.reveal_holds();
+        if holds.contains(RevealHolds::POINTER) && !self.is_pointer_inside() {
+            return Err("POINTER hold requires pointer inside");
+        }
+        if holds.contains(RevealHolds::STAGED_CONFIRMATION)
+            && self.phase != NotchPhase::ExpandedNotch
+        {
+            return Err("STAGED_CONFIRMATION hold outside ExpandedNotch");
+        }
+        if holds.contains(RevealHolds::EXPLICIT_OPEN) && self.phase != NotchPhase::ExpandedNotch {
+            return Err("EXPLICIT_OPEN hold outside ExpandedNotch");
+        }
+        if holds.contains(RevealHolds::PREVIEW) && self.phase != NotchPhase::ExpandedNotch {
+            return Err("PREVIEW hold outside ExpandedNotch");
+        }
+        if holds.contains(RevealHolds::SHARE_ACTIVE) && self.phase != NotchPhase::ExpandedNotch {
+            return Err("SHARE_ACTIVE hold outside ExpandedNotch");
+        }
+        if matches!(self.surface_state, SurfaceState::Prewarmed) && !self.phase.is_dormant() {
+            return Err("Prewarmed surface outside a dormant phase");
+        }
+        if self.phase.is_visible() && !matches!(self.surface_state, SurfaceState::Live) {
+            return Err("visible phase requires a Live surface");
+        }
+        if matches!(self.phase, NotchPhase::DeepDormant)
+            && matches!(self.surface_state, SurfaceState::Live)
+        {
+            return Err("DeepDormant requires a Released or Prewarmed surface");
+        }
+        if self.display_suspended
+            && (self.phase != NotchPhase::DeepDormant
+                || !matches!(self.surface_state, SurfaceState::Released)
+                || !holds.is_empty())
+        {
+            return Err("display suspension requires DeepDormant, Released, no holds");
+        }
+        if self.settings_open
+            && self.display_suspended
+            && (self.phase != NotchPhase::DeepDormant
+                || !matches!(self.surface_state, SurfaceState::Released))
+        {
+            return Err("Settings open while display suspended must stay Deep/Released");
+        }
+        Ok(())
     }
 
     /// One invariant: while Settings is frontmost-modal or the display is suspended, no command
@@ -1030,8 +1264,8 @@ impl NotchMachine {
                 let mut effects = Effects::none();
                 let mut cleared_hover = false;
                 if switched_monitor && self.phase != NotchPhase::ExpandedNotch {
-                    if self.hovered {
-                        self.hovered = false;
+                    if self.is_hovered() {
+                        self.clear_hover_holds();
                         cleared_hover = true;
                     }
                     effects.extend(self.cancel_hover_enter());
@@ -1087,14 +1321,11 @@ impl NotchMachine {
 
     fn enter_suspended(&mut self) -> Effects<PlatformCommand> {
         self.calendar.on_notch_collapsed();
-        self.hovered = false;
-        self.pointer_inside = false;
+        self.holds = RevealHolds::NONE;
+        self.pointer = PointerPresence::Outside;
         self.drop.clear();
         self.pending_airdrop_drop = None;
-        self.dismissed = false;
-        self.prewarmed_surface = false;
-        self.gpu_released = true;
-        self.close_fenced = false;
+        self.surface_state = SurfaceState::Released;
         let mut effects = self.share.cancel_active();
         effects.extend(self.cancel_all_timers());
         self.phase = NotchPhase::DeepDormant;
@@ -1111,6 +1342,49 @@ impl NotchMachine {
         effects
     }
 
+    fn clear_hover_holds(&mut self) {
+        self.holds
+            .remove(RevealHolds::POINTER.union(RevealHolds::STAGED_CONFIRMATION));
+    }
+
+    /// Applies one monitor-arm pointer observation. An outside report always clears the
+    /// dismissal fence; an inside report preserves an active fence until a real pointer edge
+    /// or an outside re-arm releases it.
+    fn observe_pointer_wake(&mut self, pointer_inside: bool) {
+        self.pointer = if pointer_inside {
+            match self.pointer {
+                PointerPresence::Fenced => PointerPresence::Fenced,
+                PointerPresence::Inside | PointerPresence::Outside => PointerPresence::Inside,
+            }
+        } else {
+            PointerPresence::Outside
+        };
+    }
+
+    /// Sets the dismissal fence only when the pointer is actually on the notch.
+    fn fence_pointer_if_inside(&mut self) {
+        self.pointer = if self.is_pointer_inside() {
+            PointerPresence::Fenced
+        } else {
+            PointerPresence::Outside
+        };
+    }
+
+    fn set_pointer_entered(&mut self) {
+        // A real entry is an outside -> inside edge: it releases any dismissal fence.
+        self.pointer = PointerPresence::Inside;
+    }
+
+    fn clear_pointer(&mut self) {
+        self.pointer = PointerPresence::Outside;
+    }
+
+    fn clear_dismissal_fence(&mut self) {
+        if matches!(self.pointer, PointerPresence::Fenced) {
+            self.pointer = PointerPresence::Inside;
+        }
+    }
+
     fn on_pointer_wake_armed(&mut self, pointer_inside: bool) -> Effects<PlatformCommand> {
         // A monitor re-arm while Settings is frontmost-modal or the display is gone is stale:
         // the native monitor is not armed in that state, and no hover may start behind Settings.
@@ -1121,15 +1395,19 @@ impl NotchMachine {
                 self.hover_wake_block_reason().unwrap_or("hover-suspended"),
             ));
         }
-        self.pointer_inside = pointer_inside;
+        let fenced = self.has_dismissal_fence();
+        let was_hovered = self.is_hovered();
+        self.observe_pointer_wake(pointer_inside);
         let mut effects = self.cancel_synthetic_hover();
-        if pointer_inside && self.phase == NotchPhase::CompactPill && !self.dismissed {
+        let mut armed_compact_pointer = false;
+        if pointer_inside && self.phase == NotchPhase::CompactPill && !fenced {
             effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::Regions));
             // The monitor was armed with the cursor already on the pill: treat that as the
             // normal entry so a wing hover still expands after the configured delay. A
             // deliberate dismissal fences this synthetic entry exactly like a real entry; the
             // outside branch below clears the fence once the cursor has genuinely left.
-            self.hovered = true;
+            self.holds.insert(RevealHolds::POINTER);
+            armed_compact_pointer = true;
             effects.push(hover_trace("armed", "arm", "compact-pill-parked"));
             if self.config.hover_delay.is_zero() {
                 effects.extend(self.expand());
@@ -1142,7 +1420,8 @@ impl NotchMachine {
             // same fact a pointer-left event carries: release the scoped chord and run the
             // normal collapse grace. Otherwise the chord would outlive real pointer presence.
             if self.phase == NotchPhase::ExpandedNotch {
-                self.hovered = false;
+                self.clear_hover_holds();
+                self.holds.remove(RevealHolds::EXPLICIT_OPEN);
                 effects.push(hover_trace("armed", "disarm", "pointer-outside"));
                 effects.extend(self.sync_shelf_paste_shortcut());
                 effects.extend(self.maybe_schedule_collapse());
@@ -1153,32 +1432,36 @@ impl NotchMachine {
                 // longer hovered. Without this, a stale hover timer could open the notch even
                 // though the pointer had already left the pill. The pill is click-through
                 // again until the next real entry.
-                self.hovered = false;
+                self.clear_hover_holds();
                 effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::None));
                 effects.extend(self.cancel_hover_enter());
             }
             // The cursor was outside when tracking resumed, so there is nothing to leave; a
             // surface warmed for an entry the monitor missed must not stay hidden-but-live.
-            self.dismissed = false;
+            self.holds.remove(RevealHolds::POINTER);
             effects.push(hover_trace("armed", "disarm", "pointer-outside"));
             effects.extend(self.park_prewarmed_surface());
             effects.extend(self.sync_shelf_paste_shortcut());
             return effects;
         }
-        if self.dismissed || self.hovered || self.drop.is_active() || !self.phase.is_dormant() {
-            effects.push(hover_trace(
-                "armed",
-                "suppress",
-                if self.dismissed {
-                    "dismissal-fence"
-                } else if self.hovered {
-                    "already-hovered"
-                } else if self.drop.is_active() {
-                    "drop-active"
-                } else {
-                    "not-dormant"
-                },
-            ));
+        let hovered_now = was_hovered || armed_compact_pointer;
+        if fenced || hovered_now || self.drop.is_active() || !self.phase.is_dormant() {
+            let reason = if fenced {
+                "dismissal-fence"
+            } else if hovered_now {
+                "already-hovered"
+            } else if self.drop.is_active() {
+                "drop-active"
+            } else {
+                "not-dormant"
+            };
+            // A parked cursor reported inside an already-expanded notch is real pointer
+            // presence there; let the pointer hold own the scoped `Cmd+V` again.
+            if !fenced && self.phase == NotchPhase::ExpandedNotch {
+                self.holds.insert(RevealHolds::POINTER);
+                self.holds.remove(RevealHolds::EXPLICIT_OPEN);
+            }
+            effects.push(hover_trace("armed", "suppress", reason));
             effects.extend(self.sync_shelf_paste_shortcut());
             return effects;
         }
@@ -1206,18 +1489,23 @@ impl NotchMachine {
             effects.push(hover_trace("pointer", "suppress", "settings-open"));
             return effects;
         }
-        self.pointer_inside = true;
         // A real entry is an outside -> inside edge: the native tracker only emits it on a
         // crossing. It therefore proves the cursor left, wherever the fence was set, so a
         // dismissal that no leave was ever observed to clear cannot outlive it (REG-025). The
         // parked-cursor re-arm is a separate `PointerWakeArmed { pointer_inside: true }` event
         // and stays fenced until a real leave or an outside re-arm.
-        self.dismissed = false;
+        self.set_pointer_entered();
         effects.extend(self.cancel_synthetic_hover());
         if self.phase == NotchPhase::CompactPill {
             effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::Regions));
         }
-        if self.display_suspended || self.hovered {
+        if self.display_suspended || self.is_hovered() {
+            // The pointer is inside an expanded notch even when another cause (a staged paste)
+            // already holds it open: pointer presence still owns the scoped `Cmd+V`.
+            if !self.display_suspended && self.phase == NotchPhase::ExpandedNotch {
+                self.holds.insert(RevealHolds::POINTER);
+                self.holds.remove(RevealHolds::EXPLICIT_OPEN);
+            }
             effects.push(hover_trace(
                 "pointer",
                 "suppress",
@@ -1230,7 +1518,8 @@ impl NotchMachine {
             effects.extend(self.sync_shelf_paste_shortcut());
             return effects;
         }
-        self.hovered = true;
+        self.holds.insert(RevealHolds::POINTER);
+        self.holds.remove(RevealHolds::EXPLICIT_OPEN);
         effects.push(hover_trace(
             "pointer",
             "arm",
@@ -1283,8 +1572,7 @@ impl NotchMachine {
     }
 
     fn on_pointer_left(&mut self) -> Effects<PlatformCommand> {
-        self.pointer_inside = false;
-        self.dismissed = false;
+        self.clear_pointer();
         let mut effects = self.cancel_synthetic_hover();
         if self.phase == NotchPhase::CompactPill {
             effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::None));
@@ -1292,13 +1580,13 @@ impl NotchMachine {
         // Cmd+V belongs to the app underneath from the first pointer-left event: the collapse
         // grace only keeps the notch visible, it never keeps the chord captured.
         effects.extend(self.unregister_shelf_paste_shortcut());
-        if !self.hovered {
+        if !self.is_hovered() {
             // A wake-armed prewarm exists before the synthetic entry marks the notch hovered;
             // leaving the band in that window must still release the surface.
             effects.extend(self.park_prewarmed_surface());
             return effects;
         }
-        self.hovered = false;
+        self.clear_hover_holds();
         effects.push(hover_trace("pointer", "disarm", "pointer-left"));
         effects.extend(match self.phase {
             NotchPhase::WarmDormant => {
@@ -1356,7 +1644,9 @@ impl NotchMachine {
             }
             return match self.phase {
                 NotchPhase::ExpandedNotch => self.maybe_schedule_collapse(),
-                NotchPhase::WarmDormant if !self.hovered && self.pending_deep_dormant.is_none() => {
+                NotchPhase::WarmDormant
+                    if !self.is_hovered() && self.pending_deep_dormant.is_none() =>
+                {
                     if self.config.deep_dormant_timeout.is_zero() {
                         self.enter_deep_dormant(false)
                     } else {
@@ -1377,6 +1667,7 @@ impl NotchMachine {
 
         let was_shelf = self.is_expanded() && self.active_tab == NotchTab::Shelf;
         self.active_tab = NotchTab::Shelf;
+        self.holds.remove(RevealHolds::EXPLICIT_OPEN);
         match self.phase {
             NotchPhase::WarmDormant | NotchPhase::DeepDormant | NotchPhase::CompactPill => {
                 self.expand()
@@ -1414,7 +1705,8 @@ impl NotchMachine {
         match zone {
             DropZone::Shelf => {
                 // Staging a file keeps the notch open for confirmation.
-                self.hovered = true;
+                self.holds.insert(RevealHolds::STAGED_CONFIRMATION);
+                self.holds.remove(RevealHolds::EXPLICIT_OPEN);
                 let drop_effects = self.shelf.on_files_dropped(paths);
                 let mut effects = if self.phase != NotchPhase::ExpandedNotch {
                     self.expand()
@@ -1432,6 +1724,7 @@ impl NotchMachine {
                 // AirDrop is a share-only destination: files are never staged onto the Shelf.
                 // A drop that beats the expansion is queued and flushed by `expand` after the
                 // overlay resize/show commands, so the native sheet anchors to the visible panel.
+                self.holds.remove(RevealHolds::EXPLICIT_OPEN);
                 if self.phase != NotchPhase::ExpandedNotch {
                     self.pending_airdrop_drop = Some(paths);
                     return self.expand();
@@ -1457,7 +1750,8 @@ impl NotchMachine {
             return Effects::none();
         }
         self.drop.reject(zone, &message);
-        self.hovered = true;
+        self.holds.insert(RevealHolds::STAGED_CONFIRMATION);
+        self.holds.remove(RevealHolds::EXPLICIT_OPEN);
         self.active_tab = NotchTab::Shelf;
         if self.phase != NotchPhase::ExpandedNotch {
             self.expand()
@@ -1495,15 +1789,21 @@ impl NotchMachine {
         match self.phase {
             NotchPhase::WarmDormant | NotchPhase::DeepDormant | NotchPhase::CompactPill => {
                 effects.extend(self.expand());
+                // An explicit reveal with no pointer/staged hold is its own hold once expanded;
+                // when the pointer already owns the reveal, leaving still collapses as usual.
+                if !self.is_hovered() {
+                    self.holds.insert(RevealHolds::EXPLICIT_OPEN);
+                }
             }
             NotchPhase::ExpandedNotch => {
-                self.hovered = false;
+                self.clear_hover_holds();
+                self.holds.remove(RevealHolds::EXPLICIT_OPEN);
                 self.drop.clear();
                 // The dismissal fence exists to stop a cursor that is still parked on the
                 // notch from reopening it. A dismiss from the menu bar or a keyboard shortcut
                 // with the pointer elsewhere is followed by a deliberate move into the band,
                 // so it must not set a fence the machine cannot observe leaving.
-                self.dismissed = self.pointer_inside;
+                self.fence_pointer_if_inside();
                 effects.extend(self.share.cancel_active());
                 effects.extend(self.collapse_from_expanded());
             }
@@ -1523,6 +1823,7 @@ impl NotchMachine {
         if self.phase != NotchPhase::ExpandedNotch {
             effects.extend(self.expand());
         }
+        self.holds.remove(RevealHolds::EXPLICIT_OPEN);
         let attempt = self.preview_seq.next();
         self.pending_preview = Some(attempt);
         let delay = Duration::from_secs_f64((f64::from(duration_ms) / 1000.0).clamp(0.2, 3.0));
@@ -1538,9 +1839,10 @@ impl NotchMachine {
         let mut cancel_preview = self.cancel_preview();
         match self.phase {
             NotchPhase::ExpandedNotch => {
-                self.hovered = false;
+                self.clear_hover_holds();
+                self.holds.remove(RevealHolds::EXPLICIT_OPEN);
                 self.drop.clear();
-                self.dismissed = self.pointer_inside;
+                self.fence_pointer_if_inside();
                 cancel_preview.extend(self.share.cancel_active());
                 cancel_preview.extend(self.collapse_from_expanded());
                 cancel_preview
@@ -1567,7 +1869,10 @@ impl NotchMachine {
     /// it: an expanded notch with the pointer still inside. The Home tab switches to the Shelf
     /// and asks for one bounded pasteboard read; it never asks for overlay keys.
     fn on_shelf_paste_hotkey_pressed(&mut self) -> Effects<PlatformCommand> {
-        if !self.is_expanded() || !self.pointer_inside || !self.shelf_paste_shortcut_registered {
+        if !self.is_expanded()
+            || !self.reveal_holds().contains(RevealHolds::POINTER)
+            || !self.shelf_paste_shortcut_registered
+        {
             return Effects::none();
         }
         self.active_tab = NotchTab::Shelf;
@@ -1657,7 +1962,8 @@ impl NotchMachine {
         self.drop.clear();
         self.drop.clear_rejection();
         self.active_tab = NotchTab::Shelf;
-        self.hovered = true;
+        self.holds.insert(RevealHolds::STAGED_CONFIRMATION);
+        self.holds.remove(RevealHolds::EXPLICIT_OPEN);
         let mut effects = if self.phase != NotchPhase::ExpandedNotch {
             self.expand()
         } else {
@@ -1684,7 +1990,8 @@ impl NotchMachine {
         self.drop.clear();
         self.drop.clear_rejection();
         self.active_tab = NotchTab::Shelf;
-        self.hovered = true;
+        self.holds.insert(RevealHolds::STAGED_CONFIRMATION);
+        self.holds.remove(RevealHolds::EXPLICIT_OPEN);
         let mut effects = if self.phase != NotchPhase::ExpandedNotch {
             self.expand()
         } else {
@@ -1721,7 +2028,8 @@ impl NotchMachine {
         self.drop.clear();
         self.drop.clear_rejection();
         self.active_tab = NotchTab::Shelf;
-        self.hovered = true;
+        self.holds.insert(RevealHolds::STAGED_CONFIRMATION);
+        self.holds.remove(RevealHolds::EXPLICIT_OPEN);
         let mut effects = if self.phase != NotchPhase::ExpandedNotch {
             self.expand()
         } else {
@@ -1737,6 +2045,9 @@ impl NotchMachine {
         target: ShareTarget,
         anchor: Option<ShareAnchor>,
     ) -> Effects<PlatformCommand> {
+        if self.display_suspended {
+            return Effects::none();
+        }
         let Some(file) = self
             .shelf
             .get(id)
@@ -1755,6 +2066,7 @@ impl NotchMachine {
         if share_effects.is_empty() {
             return Effects::none();
         }
+        self.holds.remove(RevealHolds::EXPLICIT_OPEN);
         let mut effects = self.cancel_hover_leave();
         effects.extend(share_effects);
         effects
@@ -1765,6 +2077,9 @@ impl NotchMachine {
         target: ShareTarget,
         anchor: Option<ShareAnchor>,
     ) -> Effects<PlatformCommand> {
+        if self.display_suspended {
+            return Effects::none();
+        }
         let specs: Vec<ShareFileSpec> = self
             .shelf
             .items()
@@ -1780,6 +2095,7 @@ impl NotchMachine {
         if share_effects.is_empty() {
             return Effects::none();
         }
+        self.holds.remove(RevealHolds::EXPLICIT_OPEN);
         let mut effects = self.cancel_hover_leave();
         effects.extend(share_effects);
         effects
@@ -1943,10 +2259,18 @@ impl NotchMachine {
     }
 
     fn on_close_fence(&mut self, fenced: bool) -> Effects<PlatformCommand> {
-        if self.close_fenced == fenced {
+        if self.display_suspended {
             return Effects::none();
         }
-        self.close_fenced = fenced;
+        let was_fenced = self.holds.contains(RevealHolds::CLOSE_FENCE);
+        if was_fenced == fenced {
+            return Effects::none();
+        }
+        if fenced {
+            self.holds.insert(RevealHolds::CLOSE_FENCE);
+        } else {
+            self.holds.remove(RevealHolds::CLOSE_FENCE);
+        }
         if self.phase != NotchPhase::ExpandedNotch {
             return Effects::none();
         }
@@ -1988,12 +2312,10 @@ impl NotchMachine {
         effects.extend(self.battery.dismiss_alert());
 
         // Clear transient pointer/drag/share holds and disarm passive wake while asleep.
-        self.hovered = false;
-        self.pointer_inside = false;
-        self.dismissed = false;
+        self.holds = RevealHolds::NONE;
+        self.pointer = PointerPresence::Outside;
         self.drop.clear();
         self.pending_airdrop_drop = None;
-        self.close_fenced = false;
         effects.extend(self.share.cancel_active());
         effects.extend(self.unregister_shelf_paste_shortcut());
         effects.push(PlatformCommand::ReleaseOverlayKeys);
@@ -2004,8 +2326,7 @@ impl NotchMachine {
             NotchPhase::ExpandedNotch => {
                 self.calendar.on_notch_collapsed();
                 self.share.clear_transient_on_collapse();
-                self.prewarmed_surface = false;
-                self.gpu_released = true;
+                self.surface_state = SurfaceState::Released;
                 effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::None));
                 if self.display_suspended {
                     self.phase = NotchPhase::DeepDormant;
@@ -2016,8 +2337,7 @@ impl NotchMachine {
                 }
             }
             NotchPhase::CompactPill => {
-                self.prewarmed_surface = false;
-                self.gpu_released = true;
+                self.surface_state = SurfaceState::Released;
                 effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::None));
                 if self.display_suspended {
                     self.phase = NotchPhase::DeepDormant;
@@ -2028,9 +2348,8 @@ impl NotchMachine {
                 }
             }
             NotchPhase::WarmDormant => {
-                self.prewarmed_surface = false;
-                if !self.gpu_released {
-                    self.gpu_released = true;
+                if self.surface_state != SurfaceState::Released {
+                    self.surface_state = SurfaceState::Released;
                     effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::None));
                     effects.push(PlatformCommand::ReleaseGpuSurface);
                 }
@@ -2119,12 +2438,10 @@ impl NotchMachine {
         }
 
         // Clear stale pointer/drag/share/prewarm holds from before sleep.
-        self.hovered = false;
-        self.pointer_inside = false;
-        self.dismissed = false;
+        self.holds = RevealHolds::NONE;
+        self.pointer = PointerPresence::Outside;
         self.drop.clear();
         self.pending_airdrop_drop = None;
-        self.close_fenced = false;
         effects.extend(self.share.cancel_active());
         effects.extend(self.park_prewarmed_surface());
         effects.extend(self.unregister_shelf_paste_shortcut());
@@ -2153,7 +2470,9 @@ impl NotchMachine {
 
         // Reconcile phase and retained surface consistency.
         if self.display_suspended {
-            if self.phase != NotchPhase::DeepDormant || !self.gpu_released {
+            if self.phase != NotchPhase::DeepDormant
+                || !matches!(self.surface_state, SurfaceState::Released)
+            {
                 effects.extend(self.enter_suspended());
             }
         } else if self.phase == NotchPhase::ExpandedNotch {
@@ -2164,7 +2483,9 @@ impl NotchMachine {
         } else if self.should_show_compact_pill() {
             effects.extend(self.enter_compact_pill());
         } else if self.phase == NotchPhase::DeepDormant || deep_dormant_due {
-            if self.phase != NotchPhase::DeepDormant || !self.gpu_released {
+            if self.phase != NotchPhase::DeepDormant
+                || !matches!(self.surface_state, SurfaceState::Released)
+            {
                 effects.extend(self.enter_deep_dormant(true));
             } else {
                 effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::None));
@@ -2175,8 +2496,8 @@ impl NotchMachine {
             self.phase = NotchPhase::WarmDormant;
             effects.push(PlatformCommand::ReleaseOverlayKeys);
             effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::None));
-            if !self.gpu_released {
-                self.gpu_released = true;
+            if self.surface_state != SurfaceState::Released {
+                self.surface_state = SurfaceState::Released;
                 effects.push(PlatformCommand::ReleaseGpuSurface);
             }
             effects.push(PlatformCommand::SetPassiveEdgeFocus(None));
@@ -2264,13 +2585,14 @@ impl NotchMachine {
 
     fn on_force_deep_dormant(&mut self) -> Effects<PlatformCommand> {
         self.calendar.on_notch_collapsed();
-        self.hovered = false;
+        self.clear_hover_holds();
+        self.holds.remove(RevealHolds::EXPLICIT_OPEN);
         // Same rule as an explicit dismiss: only a pointer that is still on the notch needs a
         // fence. "Park now" runs from Settings, where the cursor is over the Settings window.
-        self.dismissed = self.pointer_inside;
+        self.fence_pointer_if_inside();
         self.drop.clear();
         self.pending_airdrop_drop = None;
-        self.close_fenced = false;
+        self.holds.remove(RevealHolds::CLOSE_FENCE);
         let mut effects = self.share.cancel_active();
         effects.extend(self.battery.dismiss_alert());
         if self.phase == NotchPhase::DeepDormant {
@@ -2299,9 +2621,8 @@ impl NotchMachine {
         crate::diag::event(Level::Info, "settings.open")
             .field("phase", format_args!("{:?}", self.phase))
             .emit();
-        self.hovered = false;
-        self.pointer_inside = false;
-        self.dismissed = false;
+        self.holds = RevealHolds::NONE;
+        self.pointer = PointerPresence::Outside;
         // Settings hides an expanded notch, which is a collapse for calendar navigation.
         self.calendar.on_notch_collapsed();
         let active_pill = self.phase == NotchPhase::CompactPill && self.should_show_compact_pill();
@@ -2315,21 +2636,28 @@ impl NotchMachine {
         if active_pill {
             return effects;
         }
-        // Hiding is order-independent: `ReleaseGpuSurface` hides the panel and drops the
-        // surface, renderer and device (the #63 policy) even if the notch was expanded.
-        self.phase = NotchPhase::WarmDormant;
-        self.prewarmed_surface = false;
-        self.gpu_released = true;
+        // Hiding is order-independent: a live surface is released (`ReleaseGpuSurface` hides
+        // the panel and drops the surface, renderer and device) even if the notch was expanded.
+        // A suspended/deep notch is already Released and must stay in DeepDormant (03-F3).
+        let keep_deep_dormant = self.phase == NotchPhase::DeepDormant || self.display_suspended;
+        let release_surface = !matches!(self.surface_state, SurfaceState::Released);
+        self.phase = if keep_deep_dormant {
+            NotchPhase::DeepDormant
+        } else {
+            NotchPhase::WarmDormant
+        };
+        self.surface_state = SurfaceState::Released;
         effects.extend(self.cancel_all_timers());
         effects.extend(self.share.cancel_active());
         self.drop.clear();
         self.pending_airdrop_drop = None;
-        self.close_fenced = false;
         let _ = self.shelf.clear_thumbnails();
         effects.extend(self.unregister_shelf_paste_shortcut());
         effects.push(PlatformCommand::ReleaseOverlayKeys);
         effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::None));
-        effects.push(PlatformCommand::ReleaseGpuSurface);
+        if release_surface {
+            effects.push(PlatformCommand::ReleaseGpuSurface);
+        }
         effects
     }
 
@@ -2345,7 +2673,7 @@ impl NotchMachine {
             .emit();
         // The notch could not be interacted with while Settings was frontmost, so a fence set
         // by Preview or "Park now" inside Settings is stale: the next deliberate hover opens.
-        self.dismissed = false;
+        self.clear_dismissal_fence();
         // A running preview's one-shot deadline is the only record that the reveal was
         // temporary. Closing Settings drops that deadline, so end the reveal through the
         // ordinary collapse path; otherwise the notch stays ExpandedNotch with no deadline at
@@ -2354,8 +2682,19 @@ impl NotchMachine {
         let preview_was_running = self.pending_preview.is_some();
         let mut effects = self.cancel_preview();
         effects.extend(self.park_prewarmed_surface());
+        if self.display_suspended
+            && (self.phase != NotchPhase::DeepDormant
+                || !matches!(self.surface_state, SurfaceState::Released))
+        {
+            effects.extend(self.enter_suspended());
+        }
         if !self.display_suspended {
-            effects.push(PlatformCommand::SetPassiveEdgeMonitor { enabled: true });
+            if matches!(
+                self.phase,
+                NotchPhase::WarmDormant | NotchPhase::DeepDormant | NotchPhase::CompactPill
+            ) {
+                effects.push(PlatformCommand::SetPassiveEdgeMonitor { enabled: true });
+            }
             if self.phase == NotchPhase::CompactPill {
                 // Restore the wider pill focus the open cleared, so its wings hover again.
                 effects.push(PlatformCommand::SetPassiveEdgeFocus(
@@ -2365,16 +2704,18 @@ impl NotchMachine {
         }
         if preview_was_running
             && self.phase == NotchPhase::ExpandedNotch
-            && !self.hovered
+            && !self.is_hovered()
             && !self.drop.is_active()
             && !self.is_close_fenced()
         {
             effects.extend(self.collapse_from_expanded());
         }
         // The open canceled the deep-dormant deadline. Re-arm it from the same quiet state so
-        // the notch keeps its ordinary cache-trimming schedule after Settings closes.
-        if self.phase == NotchPhase::WarmDormant
-            && !self.hovered
+        // the notch keeps its ordinary cache-trimming schedule after Settings closes. A
+        // display-suspended notch stays deep with zero timers (03-F3).
+        if !self.display_suspended
+            && self.phase == NotchPhase::WarmDormant
+            && !self.is_hovered()
             && !self.drop.is_active()
             && self.pending_deep_dormant.is_none()
         {
@@ -2507,7 +2848,7 @@ impl NotchMachine {
         match kind {
             TimerKind::HoverEnter => {
                 if self.phase != NotchPhase::ExpandedNotch
-                    && self.hovered
+                    && self.is_hovered()
                     && self.pending_hover_enter == Some(attempt)
                 {
                     self.pending_hover_enter = None;
@@ -2517,17 +2858,17 @@ impl NotchMachine {
                 }
             }
             TimerKind::SyntheticHoverEnter => {
-                if !self.dismissed
-                    && !self.hovered
+                if !self.has_dismissal_fence()
+                    && !self.is_hovered()
                     && !self.phase.is_expanded()
                     && self.pending_synthetic_hover == Some(attempt)
                 {
                     self.pending_synthetic_hover = None;
                     self.on_pointer_entered()
                 } else {
-                    let reason = if self.dismissed {
+                    let reason = if self.has_dismissal_fence() {
                         "dismissal-fence"
-                    } else if self.hovered {
+                    } else if self.is_hovered() {
                         "already-hovered"
                     } else if self.phase.is_expanded() {
                         "expanded"
@@ -2539,7 +2880,7 @@ impl NotchMachine {
             }
             TimerKind::HoverLeave => {
                 if self.phase == NotchPhase::ExpandedNotch
-                    && !self.hovered
+                    && !self.is_hovered()
                     && !self.drop.is_active()
                     && !self.is_close_fenced()
                     && self.pending_hover_leave == Some(attempt)
@@ -2553,7 +2894,7 @@ impl NotchMachine {
             TimerKind::DeepDormant => {
                 if self.phase == NotchPhase::WarmDormant
                     && !self.should_show_compact_pill()
-                    && !self.hovered
+                    && !self.is_hovered()
                     && !self.drop.is_active()
                     && self.pending_deep_dormant == Some(attempt)
                 {
@@ -2573,12 +2914,11 @@ impl NotchMachine {
                 self.pending_gpu_release = None;
                 if self.phase == NotchPhase::WarmDormant
                     && !self.should_show_compact_pill()
-                    && !self.hovered
+                    && !self.is_hovered()
                     && !self.drop.is_active()
                     && !self.display_suspended
                 {
-                    self.prewarmed_surface = false;
-                    self.gpu_released = true;
+                    self.surface_state = SurfaceState::Released;
                     Effects::one(PlatformCommand::ReleaseGpuSurface)
                 } else {
                     Effects::none()
@@ -2606,8 +2946,9 @@ impl NotchMachine {
                     return Effects::none();
                 }
                 self.pending_preview = None;
-                self.hovered = false;
-                self.dismissed = self.pointer_inside;
+                self.clear_hover_holds();
+                self.holds.remove(RevealHolds::EXPLICIT_OPEN);
+                self.fence_pointer_if_inside();
                 let mut effects = self.share.cancel_active();
                 effects.extend(self.collapse_from_expanded());
                 effects
@@ -2616,7 +2957,12 @@ impl NotchMachine {
     }
 
     fn maybe_schedule_collapse(&mut self) -> Effects<PlatformCommand> {
-        if self.hovered || self.drop.is_active() || self.is_close_fenced() {
+        let blocking = RevealHolds::POINTER
+            .union(RevealHolds::STAGED_CONFIRMATION)
+            .union(RevealHolds::DROP)
+            .union(RevealHolds::CLOSE_FENCE)
+            .union(RevealHolds::SHARE_ACTIVE);
+        if self.reveal_holds().intersects(blocking) {
             return Effects::none();
         }
         if self.config.leave_delay.is_zero() {
@@ -2634,17 +2980,22 @@ impl NotchMachine {
 
     fn expand(&mut self) -> Effects<PlatformCommand> {
         let mut effects = self.cancel_all_timers();
-        self.dismissed = false;
-        self.prewarmed_surface = false;
-        self.gpu_released = false;
+        self.clear_dismissal_fence();
+        self.surface_state = SurfaceState::Live;
         self.phase = NotchPhase::ExpandedNotch;
+        // Pointer presence in the expanded notch owns the scoped `Cmd+V` through the explicit
+        // pointer hold, even when the reveal itself came from the tray or a preview.
+        if self.is_pointer_inside() {
+            self.holds.insert(RevealHolds::POINTER);
+            self.holds.remove(RevealHolds::EXPLICIT_OPEN);
+        }
         let (width, height) = NotchDimensions::overlay_canvas_size();
         effects.push(PlatformCommand::SetPassiveEdgeMonitor { enabled: false });
         effects.push(PlatformCommand::SetPassiveEdgeFocus(None));
         effects.push(PlatformCommand::ResizeOverlay { width, height });
         effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::Regions));
         effects.push(PlatformCommand::ShowOverlay);
-        if self.pointer_inside {
+        if self.reveal_holds().contains(RevealHolds::POINTER) {
             effects.extend(self.register_shelf_paste_shortcut());
         }
         // A hover/automatic reveal is mouse-only: never take the keyboard from the app the
@@ -2681,10 +3032,13 @@ impl NotchMachine {
         Effects::one(PlatformCommand::SetShelfPasteShortcut { enabled: false })
     }
 
-    /// The single hover-scoped invariant: only an expanded notch with the real pointer inside
-    /// owns `Cmd+V`. Every transition that can change either half calls this.
+    /// The single hover-scoped invariant: only an expanded notch whose reveal is held by the
+    /// explicit [`RevealHolds::POINTER`] hold owns `Cmd+V`. Every transition that can change
+    /// either half calls this.
     fn sync_shelf_paste_shortcut(&mut self) -> Effects<PlatformCommand> {
-        if self.phase == NotchPhase::ExpandedNotch && self.pointer_inside {
+        if self.phase == NotchPhase::ExpandedNotch
+            && self.reveal_holds().contains(RevealHolds::POINTER)
+        {
             self.register_shelf_paste_shortcut()
         } else {
             self.unregister_shelf_paste_shortcut()
@@ -2720,14 +3074,15 @@ impl NotchMachine {
     }
 
     fn enter_compact_pill(&mut self) -> Effects<PlatformCommand> {
-        self.prewarmed_surface = false;
-        self.gpu_released = false;
         let mut effects = self.cancel_deep_dormant();
         effects.extend(self.cancel_gpu_release());
         effects.extend(self.cancel_hover_leave());
         effects.extend(self.cancel_hover_enter());
         effects.extend(self.cancel_synthetic_hover());
-        self.hovered = false;
+        effects.extend(self.cancel_preview());
+        self.clear_hover_holds();
+        self.holds.remove(RevealHolds::EXPLICIT_OPEN);
+        self.surface_state = SurfaceState::Live;
         self.phase = NotchPhase::CompactPill;
         let (width, height) = self.compact_pill_canvas_size();
         effects.extend(self.unregister_shelf_paste_shortcut());
@@ -2740,26 +3095,32 @@ impl NotchMachine {
             self.compact_pill_focus_rect(),
         ));
         effects.push(PlatformCommand::SetPassiveEdgeMonitor { enabled: true });
-        effects.push(PlatformCommand::SetOverlayInput(if self.pointer_inside {
-            OverlayInputMode::Regions
-        } else {
-            OverlayInputMode::None
-        }));
+        effects.push(PlatformCommand::SetOverlayInput(
+            if self.is_pointer_inside() {
+                OverlayInputMode::Regions
+            } else {
+                OverlayInputMode::None
+            },
+        ));
         effects.push(PlatformCommand::ResizeOverlay { width, height });
         effects.push(PlatformCommand::ShowOverlay);
         effects
     }
 
     fn enter_warm_dormant(&mut self) -> Effects<PlatformCommand> {
-        self.prewarmed_surface = false;
         let mut effects = self.cancel_hover_leave();
         effects.extend(self.cancel_deep_dormant());
         effects.extend(self.cancel_gpu_release());
         effects.extend(self.cancel_synthetic_hover());
-        self.hovered = false;
+        effects.extend(self.cancel_preview());
+        self.clear_hover_holds();
+        self.holds.remove(RevealHolds::EXPLICIT_OPEN);
         effects.extend(self.cancel_hover_enter());
 
-        if !self.hovered && !self.drop.is_active() && self.config.deep_dormant_timeout.is_zero() {
+        if !self.is_hovered()
+            && !self.drop.is_active()
+            && self.config.deep_dormant_timeout.is_zero()
+        {
             effects.extend(self.enter_deep_dormant(true));
             return effects;
         }
@@ -2767,7 +3128,7 @@ impl NotchMachine {
         self.phase = NotchPhase::WarmDormant;
         // `EnterWarmDormant` keeps or recreates the retained surface, so a release that fired
         // while the collapse was animating is no longer true.
-        self.gpu_released = false;
+        self.surface_state = SurfaceState::Live;
         let (width, height) = NotchDimensions::warm_dormant_canvas_size();
         effects.extend(self.unregister_shelf_paste_shortcut());
         effects.push(PlatformCommand::ReleaseOverlayKeys);
@@ -2776,7 +3137,7 @@ impl NotchMachine {
         effects.push(PlatformCommand::EnterWarmDormant);
         effects.push(PlatformCommand::SetPassiveEdgeFocus(None));
         effects.push(PlatformCommand::SetPassiveEdgeMonitor { enabled: true });
-        if !self.hovered && !self.drop.is_active() {
+        if !self.is_hovered() && !self.drop.is_active() {
             effects.extend(self.arm_deep_dormant());
         }
         effects
@@ -2785,9 +3146,9 @@ impl NotchMachine {
     fn enter_deep_dormant(&mut self, reset_overlay_input: bool) -> Effects<PlatformCommand> {
         let mut effects = self.cancel_all_timers();
         self.phase = NotchPhase::DeepDormant;
-        self.hovered = false;
-        self.prewarmed_surface = false;
-        self.gpu_released = true;
+        self.clear_hover_holds();
+        self.holds.remove(RevealHolds::EXPLICIT_OPEN);
+        self.surface_state = SurfaceState::Released;
         let _ = self.shelf.clear_thumbnails();
         self.media.on_deep_dormant();
         effects.extend(self.media.cancel_pause_grace());
@@ -2820,15 +3181,15 @@ impl NotchMachine {
     }
 
     fn prewarm_for_wake_surface(&mut self, require_hover_delay: bool) -> Effects<PlatformCommand> {
-        let released_warm = self.phase == NotchPhase::WarmDormant && self.gpu_released;
+        let released_warm =
+            self.phase == NotchPhase::WarmDormant && self.surface_state == SurfaceState::Released;
         if (self.phase != NotchPhase::DeepDormant && !released_warm)
-            || self.prewarmed_surface
+            || matches!(self.surface_state, SurfaceState::Prewarmed)
             || (require_hover_delay && self.config.hover_delay.is_zero())
         {
             return Effects::none();
         }
-        self.prewarmed_surface = true;
-        self.gpu_released = false;
+        self.surface_state = SurfaceState::Prewarmed;
         let mut effects = self.cancel_gpu_release();
         effects.push(hover_trace("prewarm", "arm", "reveal"));
         if released_warm {
@@ -2844,11 +3205,10 @@ impl NotchMachine {
 
     /// Parks a prewarmed-but-never-shown surface after the pointer leaves or a wake is cancelled.
     fn park_prewarmed_surface(&mut self) -> Effects<PlatformCommand> {
-        if !self.prewarmed_surface {
+        if !matches!(self.surface_state, SurfaceState::Prewarmed) {
             return Effects::none();
         }
-        self.prewarmed_surface = false;
-        self.gpu_released = true;
+        self.surface_state = SurfaceState::Released;
         Effects::one(PlatformCommand::ReleaseGpuSurface)
     }
 
@@ -2881,7 +3241,9 @@ impl NotchMachine {
         let mut effects = self.cancel_gpu_release();
         // A DeepDormant quiet window that ends at or before the short release would park the
         // same surface anyway; scheduling both would only leave a redundant wake behind.
-        if self.gpu_released || self.config.deep_dormant_timeout <= GPU_RELEASE_DELAY {
+        if matches!(self.surface_state, SurfaceState::Released)
+            || self.config.deep_dormant_timeout <= GPU_RELEASE_DELAY
+        {
             return effects;
         }
         let attempt = self.gpu_release_seq.next();

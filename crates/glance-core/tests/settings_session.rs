@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use glance_core::calendar::CalendarAuthStatus;
 use glance_core::config::AppConfig;
 use glance_core::display::{DisplayGeometry, Rect};
-use glance_core::machine::NotchPhase;
+use glance_core::machine::{NotchPhase, SurfaceState};
 use glance_core::media_adapter::{MediaHelperInfo, MediaHelperStatus};
 use glance_core::motion::MotionSpeedTier;
 use glance_core::platform::SettingsTab;
@@ -788,4 +788,95 @@ fn deferred_open_plans_a_full_sample_without_sampling_on_the_caller() {
     // Entering another pane cancels whatever the Memory pane had scheduled.
     session.select_tab(SettingsTab::General, 2.0);
     assert_eq!(session.telemetry_due(10.0, true), None);
+}
+
+#[test]
+fn surface_state_drives_the_budget_ledger_and_phase_label() {
+    let mut session = SettingsSession::new(AppConfig::default());
+    let ctx = (
+        AppConfig::default(),
+        displays(),
+        CalendarAuthStatus::NotDetermined,
+    );
+    assert!(session.model_mut().sync_from_notch_with_surface(
+        ctx.0.clone(),
+        ctx.1.clone(),
+        ctx.2,
+        NotchPhase::WarmDormant,
+        SurfaceState::Released,
+    ));
+    let released = memory_presentation(&session);
+    assert_eq!(
+        released.phase_label, "Notch: Warm Dormant · GPU released",
+        "a released surface must be visible in the phase label"
+    );
+    assert!(
+        released.ledger[0].active,
+        "a released surface uses the Deep budget even in WarmDormant"
+    );
+    assert!(!released.ledger[1].active);
+    assert_eq!(session.model().surface_state(), SurfaceState::Released);
+
+    assert!(session.model_mut().sync_from_notch_with_surface(
+        ctx.0.clone(),
+        ctx.1.clone(),
+        ctx.2,
+        NotchPhase::WarmDormant,
+        SurfaceState::Live,
+    ));
+    let live = memory_presentation(&session);
+    assert_eq!(live.phase_label, "Notch: Warm Dormant");
+    assert!(live.ledger[1].active);
+    assert!(!live.ledger[0].active);
+
+    assert!(session.model_mut().sync_from_notch_with_surface(
+        ctx.0.clone(),
+        ctx.1.clone(),
+        ctx.2,
+        NotchPhase::DeepDormant,
+        SurfaceState::Prewarmed,
+    ));
+    let prewarmed = memory_presentation(&session);
+    assert_eq!(
+        prewarmed.phase_label,
+        "Notch: Deep Dormant · surface prewarmed"
+    );
+    assert!(
+        prewarmed.ledger[1].active,
+        "a prewarmed hidden surface uses the Warm budget"
+    );
+
+    assert!(session.model_mut().sync_from_notch_with_surface(
+        ctx.0,
+        ctx.1.clone(),
+        ctx.2,
+        NotchPhase::ExpandedNotch,
+        SurfaceState::Live,
+    ));
+    let expanded = memory_presentation(&session);
+    assert_eq!(expanded.phase_label, "Notch: Expanded");
+    assert!(expanded.ledger[3].active);
+
+    // Surface-only synchronization bumps the revision once and is idempotent.
+    let before = session.model().revision();
+    assert!(!session.model_mut().sync_surface_state(SurfaceState::Live));
+    assert_eq!(session.model().revision(), before);
+    assert!(
+        session
+            .model_mut()
+            .sync_surface_state(SurfaceState::Released)
+    );
+    assert_eq!(session.model().surface_state(), SurfaceState::Released);
+    assert_eq!(session.model().revision(), before + 1);
+    assert_eq!(
+        memory_presentation(&session).phase_label,
+        "Notch: Expanded · GPU released"
+    );
+
+    // A telemetry sample carrying an old phase must not change the explicit surface tier.
+    session
+        .model_mut()
+        .update_telemetry(telemetry(NotchPhase::WarmDormant, 7, 17));
+    assert_eq!(session.model().surface_state(), SurfaceState::Released);
+    assert_eq!(session.model().notch_phase(), NotchPhase::ExpandedNotch);
 }
