@@ -13,6 +13,7 @@
 
 use std::time::Duration;
 
+use glance_core::clock::CoreTime;
 use glance_core::display::{DisplayGeometry, NotchGeometry};
 use glance_core::machine::{NotchConfig, NotchSession};
 use glance_core::platform::{FakePlatform, OverlayInputMode};
@@ -175,11 +176,8 @@ pub trait NotchDriver {
 /// The reference driver used by the parity suite until the native notch lands.
 pub struct CoreNotchDriver {
     session: NotchSession<FakePlatform>,
-    now: Duration,
-    deadlines: Vec<(TimerKind, Duration)>,
     actions: Vec<PlatformCommand>,
     keyboard_owned: bool,
-    timer_fires: u64,
 }
 
 impl CoreNotchDriver {
@@ -192,11 +190,8 @@ impl CoreNotchDriver {
     pub fn with_config(config: NotchConfig, displays: Vec<DisplayGeometry>) -> Self {
         let mut driver = Self {
             session: NotchSession::start(config, FakePlatform::new(displays)),
-            now: Duration::ZERO,
-            deadlines: Vec::new(),
             actions: Vec::new(),
             keyboard_owned: false,
-            timer_fires: 0,
         };
         driver.collect_actions();
         driver
@@ -208,33 +203,12 @@ impl CoreNotchDriver {
         platform.clear_commands();
         for command in &commands {
             match command {
-                PlatformCommand::ScheduleTimer {
-                    kind,
-                    attempt,
-                    delay,
-                } => {
-                    let _ = attempt;
-                    self.deadlines.retain(|(k, _)| k != kind);
-                    self.deadlines.push((*kind, self.now + *delay));
-                }
-                PlatformCommand::CancelTimer { kind } => {
-                    self.deadlines.retain(|(k, _)| k != kind);
-                }
                 PlatformCommand::RequestOverlayKeys => self.keyboard_owned = true,
                 PlatformCommand::ReleaseOverlayKeys => self.keyboard_owned = false,
                 _ => {}
             }
         }
         self.actions.extend(commands);
-    }
-
-    /// Earliest deadline at or before `limit`.
-    fn next_due(&self, limit: Duration) -> Option<(TimerKind, Duration)> {
-        self.deadlines
-            .iter()
-            .filter(|(_, due)| *due <= limit)
-            .min_by_key(|(_, due)| *due)
-            .copied()
     }
 }
 
@@ -245,22 +219,22 @@ impl NotchDriver for CoreNotchDriver {
     }
 
     fn advance(&mut self, by: Duration) {
-        let limit = self.now + by;
-        // Bound the loop: zero-delay timers may arm replacements, but the production machine
-        // never creates an unbounded chain. A runaway is a real defect, so stop loudly.
+        let current = self.session.now().as_duration();
+        let limit = current + by;
+        // Bound the loop: zero-delay deadlines may arm replacements, but the production
+        // machine never creates an unbounded chain. A runaway is a real defect, so stop loudly.
         for _ in 0..10_000 {
-            let Some((kind, due)) = self.next_due(limit) else {
+            let Some(due) = self.session.next_deadline() else {
                 break;
             };
-            self.deadlines.retain(|(k, _)| *k != kind);
-            self.now = due;
-            self.timer_fires += 1;
-            if let Some(event) = self.session.platform_mut().fire_timer(kind) {
-                self.session.dispatch(event);
+            if due.as_duration() > limit {
+                break;
             }
+            self.session.poll_deadlines(due);
             self.collect_actions();
         }
-        self.now = limit;
+        self.session.poll_deadlines(CoreTime::new(limit));
+        self.collect_actions();
     }
 
     fn phase(&self) -> NotchPhase {
@@ -346,12 +320,15 @@ impl NotchDriver for CoreNotchDriver {
     }
 
     fn timers(&self) -> Vec<PendingTimer> {
+        let now = self.session.now();
         let mut timers: Vec<PendingTimer> = self
-            .deadlines
+            .session
+            .machine()
+            .deadlines()
             .iter()
             .map(|(kind, due)| PendingTimer {
-                kind: *kind,
-                remaining: due.saturating_sub(self.now),
+                kind,
+                remaining: due.as_duration().saturating_sub(now.as_duration()),
             })
             .collect();
         timers.sort_by_key(|timer| timer.remaining);
@@ -359,11 +336,11 @@ impl NotchDriver for CoreNotchDriver {
     }
 
     fn now(&self) -> Duration {
-        self.now
+        self.session.now().as_duration()
     }
 
     fn timer_fires(&self) -> u64 {
-        self.timer_fires
+        self.session.machine().deadline_fires()
     }
 }
 

@@ -147,14 +147,6 @@ pub fn record_action(command: &PlatformCommand) {
         }
         PlatformCommand::ReconcileDisplays => record.kind = "reconcile-displays",
         PlatformCommand::SetPassiveEdgeFocus(_) => record.kind = "set-passive-focus",
-        PlatformCommand::ScheduleTimer { kind, .. } => {
-            record.kind = "schedule-timer";
-            record.detail = Some(serde_json::json!({ "timer": format!("{kind:?}") }));
-        }
-        PlatformCommand::CancelTimer { kind } => {
-            record.kind = "cancel-timer";
-            record.detail = Some(serde_json::json!({ "timer": format!("{kind:?}") }));
-        }
         PlatformCommand::ReadShelfPasteboard => record.kind = "read-pasteboard",
         PlatformCommand::WritePasteboardSelection { items } => {
             record.kind = "write-pasteboard";

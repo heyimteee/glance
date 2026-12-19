@@ -190,7 +190,6 @@ fn media_state_scene_and_getters_expose_the_selected_session() {
     assert!(state.track().is_some());
     assert!(state.is_playing());
     assert!(!state.is_paused());
-    assert!(!state.has_pending_timer());
     assert_eq!(
         state.pause_idle_grace(),
         glance_core::media::DEFAULT_PAUSE_IDLE_GRACE

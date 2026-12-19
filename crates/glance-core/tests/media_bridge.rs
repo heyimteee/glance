@@ -70,16 +70,15 @@ fn playback_start_wakes_from_warm_and_deep_dormant_into_compact_pill() {
     assert_eq!(session.machine().phase(), NotchPhase::CompactPill);
     assert!(session.machine().media().is_playing());
     assert!(session.platform().overlay_visible());
-    assert!(session.platform().pending_timers().is_empty());
+    assert!(session.machine().deadlines().is_empty());
 
     // Stop playback and enter DeepDormant.
     session.dispatch(PlatformEvent::MediaPlaybackCleared);
     assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
-    let deep = session
-        .platform_mut()
-        .fire_timer(TimerKind::DeepDormant)
-        .expect("deep dormant timer");
-    session.dispatch(deep);
+    assert!(
+        session.fire_deadline(TimerKind::DeepDormant),
+        "deep dormant timer"
+    );
     assert_eq!(session.machine().phase(), NotchPhase::DeepDormant);
     assert!(session.platform().gpu_parked());
 
@@ -92,7 +91,7 @@ fn playback_start_wakes_from_warm_and_deep_dormant_into_compact_pill() {
     assert_eq!(session.machine().phase(), NotchPhase::CompactPill);
     assert!(!session.platform().gpu_parked());
     assert!(session.platform().overlay_visible());
-    assert!(session.platform().pending_timers().is_empty());
+    assert!(session.machine().deadlines().is_empty());
 }
 
 #[test]
@@ -115,60 +114,42 @@ fn pause_idle_grace_returns_compact_pill_to_dormant_and_fences_stale_attempts() 
     )));
     assert_eq!(session.machine().phase(), NotchPhase::CompactPill);
     assert!(session.machine().media().is_paused());
-    let (stale_attempt, delay) = session
-        .platform()
-        .pending_timer(TimerKind::MediaPauseIdleGrace)
-        .expect("pause idle grace timer must be scheduled");
+    let stale_deadline = session
+        .deadline(TimerKind::MediaPauseIdleGrace)
+        .expect("pause idle grace deadline must be scheduled");
+    let delay = session
+        .deadline_delay(TimerKind::MediaPauseIdleGrace)
+        .expect("pause idle grace delay");
     assert_eq!(delay, DEFAULT_PAUSE_IDLE_GRACE);
 
-    // Resume before grace expires -> cancels pause grace timer cleanly.
+    // Resume before grace expires -> cancels pause grace deadline cleanly.
     session.platform_mut().clear_commands();
     session.dispatch(PlatformEvent::MediaPlaybackUpdated(sample_track(
         MediaProvider::AppleMusic,
         PlaybackState::Playing,
     )));
-    assert!(session.platform().pending_timers().is_empty());
-    assert!(
-        session
-            .platform()
-            .commands()
-            .contains(&PlatformCommand::CancelTimer {
-                kind: TimerKind::MediaPauseIdleGrace
-            })
-    );
+    assert!(session.machine().deadlines().is_empty());
 
-    // Pause #2 -> schedules new attempt; late stale attempt must be ignored.
+    // Pause #2 at a later instant -> arms a fresh deadline; polling at the old deadline
+    // must not dismiss the newer alert.
+    session.advance(DEFAULT_PAUSE_IDLE_GRACE / 10);
     session.dispatch(PlatformEvent::MediaPlaybackUpdated(sample_track(
         MediaProvider::AppleMusic,
         PlaybackState::Paused,
     )));
     session.platform_mut().clear_commands();
-    session.dispatch(PlatformEvent::TimerFired {
-        kind: TimerKind::MediaPauseIdleGrace,
-        attempt: stale_attempt,
-    });
+    session.advance_to(stale_deadline);
     assert_eq!(session.machine().phase(), NotchPhase::CompactPill);
     assert!(session.platform().commands().is_empty());
 
     // Live pause grace expires -> transitions CompactPill -> WarmDormant (arming DeepDormant).
-    let fired = session
-        .platform_mut()
-        .fire_timer(TimerKind::MediaPauseIdleGrace)
-        .expect("live pause grace timer");
-    session.dispatch(fired);
+    assert!(
+        session.fire_deadline(TimerKind::MediaPauseIdleGrace),
+        "live pause grace timer"
+    );
     assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
-    assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::MediaPauseIdleGrace)
-            .is_none()
-    );
-    assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::DeepDormant)
-            .is_some()
-    );
+    assert!(session.deadline(TimerKind::MediaPauseIdleGrace).is_none());
+    assert!(session.deadline(TimerKind::DeepDormant).is_some());
 }
 
 #[test]
@@ -189,11 +170,10 @@ fn pause_grace_expiring_while_expanded_keeps_notch_open_and_collapses_straight_t
         MediaProvider::Spotify,
         PlaybackState::Paused,
     )));
-    let fired = session
-        .platform_mut()
-        .fire_timer(TimerKind::MediaPauseIdleGrace)
-        .expect("pause grace timer");
-    session.dispatch(fired);
+    assert!(
+        session.fire_deadline(TimerKind::MediaPauseIdleGrace),
+        "pause grace timer"
+    );
     assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
     assert!(!session.machine().has_live_activity());
 
@@ -285,12 +265,7 @@ fn transport_commands_dispatch_to_active_provider_and_update_optimistic_state() 
         now_secs: 1_015.0,
     });
     assert!(session.machine().media().is_paused());
-    assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::MediaPauseIdleGrace)
-            .is_some()
-    );
+    assert!(session.deadline(TimerKind::MediaPauseIdleGrace).is_some());
     assert!(
         session
             .platform()
@@ -340,7 +315,7 @@ fn artwork_decoded_for_a_previous_track_never_attaches_to_the_current_track() {
         "a dropped cover must not rebuild the notch or schedule a present/wake"
     );
     assert!(session.platform().commands().is_empty());
-    assert!(session.platform().pending_timers().is_empty());
+    assert!(session.machine().deadlines().is_empty());
 
     // B's own cover still attaches and is visible.
     let cover_b = artwork_with(200);
@@ -391,7 +366,7 @@ fn artwork_dropped_for_the_wrong_track_returns_when_its_owner_is_selected_again(
         "caching A's cover for later must not rebuild the notch now"
     );
     assert!(session.platform().commands().is_empty());
-    assert!(session.platform().pending_timers().is_empty());
+    assert!(session.machine().deadlines().is_empty());
 
     // Skip back to A without any new artwork delivery: A's own cover is still there.
     session.dispatch(PlatformEvent::MediaPlaybackUpdated(track_a));
@@ -458,21 +433,8 @@ fn artwork_update_and_opt_in_universal_media_remote_config_toggle_cleanly() {
         MediaProvider::Spotify,
         PlaybackState::Paused,
     )));
-    assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::MediaPauseIdleGrace)
-            .is_some()
-    );
+    assert!(session.deadline(TimerKind::MediaPauseIdleGrace).is_some());
     session.platform_mut().clear_commands();
     session.dispatch(PlatformEvent::TrayAction(TrayAction::Quit));
-    assert!(session.platform().pending_timers().is_empty());
-    assert!(
-        session
-            .platform()
-            .commands()
-            .contains(&PlatformCommand::CancelTimer {
-                kind: TimerKind::MediaPauseIdleGrace
-            })
-    );
+    assert!(session.machine().deadlines().is_empty());
 }

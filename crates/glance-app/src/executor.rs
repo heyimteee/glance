@@ -10,23 +10,18 @@
 //! — there is no `_` catch-all. Adding a variant to `PlatformCommand` fails to compile here
 //! until this crate handles it.
 //!
-//! Silently dropped commands fixed: the old `raw_sink` grouped
-//! `PlatformCommand::ScheduleTimer { .. } | PlatformCommand::CancelTimer { .. } => {}`.
-//! `NotchShellState` happened to intercept timers before the sink, so those arms were dead
-//! in the UI path, while a timer command routed straight to production disappeared and
-//! `FakePlatform` disagreed with the real adapter. [`ProductionExecutor`] forwards both
-//! commands to [`AppPorts::schedule_timer`] and [`AppPorts::cancel_timer`].
+//! Timers are not platform commands: every one-shot deadline lives in the core
+//! [`glance_core::machine::DeadlineTable`] and the UI layer schedules Rune wakes from
+//! `NotchMachine::next_deadline`.
 
 use std::path::PathBuf;
-use std::time::Duration;
 
 use glance_core::calendar::CalendarWeekRequest;
 use glance_core::config::AppConfig;
 use glance_core::display::{DisplayGeometry, Rect};
-use glance_core::effect::Attempt;
 use glance_core::media::{MediaCommand, MediaProvider};
 use glance_core::platform::{
-    OverlayInputMode, PlatformBridge, PlatformCommand, SettingsTab, ShelfClipboardItem, TimerKind,
+    OverlayInputMode, PlatformBridge, PlatformCommand, SettingsTab, ShelfClipboardItem,
 };
 use glance_core::share::{ShareAnchor, ShareFileSpec, ShareTarget};
 use glance_core::shelf::ShelfEntry;
@@ -35,8 +30,7 @@ use glance_core::shelf::ShelfEntry;
 ///
 /// Each method corresponds to one effect the pure core asks for. The macOS production host
 /// implements this over Rune/AppKit/EventKit/MediaRemote adapters; tests implement it with a
-/// recording or deliberately divergent port. Every `PlatformCommand` maps to exactly one
-/// call, and timer commands are real state transitions rather than no-ops.
+/// recording or deliberately divergent port. Every `PlatformCommand` maps to exactly one call.
 pub trait AppPorts {
     /// Current host display geometry (the [`PlatformBridge::displays`] read).
     fn displays(&self) -> Vec<DisplayGeometry>;
@@ -73,11 +67,6 @@ pub trait AppPorts {
     fn resync_overlay_pointer(&mut self);
     /// Claim (`true`) or release (`false`) the hover-scoped system-wide `Cmd+V` shortcut.
     fn set_shelf_paste_shortcut(&mut self, enabled: bool);
-
-    /// Schedule (replace any prior attempt of the same kind) a one-shot timer.
-    fn schedule_timer(&mut self, kind: TimerKind, attempt: Attempt, delay: Duration);
-    /// Cancel the pending timer of `kind`, if any.
-    fn cancel_timer(&mut self, kind: TimerKind);
 
     /// Update live overlay screen-capture exclusion and tray checkmark state.
     fn set_exclude_from_capture(&mut self, excluded: bool);
@@ -233,16 +222,6 @@ impl<P: AppPorts> PlatformBridge for ProductionExecutor<P> {
             }
             PlatformCommand::SetShelfPasteShortcut { enabled } => {
                 self.ports.set_shelf_paste_shortcut(enabled);
-            }
-            PlatformCommand::ScheduleTimer {
-                kind,
-                attempt,
-                delay,
-            } => {
-                self.ports.schedule_timer(kind, attempt, delay);
-            }
-            PlatformCommand::CancelTimer { kind } => {
-                self.ports.cancel_timer(kind);
             }
             PlatformCommand::SetExcludeFromCapture { excluded } => {
                 self.ports.set_exclude_from_capture(excluded);

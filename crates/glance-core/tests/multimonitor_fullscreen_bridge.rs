@@ -192,7 +192,7 @@ fn auto_switch_disabled_suspends_overlay_and_passive_hover_on_disconnect_and_res
     assert!(!startup_suspended.platform().overlay_visible());
     assert!(!startup_suspended.platform().passive_edge_monitor_enabled());
     assert_eq!(startup_suspended.platform().overlay_display_id(), None);
-    assert!(startup_suspended.platform().pending_timers().is_empty());
+    assert!(startup_suspended.machine().deadlines().is_empty());
 
     // 2. Active session pinned on Studio with CompactPill live activity -> disconnect suspends cleanly.
     let mut session = NotchSession::start_with_config(
@@ -217,7 +217,7 @@ fn auto_switch_disabled_suspends_overlay_and_passive_hover_on_disconnect_and_res
     assert!(session.platform().gpu_parked());
     assert!(!session.platform().overlay_visible());
     assert!(!session.platform().passive_edge_monitor_enabled());
-    assert!(session.platform().pending_timers().is_empty());
+    assert!(session.machine().deadlines().is_empty());
     assert!(
         !session
             .platform()
@@ -490,23 +490,19 @@ fn fullscreen_auto_hide_any_app_hides_closed_compact_pill_respects_tier0_dormanc
     assert_eq!(session.platform().overlay_input(), OverlayInputMode::None);
     assert!(session.platform().passive_edge_monitor_enabled());
     assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::DeepDormant)
-            .is_some(),
+        session.deadline(TimerKind::DeepDormant).is_some(),
         "auto-hidden WarmDormant must arm DeepDormant timer to park Metal during long playback"
     );
 
     // 3. Quiet window expires -> parks Metal in DeepDormant with zero leaked surfaces or timers.
-    let deep_ev = session
-        .platform_mut()
-        .fire_timer(TimerKind::DeepDormant)
-        .expect("pending DeepDormant timer");
-    session.dispatch(deep_ev);
+    assert!(
+        session.fire_deadline(TimerKind::DeepDormant),
+        "pending DeepDormant timer"
+    );
     assert_eq!(session.machine().phase(), NotchPhase::DeepDormant);
     assert!(session.platform().gpu_parked());
     assert!(!session.platform().overlay_visible());
-    assert!(session.platform().pending_timers().is_empty());
+    assert!(session.machine().deadlines().is_empty());
 
     // 4. Transient battery plug-in while auto-hidden in DeepDormant must NOT wake CompactPill.
     session.dispatch(PlatformEvent::BatteryUpdated(Some(BatterySnapshot::new(
@@ -547,23 +543,13 @@ fn fullscreen_auto_hide_any_app_hides_closed_compact_pill_respects_tier0_dormanc
         "MACBOOK-NOTCH-UUID",
         &["com.apple.Safari"],
     )]));
-    let deep_ev = session
-        .platform_mut()
-        .fire_timer(TimerKind::DeepDormant)
-        .expect("pending DeepDormant timer");
-    session.dispatch(deep_ev);
+    assert!(
+        session.fire_deadline(TimerKind::DeepDormant),
+        "pending DeepDormant timer"
+    );
     session.dispatch(PlatformEvent::MediaPlaybackCleared);
-    let _ = session
-        .platform_mut()
-        .fire_timer(TimerKind::BatteryAlertDismiss);
     session.dispatch(PlatformEvent::BatteryAlertChanged { active: false });
-    // Ensure battery alert dismissed before testing silent exit.
-    if let Some(ev) = session
-        .platform_mut()
-        .fire_timer(TimerKind::BatteryAlertDismiss)
-    {
-        session.dispatch(ev);
-    }
+    let _ = session.fire_deadline(TimerKind::BatteryAlertDismiss);
     session.platform_mut().clear_commands();
     session.dispatch(PlatformEvent::FullscreenStateChanged(Vec::new()));
     assert_eq!(session.machine().phase(), NotchPhase::DeepDormant);
@@ -738,18 +724,8 @@ fn disconnecting_monitor_mid_hover_cancels_stale_hover_and_rearms_deep_dormant()
 
     // Begin hovering on Studio Display (arms HoverEnter, cancels DeepDormant).
     session.dispatch(PlatformEvent::PointerEnteredNotch);
-    assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::HoverEnter)
-            .is_some()
-    );
-    assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::DeepDormant)
-            .is_none()
-    );
+    assert!(session.deadline(TimerKind::HoverEnter).is_some());
+    assert!(session.deadline(TimerKind::DeepDormant).is_none());
 
     // Studio Display disconnects mid-hover -> switches to MacBook, cancels stale HoverEnter,
     // clears hovered, and re-arms DeepDormant so WarmDormant never wedges without parking Metal!
@@ -758,26 +734,17 @@ fn disconnecting_monitor_mid_hover_cancels_stale_hover_and_rearms_deep_dormant()
     )]));
     assert_eq!(session.platform().overlay_display_id(), Some(1));
     assert!(!session.machine().is_hovered());
+    assert!(session.deadline(TimerKind::HoverEnter).is_none());
     assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::HoverEnter)
-            .is_none()
-    );
-    assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::DeepDormant)
-            .is_some(),
+        session.deadline(TimerKind::DeepDormant).is_some(),
         "switching monitor mid-hover in WarmDormant must re-arm DeepDormant"
     );
 
     // DeepDormant fires cleanly and parks GPU on MacBook.
-    let ev = session
-        .platform_mut()
-        .fire_timer(TimerKind::DeepDormant)
-        .expect("re-armed DeepDormant timer");
-    session.dispatch(ev);
+    assert!(
+        session.fire_deadline(TimerKind::DeepDormant),
+        "re-armed DeepDormant timer"
+    );
     assert_eq!(session.machine().phase(), NotchPhase::DeepDormant);
     assert!(session.platform().gpu_parked());
 }
@@ -810,45 +777,47 @@ fn walk_multimonitor_and_fullscreen(mut seed: u64) {
 
     for step in 0..400u32 {
         let roll = next_u32();
-        let event = match roll {
-            0..=7 => PlatformEvent::DisplaysChanged(vec![macbook_notched(1, true)]),
-            8..=15 => PlatformEvent::DisplaysChanged(vec![
+        let event: Option<PlatformEvent> = match roll {
+            0..=7 => Some(PlatformEvent::DisplaysChanged(vec![macbook_notched(
+                1, true,
+            )])),
+            8..=15 => Some(PlatformEvent::DisplaysChanged(vec![
                 macbook_notched(1, true),
                 external_studio(2 + (step % 5), 1512.0, false),
-            ]),
-            16..=21 => PlatformEvent::DisplaysChanged(vec![
+            ])),
+            16..=21 => Some(PlatformEvent::DisplaysChanged(vec![
                 macbook_notched(1, true),
                 external_dell(9, -1920.0),
-            ]),
-            22..=26 => PlatformEvent::ActiveDisplayChanged {
+            ])),
+            22..=26 => Some(PlatformEvent::ActiveDisplayChanged {
                 display_uuid: match step % 3 {
                     0 => Some("MACBOOK-NOTCH-UUID".into()),
                     1 => Some("DELL-4K-UUID".into()),
                     _ => None,
                 },
-            },
-            27..=34 => PlatformEvent::FullscreenStateChanged(vec![fullscreen_on(
+            }),
+            27..=34 => Some(PlatformEvent::FullscreenStateChanged(vec![fullscreen_on(
                 "MACBOOK-NOTCH-UUID",
                 &["com.apple.Safari"],
-            )]),
-            35..=42 => PlatformEvent::FullscreenStateChanged(vec![fullscreen_on(
+            )])),
+            35..=42 => Some(PlatformEvent::FullscreenStateChanged(vec![fullscreen_on(
                 "STUDIO-DISPLAY-UUID",
                 &["com.spotify.client"],
-            )]),
-            43..=50 => PlatformEvent::FullscreenStateChanged(Vec::new()),
-            51..=57 => PlatformEvent::MediaPlaybackUpdated(playing_track(
+            )])),
+            43..=50 => Some(PlatformEvent::FullscreenStateChanged(Vec::new())),
+            51..=57 => Some(PlatformEvent::MediaPlaybackUpdated(playing_track(
                 if step.is_multiple_of(2) {
                     MediaProvider::Spotify
                 } else {
                     MediaProvider::AppleMusic
                 },
                 "track-walk",
-            )),
-            58..=63 => PlatformEvent::MediaPlaybackCleared,
-            64..=69 => PlatformEvent::PointerEnteredNotch,
-            70..=75 => PlatformEvent::PointerLeftNotch,
-            76..=79 => PlatformEvent::ToggleNotch,
-            80..=83 => PlatformEvent::EscapePressed,
+            ))),
+            58..=63 => Some(PlatformEvent::MediaPlaybackCleared),
+            64..=69 => Some(PlatformEvent::PointerEnteredNotch),
+            70..=75 => Some(PlatformEvent::PointerLeftNotch),
+            76..=79 => Some(PlatformEvent::ToggleNotch),
+            80..=83 => Some(PlatformEvent::EscapePressed),
             84..=89 => {
                 let mut cfg = session.machine().app_config().clone();
                 cfg.auto_switch_display = step.is_multiple_of(2);
@@ -857,27 +826,29 @@ fn walk_multimonitor_and_fullscreen(mut seed: u64) {
                     1 => FullscreenAutoHide::NowPlayingOnly,
                     _ => FullscreenAutoHide::AnyApp,
                 };
-                PlatformEvent::ConfigUpdated(Box::new(cfg))
+                Some(PlatformEvent::ConfigUpdated(Box::new(cfg)))
             }
             90..=94 => {
-                if let Some(ev) = session.platform_mut().fire_timer(TimerKind::DeepDormant) {
-                    ev
+                if session.fire_deadline(TimerKind::DeepDormant) {
+                    None
                 } else {
                     continue;
                 }
             }
             _ => {
-                if let Some(ev) = session.platform_mut().fire_timer(TimerKind::HoverEnter) {
-                    ev
-                } else if let Some(ev) = session.platform_mut().fire_timer(TimerKind::HoverLeave) {
-                    ev
+                if session.fire_deadline(TimerKind::HoverEnter)
+                    || session.fire_deadline(TimerKind::HoverLeave)
+                {
+                    None
                 } else {
                     continue;
                 }
             }
         };
 
-        session.dispatch(event);
+        if let Some(event) = event {
+            session.dispatch(event);
+        }
 
         // Strict invariants checked after EVERY transition:
         let m = session.machine();
@@ -887,18 +858,9 @@ fn walk_multimonitor_and_fullscreen(mut seed: u64) {
             assert!(p.gpu_parked(), "step {step}");
             assert!(!p.overlay_visible(), "step {step}");
             assert!(!p.passive_edge_monitor_enabled(), "step {step}");
-            assert!(
-                p.pending_timer(TimerKind::HoverEnter).is_none(),
-                "step {step}"
-            );
-            assert!(
-                p.pending_timer(TimerKind::HoverLeave).is_none(),
-                "step {step}"
-            );
-            assert!(
-                p.pending_timer(TimerKind::DeepDormant).is_none(),
-                "step {step}"
-            );
+            assert!(m.deadline(TimerKind::HoverEnter).is_none(), "step {step}");
+            assert!(m.deadline(TimerKind::HoverLeave).is_none(), "step {step}");
+            assert!(m.deadline(TimerKind::DeepDormant).is_none(), "step {step}");
         } else {
             if m.is_fullscreen_auto_hidden() {
                 assert_ne!(
@@ -914,7 +876,7 @@ fn walk_multimonitor_and_fullscreen(mut seed: u64) {
                     assert!(p.passive_edge_monitor_enabled(), "step {step}");
                     if !m.is_hovered() && !m.is_dragging() {
                         assert!(
-                            p.pending_timer(TimerKind::DeepDormant).is_some(),
+                            m.deadline(TimerKind::DeepDormant).is_some(),
                             "step {step}: idle WarmDormant must always have DeepDormant armed"
                         );
                     }

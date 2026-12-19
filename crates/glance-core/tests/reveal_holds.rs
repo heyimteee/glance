@@ -52,11 +52,10 @@ fn session() -> NotchSession<FakePlatform> {
 }
 
 fn fire(session: &mut NotchSession<FakePlatform>, kind: TimerKind) {
-    if let Some(event) = session.platform_mut().fire_timer(kind) {
-        session.dispatch(event);
-    } else {
-        panic!("expected a pending {kind:?} timer");
-    }
+    assert!(
+        session.fire_deadline(kind),
+        "expected a pending {kind:?} timer"
+    );
 }
 
 // REG-025 / REG-T125-2: dismissal fence is separate from reveal holds and only a real edge
@@ -95,10 +94,7 @@ fn dismissal_fence_is_separate_from_holds_and_a_parked_cursor_respects_it() {
     );
     assert_eq!(session.machine().reveal_holds(), RevealHolds::NONE);
     assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::SyntheticHoverEnter)
-            .is_none(),
+        session.deadline(TimerKind::SyntheticHoverEnter).is_none(),
         "a fenced parked cursor must not synthesize a reveal"
     );
 
@@ -152,12 +148,7 @@ fn compact_parked_cursor_rearm_respects_the_fence_and_clears_on_real_leave() {
         pointer_inside: true,
     });
     assert_eq!(session.machine().reveal_holds(), RevealHolds::POINTER);
-    assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::HoverEnter)
-            .is_some()
-    );
+    assert!(session.deadline(TimerKind::HoverEnter).is_some());
     session.dispatch(PlatformEvent::ToggleNotch);
     assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
 
@@ -174,10 +165,7 @@ fn compact_parked_cursor_rearm_respects_the_fence_and_clears_on_real_leave() {
     });
     assert_eq!(session.machine().reveal_holds(), RevealHolds::NONE);
     assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::HoverEnter)
-            .is_none(),
+        session.deadline(TimerKind::HoverEnter).is_none(),
         "a parked cursor inside the fenced pill must not arm the reveal delay"
     );
 
@@ -189,12 +177,7 @@ fn compact_parked_cursor_rearm_respects_the_fence_and_clears_on_real_leave() {
         pointer_inside: true,
     });
     assert_eq!(session.machine().reveal_holds(), RevealHolds::POINTER);
-    assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::HoverEnter)
-            .is_some()
-    );
+    assert!(session.deadline(TimerKind::HoverEnter).is_some());
 }
 
 #[test]
@@ -221,12 +204,7 @@ fn parked_cursor_wake_prewarms_surface_without_pointer_hold_until_synthetic_entr
     assert_eq!(session.machine().reveal_holds(), RevealHolds::POINTER);
     assert_eq!(session.machine().surface_state(), SurfaceState::Prewarmed);
     assert_eq!(session.machine().phase(), NotchPhase::DeepDormant);
-    assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::HoverEnter)
-            .is_some()
-    );
+    assert!(session.deadline(TimerKind::HoverEnter).is_some());
 
     fire(&mut session, TimerKind::HoverEnter);
     assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
@@ -250,12 +228,7 @@ fn parked_cursor_wake_outside_before_synthetic_parks_the_prewarmed_surface() {
     assert_eq!(session.machine().surface_state(), SurfaceState::Released);
     assert_eq!(session.machine().reveal_holds(), RevealHolds::NONE);
     assert!(session.platform().gpu_parked());
-    assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::SyntheticHoverEnter)
-            .is_none()
-    );
+    assert!(session.deadline(TimerKind::SyntheticHoverEnter).is_none());
 }
 
 // REG-T139-2: re-entry during the collapse grace cancels the leave deadline and keeps the
@@ -271,27 +244,20 @@ fn collapse_reentry_cancels_leave_and_preserves_the_pointer_hold() {
     session.dispatch(PlatformEvent::PointerLeftNotch);
     assert_eq!(session.machine().reveal_holds(), RevealHolds::NONE);
     assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
-    let (stale_attempt, _) = session
-        .platform()
-        .pending_timer(TimerKind::HoverLeave)
+    let stale_deadline = session
+        .deadline(TimerKind::HoverLeave)
         .expect("leaving arms the collapse grace");
 
     session.dispatch(PlatformEvent::PointerEnteredNotch);
     assert_eq!(session.machine().reveal_holds(), RevealHolds::POINTER);
     assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
     assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::HoverLeave)
-            .is_none(),
+        session.deadline(TimerKind::HoverLeave).is_none(),
         "re-entry cancels the collapse grace"
     );
 
-    // A late leave completion from before the re-entry is fenced by its attempt token.
-    session.dispatch(PlatformEvent::TimerFired {
-        kind: TimerKind::HoverLeave,
-        attempt: stale_attempt,
-    });
+    // Polling at the cancelled leave deadline cannot collapse the re-entered notch.
+    session.advance_to(stale_deadline);
     assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
     assert_eq!(session.machine().reveal_holds(), RevealHolds::POINTER);
 
@@ -378,12 +344,7 @@ fn drop_close_fence_share_preview_and_explicit_open_are_distinct_holds() {
     assert_eq!(preview.machine().phase(), NotchPhase::ExpandedNotch);
     preview.dispatch(PlatformEvent::PointerEnteredNotch);
     assert_eq!(preview.machine().reveal_holds(), RevealHolds::POINTER);
-    assert!(
-        preview
-            .platform()
-            .pending_timer(TimerKind::PreviewToggle)
-            .is_none()
-    );
+    assert!(preview.deadline(TimerKind::PreviewToggle).is_none());
 
     // Drop hold blocks collapse; staging the dropped files replaces it with the staged hold.
     let mut drop = session();
@@ -393,9 +354,7 @@ fn drop_close_fence_share_preview_and_explicit_open_are_distinct_holds() {
     drop.dispatch(PlatformEvent::PointerEnteredNotch);
     drop.dispatch(PlatformEvent::PointerLeftNotch);
     assert!(
-        drop.platform()
-            .pending_timer(TimerKind::HoverLeave)
-            .is_none(),
+        drop.deadline(TimerKind::HoverLeave).is_none(),
         "the active drop hold blocks collapse"
     );
     drop.dispatch(PlatformEvent::DropFilesDropped {
@@ -424,20 +383,10 @@ fn drop_close_fence_share_preview_and_explicit_open_are_distinct_holds() {
     );
     fenced.dispatch(PlatformEvent::PointerLeftNotch);
     assert_eq!(fenced.machine().reveal_holds(), RevealHolds::CLOSE_FENCE);
-    assert!(
-        fenced
-            .platform()
-            .pending_timer(TimerKind::HoverLeave)
-            .is_none()
-    );
+    assert!(fenced.deadline(TimerKind::HoverLeave).is_none());
     fenced.dispatch(PlatformEvent::SetCloseFence { fenced: false });
     assert_eq!(fenced.machine().reveal_holds(), RevealHolds::NONE);
-    assert!(
-        fenced
-            .platform()
-            .pending_timer(TimerKind::HoverLeave)
-            .is_some()
-    );
+    assert!(fenced.deadline(TimerKind::HoverLeave).is_some());
     fire(&mut fenced, TimerKind::HoverLeave);
     assert_eq!(fenced.machine().phase(), NotchPhase::WarmDormant);
 
@@ -458,12 +407,7 @@ fn drop_close_fence_share_preview_and_explicit_open_are_distinct_holds() {
         .expect("active share session");
     share.dispatch(PlatformEvent::ShareCompleted { session_id });
     assert_eq!(share.machine().reveal_holds(), RevealHolds::NONE);
-    assert!(
-        share
-            .platform()
-            .pending_timer(TimerKind::HoverLeave)
-            .is_some()
-    );
+    assert!(share.deadline(TimerKind::HoverLeave).is_some());
     fire(&mut share, TimerKind::HoverLeave);
     assert_eq!(share.machine().phase(), NotchPhase::WarmDormant);
 }
@@ -496,12 +440,7 @@ fn force_deep_dormant_fence_survives_parked_rearm_until_a_real_leave() {
         session.machine().dismissal_fence(),
         DismissalFence::UntilPointerLeaves
     );
-    assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::SyntheticHoverEnter)
-            .is_none()
-    );
+    assert!(session.deadline(TimerKind::SyntheticHoverEnter).is_none());
     assert_eq!(session.machine().surface_state(), SurfaceState::Released);
 
     // The real leave clears the fence and allows the next parked-cursor wake.
@@ -511,12 +450,7 @@ fn force_deep_dormant_fence_survives_parked_rearm_until_a_real_leave() {
         pointer_inside: true,
     });
     assert_eq!(session.machine().surface_state(), SurfaceState::Prewarmed);
-    assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::SyntheticHoverEnter)
-            .is_some()
-    );
+    assert!(session.deadline(TimerKind::SyntheticHoverEnter).is_some());
     fire(&mut session, TimerKind::SyntheticHoverEnter);
     assert_eq!(session.machine().reveal_holds(), RevealHolds::POINTER);
     fire(&mut session, TimerKind::HoverEnter);
@@ -578,10 +512,7 @@ fn settings_open_from_deep_keeps_deep_phase_and_released_surface() {
     assert_eq!(session.machine().phase(), NotchPhase::DeepDormant);
     assert_eq!(session.machine().surface_state(), SurfaceState::Released);
     assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::DeepDormant)
-            .is_none(),
+        session.deadline(TimerKind::DeepDormant).is_none(),
         "DeepDormant has no quiet deadline"
     );
 }
@@ -592,12 +523,7 @@ fn preview_hold_is_cleared_by_its_own_deadline_and_fences_the_parked_cursor() {
     session.dispatch(PlatformEvent::PreviewNotch { duration_ms: 1000 });
     assert_eq!(session.machine().reveal_holds(), RevealHolds::PREVIEW);
     assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
-    assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::PreviewToggle)
-            .is_some()
-    );
+    assert!(session.deadline(TimerKind::PreviewToggle).is_some());
 
     // The preview deadline collapses without a pointer hold and leaves no dismissal fence
     // because the pointer was never inside.
@@ -633,67 +559,69 @@ fn walk_reveal_holds_and_surface(mut seed: u64) {
 
     for step in 0..STEPS {
         let roll = next_u32() % 100;
-        let event = match roll {
-            0..=8 => PlatformEvent::PointerEnteredNotch,
-            9..=15 => PlatformEvent::PointerLeftNotch,
-            16..=21 => PlatformEvent::PointerWakeArmed {
+        let event: Option<PlatformEvent> = match roll {
+            0..=8 => Some(PlatformEvent::PointerEnteredNotch),
+            9..=15 => Some(PlatformEvent::PointerLeftNotch),
+            16..=21 => Some(PlatformEvent::PointerWakeArmed {
                 pointer_inside: next_u32() & 1 == 0,
-            },
-            22..=27 => PlatformEvent::ToggleNotch,
-            28..=31 => PlatformEvent::EscapePressed,
-            32..=35 => PlatformEvent::PreviewNotch { duration_ms: 400 },
-            36..=41 => PlatformEvent::SettingsOpened,
-            42..=47 => PlatformEvent::SettingsClosed,
-            48..=51 => PlatformEvent::SetCloseFence {
+            }),
+            22..=27 => Some(PlatformEvent::ToggleNotch),
+            28..=31 => Some(PlatformEvent::EscapePressed),
+            32..=35 => Some(PlatformEvent::PreviewNotch { duration_ms: 400 }),
+            36..=41 => Some(PlatformEvent::SettingsOpened),
+            42..=47 => Some(PlatformEvent::SettingsClosed),
+            48..=51 => Some(PlatformEvent::SetCloseFence {
                 fenced: next_u32() & 1 == 0,
-            },
-            52..=57 => PlatformEvent::DropSessionChanged {
+            }),
+            52..=57 => Some(PlatformEvent::DropSessionChanged {
                 active: next_u32() & 1 == 0,
                 zone: if next_u32() & 1 == 0 {
                     Some(DropZone::Shelf)
                 } else {
                     Some(DropZone::AirDrop)
                 },
-            },
-            58..=61 => PlatformEvent::DropFilesDropped {
+            }),
+            58..=61 => Some(PlatformEvent::DropFilesDropped {
                 zone: if next_u32() & 1 == 0 {
                     DropZone::AirDrop
                 } else {
                     DropZone::Shelf
                 },
                 paths: vec![PathBuf::from(format!("/tmp/glance-walk-{step}.pdf"))],
-            },
-            62..=65 => PlatformEvent::ShelfTextsPasted {
+            }),
+            62..=65 => Some(PlatformEvent::ShelfTextsPasted {
                 texts: vec![format!("walk text {step}")],
-            },
-            66..=69 => PlatformEvent::DropPayloadRejected {
+            }),
+            66..=69 => Some(PlatformEvent::DropPayloadRejected {
                 zone: DropZone::AirDrop,
                 message: String::from("rejected"),
-            },
-            70..=74 => PlatformEvent::MediaActivityChanged {
+            }),
+            70..=74 => Some(PlatformEvent::MediaActivityChanged {
                 active: next_u32() & 1 == 0,
-            },
-            75..=77 => PlatformEvent::FullscreenStateChanged(vec![DisplayFullscreenState {
-                display_uuid: "MACBOOK-UUID".into(),
-                is_fullscreen: true,
-                app_bundle_ids: vec!["com.apple.Safari".into()],
-            }]),
-            78..=80 => PlatformEvent::FullscreenStateChanged(Vec::new()),
-            81..=84 => PlatformEvent::DisplaysChanged(Vec::new()),
-            85..=89 => PlatformEvent::DisplaysChanged(vec![macbook_display()]),
-            90..=92 => PlatformEvent::ForceDeepDormant,
+            }),
+            75..=77 => Some(PlatformEvent::FullscreenStateChanged(vec![
+                DisplayFullscreenState {
+                    display_uuid: "MACBOOK-UUID".into(),
+                    is_fullscreen: true,
+                    app_bundle_ids: vec!["com.apple.Safari".into()],
+                },
+            ])),
+            78..=80 => Some(PlatformEvent::FullscreenStateChanged(Vec::new())),
+            81..=84 => Some(PlatformEvent::DisplaysChanged(Vec::new())),
+            85..=89 => Some(PlatformEvent::DisplaysChanged(vec![macbook_display()])),
+            90..=92 => Some(PlatformEvent::ForceDeepDormant),
             93..=96 => {
                 if let Some(id) = session.machine().share().active_session_id() {
-                    match next_u32() % 3 {
+                    Some(match next_u32() % 3 {
                         0 => PlatformEvent::ShareCompleted { session_id: id },
                         1 => PlatformEvent::ShareCancelled { session_id: id },
                         _ => PlatformEvent::ShareFailed {
                             session_id: id,
                             reason: String::from("walk"),
                         },
-                    }
+                    })
                 } else {
-                    PlatformEvent::ToggleNotch
+                    Some(PlatformEvent::ToggleNotch)
                 }
             }
             _ => {
@@ -706,33 +634,32 @@ fn walk_reveal_holds_and_surface(mut seed: u64) {
                     TimerKind::PreviewToggle,
                 ];
                 let kind = kinds[(next_u32() as usize) % kinds.len()];
-                if next_u32() & 1 == 0 {
-                    if let Some(event) = session.platform_mut().fire_timer(kind) {
-                        event
-                    } else {
-                        common::stale_timer_event(session.platform(), kind, next_u32() % 7)
-                    }
+                if session.fire_deadline(kind) {
+                    None
                 } else {
-                    common::stale_timer_event(session.platform(), kind, next_u32() % 7)
+                    continue;
                 }
             }
         };
 
-        session.dispatch(event.clone());
-        assert_reveal_and_surface_invariants(&session, step, &event);
+        let event_label = format!("{event:?}");
+        if let Some(event) = event {
+            session.dispatch(event);
+        }
+        assert_reveal_and_surface_invariants(&session, step, &event_label);
     }
 }
 
 fn assert_reveal_and_surface_invariants(
     session: &NotchSession<FakePlatform>,
     step: u32,
-    event: &PlatformEvent,
+    event: &str,
 ) {
     let m = session.machine();
     let p = session.platform();
     let holds = m.reveal_holds();
     let context = format!(
-        "step {step} after {event:?}: phase={:?} surface={:?} holds={holds:?}",
+        "step {step} after {event}: phase={:?} surface={:?} holds={holds:?}",
         m.phase(),
         m.surface_state()
     );
@@ -860,7 +787,7 @@ fn assert_reveal_and_surface_invariants(
             !p.passive_edge_monitor_enabled(),
             "{context}: suspended monitor"
         );
-        assert!(p.pending_timers().is_empty(), "{context}: suspended timers");
+        assert!(m.deadlines().is_empty(), "{context}: suspended deadlines");
         assert!(p.gpu_parked() && !p.overlay_visible(), "{context}");
     }
 

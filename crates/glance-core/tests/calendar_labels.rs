@@ -276,7 +276,6 @@ fn calendar_state_scene_helpers_select_days_and_preserve_the_snapshot() {
         Some("24")
     );
     assert!(state.revision() > before);
-    assert!(!state.has_pending_timer());
 
     state.select_day_for_scene(4);
     assert_eq!(state.selected_day(), 4);

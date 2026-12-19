@@ -1,12 +1,10 @@
 use std::path::PathBuf;
-use std::time::Duration;
 
 use crate::battery::BatterySnapshot;
 use crate::calendar::{CalendarAuthStatus, CalendarWeekRequest, CalendarWeekSnapshot};
 use crate::config::AppConfig;
 use crate::display::{DisplayFullscreenState, DisplayGeometry, Rect};
 use crate::drop::DropZone;
-use crate::effect::Attempt;
 use crate::machine::NotchTab;
 use crate::media::{DecodedArtwork, MediaCommand, MediaIdentity, MediaProvider, MediaTrack};
 use crate::media_adapter::MediaHelperInfo;
@@ -36,6 +34,39 @@ pub enum TimerKind {
     BatteryAlertDismiss,
     /// One-shot auto-collapse at the end of a Settings "Preview" reveal.
     PreviewToggle,
+}
+
+impl TimerKind {
+    /// Every deadline kind owned by the core, in stable iteration order.
+    pub const ALL: [Self; 9] = [
+        Self::HoverEnter,
+        Self::SyntheticHoverEnter,
+        Self::HoverLeave,
+        Self::DeepDormant,
+        Self::GpuRelease,
+        Self::CalendarMidnightRollover,
+        Self::MediaPauseIdleGrace,
+        Self::BatteryAlertDismiss,
+        Self::PreviewToggle,
+    ];
+
+    /// Number of deadline slots in the core deadline table.
+    pub const COUNT: usize = Self::ALL.len();
+
+    /// Stable table index for this deadline kind.
+    pub const fn index(self) -> usize {
+        match self {
+            Self::HoverEnter => 0,
+            Self::SyntheticHoverEnter => 1,
+            Self::HoverLeave => 2,
+            Self::DeepDormant => 3,
+            Self::GpuRelease => 4,
+            Self::CalendarMidnightRollover => 5,
+            Self::MediaPauseIdleGrace => 6,
+            Self::BatteryAlertDismiss => 7,
+            Self::PreviewToggle => 8,
+        }
+    }
 }
 
 /// Overlay pointer hit-testing policy emitted across the `PlatformBridge` seam.
@@ -146,8 +177,6 @@ pub enum PlatformEvent {
     /// Settings stopped being frontmost-modal: its window closed, or it lost key to another
     /// app (the window may still be open behind). The notch wake monitor is armed again.
     SettingsClosed,
-    /// A previously scheduled one-shot timer fired with its fencing [`Attempt`].
-    TimerFired { kind: TimerKind, attempt: Attempt },
     /// An action dispatched from the native macOS menu bar status item (or shortcut).
     TrayAction(TrayAction),
     /// User preferences updated (e.g. from Settings); diffed and applied dynamically.
@@ -390,14 +419,6 @@ pub enum PlatformCommand {
     /// belongs to a hover-expanded notch. Registration never takes keyboard focus; it only
     /// routes the chord to the Shelf while the pointer is over the open notch.
     SetShelfPasteShortcut { enabled: bool },
-    /// Schedule a one-shot attempt-fenced timer (zero polling when idle).
-    ScheduleTimer {
-        kind: TimerKind,
-        attempt: Attempt,
-        delay: Duration,
-    },
-    /// Cancel any pending timer of `kind`.
-    CancelTimer { kind: TimerKind },
     /// Immediately update live overlay capture exclusion and tray checkmark state.
     SetExcludeFromCapture { excluded: bool },
     /// Dynamically show or hide the native macOS menu bar status item without restart.
@@ -519,7 +540,6 @@ pub trait PlatformBridge {
 pub struct FakePlatform {
     displays: Vec<DisplayGeometry>,
     commands: Vec<PlatformCommand>,
-    pending_timers: Vec<(TimerKind, Attempt, Duration)>,
     overlay_visible: bool,
     gpu_parked: bool,
     surface_warm: bool,
@@ -551,7 +571,6 @@ impl FakePlatform {
         Self {
             displays,
             commands: Vec::new(),
-            pending_timers: Vec::new(),
             overlay_visible: false,
             gpu_parked: false,
             surface_warm: false,
@@ -632,18 +651,6 @@ impl FakePlatform {
         self.cache_trim_count
     }
 
-    pub fn pending_timers(&self) -> &[(TimerKind, Attempt, Duration)] {
-        &self.pending_timers
-    }
-
-    pub fn pending_timer(&self, kind: TimerKind) -> Option<(Attempt, Duration)> {
-        self.pending_timers
-            .iter()
-            .rev()
-            .find(|(k, _, _)| *k == kind)
-            .map(|(_, attempt, delay)| (*attempt, *delay))
-    }
-
     pub const fn exclude_from_capture(&self) -> bool {
         self.exclude_from_capture
     }
@@ -672,17 +679,6 @@ impl FakePlatform {
     pub const fn quit_requested(&self) -> bool {
         self.quit_requested
     }
-
-    /// Consumes a pending one-shot timer of `kind`, producing the `TimerFired` event that a
-    /// real OS timer scheduler would deliver when its deadline expires.
-    pub fn fire_timer(&mut self, kind: TimerKind) -> Option<PlatformEvent> {
-        let idx = self
-            .pending_timers
-            .iter()
-            .rposition(|(k, _, _)| *k == kind)?;
-        let (_, attempt, _) = self.pending_timers.remove(idx);
-        Some(PlatformEvent::TimerFired { kind, attempt })
-    }
 }
 
 impl PlatformBridge for FakePlatform {
@@ -692,17 +688,6 @@ impl PlatformBridge for FakePlatform {
 
     fn execute(&mut self, command: PlatformCommand) {
         match &command {
-            PlatformCommand::ScheduleTimer {
-                kind,
-                attempt,
-                delay,
-            } => {
-                self.pending_timers.retain(|(k, _, _)| k != kind);
-                self.pending_timers.push((*kind, *attempt, *delay));
-            }
-            PlatformCommand::CancelTimer { kind } => {
-                self.pending_timers.retain(|(k, _, _)| k != kind);
-            }
             PlatformCommand::ResizeOverlay { width, height } => {
                 self.overlay_size = Some((*width, *height));
             }

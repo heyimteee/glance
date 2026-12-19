@@ -343,17 +343,16 @@ fn the_default_week_does_not_jump_at_the_week_boundary() {
     let after_boundary = WEEK_START_UTC + 7 * DAY + 60; // Monday 00:01
     harness.set_now(after_boundary);
     let fetches_before = harness.fetches().len();
-    let fired = {
+    {
         let mut session = harness
             .session
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        session
-            .platform_mut()
-            .fire_timer(TimerKind::CalendarMidnightRollover)
-            .expect("the loaded week schedules one midnight rollover")
-    };
-    harness.dispatch(fired);
+        assert!(
+            session.fire_deadline(TimerKind::CalendarMidnightRollover),
+            "the loaded week schedules one midnight rollover"
+        );
+    }
     assert!(
         harness.wait_for(Duration::from_secs(2), |harness| harness.fetches().len()
             > fetches_before),
@@ -387,17 +386,16 @@ fn midnight_keeps_the_same_calendar_week_on_screen_across_the_boundary() {
     let after_boundary = WEEK_START_UTC + 7 * DAY + 60; // Monday 00:01
     harness.set_now(after_boundary);
     let fetches_before = harness.fetches().len();
-    let fired = {
+    {
         let mut session = harness
             .session
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        session
-            .platform_mut()
-            .fire_timer(TimerKind::CalendarMidnightRollover)
-            .expect("the loaded week schedules one midnight rollover")
-    };
-    harness.dispatch(fired);
+        assert!(
+            session.fire_deadline(TimerKind::CalendarMidnightRollover),
+            "the loaded week schedules one midnight rollover"
+        );
+    }
     assert!(
         harness.wait_for(Duration::from_secs(2), |harness| harness.fetches().len()
             > fetches_before),
@@ -414,17 +412,16 @@ fn midnight_keeps_the_same_calendar_week_on_screen_across_the_boundary() {
     // week; the absolute anchor must still query and show the same one.
     harness.set_now(WEEK_START_UTC + 14 * DAY + 60);
     let fetches_before = harness.fetches().len();
-    let fired = {
+    {
         let mut session = harness
             .session
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        session
-            .platform_mut()
-            .fire_timer(TimerKind::CalendarMidnightRollover)
-            .expect("the refreshed week schedules the next midnight")
-    };
-    harness.dispatch(fired);
+        assert!(
+            session.fire_deadline(TimerKind::CalendarMidnightRollover),
+            "the refreshed week schedules the next midnight"
+        );
+    }
     assert!(
         harness.wait_for(Duration::from_secs(2), |harness| harness.fetches().len()
             > fetches_before),

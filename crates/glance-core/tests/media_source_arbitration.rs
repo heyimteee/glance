@@ -279,10 +279,7 @@ fn pausing_native_player_hands_selection_to_still_playing_system_source() {
     assert!(session.machine().media().is_playing());
     assert_eq!(session.machine().phase(), NotchPhase::CompactPill);
     assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::MediaPauseIdleGrace)
-            .is_none(),
+        session.deadline(TimerKind::MediaPauseIdleGrace).is_none(),
         "handoff to a playing system source must cancel the native pause grace"
     );
 }
@@ -322,12 +319,7 @@ fn clearing_native_source_falls_back_to_playing_system_source() {
     });
     assert!(session.machine().media().track().is_none());
     assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
-    assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::MediaPauseIdleGrace)
-            .is_none()
-    );
+    assert!(session.deadline(TimerKind::MediaPauseIdleGrace).is_none());
 }
 
 #[test]
@@ -382,7 +374,7 @@ fn unknown_system_source_is_selectable_with_generic_label_and_zero_extra_timers(
     assert_eq!(track.resolved_source_label(), "Now Playing");
     assert_eq!(track.resolved_bundle_id(), None);
     assert_eq!(session.machine().phase(), NotchPhase::CompactPill);
-    assert!(session.platform().pending_timers().is_empty());
+    assert!(session.machine().deadlines().is_empty());
 }
 
 #[test]

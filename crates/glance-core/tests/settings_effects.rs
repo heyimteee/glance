@@ -4,6 +4,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use glance_core::clock::CoreTime;
 use glance_core::config::{AppConfig, FullscreenAutoHide};
 use glance_core::machine::NotchMachine;
 use glance_core::platform::PlatformEvent;
@@ -38,7 +39,10 @@ fn settings_edits_reach_the_notch_machine_with_the_spec_values() {
     });
 
     let mut machine = NotchMachine::new(config.notch_config());
-    machine.handle(PlatformEvent::ConfigUpdated(Box::new(config.clone())));
+    machine.step(
+        PlatformEvent::ConfigUpdated(Box::new(config.clone())),
+        CoreTime::ZERO,
+    );
     let applied = machine.app_config();
 
     assert_eq!(applied.hover_delay_ms, 450);

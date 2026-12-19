@@ -36,25 +36,12 @@ fn tray_toggle_glance_expands_and_collapses_and_cancels_pending_timers() {
 
     // Pending hover timer gets cancelled cleanly when toggling from the menu bar.
     session.dispatch(PlatformEvent::PointerEnteredNotch);
-    assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::HoverEnter)
-            .is_some()
-    );
+    assert!(session.deadline(TimerKind::HoverEnter).is_some());
     session.platform_mut().clear_commands();
 
     session.dispatch(PlatformEvent::TrayAction(TrayAction::ToggleGlance));
     assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
-    assert!(session.platform().pending_timers().is_empty());
-    assert!(
-        session
-            .platform()
-            .commands()
-            .contains(&PlatformCommand::CancelTimer {
-                kind: TimerKind::HoverEnter
-            })
-    );
+    assert!(session.machine().deadlines().is_empty());
     assert!(
         !session
             .platform()
@@ -67,32 +54,18 @@ fn tray_toggle_glance_expands_and_collapses_and_cancels_pending_timers() {
     session.platform_mut().clear_commands();
     session.dispatch(PlatformEvent::TrayAction(TrayAction::ToggleGlance));
     assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
-    assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::HoverEnter)
-            .is_none()
-    );
-    assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::HoverLeave)
-            .is_none()
-    );
+    assert!(session.deadline(TimerKind::HoverEnter).is_none());
+    assert!(session.deadline(TimerKind::HoverLeave).is_none());
     assert_eq!(
-        session
-            .platform()
-            .pending_timer(TimerKind::DeepDormant)
-            .map(|(_, d)| d),
+        session.deadline_delay(TimerKind::DeepDormant),
         Some(Duration::from_secs(60))
     );
 
     // Toggling from DeepDormant also wakes and unparks cleanly into ExpandedNotch.
-    let deep = session
-        .platform_mut()
-        .fire_timer(TimerKind::DeepDormant)
-        .expect("enter deep dormant");
-    session.dispatch(deep);
+    assert!(
+        session.fire_deadline(TimerKind::DeepDormant),
+        "enter deep dormant"
+    );
     assert_eq!(session.machine().phase(), NotchPhase::DeepDormant);
     assert!(session.platform().gpu_parked());
 
@@ -192,26 +165,13 @@ fn tray_quit_cancels_in_flight_timers_and_requests_clean_exit() {
         FakePlatform::new(vec![macbook_display()]),
     );
     session.dispatch(PlatformEvent::PointerEnteredNotch);
-    assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::HoverEnter)
-            .is_some()
-    );
+    assert!(session.deadline(TimerKind::HoverEnter).is_some());
     session.platform_mut().clear_commands();
 
     session.dispatch(PlatformEvent::TrayAction(TrayAction::Quit));
     assert!(session.platform().quit_requested());
-    assert!(session.platform().pending_timers().is_empty());
-    assert_eq!(
-        session.platform().commands(),
-        &[
-            PlatformCommand::CancelTimer {
-                kind: TimerKind::HoverEnter
-            },
-            PlatformCommand::QuitApp,
-        ]
-    );
+    assert!(session.machine().deadlines().is_empty());
+    assert_eq!(session.platform().commands(), &[PlatformCommand::QuitApp]);
 }
 
 #[test]
@@ -258,9 +218,8 @@ fn config_update_toggles_menu_bar_icon_capture_exclusion_and_hover_delay_dynamic
 
     // New hover delay applies immediately without restarting.
     session.dispatch(PlatformEvent::PointerEnteredNotch);
-    let (_, delay) = session
-        .platform()
-        .pending_timer(TimerKind::HoverEnter)
+    let delay = session
+        .deadline_delay(TimerKind::HoverEnter)
         .expect("hover timer scheduled");
     assert_eq!(delay, Duration::from_millis(125));
 }
@@ -340,11 +299,13 @@ fn config_update_dynamically_reschedules_deep_dormant_timeout_and_zero_parks_imm
         },
         FakePlatform::new(vec![macbook_display()]),
     );
-    let (old_attempt, old_delay) = session
-        .platform()
-        .pending_timer(TimerKind::DeepDormant)
-        .expect("initial 60s deep-dormant timer");
-    assert_eq!(old_delay, Duration::from_secs(60));
+    let old_deadline = session
+        .deadline(TimerKind::DeepDormant)
+        .expect("initial 60s deep-dormant deadline");
+    assert_eq!(
+        session.deadline_delay(TimerKind::DeepDormant),
+        Some(Duration::from_secs(60))
+    );
     session.platform_mut().clear_commands();
 
     let shorter = AppConfig {
@@ -353,12 +314,14 @@ fn config_update_dynamically_reschedules_deep_dormant_timeout_and_zero_parks_imm
     };
     session.dispatch(PlatformEvent::ConfigUpdated(Box::new(shorter.clone())));
 
-    let (new_attempt, new_delay) = session
-        .platform()
-        .pending_timer(TimerKind::DeepDormant)
-        .expect("rescheduled 15s deep-dormant timer");
-    assert_ne!(old_attempt, new_attempt);
-    assert_eq!(new_delay, Duration::from_secs(15));
+    let new_deadline = session
+        .deadline(TimerKind::DeepDormant)
+        .expect("rescheduled 15s deep-dormant deadline");
+    assert_ne!(old_deadline, new_deadline);
+    assert_eq!(
+        session.deadline_delay(TimerKind::DeepDormant),
+        Some(Duration::from_secs(15))
+    );
     assert!(
         session
             .platform()
@@ -374,5 +337,5 @@ fn config_update_dynamically_reschedules_deep_dormant_timeout_and_zero_parks_imm
     session.dispatch(PlatformEvent::ConfigUpdated(Box::new(immediate)));
     assert_eq!(session.machine().phase(), NotchPhase::DeepDormant);
     assert!(session.platform().gpu_parked());
-    assert!(session.platform().pending_timers().is_empty());
+    assert!(session.machine().deadlines().is_empty());
 }

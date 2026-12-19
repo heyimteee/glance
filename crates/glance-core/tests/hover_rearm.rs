@@ -47,33 +47,32 @@ fn armed_with_pointer_inside_synthesizes_entry_after_debounce_then_hover_delay_o
     });
     assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
     assert!(!session.machine().is_hovered());
-    let (synthetic_attempt, synthetic_delay) = session
-        .platform()
-        .pending_timer(TimerKind::SyntheticHoverEnter)
+    let synthetic_deadline = session
+        .deadline(TimerKind::SyntheticHoverEnter)
         .expect("inside re-arm must debounce a synthetic entry");
+    let synthetic_delay = session
+        .deadline_delay(TimerKind::SyntheticHoverEnter)
+        .expect("inside re-arm delay");
     assert_eq!(synthetic_delay, SYNTHETIC_HOVER_DEBOUNCE);
-    assert_ne!(synthetic_attempt.0, 0);
+    assert!(synthetic_deadline.as_secs_f64() > 0.0);
 
-    let synthetic = session
-        .platform_mut()
-        .fire_timer(TimerKind::SyntheticHoverEnter)
-        .expect("synthetic entry fires");
-    session.dispatch(synthetic);
+    assert!(
+        session.fire_deadline(TimerKind::SyntheticHoverEnter),
+        "synthetic entry fires"
+    );
     assert!(
         session.machine().is_hovered(),
         "synthetic entry marks the pointer hovered"
     );
-    let (_, hover_delay) = session
-        .platform()
-        .pending_timer(TimerKind::HoverEnter)
+    let hover_delay = session
+        .deadline_delay(TimerKind::HoverEnter)
         .expect("synthetic entry starts the normal hover delay");
     assert_eq!(hover_delay, Duration::from_millis(100));
 
-    let hover = session
-        .platform_mut()
-        .fire_timer(TimerKind::HoverEnter)
-        .expect("normal hover delay fires");
-    session.dispatch(hover);
+    assert!(
+        session.fire_deadline(TimerKind::HoverEnter),
+        "normal hover delay fires"
+    );
     assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
 }
 
@@ -83,19 +82,11 @@ fn synthetic_entry_is_cancelled_when_the_pointer_leaves_before_the_debounce() {
     session.dispatch(PlatformEvent::PointerWakeArmed {
         pointer_inside: true,
     });
-    assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::SyntheticHoverEnter)
-            .is_some()
-    );
+    assert!(session.deadline(TimerKind::SyntheticHoverEnter).is_some());
 
     session.dispatch(PlatformEvent::PointerLeftNotch);
     assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::SyntheticHoverEnter)
-            .is_none(),
+        session.deadline(TimerKind::SyntheticHoverEnter).is_none(),
         "leaving must cancel a pending synthetic entry"
     );
     assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
@@ -121,10 +112,7 @@ fn deliberate_escape_dismissal_fences_the_parked_cursor_rearm_but_not_a_real_ent
         pointer_inside: true,
     });
     assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::SyntheticHoverEnter)
-            .is_none(),
+        session.deadline(TimerKind::SyntheticHoverEnter).is_none(),
         "a deliberate dismissal fences the synthetic parked-cursor entry"
     );
 
@@ -134,10 +122,7 @@ fn deliberate_escape_dismissal_fences_the_parked_cursor_rearm_but_not_a_real_ent
     session.dispatch(PlatformEvent::PointerEnteredNotch);
     assert!(session.machine().is_hovered());
     assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::HoverEnter)
-            .is_some(),
+        session.deadline(TimerKind::HoverEnter).is_some(),
         "a genuine entry after the cursor left must open the notch"
     );
 
@@ -162,24 +147,14 @@ fn arming_outside_clears_the_dismissal_fence() {
     session.dispatch(PlatformEvent::PointerWakeArmed {
         pointer_inside: false,
     });
-    assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::SyntheticHoverEnter)
-            .is_none()
-    );
+    assert!(session.deadline(TimerKind::SyntheticHoverEnter).is_none());
 
     session.dispatch(PlatformEvent::PointerEnteredNotch);
     assert!(
         session.machine().is_hovered(),
         "an outside re-arm releases the fence so a real entry works"
     );
-    assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::HoverEnter)
-            .is_some()
-    );
+    assert!(session.deadline(TimerKind::HoverEnter).is_some());
 }
 
 #[test]
@@ -197,12 +172,7 @@ fn a_phase_transition_resets_hovered_so_stale_hover_cannot_suppress_the_next_ope
     // Hover the pill; the hover timer is armed while the pointer stays inside.
     session.dispatch(PlatformEvent::PointerEnteredNotch);
     assert!(session.machine().is_hovered());
-    assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::HoverEnter)
-            .is_some()
-    );
+    assert!(session.deadline(TimerKind::HoverEnter).is_some());
 
     // Media stops before the timer fires: the transition into WarmDormant must reset hover
     // state so a stale `hovered = true` cannot swallow the next pointer entry.
@@ -213,10 +183,7 @@ fn a_phase_transition_resets_hovered_so_stale_hover_cannot_suppress_the_next_ope
     session.dispatch(PlatformEvent::PointerEnteredNotch);
     assert!(session.machine().is_hovered());
     assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::HoverEnter)
-            .is_some(),
+        session.deadline(TimerKind::HoverEnter).is_some(),
         "the next open must not be suppressed by stale hover state"
     );
 }
@@ -227,28 +194,12 @@ fn expanding_clears_the_dismissal_fence_and_synthetic_timer() {
     session.dispatch(PlatformEvent::PointerWakeArmed {
         pointer_inside: true,
     });
-    assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::SyntheticHoverEnter)
-            .is_some()
-    );
+    assert!(session.deadline(TimerKind::SyntheticHoverEnter).is_some());
 
     // An explicit open wins over the debounce and leaves no synthetic timer behind.
     session.dispatch(PlatformEvent::ToggleNotch);
     assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
-    assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::SyntheticHoverEnter)
-            .is_none()
-    );
-    assert!(session.platform().commands().iter().any(|c| matches!(
-        c,
-        PlatformCommand::CancelTimer {
-            kind: TimerKind::SyntheticHoverEnter
-        }
-    )));
+    assert!(session.deadline(TimerKind::SyntheticHoverEnter).is_none());
 }
 
 #[test]
@@ -281,10 +232,7 @@ fn fullscreen_policy_can_keep_a_parked_cursor_quiet() {
         pointer_inside: true,
     });
     assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::SyntheticHoverEnter)
-            .is_none(),
+        session.deadline(TimerKind::SyntheticHoverEnter).is_none(),
         "fullscreen auto-hide must not synthesize an open under a parked cursor"
     );
 
@@ -293,12 +241,7 @@ fn fullscreen_policy_can_keep_a_parked_cursor_quiet() {
         session.machine().is_hovered(),
         "a real move into the band still starts the normal hover open"
     );
-    assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::HoverEnter)
-            .is_some()
-    );
+    assert!(session.deadline(TimerKind::HoverEnter).is_some());
 }
 
 #[test]
@@ -319,10 +262,7 @@ fn fullscreen_default_still_opens_under_a_parked_cursor() {
         pointer_inside: true,
     });
     assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::SyntheticHoverEnter)
-            .is_some(),
+        session.deadline(TimerKind::SyntheticHoverEnter).is_some(),
         "the default policy synthesizes the parked-cursor hover"
     );
 }
@@ -338,11 +278,10 @@ fn fullscreen_released_warm_shell_prewarms_on_hover() {
             app_bundle_ids: vec!["com.apple.Safari".into()],
         },
     ]));
-    let fired = session
-        .platform_mut()
-        .fire_timer(TimerKind::GpuRelease)
-        .expect("the GPU release timer is armed after collapse");
-    session.dispatch(fired);
+    assert!(
+        session.fire_deadline(TimerKind::GpuRelease),
+        "the GPU release timer is armed after collapse"
+    );
     assert!(session.platform().gpu_parked());
     session.platform_mut().clear_commands();
 
@@ -373,16 +312,14 @@ fn one_hundred_hover_cycles_all_open_and_return_to_dormant_without_stale_state()
     for trial in 0..100 {
         session.dispatch(PlatformEvent::PointerEnteredNotch);
         assert!(session.machine().is_hovered(), "trial {trial}");
-        let (_, delay) = session
-            .platform()
-            .pending_timer(TimerKind::HoverEnter)
+        let delay = session
+            .deadline_delay(TimerKind::HoverEnter)
             .unwrap_or_else(|| panic!("trial {trial}: no hover timer"));
         assert_eq!(delay, Duration::from_millis(100));
-        let fired = session
-            .platform_mut()
-            .fire_timer(TimerKind::HoverEnter)
-            .expect("hover timer fires");
-        session.dispatch(fired);
+        assert!(
+            session.fire_deadline(TimerKind::HoverEnter),
+            "hover timer fires"
+        );
         assert_eq!(
             session.machine().phase(),
             NotchPhase::ExpandedNotch,
@@ -397,10 +334,7 @@ fn one_hundred_hover_cycles_all_open_and_return_to_dormant_without_stale_state()
         );
         assert!(!session.machine().is_hovered(), "trial {trial}");
         assert!(
-            session
-                .platform()
-                .pending_timer(TimerKind::HoverEnter)
-                .is_none(),
+            session.deadline(TimerKind::HoverEnter).is_none(),
             "trial {trial}: no stale hover timer"
         );
     }
@@ -420,10 +354,7 @@ fn force_deep_dormant_does_not_synthesize_under_a_parked_cursor() {
         pointer_inside: true,
     });
     assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::SyntheticHoverEnter)
-            .is_none(),
+        session.deadline(TimerKind::SyntheticHoverEnter).is_none(),
         "an explicit park must stay parked under a stationary cursor"
     );
 
@@ -432,12 +363,7 @@ fn force_deep_dormant_does_not_synthesize_under_a_parked_cursor() {
     session.dispatch(PlatformEvent::PointerWakeArmed {
         pointer_inside: true,
     });
-    assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::SyntheticHoverEnter)
-            .is_some()
-    );
+    assert!(session.deadline(TimerKind::SyntheticHoverEnter).is_some());
 }
 
 // REG-025: see docs/regressions.md
@@ -449,12 +375,7 @@ fn compact_outside_rearm_cancels_a_pending_hover_reveal() {
 
     session.dispatch(PlatformEvent::PointerEnteredNotch);
     assert!(session.machine().is_hovered());
-    assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::HoverEnter)
-            .is_some()
-    );
+    assert!(session.deadline(TimerKind::HoverEnter).is_some());
 
     // A focus re-arm with the cursor outside is a leave in everything but name.
     session.dispatch(PlatformEvent::PointerWakeArmed {
@@ -462,10 +383,7 @@ fn compact_outside_rearm_cancels_a_pending_hover_reveal() {
     });
     assert!(!session.machine().is_hovered());
     assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::HoverEnter)
-            .is_none(),
+        session.deadline(TimerKind::HoverEnter).is_none(),
         "the stale reveal must be cancelled"
     );
     assert_eq!(
@@ -496,10 +414,7 @@ fn compact_rearm_inside_respects_the_dismissal_fence_until_a_real_leave() {
         pointer_inside: true,
     });
     assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::HoverEnter)
-            .is_none(),
+        session.deadline(TimerKind::HoverEnter).is_none(),
         "a parked cursor must not bypass the dismissal fence"
     );
     assert_eq!(session.machine().phase(), NotchPhase::CompactPill);
@@ -511,10 +426,5 @@ fn compact_rearm_inside_respects_the_dismissal_fence_until_a_real_leave() {
     session.dispatch(PlatformEvent::PointerWakeArmed {
         pointer_inside: true,
     });
-    assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::HoverEnter)
-            .is_some()
-    );
+    assert!(session.deadline(TimerKind::HoverEnter).is_some());
 }

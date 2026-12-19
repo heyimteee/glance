@@ -11,9 +11,9 @@ use image::imageops::FilterType;
 use image::{DynamicImage, GenericImageView, ImageReader, Limits, RgbaImage};
 use serde::{Deserialize, Serialize};
 
-use crate::effect::{Attempt, Effects, Seq};
+use crate::effect::Effects;
 use crate::media_adapter::MediaHelperInfo;
-use crate::platform::{PlatformCommand, TimerKind};
+use crate::platform::PlatformCommand;
 
 pub use crate::media_artwork::{
     ARTWORK_RECENT_CACHE_CAP, ArtworkDeliveryDedupe, ArtworkKey, ArtworkStore, FallbackCover,
@@ -775,8 +775,31 @@ struct PendingMeasurement {
     receipt_latency_secs: f64,
 }
 
+/// Pause-idle-grace deadline change requested by a media transition.
+///
+/// `MediaState` no longer stores a pending timer or protocol token; the core notch machine
+/// owns the single `MediaPauseIdleGrace` deadline slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PauseGraceAction {
+    /// Leave the existing deadline slot untouched.
+    Keep,
+    /// Ensure the deadline is armed; an already-armed deadline is not extended.
+    ArmIfUnarmed,
+    /// Cancel any pending pause-idle-grace deadline.
+    Cancel,
+}
+
+/// Result of a media transition: desired live-activity state, emitted commands, and the
+/// core-owned pause-idle-grace deadline action.
+#[derive(Debug)]
+pub(crate) struct MediaTransition {
+    pub(crate) active: bool,
+    pub(crate) effects: Effects<PlatformCommand>,
+    pub(crate) pause_grace: PauseGraceAction,
+}
+
 /// Event-driven state machine managing active media metadata, OKLCH ambient tint,
-/// pause-idle-grace dormancy fencing, transport dispatch, source arbitration, and
+/// pause-idle-grace dormancy state, transport dispatch, source arbitration, and
 /// opt-in MediaRemote mode.
 #[derive(Clone, Debug)]
 pub struct MediaState {
@@ -789,8 +812,6 @@ pub struct MediaState {
     fallback: Option<FallbackCover>,
     clock: PlaybackClock,
     pause_idle_grace: Duration,
-    pause_grace_seq: Seq,
-    pending_pause_grace: Option<Attempt>,
     universal_media_remote: bool,
     helper_info: MediaHelperInfo,
     revision: u64,
@@ -819,8 +840,6 @@ impl MediaState {
             fallback: None,
             clock: PlaybackClock::new(),
             pause_idle_grace: DEFAULT_PAUSE_IDLE_GRACE,
-            pause_grace_seq: Seq::default(),
-            pending_pause_grace: None,
             universal_media_remote,
             helper_info,
             revision: 0,
@@ -907,10 +926,6 @@ impl MediaState {
         self.pause_idle_grace = grace;
     }
 
-    pub const fn has_pending_timer(&self) -> bool {
-        self.pending_pause_grace.is_some()
-    }
-
     /// Directly configures media state for deterministic headless `--scene` snapshots.
     pub fn set_for_scene(
         &mut self,
@@ -952,12 +967,10 @@ impl MediaState {
             self.track = Some(track);
             self.refresh_accent();
         }
-        self.pending_pause_grace = None;
-        let _ = self.pause_grace_seq.next();
         self.revision = self.revision.wrapping_add(1);
     }
 
-    /// Applies an incoming playback metadata/state update and returns `(desired_media_active, effects)`.
+    /// Applies an incoming playback metadata/state update.
     ///
     /// Native Apple Music/Spotify and system Now Playing reports are stored independently and
     /// arbitrated: a playing native source beats a paused system source, a playing system
@@ -967,7 +980,7 @@ impl MediaState {
         &mut self,
         next: MediaTrack,
         currently_active: bool,
-    ) -> (bool, Effects<PlatformCommand>) {
+    ) -> MediaTransition {
         let slot = source_slot(next.provider);
         if slot == MediaSourceSlot::System
             && next.resolved_bundle_id().is_some_and(|bundle| {
@@ -977,7 +990,11 @@ impl MediaState {
                     .is_some_and(|native| native.eq_ignore_ascii_case(bundle))
             })
         {
-            return (currently_active, Effects::none());
+            return MediaTransition {
+                active: currently_active,
+                effects: Effects::none(),
+                pause_grace: PauseGraceAction::Keep,
+            };
         }
 
         // A receipt-aged update supersedes any unconsumed measurement for the same provider.
@@ -1005,7 +1022,7 @@ impl MediaState {
         measured_age_secs: f64,
         receipt_latency_secs: f64,
         currently_active: bool,
-    ) -> (bool, Effects<PlatformCommand>) {
+    ) -> MediaTransition {
         let slot = source_slot(next.provider);
         if slot == MediaSourceSlot::System
             && next.resolved_bundle_id().is_some_and(|bundle| {
@@ -1015,7 +1032,11 @@ impl MediaState {
                     .is_some_and(|native| native.eq_ignore_ascii_case(bundle))
             })
         {
-            return (currently_active, Effects::none());
+            return MediaTransition {
+                active: currently_active,
+                effects: Effects::none(),
+                pause_grace: PauseGraceAction::Keep,
+            };
         }
 
         self.pending_measurement = Some(PendingMeasurement {
@@ -1041,7 +1062,7 @@ impl MediaState {
         &mut self,
         provider: MediaProvider,
         currently_active: bool,
-    ) -> (bool, Effects<PlatformCommand>) {
+    ) -> MediaTransition {
         if self
             .pending_measurement
             .is_some_and(|pending| pending.provider == provider)
@@ -1053,13 +1074,17 @@ impl MediaState {
             MediaSourceSlot::System => self.system_source.take().is_some(),
         };
         if !removed {
-            return (currently_active, Effects::none());
+            return MediaTransition {
+                active: currently_active,
+                effects: Effects::none(),
+                pause_grace: PauseGraceAction::Keep,
+            };
         }
         self.reconcile_selection(currently_active)
     }
 
-    /// Clears the active media session (player exited or stopped) and cancels pause grace.
-    pub(crate) fn on_playback_cleared(&mut self) -> Effects<PlatformCommand> {
+    /// Clears the active media session (player exited or stopped) and requests pause-grace cancellation.
+    pub(crate) fn on_playback_cleared(&mut self) -> PauseGraceAction {
         let had_data = self.track.is_some()
             || self.artwork.has_current()
             || self.native_source.is_some()
@@ -1075,7 +1100,7 @@ impl MediaState {
         if had_data {
             self.revision = self.revision.wrapping_add(1);
         }
-        self.cancel_pause_grace()
+        PauseGraceAction::Cancel
     }
 
     /// Arbitration order: playing native > playing system > paused native > paused system.
@@ -1097,7 +1122,7 @@ impl MediaState {
             .or(system)
     }
 
-    fn reconcile_selection(&mut self, currently_active: bool) -> (bool, Effects<PlatformCommand>) {
+    fn reconcile_selection(&mut self, currently_active: bool) -> MediaTransition {
         let previous = self.track.take();
         let selected = self.select_source().cloned();
         let previous_identity = previous.as_ref().map(MediaIdentity::from_track);
@@ -1188,23 +1213,23 @@ impl MediaState {
         }
 
         let state = self.track.as_ref().map(|track| track.playback_state);
-        match state {
-            Some(PlaybackState::Playing) => (true, self.cancel_pause_grace()),
+        let (active, pause_grace) = match state {
+            Some(PlaybackState::Playing) => (true, PauseGraceAction::Cancel),
             Some(PlaybackState::Paused) => {
                 if self.pause_idle_grace.is_zero() {
-                    (false, self.cancel_pause_grace())
+                    (false, PauseGraceAction::Cancel)
                 } else if currently_active {
-                    let effects = if self.pending_pause_grace.is_none() {
-                        self.arm_pause_grace()
-                    } else {
-                        Effects::none()
-                    };
-                    (true, effects)
+                    (true, PauseGraceAction::ArmIfUnarmed)
                 } else {
-                    (false, Effects::none())
+                    (false, PauseGraceAction::Keep)
                 }
             }
-            Some(PlaybackState::Stopped) | None => (false, self.cancel_pause_grace()),
+            Some(PlaybackState::Stopped) | None => (false, PauseGraceAction::Cancel),
+        };
+        MediaTransition {
+            active,
+            effects: Effects::none(),
+            pause_grace,
         }
     }
 
@@ -1244,9 +1269,13 @@ impl MediaState {
         &mut self,
         enabled: bool,
         currently_active: bool,
-    ) -> (bool, Effects<PlatformCommand>) {
+    ) -> MediaTransition {
         if self.universal_media_remote == enabled {
-            return (currently_active, Effects::none());
+            return MediaTransition {
+                active: currently_active,
+                effects: Effects::none(),
+                pause_grace: PauseGraceAction::Keep,
+            };
         }
         self.universal_media_remote = enabled;
         self.helper_info = if enabled {
@@ -1257,7 +1286,11 @@ impl MediaState {
         self.revision = self.revision.wrapping_add(1);
         let mut effects = Effects::one(PlatformCommand::SetUniversalMediaRemote { enabled });
         if enabled {
-            return (currently_active, effects);
+            return MediaTransition {
+                active: currently_active,
+                effects,
+                pause_grace: PauseGraceAction::Keep,
+            };
         }
 
         // Disabling Browser & System Media is a real source removal: do not keep a
@@ -1269,11 +1302,19 @@ impl MediaState {
                 .as_ref()
                 .is_some_and(|track| track.provider == MediaProvider::MediaRemote);
         if !had_system {
-            return (currently_active, effects);
+            return MediaTransition {
+                active: currently_active,
+                effects,
+                pause_grace: PauseGraceAction::Keep,
+            };
         }
-        let (desired_active, reconcile_effects) = self.reconcile_selection(currently_active);
-        effects.extend(reconcile_effects);
-        (desired_active, effects)
+        let reconciliation = self.reconcile_selection(currently_active);
+        effects.extend(reconciliation.effects);
+        MediaTransition {
+            active: reconciliation.active,
+            effects,
+            pause_grace: reconciliation.pause_grace,
+        }
     }
 
     /// Stores an off-thread decoded cover for the track it was decoded for.
@@ -1328,9 +1369,9 @@ impl MediaState {
         command: MediaCommand,
         now_secs: f64,
         currently_active: bool,
-    ) -> (Option<bool>, Effects<PlatformCommand>) {
+    ) -> (Option<bool>, Effects<PlatformCommand>, PauseGraceAction) {
         let Some(track) = self.track.as_mut() else {
-            return (None, Effects::none());
+            return (None, Effects::none(), PauseGraceAction::Keep);
         };
         let provider = track.provider;
         let mut outbound = command;
@@ -1339,10 +1380,10 @@ impl MediaState {
         // event for it must not dispatch a dead command or fabricate a state.
         match command {
             MediaCommand::ToggleShuffle if track.shuffle.is_none() => {
-                return (None, Effects::none());
+                return (None, Effects::none(), PauseGraceAction::Keep);
             }
             MediaCommand::CycleRepeat if track.repeat.is_none() => {
-                return (None, Effects::none());
+                return (None, Effects::none(), PauseGraceAction::Keep);
             }
             _ => {}
         }
@@ -1414,44 +1455,22 @@ impl MediaState {
         // Keep the source slot in sync with optimistic UI state, then re-arbitrate so a
         // paused native player hands the notch over to a still-playing system source.
         self.mirror_selected_track();
-        let (desired_active, mut effects) = self.reconcile_selection(currently_active);
+        let MediaTransition {
+            active: desired_active,
+            mut effects,
+            pause_grace,
+        } = self.reconcile_selection(currently_active);
         effects.push(PlatformCommand::SendMediaCommand {
             provider,
             command: outbound,
         });
         let transition = (desired_active != currently_active).then_some(desired_active);
-        (transition, effects)
+        (transition, effects, pause_grace)
     }
 
-    /// Validates a firing `MediaPauseIdleGrace` timer against its fencing [`Attempt`].
+    /// Handles a core-owned `MediaPauseIdleGrace` deadline firing.
     /// Returns `true` when grace legitimately expired and media live activity should go dormant.
-    pub(crate) fn on_pause_grace_fired(&mut self, attempt: Attempt) -> bool {
-        if self.pending_pause_grace == Some(attempt) && !self.is_playing() {
-            self.pending_pause_grace = None;
-            true
-        } else {
-            false
-        }
-    }
-
-    fn arm_pause_grace(&mut self) -> Effects<PlatformCommand> {
-        let attempt = self.pause_grace_seq.next();
-        self.pending_pause_grace = Some(attempt);
-        Effects::one(PlatformCommand::ScheduleTimer {
-            kind: TimerKind::MediaPauseIdleGrace,
-            attempt,
-            delay: self.pause_idle_grace,
-        })
-    }
-
-    pub(crate) fn cancel_pause_grace(&mut self) -> Effects<PlatformCommand> {
-        if self.pending_pause_grace.take().is_some() {
-            let _ = self.pause_grace_seq.next();
-            Effects::one(PlatformCommand::CancelTimer {
-                kind: TimerKind::MediaPauseIdleGrace,
-            })
-        } else {
-            Effects::none()
-        }
+    pub(crate) fn on_pause_grace_fired(&mut self) -> bool {
+        !self.is_playing()
     }
 }

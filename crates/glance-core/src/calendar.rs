@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::effect::{Attempt, Effects, Seq};
-use crate::platform::{PlatformCommand, TimerKind};
+use crate::effect::Effects;
+use crate::platform::PlatformCommand;
 
 /// Number of seconds in a nominal 24-hour day.
 pub const SECONDS_PER_DAY: i64 = 86_400;
@@ -554,9 +554,10 @@ impl CalendarWeekSnapshot {
 /// Lazy, event-driven state machine for Calendar & Reminders integration.
 ///
 /// Never triggers EventKit initialization until Calendar is enabled AND first shown,
-/// loads one bounded week at a time, schedules at most one attempt-fenced midnight rollover
-/// wake (zero periodic polling), and tracks a monotonic `revision` counter so `rune::memo`
-/// skips unchanged commits. Selecting a day inside the loaded week only bumps `revision`.
+/// loads one bounded week at a time, reports at most one midnight rollover delay for the core
+/// notch machine's shared deadline table (zero periodic polling), and tracks a monotonic
+/// `revision` counter so `rune::memo` skips unchanged commits. Selecting a day inside the
+/// loaded week only bumps `revision`.
 #[derive(Clone, Debug)]
 pub struct CalendarState {
     enabled: bool,
@@ -572,8 +573,6 @@ pub struct CalendarState {
     week_offset_weeks: i32,
     now_epoch_secs: i64,
     revision: u64,
-    midnight_seq: Seq,
-    pending_midnight: Option<Attempt>,
 }
 
 impl Default for CalendarState {
@@ -595,8 +594,6 @@ impl CalendarState {
             week_offset_weeks: 0,
             now_epoch_secs: 0,
             revision: 0,
-            midnight_seq: Seq::default(),
-            pending_midnight: None,
         }
     }
 
@@ -647,10 +644,6 @@ impl CalendarState {
         self.revision
     }
 
-    pub const fn has_pending_timer(&self) -> bool {
-        self.pending_midnight.is_some()
-    }
-
     /// Directly sets calendar state for deterministic headless `--scene` snapshots.
     pub fn set_for_scene(
         &mut self,
@@ -680,8 +673,6 @@ impl CalendarState {
             .unwrap_or(0);
         self.selection_follows_today = true;
         self.snapshot = snapshot;
-        self.pending_midnight = None;
-        let _ = self.midnight_seq.next();
         self.revision = self.revision.wrapping_add(1);
     }
 
@@ -762,11 +753,11 @@ impl CalendarState {
             self.week_offset_weeks = 0;
             self.selected_day = 0;
             self.selection_follows_today = true;
-            let mut effects = self.cancel_midnight_timer();
             if was_initialized {
-                effects.push(PlatformCommand::ShutdownCalendar);
+                Effects::one(PlatformCommand::ShutdownCalendar)
+            } else {
+                Effects::none()
             }
-            effects
         }
     }
 
@@ -817,19 +808,21 @@ impl CalendarState {
                 self.selection_follows_today = true;
                 self.week_request = CalendarWeekRequest::Today;
                 self.week_offset_weeks = 0;
-                self.cancel_midnight_timer()
+                Effects::none()
             }
             CalendarAuthStatus::Disabled => Effects::none(),
         }
     }
 
+    /// Accepts a fresh week snapshot and returns the delay until the shared midnight
+    /// rollover deadline should fire, or `None` when the snapshot was stale/ignored.
     pub(crate) fn on_updated(
         &mut self,
         snapshot: CalendarWeekSnapshot,
         now_epoch_secs: i64,
-    ) -> Effects<PlatformCommand> {
+    ) -> Option<Duration> {
         if !self.enabled || self.auth_status != CalendarAuthStatus::Authorized {
-            return Effects::none();
+            return None;
         }
         let target_matches = match self.week_request {
             // The default view only ever shows the calendar week that contains today.
@@ -841,7 +834,7 @@ impl CalendarState {
         };
         if !target_matches {
             // A stale week query finished after the user moved on; never replace the target.
-            return Effects::none();
+            return None;
         }
 
         // A loaded week is no longer relative: pin its exact start so midnight, a store
@@ -859,14 +852,7 @@ impl CalendarState {
         let delay = snapshot.duration_until_midnight(now_epoch_secs);
         self.snapshot = Some(snapshot);
         self.revision = self.revision.wrapping_add(1);
-
-        let attempt = self.midnight_seq.next();
-        self.pending_midnight = Some(attempt);
-        Effects::one(PlatformCommand::ScheduleTimer {
-            kind: TimerKind::CalendarMidnightRollover,
-            attempt,
-            delay,
-        })
+        Some(delay)
     }
 
     /// Selects a day inside the loaded week; emits zero EventKit work.
@@ -979,12 +965,8 @@ impl CalendarState {
         }
     }
 
-    pub(crate) fn on_midnight_fired(&mut self, attempt: Attempt) -> Effects<PlatformCommand> {
-        if self.enabled
-            && self.auth_status == CalendarAuthStatus::Authorized
-            && self.pending_midnight == Some(attempt)
-        {
-            self.pending_midnight = None;
+    pub(crate) fn on_midnight_fired(&mut self) -> Effects<PlatformCommand> {
+        if self.enabled && self.auth_status == CalendarAuthStatus::Authorized {
             Effects::one(self.refresh_command())
         } else {
             Effects::none()
@@ -1010,17 +992,6 @@ impl CalendarState {
             && snapshot.set_reminder_completed(id, reverted_completed)
         {
             self.revision = self.revision.wrapping_add(1);
-        }
-    }
-
-    pub(crate) fn cancel_midnight_timer(&mut self) -> Effects<PlatformCommand> {
-        if self.pending_midnight.take().is_some() {
-            let _ = self.midnight_seq.next();
-            Effects::one(PlatformCommand::CancelTimer {
-                kind: TimerKind::CalendarMidnightRollover,
-            })
-        } else {
-            Effects::none()
         }
     }
 

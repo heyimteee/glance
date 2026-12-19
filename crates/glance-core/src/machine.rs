@@ -2,8 +2,9 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::battery::{BatterySnapshot, BatteryState};
+use crate::battery::{AlertDeadline, BatterySnapshot, BatteryState};
 use crate::calendar::{CalendarAuthStatus, CalendarState, CalendarWeekRequest};
+use crate::clock::CoreTime;
 use crate::config::{AppConfig, CompactPillLayout};
 use crate::diag::Level;
 use crate::display::{
@@ -11,10 +12,10 @@ use crate::display::{
     Rect, resolve_target_display, should_auto_hide_for_fullscreen,
 };
 use crate::drop::{DropLayout, DropState, DropTarget, DropZone};
-use crate::effect::{Attempt, Effects, Seq};
+use crate::effect::Effects;
 use crate::media::{
     DecodedArtwork, MediaCommand, MediaIdentity, MediaProvider, MediaState, MediaTrack,
-    PlaybackState,
+    PauseGraceAction, PlaybackState,
 };
 use crate::platform::{
     OverlayInputMode, PlatformBridge, PlatformCommand, PlatformEvent, SettingsTab,
@@ -270,6 +271,89 @@ fn hover_trace(
     }
 }
 
+/// The single core-owned table of absolute one-shot deadlines, keyed by [`TimerKind`].
+///
+/// There is exactly one slot per kind. Arming a slot replaces its due instant; cancelling clears
+/// it. A late poll can only observe the current slot, so cancelling and re-arming makes a stale
+/// earlier firing unrepresentable without any generation token.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeadlineTable {
+    slots: [Option<CoreTime>; TimerKind::COUNT],
+}
+
+impl DeadlineTable {
+    /// Arms or replaces the deadline for `kind`.
+    pub(crate) fn arm(&mut self, kind: TimerKind, at: CoreTime) {
+        self.slots[kind.index()] = Some(at);
+    }
+
+    /// Cancels the deadline for `kind`; returns whether one was armed.
+    pub(crate) fn cancel(&mut self, kind: TimerKind) -> bool {
+        self.slots[kind.index()].take().is_some()
+    }
+
+    /// The due instant for `kind`, if armed.
+    pub const fn deadline(&self, kind: TimerKind) -> Option<CoreTime> {
+        self.slots[kind.index()]
+    }
+
+    /// Whether `kind` currently has an armed deadline.
+    pub const fn is_armed(&self, kind: TimerKind) -> bool {
+        self.slots[kind.index()].is_some()
+    }
+
+    /// Whether no deadline is armed.
+    pub fn is_empty(&self) -> bool {
+        self.slots.iter().all(Option::is_none)
+    }
+
+    /// Number of armed deadlines.
+    pub fn len(&self) -> usize {
+        self.slots.iter().filter(|slot| slot.is_some()).count()
+    }
+
+    /// Clears every armed deadline.
+    pub(crate) fn clear(&mut self) {
+        self.slots = [None; TimerKind::COUNT];
+    }
+
+    /// The earliest armed deadline instant, if any.
+    pub fn next(&self) -> Option<CoreTime> {
+        self.slots.iter().flatten().copied().min()
+    }
+
+    /// Iterates every armed `(kind, due)` pair in stable kind order.
+    pub fn iter(&self) -> impl Iterator<Item = (TimerKind, CoreTime)> + '_ {
+        TimerKind::ALL
+            .into_iter()
+            .filter_map(|kind| self.deadline(kind).map(|due| (kind, due)))
+    }
+
+    /// The earliest deadline due at or before `now`, with a stable kind tie-break.
+    pub(crate) fn next_due(&self, now: CoreTime) -> Option<(TimerKind, CoreTime)> {
+        let mut best: Option<(usize, CoreTime)> = None;
+        for kind in TimerKind::ALL {
+            let Some(due) = self.deadline(kind) else {
+                continue;
+            };
+            if due > now {
+                continue;
+            }
+            let index = kind.index();
+            let replace = match best {
+                None => true,
+                Some((best_index, best_due)) => {
+                    due < best_due || (due == best_due && index < best_index)
+                }
+            };
+            if replace {
+                best = Some((index, due));
+            }
+        }
+        best.map(|(index, due)| (TimerKind::ALL[index], due))
+    }
+}
+
 /// How a Shelf row click changes the ephemeral multi-selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ShelfClick {
@@ -287,10 +371,11 @@ enum ShelfClick {
 /// Pure, allocation-minimal state machine driving the two-stage Tier 0 Dormant and
 /// expanded notch lifecycle.
 ///
-/// All delayed transitions (`HoverEnter`, `HoverLeave`, `DeepDormant`) are fenced with
-/// [`Attempt`] tokens from [`Seq`] so stale timer completions can
-/// never mutate state out of order, and zero timers remain active while resting in
-/// `DeepDormant`, `CompactPill`, or `ExpandedNotch`.
+/// Every one-shot deadline lives in one [`DeadlineTable`] of absolute [`CoreTime`] instants.
+/// The machine advances only through [`Self::step`] and [`Self::poll_deadlines`], both taking
+/// the injected current time; zero deadlines remain armed while resting in `DeepDormant`,
+/// `CompactPill`, or `ExpandedNotch` (except the explicit live-activity/preview deadlines that
+/// belong to those states).
 #[derive(Clone, Debug)]
 pub struct NotchMachine {
     config: NotchConfig,
@@ -316,18 +401,13 @@ pub struct NotchMachine {
     display_suspended: bool,
     fullscreen_states: Vec<DisplayFullscreenState>,
     geometry: NotchGeometry,
-    hover_enter_seq: Seq,
-    pending_hover_enter: Option<Attempt>,
-    synthetic_hover_seq: Seq,
-    pending_synthetic_hover: Option<Attempt>,
-    hover_leave_seq: Seq,
-    pending_hover_leave: Option<Attempt>,
-    deep_dormant_seq: Seq,
-    pending_deep_dormant: Option<Attempt>,
-    gpu_release_seq: Seq,
-    pending_gpu_release: Option<Attempt>,
-    preview_seq: Seq,
-    pending_preview: Option<Attempt>,
+    /// All nine one-shot deadlines owned by the core, keyed by [`TimerKind`].
+    deadlines: DeadlineTable,
+    /// Injection instant of the transition currently being applied; used only to derive
+    /// absolute deadline instants from durations inside that transition.
+    now: CoreTime,
+    /// Number of deadlines fired by [`Self::poll_deadlines`] (wake evidence).
+    deadline_fires: u64,
     /// The native Settings window is open. The notch hover wake is suspended and the overlay
     /// device is released unless a live compact pill is drawing.
     settings_open: bool,
@@ -384,18 +464,9 @@ impl NotchMachine {
             display_suspended: false,
             fullscreen_states: Vec::new(),
             geometry,
-            hover_enter_seq: Seq::default(),
-            pending_hover_enter: None,
-            synthetic_hover_seq: Seq::default(),
-            pending_synthetic_hover: None,
-            hover_leave_seq: Seq::default(),
-            pending_hover_leave: None,
-            deep_dormant_seq: Seq::default(),
-            pending_deep_dormant: None,
-            gpu_release_seq: Seq::default(),
-            pending_gpu_release: None,
-            preview_seq: Seq::default(),
-            pending_preview: None,
+            deadlines: DeadlineTable::default(),
+            now: CoreTime::ZERO,
+            deadline_fires: 0,
             settings_open: false,
             calendar,
             media,
@@ -422,7 +493,12 @@ impl NotchMachine {
     }
 
     /// Updates timings and reschedules an active `DeepDormant` countdown if the timeout changed.
-    pub fn update_config(&mut self, config: NotchConfig) -> Effects<PlatformCommand> {
+    pub fn update_config(
+        &mut self,
+        config: NotchConfig,
+        now: CoreTime,
+    ) -> Effects<PlatformCommand> {
+        self.now = now;
         let prev_timeout = self.config.deep_dormant_timeout;
         self.config = config;
         self.reschedule_deep_dormant_if_needed(prev_timeout)
@@ -433,7 +509,7 @@ impl NotchMachine {
         prev_timeout: Duration,
     ) -> Effects<PlatformCommand> {
         if self.phase == NotchPhase::WarmDormant
-            && self.pending_deep_dormant.is_some()
+            && self.deadlines.is_armed(TimerKind::DeepDormant)
             && self.config.deep_dormant_timeout != prev_timeout
         {
             let mut effects = self.cancel_deep_dormant();
@@ -502,7 +578,7 @@ impl NotchMachine {
         if self.share.is_active() {
             holds.insert(RevealHolds::SHARE_ACTIVE);
         }
-        if self.pending_preview.is_some() {
+        if self.deadlines.is_armed(TimerKind::PreviewToggle) {
             holds.insert(RevealHolds::PREVIEW);
         }
         holds
@@ -600,16 +676,29 @@ impl NotchMachine {
         self.shelf_paste_shortcut_registered
     }
 
-    pub const fn has_pending_timers(&self) -> bool {
-        self.pending_hover_enter.is_some()
-            || self.pending_synthetic_hover.is_some()
-            || self.pending_hover_leave.is_some()
-            || self.pending_deep_dormant.is_some()
-            || self.pending_gpu_release.is_some()
-            || self.pending_preview.is_some()
-            || self.calendar.has_pending_timer()
-            || self.media.has_pending_timer()
-            || self.battery.has_pending_timer()
+    /// Whether any core-owned deadline is armed.
+    pub fn has_pending_timers(&self) -> bool {
+        !self.deadlines.is_empty()
+    }
+
+    /// The earliest armed deadline, if any.
+    pub fn next_deadline(&self) -> Option<CoreTime> {
+        self.deadlines.next()
+    }
+
+    /// The armed deadline instant for `kind`, if any.
+    pub const fn deadline(&self, kind: TimerKind) -> Option<CoreTime> {
+        self.deadlines.deadline(kind)
+    }
+
+    /// The core-owned deadline table.
+    pub const fn deadlines(&self) -> &DeadlineTable {
+        &self.deadlines
+    }
+
+    /// Number of one-shot deadlines fired through [`Self::poll_deadlines`].
+    pub const fn deadline_fires(&self) -> u64 {
+        self.deadline_fires
     }
 
     pub const fn calendar(&self) -> &CalendarState {
@@ -772,7 +861,8 @@ impl NotchMachine {
 
     /// Emits initial Tier 0 Dormant (or `CompactPill` if live activity is already active)
     /// commands when starting a live session.
-    pub fn start_dormant(&mut self) -> Effects<PlatformCommand> {
+    pub fn start_dormant(&mut self, now: CoreTime) -> Effects<PlatformCommand> {
+        self.now = now;
         if self.display_suspended {
             self.enter_suspended()
         } else if self.should_show_compact_pill() {
@@ -797,30 +887,54 @@ impl NotchMachine {
         self.fullscreen_states.clear();
         self.media_active = matches!(phase, NotchPhase::CompactPill);
         let _ = self.battery.dismiss_alert();
-        self.pending_hover_enter = None;
-        self.pending_synthetic_hover = None;
-        self.pending_hover_leave = None;
-        self.pending_deep_dormant = None;
-        self.pending_gpu_release = None;
-        self.pending_preview = None;
+        self.deadlines.clear();
         self.surface_state = if matches!(phase, NotchPhase::DeepDormant) {
             SurfaceState::Released
         } else {
             SurfaceState::Live
         };
-        let _ = self.hover_enter_seq.next();
-        let _ = self.synthetic_hover_seq.next();
-        let _ = self.hover_leave_seq.next();
-        let _ = self.deep_dormant_seq.next();
-        let _ = self.gpu_release_seq.next();
-        let _ = self.preview_seq.next();
     }
 
-    /// Applies one [`PlatformEvent`] and returns the ordered inline [`Effects`] to execute.
+    /// Directly configures battery scene state and clears its deadline slot.
+    pub fn set_battery_for_scene(
+        &mut self,
+        snapshot: Option<BatterySnapshot>,
+        alert: Option<crate::battery::BatteryAlertKind>,
+    ) {
+        self.battery.set_for_scene(snapshot, alert);
+        self.deadlines.cancel(TimerKind::BatteryAlertDismiss);
+    }
+
+    /// Directly configures calendar scene state and clears its deadline slot.
+    pub fn set_calendar_for_scene(
+        &mut self,
+        auth_status: CalendarAuthStatus,
+        snapshot: Option<crate::calendar::CalendarWeekSnapshot>,
+        now_epoch_secs: i64,
+    ) {
+        self.calendar
+            .set_for_scene(auth_status, snapshot, now_epoch_secs);
+        self.deadlines.cancel(TimerKind::CalendarMidnightRollover);
+    }
+
+    /// Directly configures media scene state and clears its deadline slot.
+    pub fn set_media_for_scene(
+        &mut self,
+        track: Option<MediaTrack>,
+        artwork: Option<DecodedArtwork>,
+        now_secs: f64,
+    ) {
+        self.media.set_for_scene(track, artwork, now_secs);
+        self.deadlines.cancel(TimerKind::MediaPauseIdleGrace);
+    }
+
+    /// Applies one [`PlatformEvent`] at the injected `now` and returns the ordered inline
+    /// [`Effects`] to execute.
     ///
     /// Every path goes through [`Self::enforce_hover_wake`] so the one hover invariant cannot be
     /// bypassed by an individual transition.
-    pub fn handle(&mut self, event: PlatformEvent) -> Effects<PlatformCommand> {
+    pub fn step(&mut self, event: PlatformEvent, now: CoreTime) -> Effects<PlatformCommand> {
+        self.now = now;
         #[cfg(debug_assertions)]
         let event_debug = format!("{event:?}");
         #[cfg(not(debug_assertions))]
@@ -837,12 +951,39 @@ impl NotchMachine {
         self.enforce_hover_wake(effects)
     }
 
+    /// Fires every armed deadline due at or before `now` in chronological order.
+    ///
+    /// Each slot is cleared before its transition runs, so a handler that re-arms the same
+    /// deadline schedules a fresh future instant and a cancelled slot can never fire late.
+    pub fn poll_deadlines(&mut self, now: CoreTime) -> Effects<PlatformCommand> {
+        self.now = now;
+        let mut all = Effects::none();
+        let mut fired = 0u32;
+        while let Some((kind, _due)) = self.deadlines.next_due(now) {
+            self.deadlines.cancel(kind);
+            self.deadline_fires = self.deadline_fires.saturating_add(1);
+            let effects = self.fire_deadline(kind);
+            debug_assert!(
+                self.check_state_invariants().is_ok(),
+                "state invariant violated after deadline {kind:?}: {:?}",
+                self.check_state_invariants()
+            );
+            all.extend(self.enforce_hover_wake(effects));
+            fired = fired.saturating_add(1);
+            if fired >= 10_000 {
+                break;
+            }
+        }
+        all
+    }
+
     /// Re-derives cached world state (calendar day/midnight, media playback clock, displays,
     /// pending deadlines, and retained surfaces) in one coherent pass.
     ///
     /// Routes through [`Self::enforce_hover_wake`] so Settings-open and display-suspended
     /// invariants stay structural.
-    pub fn resync(&mut self, reason: ResyncReason) -> Effects<PlatformCommand> {
+    pub fn resync(&mut self, reason: ResyncReason, now: CoreTime) -> Effects<PlatformCommand> {
+        self.now = now;
         let effects = self.execute_resync(reason, None, None);
         debug_assert!(
             self.check_state_invariants().is_ok(),
@@ -979,7 +1120,6 @@ impl NotchMachine {
             PlatformEvent::ForceDeepDormant => self.on_force_deep_dormant(),
             PlatformEvent::SettingsOpened => self.on_settings_opened(),
             PlatformEvent::SettingsClosed => self.on_settings_closed(),
-            PlatformEvent::TimerFired { kind, attempt } => self.on_timer_fired(kind, attempt),
             PlatformEvent::TrayAction(action) => self.on_tray_action(action),
             PlatformEvent::ConfigUpdated(config) => self.on_config_updated(*config),
             PlatformEvent::SetCalendarEnabled(enabled) => {
@@ -989,6 +1129,9 @@ impl NotchMachine {
                     .field("via", "notch_enable")
                     .emit();
                 let mut effects = self.calendar.set_enabled(enabled, self.is_expanded());
+                if !enabled {
+                    self.deadlines.cancel(TimerKind::CalendarMidnightRollover);
+                }
                 // Persist at the moment the user enables it, exactly like the Settings
                 // window's ConfigChanged path. Without this a quit/relaunch (or a config
                 // rewrite by another build) loses calendar_enabled and the notch asks to
@@ -1012,11 +1155,27 @@ impl NotchMachine {
                 )));
                 effects
             }
-            PlatformEvent::CalendarAuthChanged(status) => self.calendar.on_auth_changed(status),
+            PlatformEvent::CalendarAuthChanged(status) => {
+                let effects = self.calendar.on_auth_changed(status);
+                if !self.calendar.is_enabled()
+                    || self.calendar.auth_status() != CalendarAuthStatus::Authorized
+                {
+                    self.deadlines.cancel(TimerKind::CalendarMidnightRollover);
+                }
+                effects
+            }
             PlatformEvent::CalendarUpdated {
                 snapshot,
                 now_epoch_secs,
-            } => self.calendar.on_updated(snapshot, now_epoch_secs),
+            } => {
+                if let Some(delay) = self.calendar.on_updated(snapshot, now_epoch_secs) {
+                    self.deadlines.arm(
+                        TimerKind::CalendarMidnightRollover,
+                        self.now.saturating_add(delay),
+                    );
+                }
+                Effects::none()
+            }
             PlatformEvent::CalendarStoreChanged => self.calendar.on_store_changed(),
             PlatformEvent::SelectCalendarDay { index } => self.calendar.on_select_day(index),
             PlatformEvent::SelectCalendarWeek { week_offset } => {
@@ -1296,7 +1455,7 @@ impl NotchMachine {
                 if cleared_hover
                     && self.phase == NotchPhase::WarmDormant
                     && !self.drop.is_active()
-                    && self.pending_deep_dormant.is_none()
+                    && !self.deadlines.is_armed(TimerKind::DeepDormant)
                 {
                     if self.config.deep_dormant_timeout.is_zero() {
                         effects.extend(self.enter_deep_dormant(false));
@@ -1331,8 +1490,8 @@ impl NotchMachine {
         self.phase = NotchPhase::DeepDormant;
         let _ = self.shelf.clear_thumbnails();
         self.media.on_deep_dormant();
-        effects.extend(self.media.cancel_pause_grace());
-        effects.extend(self.battery.dismiss_alert());
+        effects.extend(self.cancel_media_pause_grace());
+        effects.extend(self.dismiss_battery_alert());
         effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::None));
         effects.extend(self.unregister_shelf_paste_shortcut());
         effects.push(PlatformCommand::ReleaseOverlayKeys);
@@ -1591,7 +1750,7 @@ impl NotchMachine {
         effects.extend(match self.phase {
             NotchPhase::WarmDormant => {
                 let mut e = self.cancel_hover_enter();
-                if !self.drop.is_active() && self.pending_deep_dormant.is_none() {
+                if !self.drop.is_active() && !self.deadlines.is_armed(TimerKind::DeepDormant) {
                     if self.config.deep_dormant_timeout.is_zero() {
                         e.extend(self.enter_deep_dormant(false));
                     } else {
@@ -1645,7 +1804,7 @@ impl NotchMachine {
             return match self.phase {
                 NotchPhase::ExpandedNotch => self.maybe_schedule_collapse(),
                 NotchPhase::WarmDormant
-                    if !self.is_hovered() && self.pending_deep_dormant.is_none() =>
+                    if !self.is_hovered() && !self.deadlines.is_armed(TimerKind::DeepDormant) =>
                 {
                     if self.config.deep_dormant_timeout.is_zero() {
                         self.enter_deep_dormant(false)
@@ -1824,14 +1983,9 @@ impl NotchMachine {
             effects.extend(self.expand());
         }
         self.holds.remove(RevealHolds::EXPLICIT_OPEN);
-        let attempt = self.preview_seq.next();
-        self.pending_preview = Some(attempt);
         let delay = Duration::from_secs_f64((f64::from(duration_ms) / 1000.0).clamp(0.2, 3.0));
-        effects.push(PlatformCommand::ScheduleTimer {
-            kind: TimerKind::PreviewToggle,
-            attempt,
-            delay,
-        });
+        self.deadlines
+            .arm(TimerKind::PreviewToggle, self.now.saturating_add(delay));
         effects
     }
 
@@ -2112,9 +2266,10 @@ impl NotchMachine {
 
     fn on_media_playback_updated(&mut self, track: MediaTrack) -> Effects<PlatformCommand> {
         let prev_alert = self.battery.has_active_alert();
-        let (desired_active, mut effects) =
-            self.media.on_playback_updated(track, self.media_active);
-        self.media_active = desired_active;
+        let transition = self.media.on_playback_updated(track, self.media_active);
+        self.media_active = transition.active;
+        let mut effects = transition.effects;
+        self.apply_pause_grace(transition.pause_grace);
         effects.extend(self.reconcile_live_activity(prev_alert));
         self.log_media_selection("updated");
         effects
@@ -2127,13 +2282,15 @@ impl NotchMachine {
         receipt_latency_secs: f64,
     ) -> Effects<PlatformCommand> {
         let prev_alert = self.battery.has_active_alert();
-        let (desired_active, mut effects) = self.media.on_playback_observed(
+        let transition = self.media.on_playback_observed(
             track,
             measured_age_secs,
             receipt_latency_secs,
             self.media_active,
         );
-        self.media_active = desired_active;
+        self.media_active = transition.active;
+        let mut effects = transition.effects;
+        self.apply_pause_grace(transition.pause_grace);
         effects.extend(self.reconcile_live_activity(prev_alert));
         self.log_media_selection("observed");
         effects
@@ -2141,8 +2298,10 @@ impl NotchMachine {
 
     fn on_media_playback_cleared(&mut self) -> Effects<PlatformCommand> {
         let prev_alert = self.battery.has_active_alert();
-        let mut effects = self.media.on_playback_cleared();
+        let pause_grace = self.media.on_playback_cleared();
         self.media_active = false;
+        self.apply_pause_grace(pause_grace);
+        let mut effects = Effects::none();
         effects.extend(self.reconcile_live_activity(prev_alert));
         self.log_media_selection("cleared");
         effects
@@ -2150,9 +2309,10 @@ impl NotchMachine {
 
     fn on_media_source_cleared(&mut self, provider: MediaProvider) -> Effects<PlatformCommand> {
         let prev_alert = self.battery.has_active_alert();
-        let (desired_active, mut effects) =
-            self.media.on_source_cleared(provider, self.media_active);
-        self.media_active = desired_active;
+        let transition = self.media.on_source_cleared(provider, self.media_active);
+        self.media_active = transition.active;
+        let mut effects = transition.effects;
+        self.apply_pause_grace(transition.pause_grace);
         effects.extend(self.reconcile_live_activity(prev_alert));
         self.log_media_selection("source-cleared");
         effects
@@ -2187,19 +2347,22 @@ impl NotchMachine {
         now_secs: f64,
     ) -> Effects<PlatformCommand> {
         let prev_alert = self.battery.has_active_alert();
-        let (desired_active, mut effects) =
+        let (desired_active, mut effects, pause_grace) =
             self.media
                 .on_transport(command, now_secs, self.media_active);
         if let Some(active) = desired_active {
             self.media_active = active;
         }
+        self.apply_pause_grace(pause_grace);
         effects.extend(self.reconcile_live_activity(prev_alert));
         effects
     }
 
     fn on_battery_alert(&mut self, active: bool) -> Effects<PlatformCommand> {
         let prev_alert = self.battery.has_active_alert();
-        let mut effects = self.battery.on_manual_alert_changed(active);
+        let deadline = self.battery.on_manual_alert_changed(active);
+        self.apply_alert_deadline(deadline);
+        let mut effects = Effects::none();
         if prev_alert != self.battery.has_active_alert() {
             effects.extend(self.reconcile_live_activity(prev_alert));
         }
@@ -2211,21 +2374,25 @@ impl NotchMachine {
         snapshot: Option<BatterySnapshot>,
     ) -> Effects<PlatformCommand> {
         let prev_alert = self.battery.has_active_alert();
-        let mut effects = self.battery.on_updated(snapshot);
+        let deadline = self.battery.on_updated(snapshot);
+        self.apply_alert_deadline(deadline);
+        let mut effects = Effects::none();
         effects.extend(self.reconcile_live_activity(prev_alert));
         effects
     }
 
     fn on_low_power_mode(&mut self, enabled: bool) -> Effects<PlatformCommand> {
-        self.battery.on_low_power_mode_changed(enabled)
+        self.battery.on_low_power_mode_changed(enabled);
+        Effects::none()
     }
 
     fn reconcile_live_activity(&mut self, prev_alert: bool) -> Effects<PlatformCommand> {
         if self.display_suspended {
             // A suspended notch has no surface to show a transient on. Drop the alert and its
-            // dismiss timer instead of waking a display-less app for them.
-            let mut effects = self.battery.dismiss_alert();
-            effects.extend(self.media.cancel_pause_grace());
+            // dismiss deadline instead of waking a display-less app for them.
+            let mut effects = Effects::none();
+            effects.extend(self.dismiss_battery_alert());
+            effects.extend(self.cancel_media_pause_grace());
             return effects;
         }
         if self.should_show_compact_pill() {
@@ -2245,8 +2412,9 @@ impl NotchMachine {
             // Nothing is visible and no automatic reveal can happen: a pause grace would only
             // wake the app for a transition it cannot show.
             let mut effects = if self.phase != NotchPhase::ExpandedNotch {
-                let mut effects = self.media.cancel_pause_grace();
-                effects.extend(self.battery.dismiss_alert());
+                let mut effects = Effects::none();
+                effects.extend(self.cancel_media_pause_grace());
+                effects.extend(self.dismiss_battery_alert());
                 effects
             } else {
                 Effects::none()
@@ -2284,8 +2452,8 @@ impl NotchMachine {
     fn on_system_will_sleep(&mut self, now: f64) -> Effects<PlatformCommand> {
         let phase_before = self.phase;
         let had_pending_timers = self.has_pending_timers();
-        let deep_dormant_pending =
-            self.pending_deep_dormant.is_some() || self.phase == NotchPhase::ExpandedNotch;
+        let deep_dormant_pending = self.deadlines.is_armed(TimerKind::DeepDormant)
+            || self.phase == NotchPhase::ExpandedNotch;
         let already_asleep = self.power.record_will_sleep(now, deep_dormant_pending);
         crate::diag::event(Level::Info, "power.will_sleep")
             .field("phase", phase_before.label())
@@ -2298,9 +2466,9 @@ impl NotchMachine {
 
         // Quiesce every pending deadline so nothing misfires mid-sleep.
         let mut effects = self.cancel_all_timers();
-        effects.extend(self.calendar.cancel_midnight_timer());
-        if self.media.has_pending_timer() {
-            effects.extend(self.media.cancel_pause_grace());
+        effects.extend(self.cancel_calendar_midnight());
+        if self.deadlines.is_armed(TimerKind::MediaPauseIdleGrace) {
+            effects.extend(self.cancel_media_pause_grace());
             if self
                 .media
                 .track()
@@ -2309,7 +2477,7 @@ impl NotchMachine {
                 self.media_active = false;
             }
         }
-        effects.extend(self.battery.dismiss_alert());
+        effects.extend(self.dismiss_battery_alert());
 
         // Clear transient pointer/drag/share holds and disarm passive wake while asleep.
         self.holds = RevealHolds::NONE;
@@ -2390,16 +2558,16 @@ impl NotchMachine {
         let mut effects = Effects::none();
         let mut cleared_deadlines: u32 = 0;
 
-        let deep_dormant_pending = self.pending_deep_dormant.is_some();
-        if self.pending_hover_enter.is_some() {
+        let deep_dormant_pending = self.deadlines.is_armed(TimerKind::DeepDormant);
+        if self.deadlines.is_armed(TimerKind::HoverEnter) {
             cleared_deadlines = cleared_deadlines.saturating_add(1);
             effects.extend(self.cancel_hover_enter());
         }
-        if self.pending_synthetic_hover.is_some() {
+        if self.deadlines.is_armed(TimerKind::SyntheticHoverEnter) {
             cleared_deadlines = cleared_deadlines.saturating_add(1);
             effects.extend(self.cancel_synthetic_hover());
         }
-        if self.pending_hover_leave.is_some() {
+        if self.deadlines.is_armed(TimerKind::HoverLeave) {
             cleared_deadlines = cleared_deadlines.saturating_add(1);
             effects.extend(self.cancel_hover_leave());
         }
@@ -2407,21 +2575,21 @@ impl NotchMachine {
             cleared_deadlines = cleared_deadlines.saturating_add(1);
             effects.extend(self.cancel_deep_dormant());
         }
-        if self.pending_gpu_release.is_some() {
+        if self.deadlines.is_armed(TimerKind::GpuRelease) {
             cleared_deadlines = cleared_deadlines.saturating_add(1);
             effects.extend(self.cancel_gpu_release());
         }
-        if self.pending_preview.is_some() {
+        if self.deadlines.is_armed(TimerKind::PreviewToggle) {
             cleared_deadlines = cleared_deadlines.saturating_add(1);
             effects.extend(self.cancel_preview());
         }
-        if self.calendar.has_pending_timer() {
+        if self.deadlines.is_armed(TimerKind::CalendarMidnightRollover) {
             cleared_deadlines = cleared_deadlines.saturating_add(1);
-            effects.extend(self.calendar.cancel_midnight_timer());
+            effects.extend(self.cancel_calendar_midnight());
         }
-        if self.media.has_pending_timer() {
+        if self.deadlines.is_armed(TimerKind::MediaPauseIdleGrace) {
             cleared_deadlines = cleared_deadlines.saturating_add(1);
-            effects.extend(self.media.cancel_pause_grace());
+            effects.extend(self.cancel_media_pause_grace());
             if self
                 .media
                 .track()
@@ -2430,11 +2598,13 @@ impl NotchMachine {
                 self.media_active = false;
             }
         }
-        if self.battery.has_pending_timer() || self.battery.has_active_alert() {
-            if self.battery.has_pending_timer() {
+        if self.deadlines.is_armed(TimerKind::BatteryAlertDismiss)
+            || self.battery.has_active_alert()
+        {
+            if self.deadlines.is_armed(TimerKind::BatteryAlertDismiss) {
                 cleared_deadlines = cleared_deadlines.saturating_add(1);
             }
-            effects.extend(self.battery.dismiss_alert());
+            effects.extend(self.dismiss_battery_alert());
         }
 
         // Clear stale pointer/drag/share/prewarm holds from before sleep.
@@ -2504,13 +2674,8 @@ impl NotchMachine {
             effects.push(PlatformCommand::SetPassiveEdgeMonitor { enabled: true });
             if !self.settings_open {
                 if let Some(remaining) = remaining_deep_dormant {
-                    let attempt = self.deep_dormant_seq.next();
-                    self.pending_deep_dormant = Some(attempt);
-                    effects.push(PlatformCommand::ScheduleTimer {
-                        kind: TimerKind::DeepDormant,
-                        attempt,
-                        delay: remaining,
-                    });
+                    self.deadlines
+                        .arm(TimerKind::DeepDormant, self.now.saturating_add(remaining));
                 } else if self.config.deep_dormant_timeout.is_zero() {
                     effects.extend(self.enter_deep_dormant(false));
                 }
@@ -2594,7 +2759,7 @@ impl NotchMachine {
         self.pending_airdrop_drop = None;
         self.holds.remove(RevealHolds::CLOSE_FENCE);
         let mut effects = self.share.cancel_active();
-        effects.extend(self.battery.dismiss_alert());
+        effects.extend(self.dismiss_battery_alert());
         if self.phase == NotchPhase::DeepDormant {
             effects.extend(self.cancel_all_timers());
             effects.extend(self.park_prewarmed_surface());
@@ -2679,7 +2844,7 @@ impl NotchMachine {
         // ordinary collapse path; otherwise the notch stays ExpandedNotch with no deadline at
         // all (03-F2). A real hold (drag, share sheet) still owns the notch and keeps the
         // usual user rules.
-        let preview_was_running = self.pending_preview.is_some();
+        let preview_was_running = self.deadlines.is_armed(TimerKind::PreviewToggle);
         let mut effects = self.cancel_preview();
         effects.extend(self.park_prewarmed_surface());
         if self.display_suspended
@@ -2717,7 +2882,7 @@ impl NotchMachine {
             && self.phase == NotchPhase::WarmDormant
             && !self.is_hovered()
             && !self.drop.is_active()
-            && self.pending_deep_dormant.is_none()
+            && !self.deadlines.is_armed(TimerKind::DeepDormant)
         {
             effects.extend(self.arm_deep_dormant());
         }
@@ -2743,9 +2908,9 @@ impl NotchMachine {
             }
             TrayAction::Quit => {
                 let mut effects = self.cancel_all_timers();
-                effects.extend(self.calendar.cancel_midnight_timer());
-                effects.extend(self.media.cancel_pause_grace());
-                effects.extend(self.battery.cancel_dismiss_timer());
+                effects.extend(self.cancel_calendar_midnight());
+                effects.extend(self.cancel_media_pause_grace());
+                effects.extend(self.cancel_battery_alert_dismiss());
                 effects.extend(self.share.cancel_active());
                 effects.extend(self.unregister_shelf_paste_shortcut());
                 effects.push(PlatformCommand::QuitApp);
@@ -2806,15 +2971,19 @@ impl NotchMachine {
                 self.calendar
                     .set_enabled(calendar_enabled, self.is_expanded()),
             );
+            if !calendar_enabled {
+                effects.extend(self.cancel_calendar_midnight());
+            }
         }
         if media_remote_changed {
             let prev_auto_hidden = self.is_fullscreen_auto_hidden();
-            let (desired_active, media_effects) = self
+            let transition = self
                 .media
                 .set_universal_media_remote(universal_media_remote, self.media_active);
-            let active_changed = self.media_active != desired_active;
-            self.media_active = desired_active;
-            effects.extend(media_effects);
+            let active_changed = self.media_active != transition.active;
+            self.media_active = transition.active;
+            effects.extend(transition.effects);
+            self.apply_pause_grace(transition.pause_grace);
             if active_changed || self.is_fullscreen_auto_hidden() != prev_auto_hidden {
                 effects.extend(self.reconcile_live_activity(prev_alert));
             }
@@ -2844,26 +3013,17 @@ impl NotchMachine {
         effects
     }
 
-    fn on_timer_fired(&mut self, kind: TimerKind, attempt: Attempt) -> Effects<PlatformCommand> {
+    fn fire_deadline(&mut self, kind: TimerKind) -> Effects<PlatformCommand> {
         match kind {
             TimerKind::HoverEnter => {
-                if self.phase != NotchPhase::ExpandedNotch
-                    && self.is_hovered()
-                    && self.pending_hover_enter == Some(attempt)
-                {
-                    self.pending_hover_enter = None;
+                if self.phase != NotchPhase::ExpandedNotch && self.is_hovered() {
                     self.expand()
                 } else {
                     Effects::none()
                 }
             }
             TimerKind::SyntheticHoverEnter => {
-                if !self.has_dismissal_fence()
-                    && !self.is_hovered()
-                    && !self.phase.is_expanded()
-                    && self.pending_synthetic_hover == Some(attempt)
-                {
-                    self.pending_synthetic_hover = None;
+                if !self.has_dismissal_fence() && !self.is_hovered() && !self.phase.is_expanded() {
                     self.on_pointer_entered()
                 } else {
                     let reason = if self.has_dismissal_fence() {
@@ -2883,9 +3043,7 @@ impl NotchMachine {
                     && !self.is_hovered()
                     && !self.drop.is_active()
                     && !self.is_close_fenced()
-                    && self.pending_hover_leave == Some(attempt)
                 {
-                    self.pending_hover_leave = None;
                     self.collapse_from_expanded()
                 } else {
                     Effects::none()
@@ -2896,22 +3054,13 @@ impl NotchMachine {
                     && !self.should_show_compact_pill()
                     && !self.is_hovered()
                     && !self.drop.is_active()
-                    && self.pending_deep_dormant == Some(attempt)
                 {
-                    self.pending_deep_dormant = None;
                     self.enter_deep_dormant(false)
                 } else {
                     Effects::none()
                 }
             }
             TimerKind::GpuRelease => {
-                if self.pending_gpu_release != Some(attempt) {
-                    return Effects::none();
-                }
-                // The deadline is one-shot even when the state moved on while it was queued
-                // (a prewarmed brush, a compact wake, or a Settings open). No stale pending
-                // attempt may survive a fired slot.
-                self.pending_gpu_release = None;
                 if self.phase == NotchPhase::WarmDormant
                     && !self.should_show_compact_pill()
                     && !self.is_hovered()
@@ -2924,9 +3073,9 @@ impl NotchMachine {
                     Effects::none()
                 }
             }
-            TimerKind::CalendarMidnightRollover => self.calendar.on_midnight_fired(attempt),
+            TimerKind::CalendarMidnightRollover => self.calendar.on_midnight_fired(),
             TimerKind::MediaPauseIdleGrace => {
-                if self.media.on_pause_grace_fired(attempt) {
+                if self.media.on_pause_grace_fired() {
                     self.on_media_activity(false)
                 } else {
                     Effects::none()
@@ -2934,18 +3083,16 @@ impl NotchMachine {
             }
             TimerKind::BatteryAlertDismiss => {
                 let prev_alert = self.battery.has_active_alert();
-                if self.battery.on_dismiss_timer_fired(attempt) {
+                if self.battery.on_dismiss_timer_fired() {
                     self.reconcile_live_activity(prev_alert)
                 } else {
                     Effects::none()
                 }
             }
             TimerKind::PreviewToggle => {
-                if self.phase != NotchPhase::ExpandedNotch || self.pending_preview != Some(attempt)
-                {
+                if self.phase != NotchPhase::ExpandedNotch {
                     return Effects::none();
                 }
-                self.pending_preview = None;
                 self.clear_hover_holds();
                 self.holds.remove(RevealHolds::EXPLICIT_OPEN);
                 self.fence_pointer_if_inside();
@@ -2954,6 +3101,64 @@ impl NotchMachine {
                 effects
             }
         }
+    }
+
+    fn apply_pause_grace(&mut self, action: PauseGraceAction) {
+        match action {
+            PauseGraceAction::Keep => {}
+            PauseGraceAction::ArmIfUnarmed => {
+                let grace = self.media.pause_idle_grace();
+                if !grace.is_zero() && !self.deadlines.is_armed(TimerKind::MediaPauseIdleGrace) {
+                    self.deadlines.arm(
+                        TimerKind::MediaPauseIdleGrace,
+                        self.now.saturating_add(grace),
+                    );
+                }
+            }
+            PauseGraceAction::Cancel => {
+                self.deadlines.cancel(TimerKind::MediaPauseIdleGrace);
+            }
+        }
+    }
+
+    fn apply_alert_deadline(&mut self, action: AlertDeadline) {
+        match action {
+            AlertDeadline::Keep => {}
+            AlertDeadline::Arm(duration) => {
+                if duration.is_zero() {
+                    self.deadlines.cancel(TimerKind::BatteryAlertDismiss);
+                } else {
+                    self.deadlines.arm(
+                        TimerKind::BatteryAlertDismiss,
+                        self.now.saturating_add(duration),
+                    );
+                }
+            }
+            AlertDeadline::Cancel => {
+                self.deadlines.cancel(TimerKind::BatteryAlertDismiss);
+            }
+        }
+    }
+
+    fn cancel_calendar_midnight(&mut self) -> Effects<PlatformCommand> {
+        self.deadlines.cancel(TimerKind::CalendarMidnightRollover);
+        Effects::none()
+    }
+
+    fn cancel_media_pause_grace(&mut self) -> Effects<PlatformCommand> {
+        self.deadlines.cancel(TimerKind::MediaPauseIdleGrace);
+        Effects::none()
+    }
+
+    fn cancel_battery_alert_dismiss(&mut self) -> Effects<PlatformCommand> {
+        self.deadlines.cancel(TimerKind::BatteryAlertDismiss);
+        Effects::none()
+    }
+
+    fn dismiss_battery_alert(&mut self) -> Effects<PlatformCommand> {
+        let _ = self.battery.dismiss_alert();
+        self.deadlines.cancel(TimerKind::BatteryAlertDismiss);
+        Effects::none()
     }
 
     fn maybe_schedule_collapse(&mut self) -> Effects<PlatformCommand> {
@@ -2968,13 +3173,11 @@ impl NotchMachine {
         if self.config.leave_delay.is_zero() {
             self.collapse_from_expanded()
         } else {
-            let attempt = self.hover_leave_seq.next();
-            self.pending_hover_leave = Some(attempt);
-            Effects::one(PlatformCommand::ScheduleTimer {
-                kind: TimerKind::HoverLeave,
-                attempt,
-                delay: self.config.leave_delay,
-            })
+            self.deadlines.arm(
+                TimerKind::HoverLeave,
+                self.now.saturating_add(self.config.leave_delay),
+            );
+            Effects::none()
         }
     }
 
@@ -3151,8 +3354,8 @@ impl NotchMachine {
         self.surface_state = SurfaceState::Released;
         let _ = self.shelf.clear_thumbnails();
         self.media.on_deep_dormant();
-        effects.extend(self.media.cancel_pause_grace());
-        effects.extend(self.battery.dismiss_alert());
+        effects.extend(self.cancel_media_pause_grace());
+        effects.extend(self.dismiss_battery_alert());
         if reset_overlay_input {
             effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::None));
         }
@@ -3213,32 +3416,26 @@ impl NotchMachine {
     }
 
     fn arm_hover_enter(&mut self) -> Effects<PlatformCommand> {
-        let attempt = self.hover_enter_seq.next();
-        self.pending_hover_enter = Some(attempt);
-        Effects::one(PlatformCommand::ScheduleTimer {
-            kind: TimerKind::HoverEnter,
-            attempt,
-            delay: self.config.hover_delay,
-        })
+        self.deadlines.arm(
+            TimerKind::HoverEnter,
+            self.now.saturating_add(self.config.hover_delay),
+        );
+        Effects::none()
     }
 
     fn arm_deep_dormant(&mut self) -> Effects<PlatformCommand> {
-        let mut effects = self.arm_gpu_release();
-        let attempt = self.deep_dormant_seq.next();
-        self.pending_deep_dormant = Some(attempt);
-        effects.push(PlatformCommand::ScheduleTimer {
-            kind: TimerKind::DeepDormant,
-            attempt,
-            delay: self.config.deep_dormant_timeout,
-        });
+        let effects = self.arm_gpu_release();
+        self.deadlines.arm(
+            TimerKind::DeepDormant,
+            self.now.saturating_add(self.config.deep_dormant_timeout),
+        );
         effects
     }
 
     /// Arms the short idle release that drops the Rune device while keeping the warm phase
-    /// and its caches. Re-arming replaces a stale deadline; the attempt token fences a late
-    /// completion from an earlier quiet window.
+    /// and its caches. Re-arming replaces the stale deadline in the single shared slot.
     fn arm_gpu_release(&mut self) -> Effects<PlatformCommand> {
-        let mut effects = self.cancel_gpu_release();
+        let effects = self.cancel_gpu_release();
         // A DeepDormant quiet window that ends at or before the short release would park the
         // same surface anyway; scheduling both would only leave a redundant wake behind.
         if matches!(self.surface_state, SurfaceState::Released)
@@ -3246,13 +3443,10 @@ impl NotchMachine {
         {
             return effects;
         }
-        let attempt = self.gpu_release_seq.next();
-        self.pending_gpu_release = Some(attempt);
-        effects.push(PlatformCommand::ScheduleTimer {
-            kind: TimerKind::GpuRelease,
-            attempt,
-            delay: GPU_RELEASE_DELAY,
-        });
+        self.deadlines.arm(
+            TimerKind::GpuRelease,
+            self.now.saturating_add(GPU_RELEASE_DELAY),
+        );
         effects
     }
 
@@ -3267,98 +3461,67 @@ impl NotchMachine {
     }
 
     fn cancel_preview(&mut self) -> Effects<PlatformCommand> {
-        if self.pending_preview.take().is_some() {
-            let _ = self.preview_seq.next();
-            Effects::one(PlatformCommand::CancelTimer {
-                kind: TimerKind::PreviewToggle,
-            })
-        } else {
-            Effects::none()
-        }
+        self.deadlines.cancel(TimerKind::PreviewToggle);
+        Effects::none()
     }
 
     fn cancel_hover_enter(&mut self) -> Effects<PlatformCommand> {
-        if self.pending_hover_enter.take().is_some() {
-            let _ = self.hover_enter_seq.next();
-            Effects::one(PlatformCommand::CancelTimer {
-                kind: TimerKind::HoverEnter,
-            })
-        } else {
-            Effects::none()
-        }
+        self.deadlines.cancel(TimerKind::HoverEnter);
+        Effects::none()
     }
 
     fn arm_synthetic_hover(&mut self) -> Effects<PlatformCommand> {
-        let attempt = self.synthetic_hover_seq.next();
-        self.pending_synthetic_hover = Some(attempt);
-        Effects::one(PlatformCommand::ScheduleTimer {
-            kind: TimerKind::SyntheticHoverEnter,
-            attempt,
-            delay: SYNTHETIC_HOVER_DEBOUNCE,
-        })
+        self.deadlines.arm(
+            TimerKind::SyntheticHoverEnter,
+            self.now.saturating_add(SYNTHETIC_HOVER_DEBOUNCE),
+        );
+        Effects::none()
     }
 
     fn cancel_synthetic_hover(&mut self) -> Effects<PlatformCommand> {
-        if self.pending_synthetic_hover.take().is_some() {
-            let _ = self.synthetic_hover_seq.next();
-            Effects::one(PlatformCommand::CancelTimer {
-                kind: TimerKind::SyntheticHoverEnter,
-            })
-        } else {
-            Effects::none()
-        }
+        self.deadlines.cancel(TimerKind::SyntheticHoverEnter);
+        Effects::none()
     }
 
     fn cancel_hover_leave(&mut self) -> Effects<PlatformCommand> {
-        if self.pending_hover_leave.take().is_some() {
-            let _ = self.hover_leave_seq.next();
-            Effects::one(PlatformCommand::CancelTimer {
-                kind: TimerKind::HoverLeave,
-            })
-        } else {
-            Effects::none()
-        }
+        self.deadlines.cancel(TimerKind::HoverLeave);
+        Effects::none()
     }
 
     fn cancel_deep_dormant(&mut self) -> Effects<PlatformCommand> {
-        if self.pending_deep_dormant.take().is_some() {
-            let _ = self.deep_dormant_seq.next();
-            Effects::one(PlatformCommand::CancelTimer {
-                kind: TimerKind::DeepDormant,
-            })
-        } else {
-            Effects::none()
-        }
+        self.deadlines.cancel(TimerKind::DeepDormant);
+        Effects::none()
     }
 
     fn cancel_gpu_release(&mut self) -> Effects<PlatformCommand> {
-        if self.pending_gpu_release.take().is_some() {
-            let _ = self.gpu_release_seq.next();
-            Effects::one(PlatformCommand::CancelTimer {
-                kind: TimerKind::GpuRelease,
-            })
-        } else {
-            Effects::none()
-        }
+        self.deadlines.cancel(TimerKind::GpuRelease);
+        Effects::none()
     }
 }
 
 /// Deep coordinator pairing [`NotchMachine`] with any [`PlatformBridge`] adapter.
+///
+/// The session carries the virtual/host time passed to the machine's `step` and
+/// `poll_deadlines` seams so callers that do not inject time themselves still advance one
+/// coherent clock.
 pub struct NotchSession<P: PlatformBridge> {
     machine: NotchMachine,
     platform: P,
+    now: CoreTime,
 }
 
 impl<P: PlatformBridge> NotchSession<P> {
     /// Captures the initial display snapshot from `platform` and enters Tier 0 Dormant.
     pub fn start(config: NotchConfig, platform: P) -> Self {
         let initial_displays = platform.displays();
+        let now = CoreTime::ZERO;
         let mut session = Self {
             machine: NotchMachine::new(config),
             platform,
+            now,
         };
         session.dispatch(PlatformEvent::DisplaysChanged(initial_displays));
-        let startup = session.machine.start_dormant();
+        let startup = session.machine.start_dormant(now);
         for cmd in startup {
             session.platform.execute(cmd);
         }
@@ -3372,9 +3535,11 @@ impl<P: PlatformBridge> NotchSession<P> {
         let exclude = config.exclude_from_capture;
         let show_tray = config.show_menu_bar_icon;
         let universal_media_remote = config.universal_media_remote;
+        let now = CoreTime::ZERO;
         let mut session = Self {
             machine: NotchMachine::from_app_config(config, NotchGeometry::fallback()),
             platform,
+            now,
         };
         session
             .platform
@@ -3388,7 +3553,7 @@ impl<P: PlatformBridge> NotchSession<P> {
                 .execute(PlatformCommand::SetUniversalMediaRemote { enabled: true });
         }
         session.dispatch(PlatformEvent::DisplaysChanged(initial_displays));
-        let startup = session.machine.start_dormant();
+        let startup = session.machine.start_dormant(now);
         for cmd in startup {
             session.platform.execute(cmd);
         }
@@ -3396,21 +3561,90 @@ impl<P: PlatformBridge> NotchSession<P> {
     }
 
     pub fn dispatch(&mut self, event: PlatformEvent) {
-        let effects = self.machine.handle(event);
+        let effects = self.machine.step(event, self.now);
         for cmd in effects {
             self.platform.execute(cmd);
         }
     }
 
+    /// Steps `event` at an explicit injected instant and updates the session clock.
+    pub fn dispatch_at(&mut self, event: PlatformEvent, now: CoreTime) {
+        self.now = now;
+        self.dispatch(event);
+    }
+
+    /// Moves the session clock to `now` and polls every due deadline.
+    pub fn poll_deadlines(&mut self, now: CoreTime) {
+        self.now = now;
+        let effects = self.machine.poll_deadlines(now);
+        for cmd in effects {
+            self.platform.execute(cmd);
+        }
+    }
+
+    /// Advances the session clock by `by` and polls every due deadline.
+    pub fn advance(&mut self, by: Duration) {
+        let now = self.now.saturating_add(by);
+        self.poll_deadlines(now);
+    }
+
+    /// Advances the session clock to `now` (or the current clock if `now` is earlier) and
+    /// polls every due deadline.
+    pub fn advance_to(&mut self, now: CoreTime) {
+        let now = now.max(self.now);
+        self.poll_deadlines(now);
+    }
+
+    /// Advances to the earliest pending deadline and polls it; returns `false` when idle.
+    pub fn fire_next_deadline(&mut self) -> bool {
+        let Some(due) = self.machine.next_deadline() else {
+            return false;
+        };
+        self.poll_deadlines(due);
+        true
+    }
+
+    /// Advances to the pending deadline of `kind` and polls it; returns `false` if unarmed.
+    pub fn fire_deadline(&mut self, kind: TimerKind) -> bool {
+        let Some(due) = self.machine.deadline(kind) else {
+            return false;
+        };
+        self.poll_deadlines(due);
+        true
+    }
+
+    /// Current session clock.
+    pub const fn now(&self) -> CoreTime {
+        self.now
+    }
+
+    /// The earliest armed machine deadline, if any.
+    pub fn next_deadline(&self) -> Option<CoreTime> {
+        self.machine.next_deadline()
+    }
+
+    /// The armed deadline instant for `kind`, if any.
+    pub const fn deadline(&self, kind: TimerKind) -> Option<CoreTime> {
+        self.machine.deadline(kind)
+    }
+
+    /// Remaining time from the session clock to `kind`'s deadline, if armed.
+    pub fn deadline_delay(&self, kind: TimerKind) -> Option<Duration> {
+        self.machine
+            .deadline(kind)
+            .and_then(|due| due.checked_sub(self.now.as_duration()))
+            .map(CoreTime::as_duration)
+    }
+
     pub fn resync(&mut self, reason: ResyncReason) {
-        let effects = self.machine.resync(reason);
+        let effects = self.machine.resync(reason, self.now);
         for cmd in effects {
             self.platform.execute(cmd);
         }
     }
 
     pub fn update_config(&mut self, config: NotchConfig) {
-        let effects = self.machine.update_config(config);
+        let effects = self.machine.update_config(config, self.now);
         for cmd in effects {
             self.platform.execute(cmd);
         }

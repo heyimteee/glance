@@ -86,7 +86,6 @@ fn battery_state_scene_exposes_its_alert_and_timer_contract() {
     let mut state = BatteryState::default();
     assert_eq!(state.alert_duration(), DEFAULT_BATTERY_ALERT_DURATION);
     assert!(!state.has_active_alert());
-    assert!(!state.has_pending_timer());
     assert_eq!(state.revision(), 0);
 
     state.set_for_scene(
@@ -99,7 +98,6 @@ fn battery_state_scene_exposes_its_alert_and_timer_contract() {
         state.snapshot().map(|snapshot| snapshot.level_pct),
         Some(15)
     );
-    assert!(!state.has_pending_timer(), "scene setup never arms a timer");
     assert_eq!(state.revision(), 1);
 
     let mut custom = BatteryState::new(Duration::from_secs(9));

@@ -88,6 +88,7 @@ mod runtime {
         CalendarAuthStatus, CalendarColor, CalendarDayBounds, CalendarItem, CalendarItemKind,
         CalendarWeekRequest, CalendarWeekSnapshot, DAYS_PER_WEEK, MAX_ITEMS_PER_DAY,
     };
+    use glance_core::clock::CoreTime;
     use glance_core::config::{AppConfig, ConfigLoadStatus, ConfigSaver, ConfigStore};
     use glance_core::diag::{self, Level};
     use glance_core::display::{
@@ -95,7 +96,6 @@ mod runtime {
         resolve_target_display,
     };
     use glance_core::drop::{DropTarget, DropZone};
-    use glance_core::effect::Attempt;
     use glance_core::focus::FocusSnapshot;
     use glance_core::health::{self, SubsystemKind, SubsystemStatus};
     #[cfg(target_os = "macos")]
@@ -107,7 +107,7 @@ mod runtime {
     };
     use glance_core::platform::{
         OverlayInputMode, PlatformBridge, PlatformCommand, PlatformEvent, SettingsTab,
-        ShelfClipboardItem, TimerKind, TrayAction, launch_lazy_gpu,
+        ShelfClipboardItem, TrayAction, launch_lazy_gpu,
     };
     use glance_core::settings::{SettingsAction, SettingsKeyTrigger, SettingsOpenMode};
     use glance_core::share::{ActiveShareSession, ShareFileSpec, ShareTarget};
@@ -1031,21 +1031,22 @@ mod runtime {
                         aux_top_right_width: 646.0,
                         is_primary: true,
                     };
-                    let _ = s
-                        .machine_mut()
-                        .handle(PlatformEvent::DisplaysChanged(vec![display]));
-                    let _ = s
-                        .machine_mut()
-                        .handle(PlatformEvent::MediaPlaybackUpdated(sample_playing_track()));
-                    let _ = s
-                        .machine_mut()
-                        .handle(PlatformEvent::FullscreenStateChanged(vec![
-                            DisplayFullscreenState {
-                                display_uuid: "SCENE-MACBOOK-UUID".into(),
-                                is_fullscreen: true,
-                                app_bundle_ids: vec!["com.apple.Safari".into()],
-                            },
-                        ]));
+                    let _ = s.machine_mut().step(
+                        PlatformEvent::DisplaysChanged(vec![display]),
+                        CoreTime::ZERO,
+                    );
+                    let _ = s.machine_mut().step(
+                        PlatformEvent::MediaPlaybackUpdated(sample_playing_track()),
+                        CoreTime::ZERO,
+                    );
+                    let _ = s.machine_mut().step(
+                        PlatformEvent::FullscreenStateChanged(vec![DisplayFullscreenState {
+                            display_uuid: "SCENE-MACBOOK-UUID".into(),
+                            is_fullscreen: true,
+                            app_bundle_ids: vec!["com.apple.Safari".into()],
+                        }]),
+                        CoreTime::ZERO,
+                    );
                 }),
                 ("compact-battery-charging", |s| {
                     s.set_scene_phase(NotchPhase::CompactPill);
@@ -1692,7 +1693,6 @@ mod runtime {
         shelf_slot: ShelfSlot,
         shelf_paste_shortcut:
             Arc<Mutex<ShelfPasteShortcut<glance_ui::hotkey::RuneShelfPasteShortcut>>>,
-        pending_timers: Vec<(TimerKind, Attempt, Duration)>,
     }
 
     impl AppPorts for MacPorts {
@@ -1906,19 +1906,6 @@ mod runtime {
                     SHELF_PASTE_SHORTCUT_REGISTERED.store(false, Ordering::Relaxed);
                 }
             }
-        }
-
-        fn schedule_timer(&mut self, kind: TimerKind, attempt: Attempt, delay: Duration) {
-            // Previously silently swallowed by raw_sink. Keep the same replacement semantics
-            // as FakePlatform: one pending attempt per TimerKind, newest wins.
-            self.pending_timers
-                .retain(|(pending_kind, _, _)| *pending_kind != kind);
-            self.pending_timers.push((kind, attempt, delay));
-        }
-
-        fn cancel_timer(&mut self, kind: TimerKind) {
-            self.pending_timers
-                .retain(|(pending_kind, _, _)| *pending_kind != kind);
         }
 
         fn set_exclude_from_capture(&mut self, excluded: bool) {
@@ -2292,7 +2279,6 @@ mod runtime {
             calendar_slot,
             shelf_slot,
             shelf_paste_shortcut,
-            pending_timers: Vec::new(),
         };
         let executor = Arc::new(Mutex::new(ProductionExecutor::new(ports)));
 

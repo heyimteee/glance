@@ -31,9 +31,7 @@ fn session() -> NotchSession<FakePlatform> {
 }
 
 fn fire(session: &mut NotchSession<FakePlatform>, kind: TimerKind) {
-    if let Some(event) = session.platform_mut().fire_timer(kind) {
-        session.dispatch(event);
-    }
+    let _ = session.fire_deadline(kind);
 }
 
 fn traces(session: &NotchSession<FakePlatform>) -> Vec<(&'static str, &'static str, &'static str)> {
@@ -181,10 +179,7 @@ fn settings_rearm_keeps_the_deep_dormant_schedule() {
     session.dispatch(PlatformEvent::SettingsOpened);
     session.dispatch(PlatformEvent::SettingsClosed);
     assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::DeepDormant)
-            .is_some(),
+        session.deadline(TimerKind::DeepDormant).is_some(),
         "the ordinary quiet schedule resumes after Settings closes"
     );
 }

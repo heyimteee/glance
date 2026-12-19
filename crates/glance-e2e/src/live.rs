@@ -764,7 +764,6 @@ impl NotchDriver for LiveAppDriver {
             }),
             PlatformEvent::SettingsOpened => serde_json::json!({ "cmd": "settings-opened" }),
             PlatformEvent::SettingsClosed => serde_json::json!({ "cmd": "settings-closed" }),
-            PlatformEvent::TimerFired { .. } => return,
             _ => return,
         };
         self.run(command);

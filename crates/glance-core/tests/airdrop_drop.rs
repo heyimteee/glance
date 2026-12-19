@@ -185,11 +185,10 @@ fn airdrop_drop_while_warm_expands_first_then_starts_the_share() {
 #[test]
 fn airdrop_drop_while_deep_dormant_expands_first_then_starts_the_share() {
     let mut session = session();
-    let deep = session
-        .platform_mut()
-        .fire_timer(TimerKind::DeepDormant)
-        .expect("deep dormant timer armed");
-    session.dispatch(deep);
+    assert!(
+        session.fire_deadline(TimerKind::DeepDormant),
+        "deep dormant timer armed"
+    );
     assert_eq!(session.machine().phase(), NotchPhase::DeepDormant);
     session.platform_mut().clear_commands();
 
@@ -229,11 +228,10 @@ fn airdrop_drop_completion_without_pointer_hover_resumes_collapse() {
     session.dispatch(PlatformEvent::ShareCompleted { session_id });
     assert!(!session.machine().share().is_active());
     assert!(!session.machine().is_close_fenced());
-    let leave = session
-        .platform_mut()
-        .fire_timer(TimerKind::HoverLeave)
-        .expect("completion without a pointer hover must resume auto-collapse");
-    session.dispatch(leave);
+    assert!(
+        session.fire_deadline(TimerKind::HoverLeave),
+        "completion without a pointer hover must resume auto-collapse"
+    );
     assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
 }
 
@@ -251,10 +249,7 @@ fn airdrop_drop_completion_shows_feedback_and_releases_the_close_fence() {
 
     session.dispatch(PlatformEvent::PointerLeftNotch);
     assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::HoverLeave)
-            .is_none(),
+        session.deadline(TimerKind::HoverLeave).is_none(),
         "the active AirDrop session must fence auto-collapse"
     );
 
@@ -269,11 +264,10 @@ fn airdrop_drop_completion_shows_feedback_and_releases_the_close_fence() {
         })
     );
 
-    let leave = session
-        .platform_mut()
-        .fire_timer(TimerKind::HoverLeave)
-        .expect("completion resumes normal hover-leave collapse");
-    session.dispatch(leave);
+    assert!(
+        session.fire_deadline(TimerKind::HoverLeave),
+        "completion resumes normal hover-leave collapse"
+    );
     assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
     assert!(session.machine().share().last_outcome().is_none());
 }
@@ -292,11 +286,10 @@ fn airdrop_drop_cancellation_clears_the_session_quietly() {
     assert!(!session.machine().share().is_active());
     assert!(!session.machine().is_close_fenced());
     assert_eq!(session.machine().share().last_outcome(), None);
-    let leave = session
-        .platform_mut()
-        .fire_timer(TimerKind::HoverLeave)
-        .expect("cancellation without a pointer hover must resume auto-collapse");
-    session.dispatch(leave);
+    assert!(
+        session.fire_deadline(TimerKind::HoverLeave),
+        "cancellation without a pointer hover must resume auto-collapse"
+    );
     assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
 }
 

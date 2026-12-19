@@ -1,5 +1,7 @@
 mod common;
 
+use std::time::Duration;
+
 use glance_core::battery::{
     BatteryAccent, BatteryAlertKind, BatterySnapshot, DEFAULT_BATTERY_ALERT_DURATION,
     LOW_BATTERY_THRESHOLD_PCT,
@@ -62,10 +64,7 @@ fn initial_battery_snapshot_never_falsely_alerts_even_when_low_or_plugged() {
         assert_eq!(session.machine().battery().active_alert(), None);
         assert!(!session.machine().has_live_activity());
         assert!(
-            session
-                .platform()
-                .pending_timer(TimerKind::BatteryAlertDismiss)
-                .is_none(),
+            session.deadline(TimerKind::BatteryAlertDismiss).is_none(),
             "startup snapshot must never schedule a battery alert dismiss timer"
         );
         assert!(
@@ -87,11 +86,10 @@ fn plugging_in_wakes_deep_dormant_into_compact_battery_pill_and_auto_dismisses_t
         75, false, false, false, None,
     ))));
     // Park into DeepDormant.
-    let deep = session
-        .platform_mut()
-        .fire_timer(TimerKind::DeepDormant)
-        .expect("enter deep dormant");
-    session.dispatch(deep);
+    assert!(
+        session.fire_deadline(TimerKind::DeepDormant),
+        "enter deep dormant"
+    );
     assert_eq!(session.machine().phase(), NotchPhase::DeepDormant);
     session.platform_mut().clear_commands();
 
@@ -115,20 +113,18 @@ fn plugging_in_wakes_deep_dormant_into_compact_battery_pill_and_auto_dismisses_t
         Some(NotchDimensions::compact_battery_pill_canvas_size())
     );
 
-    let (_, delay) = session
-        .platform()
-        .pending_timer(TimerKind::BatteryAlertDismiss)
+    let delay = session
+        .deadline_delay(TimerKind::BatteryAlertDismiss)
         .expect("plug-in alert must schedule one-shot dismiss timer");
     assert_eq!(delay, DEFAULT_BATTERY_ALERT_DURATION);
-    assert_eq!(session.platform().pending_timers().len(), 1);
+    assert_eq!(session.machine().deadlines().len(), 1);
 
     // Dismiss timer fires -> returns cleanly to WarmDormant and arms DeepDormant.
     session.platform_mut().clear_commands();
-    let dismiss = session
-        .platform_mut()
-        .fire_timer(TimerKind::BatteryAlertDismiss)
-        .expect("fire battery alert dismiss timer");
-    session.dispatch(dismiss);
+    assert!(
+        session.fire_deadline(TimerKind::BatteryAlertDismiss),
+        "fire battery alert dismiss timer"
+    );
 
     assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
     assert_eq!(session.machine().battery().active_alert(), None);
@@ -140,12 +136,7 @@ fn plugging_in_wakes_deep_dormant_into_compact_battery_pill_and_auto_dismisses_t
             .commands()
             .contains(&PlatformCommand::EnterWarmDormant)
     );
-    assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::DeepDormant)
-            .is_some()
-    );
+    assert!(session.deadline(TimerKind::DeepDormant).is_some());
     assert_eq!(LOW_BATTERY_THRESHOLD_PCT, 20);
 }
 
@@ -181,11 +172,10 @@ fn unplugging_wakes_warm_dormant_and_low_battery_edge_triggers_once_per_drop() {
     );
 
     // Auto-dismiss returns to WarmDormant.
-    let dismiss = session
-        .platform_mut()
-        .fire_timer(TimerKind::BatteryAlertDismiss)
-        .expect("unplug dismiss timer");
-    session.dispatch(dismiss);
+    assert!(
+        session.fire_deadline(TimerKind::BatteryAlertDismiss),
+        "unplug dismiss timer"
+    );
     assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
     session.platform_mut().clear_commands();
 
@@ -211,11 +201,10 @@ fn unplugging_wakes_warm_dormant_and_low_battery_edge_triggers_once_per_drop() {
         "Low Battery"
     );
 
-    let dismiss_low = session
-        .platform_mut()
-        .fire_timer(TimerKind::BatteryAlertDismiss)
-        .expect("low battery dismiss timer");
-    session.dispatch(dismiss_low);
+    assert!(
+        session.fire_deadline(TimerKind::BatteryAlertDismiss),
+        "low battery dismiss timer"
+    );
     assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
     session.platform_mut().clear_commands();
 
@@ -245,11 +234,10 @@ fn unplugging_wakes_warm_dormant_and_low_battery_edge_triggers_once_per_drop() {
         session.machine().battery().active_alert(),
         Some(BatteryAlertKind::PluggedIn)
     );
-    let d1 = session
-        .platform_mut()
-        .fire_timer(TimerKind::BatteryAlertDismiss)
-        .expect("plug dismiss");
-    session.dispatch(d1);
+    assert!(
+        session.fire_deadline(TimerKind::BatteryAlertDismiss),
+        "plug dismiss"
+    );
 
     session.dispatch(PlatformEvent::BatteryUpdated(Some(snap(
         25,
@@ -265,11 +253,10 @@ fn unplugging_wakes_warm_dormant_and_low_battery_edge_triggers_once_per_drop() {
         session.machine().battery().active_alert(),
         Some(BatteryAlertKind::Unplugged)
     );
-    let d2 = session
-        .platform_mut()
-        .fire_timer(TimerKind::BatteryAlertDismiss)
-        .expect("unplug dismiss");
-    session.dispatch(d2);
+    assert!(
+        session.fire_deadline(TimerKind::BatteryAlertDismiss),
+        "unplug dismiss"
+    );
 
     // Crossing back to 19% after charging above 20% fires LowBattery cleanly again.
     session.dispatch(PlatformEvent::BatteryUpdated(Some(snap(
@@ -303,11 +290,10 @@ fn unplugging_while_already_low_fires_unplugged_once_and_does_not_spam_low_batte
         session.machine().battery().active_alert(),
         Some(BatteryAlertKind::Unplugged)
     );
-    let d = session
-        .platform_mut()
-        .fire_timer(TimerKind::BatteryAlertDismiss)
-        .expect("unplug dismiss");
-    session.dispatch(d);
+    assert!(
+        session.fire_deadline(TimerKind::BatteryAlertDismiss),
+        "unplug dismiss"
+    );
     assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
 
     // Next 1% drop to 14% must remain latched (no immediate duplicate LowBattery popup).
@@ -385,12 +371,12 @@ fn rapid_plug_then_unplug_replaces_alert_and_fences_stale_dismiss_attempt() {
         session.machine().battery().active_alert(),
         Some(BatteryAlertKind::PluggedIn)
     );
-    let (stale_attempt, _) = session
-        .platform()
-        .pending_timer(TimerKind::BatteryAlertDismiss)
-        .expect("first dismiss attempt");
+    let stale_deadline = session
+        .deadline(TimerKind::BatteryAlertDismiss)
+        .expect("first dismiss deadline");
+    session.advance(Duration::from_millis(500));
 
-    // Unplug immediately -> replaces alert with Unplugged and Attempt #2.
+    // Unplug -> replaces the alert with Unplugged and a fresh later deadline.
     session.dispatch(PlatformEvent::BatteryUpdated(Some(snap(
         50, false, false, false, None,
     ))));
@@ -398,17 +384,13 @@ fn rapid_plug_then_unplug_replaces_alert_and_fences_stale_dismiss_attempt() {
         session.machine().battery().active_alert(),
         Some(BatteryAlertKind::Unplugged)
     );
-    let (live_attempt, _) = session
-        .platform()
-        .pending_timer(TimerKind::BatteryAlertDismiss)
-        .expect("second dismiss attempt");
-    assert_ne!(stale_attempt, live_attempt);
+    let live_deadline = session
+        .deadline(TimerKind::BatteryAlertDismiss)
+        .expect("second dismiss deadline");
+    assert_ne!(stale_deadline, live_deadline);
 
-    // Stale Attempt #1 firing late must be ignored cleanly!
-    session.dispatch(PlatformEvent::TimerFired {
-        kind: TimerKind::BatteryAlertDismiss,
-        attempt: stale_attempt,
-    });
+    // Polling at the replaced deadline must not dismiss the newer alert.
+    session.advance_to(stale_deadline);
     assert_eq!(session.machine().phase(), NotchPhase::CompactPill);
     assert_eq!(
         session.machine().battery().active_alert(),
@@ -416,11 +398,10 @@ fn rapid_plug_then_unplug_replaces_alert_and_fences_stale_dismiss_attempt() {
     );
 
     // Live Attempt #2 dismisses cleanly back to WarmDormant.
-    let fired = session
-        .platform_mut()
-        .fire_timer(TimerKind::BatteryAlertDismiss)
-        .expect("live attempt fires");
-    session.dispatch(fired);
+    assert!(
+        session.fire_deadline(TimerKind::BatteryAlertDismiss),
+        "live attempt fires"
+    );
     assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
     assert_eq!(session.machine().battery().active_alert(), None);
 }
@@ -463,11 +444,10 @@ fn battery_alert_auto_dismiss_preserves_active_music_compact_pill_and_resizes_ba
     );
 
     // Battery alert dismisses after 3s -> MUST remain in CompactPill for Music and resize back!
-    let dismiss = session
-        .platform_mut()
-        .fire_timer(TimerKind::BatteryAlertDismiss)
-        .expect("battery dismiss timer");
-    session.dispatch(dismiss);
+    assert!(
+        session.fire_deadline(TimerKind::BatteryAlertDismiss),
+        "battery dismiss timer"
+    );
 
     assert_eq!(session.machine().phase(), NotchPhase::CompactPill);
     assert_eq!(session.machine().battery().active_alert(), None);
@@ -477,7 +457,7 @@ fn battery_alert_auto_dismiss_preserves_active_music_compact_pill_and_resizes_ba
         session.platform().overlay_size(),
         Some(NotchDimensions::compact_pill_canvas_size())
     );
-    assert!(session.platform().pending_timers().is_empty());
+    assert!(session.machine().deadlines().is_empty());
 }
 
 #[test]
@@ -509,11 +489,10 @@ fn battery_alert_while_expanded_keeps_notch_expanded_and_quit_or_force_deep_canc
     );
 
     // Dismiss timer fires while expanded -> clears active_alert while staying expanded.
-    let d = session
-        .platform_mut()
-        .fire_timer(TimerKind::BatteryAlertDismiss)
-        .expect("dismiss while expanded");
-    session.dispatch(d);
+    assert!(
+        session.fire_deadline(TimerKind::BatteryAlertDismiss),
+        "dismiss while expanded"
+    );
     assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
     assert_eq!(session.machine().battery().active_alert(), None);
 
@@ -521,16 +500,11 @@ fn battery_alert_while_expanded_keeps_notch_expanded_and_quit_or_force_deep_canc
     session.dispatch(PlatformEvent::BatteryUpdated(Some(snap(
         80, false, false, false, None,
     ))));
-    assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::BatteryAlertDismiss)
-            .is_some()
-    );
+    assert!(session.deadline(TimerKind::BatteryAlertDismiss).is_some());
     session.dispatch(PlatformEvent::ForceDeepDormant);
     assert_eq!(session.machine().phase(), NotchPhase::DeepDormant);
     assert_eq!(session.machine().battery().active_alert(), None);
-    assert!(session.platform().pending_timers().is_empty());
+    assert!(session.machine().deadlines().is_empty());
 
     // Plug in to wake -> then TrayAction::Quit cancels dismiss timer cleanly.
     session.dispatch(PlatformEvent::BatteryUpdated(Some(snap(
@@ -540,15 +514,10 @@ fn battery_alert_while_expanded_keeps_notch_expanded_and_quit_or_force_deep_canc
         false,
         Some(20),
     ))));
-    assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::BatteryAlertDismiss)
-            .is_some()
-    );
+    assert!(session.deadline(TimerKind::BatteryAlertDismiss).is_some());
     session.dispatch(PlatformEvent::TrayAction(TrayAction::Quit));
     assert!(session.platform().quit_requested());
-    assert!(session.platform().pending_timers().is_empty());
+    assert!(session.machine().deadlines().is_empty());
 }
 
 #[test]
@@ -605,62 +574,67 @@ fn walk_battery_and_notch(mut seed: u64) {
     };
 
     for step in 0..1_500 {
-        let ev = match next_u32() % 12 {
+        let roll = next_u32() % 12;
+        let ev: Option<PlatformEvent> = match roll {
             0..=3 => {
                 let pct = (next_u32() % 101) as u8;
                 let plugged = (next_u32() & 1) == 1;
                 let charging = plugged && ((next_u32() & 1) == 1);
                 let lpm = (next_u32() & 1) == 1;
                 let ttf = charging.then_some(1 + (next_u32() % 120));
-                PlatformEvent::BatteryUpdated(Some(snap(pct, plugged, charging, lpm, ttf)))
+                Some(PlatformEvent::BatteryUpdated(Some(snap(
+                    pct, plugged, charging, lpm, ttf,
+                ))))
             }
-            4 => PlatformEvent::LowPowerModeChanged {
+            4 => Some(PlatformEvent::LowPowerModeChanged {
                 enabled: (next_u32() & 1) == 1,
-            },
-            5 => PlatformEvent::MediaActivityChanged {
+            }),
+            5 => Some(PlatformEvent::MediaActivityChanged {
                 active: (next_u32() & 1) == 1,
-            },
-            6 => PlatformEvent::ToggleNotch,
-            7 => PlatformEvent::EscapePressed,
-            8 => PlatformEvent::ForceDeepDormant,
-            9 => PlatformEvent::BatteryUpdated(None),
+            }),
+            6 => Some(PlatformEvent::ToggleNotch),
+            7 => Some(PlatformEvent::EscapePressed),
+            8 => Some(PlatformEvent::ForceDeepDormant),
+            9 => Some(PlatformEvent::BatteryUpdated(None)),
             _ => {
                 let kind = match next_u32() % 3 {
                     0 => TimerKind::BatteryAlertDismiss,
                     1 => TimerKind::DeepDormant,
                     _ => TimerKind::HoverLeave,
                 };
-                if let Some(fired) = session.platform_mut().fire_timer(kind) {
-                    fired
+                if session.fire_deadline(kind) {
+                    None
                 } else {
-                    common::stale_timer_event(session.platform(), kind, next_u32() % 6)
+                    continue;
                 }
             }
         };
 
-        session.dispatch(ev.clone());
+        if let Some(ev) = ev {
+            session.dispatch(ev);
+        }
 
         let m = session.machine();
         let p = session.platform();
         assert_eq!(
             p.overlay_visible(),
             m.is_visible(),
-            "step {step} ({ev:?}): overlay_visible mismatch"
+            "step {step} (roll {roll}): overlay_visible mismatch"
         );
         assert_eq!(
             p.gpu_parked(),
             m.is_deep_dormant(),
-            "step {step} ({ev:?}): gpu_parked mismatch"
+            "step {step} (roll {roll}): gpu_parked mismatch"
         );
         assert_eq!(
-            p.pending_timer(TimerKind::BatteryAlertDismiss).is_some(),
-            m.battery().has_pending_timer(),
-            "step {step} ({ev:?}): battery dismiss timer tracking mismatch"
+            m.deadline(TimerKind::BatteryAlertDismiss).is_some(),
+            m.battery().has_active_alert(),
+            "step {step} (roll {roll}): battery dismiss deadline tracking mismatch"
         );
         if m.is_deep_dormant() {
             assert!(
-                p.pending_timer(TimerKind::BatteryAlertDismiss).is_none(),
-                "step {step}: DeepDormant must never retain a battery dismiss timer"
+                m.deadline(TimerKind::BatteryAlertDismiss).is_none(),
+                "step {step}: DeepDormant must never retain a battery dismiss deadline"
             );
         }
     }

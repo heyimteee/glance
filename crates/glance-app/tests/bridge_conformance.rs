@@ -7,17 +7,15 @@
 //! handler and require the harness to report the divergence.
 
 use std::path::PathBuf;
-use std::time::Duration;
 
 use glance_app::{AppPorts, ProductionExecutor};
 use glance_core::calendar::CalendarWeekRequest;
 use glance_core::config::AppConfig;
 use glance_core::display::{DisplayGeometry, Rect};
-use glance_core::effect::Attempt;
 use glance_core::media::{MediaCommand, MediaProvider};
 use glance_core::platform::{
     FakePlatform, OverlayInputMode, PlatformBridge, PlatformCommand, SettingsTab,
-    ShelfClipboardItem, TimerKind,
+    ShelfClipboardItem,
 };
 use glance_core::share::{ShareAnchor, ShareFileSpec, ShareTarget};
 use glance_core::shelf::ShelfEntry;
@@ -67,8 +65,7 @@ fn sample_config() -> AppConfig {
     }
 }
 
-/// One script covering every `PlatformCommand` variant, plus extra timer replacement
-/// steps so pending-timer state is compared too.
+/// One script covering every `PlatformCommand` variant.
 fn command_script() -> Vec<PlatformCommand> {
     let entries = sample_shelf_entries();
     let path = PathBuf::from("/tmp/glance-conformance.png");
@@ -100,25 +97,6 @@ fn command_script() -> Vec<PlatformCommand> {
         PlatformCommand::ReleaseOverlayKeys,
         PlatformCommand::ResyncOverlayPointer,
         PlatformCommand::SetShelfPasteShortcut { enabled: true },
-        // Timer family: schedule, replace same kind, schedule another kind, cancel.
-        PlatformCommand::ScheduleTimer {
-            kind: TimerKind::HoverEnter,
-            attempt: Attempt(1),
-            delay: Duration::from_millis(120),
-        },
-        PlatformCommand::ScheduleTimer {
-            kind: TimerKind::HoverEnter,
-            attempt: Attempt(2),
-            delay: Duration::from_millis(80),
-        },
-        PlatformCommand::ScheduleTimer {
-            kind: TimerKind::DeepDormant,
-            attempt: Attempt(3),
-            delay: Duration::from_secs(5),
-        },
-        PlatformCommand::CancelTimer {
-            kind: TimerKind::HoverEnter,
-        },
         // Capture / tray / config / settings / quit family.
         PlatformCommand::SetExcludeFromCapture { excluded: true },
         PlatformCommand::SetMenuBarIconVisible { visible: false },
@@ -204,7 +182,6 @@ enum PortFault {
 struct RecordingPorts {
     displays: Vec<DisplayGeometry>,
     commands: Vec<PlatformCommand>,
-    pending_timers: Vec<(TimerKind, Attempt, Duration)>,
     overlay_visible: bool,
     gpu_parked: bool,
     surface_warm: bool,
@@ -235,7 +212,6 @@ impl RecordingPorts {
         Self {
             displays,
             commands: Vec::new(),
-            pending_timers: Vec::new(),
             overlay_visible: false,
             gpu_parked: false,
             surface_warm: false,
@@ -359,23 +335,6 @@ impl AppPorts for RecordingPorts {
         self.shelf_paste_shortcut_registered = enabled;
         self.commands
             .push(PlatformCommand::SetShelfPasteShortcut { enabled });
-    }
-
-    fn schedule_timer(&mut self, kind: TimerKind, attempt: Attempt, delay: Duration) {
-        self.pending_timers
-            .retain(|(pending_kind, _, _)| *pending_kind != kind);
-        self.pending_timers.push((kind, attempt, delay));
-        self.commands.push(PlatformCommand::ScheduleTimer {
-            kind,
-            attempt,
-            delay,
-        });
-    }
-
-    fn cancel_timer(&mut self, kind: TimerKind) {
-        self.pending_timers
-            .retain(|(pending_kind, _, _)| *pending_kind != kind);
-        self.commands.push(PlatformCommand::CancelTimer { kind });
     }
 
     fn set_exclude_from_capture(&mut self, excluded: bool) {
@@ -537,7 +496,6 @@ impl AppPorts for RecordingPorts {
 struct Observable {
     displays: Vec<DisplayGeometry>,
     commands: Vec<PlatformCommand>,
-    pending_timers: Vec<(TimerKind, Attempt, Duration)>,
     overlay_visible: bool,
     gpu_parked: bool,
     surface_warm: bool,
@@ -562,7 +520,6 @@ fn fake_observable(fake: &FakePlatform) -> Observable {
     Observable {
         displays: PlatformBridge::displays(fake),
         commands: fake.commands().to_vec(),
-        pending_timers: fake.pending_timers().to_vec(),
         overlay_visible: fake.overlay_visible(),
         gpu_parked: fake.gpu_parked(),
         surface_warm: fake.surface_warm(),
@@ -589,7 +546,6 @@ fn production_observable(executor: &ProductionExecutor<RecordingPorts>) -> Obser
     Observable {
         displays: PlatformBridge::displays(executor),
         commands: ports.commands.clone(),
-        pending_timers: ports.pending_timers.clone(),
         overlay_visible: ports.overlay_visible,
         gpu_parked: ports.gpu_parked,
         surface_warm: ports.surface_warm,

@@ -138,7 +138,7 @@ fn disabled_calendar_never_initializes_eventkit_even_when_notch_expands() {
         "disabled calendar must emit zero EventKit commands: {:?}",
         session.platform().commands()
     );
-    assert!(session.platform().pending_timers().is_empty());
+    assert!(session.machine().deadlines().is_empty());
 }
 
 #[test]
@@ -218,7 +218,7 @@ fn permission_flow_transitions_to_authorized_and_loads_one_current_week() {
         CalendarAuthStatus::NotDetermined
     );
     assert!(session.machine().calendar().revision() > rev_before);
-    assert!(session.platform().pending_timers().is_empty());
+    assert!(session.machine().deadlines().is_empty());
 
     session.dispatch(PlatformEvent::CalendarAccessRequested);
     let commands = session.platform().commands();
@@ -246,10 +246,9 @@ fn permission_flow_transitions_to_authorized_and_loads_one_current_week() {
         snapshot: sample_snapshot(now),
         now_epoch_secs: now,
     });
-    assert_eq!(session.platform().pending_timers().len(), 1);
-    let (_, delay) = session
-        .platform()
-        .pending_timer(TimerKind::CalendarMidnightRollover)
+    assert_eq!(session.machine().deadlines().len(), 1);
+    let delay = session
+        .deadline_delay(TimerKind::CalendarMidnightRollover)
         .expect("midnight rollover timer scheduled");
     assert_eq!(delay, Duration::from_secs(300));
 }
@@ -275,13 +274,16 @@ fn select_day_changes_selection_and_revision_without_any_eventkit_query() {
         session.platform().commands()
     );
     assert_eq!(
-        session.platform().pending_timers().len(),
+        session.machine().deadlines().len(),
         1,
         "the loaded week keeps exactly its one midnight timer"
     );
-    assert_eq!(
-        session.platform().pending_timers()[0].0,
-        TimerKind::CalendarMidnightRollover
+    assert!(
+        session
+            .machine()
+            .deadline(TimerKind::CalendarMidnightRollover)
+            .is_some(),
+        "the loaded week keeps its midnight deadline"
     );
 
     // Out-of-range and unchanged selections are inert.
@@ -498,35 +500,33 @@ fn midnight_rollover_refreshes_the_loaded_week_and_fences_stale_attempts() {
         snapshot,
         now_epoch_secs: now,
     });
-    let (stale_attempt, _) = session
-        .platform()
-        .pending_timer(TimerKind::CalendarMidnightRollover)
-        .expect("first midnight timer");
+    let stale_deadline = session
+        .deadline(TimerKind::CalendarMidnightRollover)
+        .expect("first midnight deadline");
+    session.advance(Duration::from_secs(130));
 
     let later = now + 2 * MIN;
     session.dispatch(PlatformEvent::CalendarUpdated {
         snapshot: sample_snapshot(later),
         now_epoch_secs: later,
     });
-    let (live_attempt, delay) = session
-        .platform()
-        .pending_timer(TimerKind::CalendarMidnightRollover)
-        .expect("second midnight timer");
-    assert_ne!(stale_attempt, live_attempt);
-    assert_eq!(delay, Duration::from_secs(180));
+    let live_deadline = session
+        .deadline(TimerKind::CalendarMidnightRollover)
+        .expect("second midnight deadline");
+    assert_ne!(stale_deadline, live_deadline);
+    assert_eq!(
+        session.deadline_delay(TimerKind::CalendarMidnightRollover),
+        Some(Duration::from_secs(180))
+    );
 
     session.platform_mut().clear_commands();
-    session.dispatch(PlatformEvent::TimerFired {
-        kind: TimerKind::CalendarMidnightRollover,
-        attempt: stale_attempt,
-    });
+    session.advance_to(stale_deadline);
     assert!(session.platform().commands().is_empty());
 
-    let fired = session
-        .platform_mut()
-        .fire_timer(TimerKind::CalendarMidnightRollover)
-        .expect("fire live midnight timer");
-    session.dispatch(fired);
+    assert!(
+        session.fire_deadline(TimerKind::CalendarMidnightRollover),
+        "fire live midnight timer"
+    );
     assert_eq!(
         session.platform().commands(),
         &[PlatformCommand::RefreshCalendar {
@@ -534,7 +534,7 @@ fn midnight_rollover_refreshes_the_loaded_week_and_fences_stale_attempts() {
         }],
         "midnight refresh must pin the exact week the user is browsing"
     );
-    assert!(session.platform().pending_timers().is_empty());
+    assert!(session.machine().deadlines().is_empty());
 }
 
 #[test]
@@ -675,7 +675,7 @@ fn a_stale_not_determined_read_never_downgrades_a_granted_calendar() {
     assert_eq!(session.machine().calendar().revision(), rev);
     assert!(session.platform().commands().is_empty());
     assert_eq!(
-        session.platform().pending_timers().len(),
+        session.machine().deadlines().len(),
         1,
         "the midnight rollover stays scheduled"
     );
@@ -837,8 +837,7 @@ fn denied_permission_and_disabling_cancel_midnight_timer_and_shutdown_cleanly() 
     });
     assert!(
         session
-            .platform()
-            .pending_timer(TimerKind::CalendarMidnightRollover)
+            .deadline(TimerKind::CalendarMidnightRollover)
             .is_some()
     );
 
@@ -851,15 +850,7 @@ fn denied_permission_and_disabling_cancel_midnight_timer_and_shutdown_cleanly() 
         CalendarAuthStatus::Denied
     );
     assert!(session.machine().calendar().snapshot().is_none());
-    assert!(session.platform().pending_timers().is_empty());
-    assert!(
-        session
-            .platform()
-            .commands()
-            .contains(&PlatformCommand::CancelTimer {
-                kind: TimerKind::CalendarMidnightRollover
-            })
-    );
+    assert!(session.machine().deadlines().is_empty());
 
     session.dispatch(PlatformEvent::CalendarAuthChanged(
         CalendarAuthStatus::Authorized,
@@ -876,15 +867,7 @@ fn denied_permission_and_disabling_cancel_midnight_timer_and_shutdown_cleanly() 
         CalendarAuthStatus::Disabled
     );
     assert!(session.machine().calendar().snapshot().is_none());
-    assert!(session.platform().pending_timers().is_empty());
-    assert!(
-        session
-            .platform()
-            .commands()
-            .contains(&PlatformCommand::CancelTimer {
-                kind: TimerKind::CalendarMidnightRollover
-            })
-    );
+    assert!(session.machine().deadlines().is_empty());
     assert!(
         session
             .platform()
