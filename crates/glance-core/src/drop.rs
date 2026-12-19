@@ -5,6 +5,8 @@
 //! holds the only drop truth: whether a drag is over the notch and which explicit zone (if any)
 //! is under the pointer. Entering the notch alone never highlights a zone.
 
+use std::sync::Mutex;
+
 use crate::display::{NotchDimensions, Rect};
 
 /// Explicit drop destination under the pointer.
@@ -162,17 +164,104 @@ impl DropRejection {
 /// Maximum characters retained from a platform rejection reason.
 pub const DROP_REJECTION_MAX_CHARS: usize = 96;
 
+/// A rejected attempt to register a second drag destination on the same window registry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DragDestinationConflict {
+    pub current_owner: String,
+}
+
+/// Process/window-local registry enforcing one registered drag destination (#137).
+///
+/// AppKit resolves a drop to one registered view; a second destination (for example winit's
+/// window delegate) can silently swallow drops before Glance's view sees them. The macOS
+/// overlay calls [`Self::register`] before adding its drop view and drops the guard when the
+/// view is removed; any second registration while one is alive is rejected structurally.
+#[derive(Debug)]
+pub struct DragDestinationRegistry {
+    owner: Mutex<Option<String>>,
+}
+
+impl Default for DragDestinationRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DragDestinationRegistry {
+    pub const fn new() -> Self {
+        Self {
+            owner: Mutex::new(None),
+        }
+    }
+
+    /// Registers `owner` as the only drag destination. The registration is released when the
+    /// returned guard drops.
+    pub fn register(
+        &self,
+        owner: impl Into<String>,
+    ) -> Result<DragDestinationRegistration<'_>, DragDestinationConflict> {
+        let owner = owner.into();
+        let mut guard = self
+            .owner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(current_owner) = guard.as_ref() {
+            return Err(DragDestinationConflict {
+                current_owner: current_owner.clone(),
+            });
+        }
+        *guard = Some(owner.clone());
+        Ok(DragDestinationRegistration {
+            registry: self,
+            owner,
+        })
+    }
+
+    pub fn registered_owner(&self) -> Option<String> {
+        self.owner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub fn registered_count(&self) -> usize {
+        usize::from(self.registered_owner().is_some())
+    }
+}
+
+/// Live single-destination registration; dropping it releases the destination slot.
+#[derive(Debug)]
+pub struct DragDestinationRegistration<'a> {
+    registry: &'a DragDestinationRegistry,
+    owner: String,
+}
+
+impl Drop for DragDestinationRegistration<'_> {
+    fn drop(&mut self) {
+        let mut guard = self
+            .registry
+            .owner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.as_deref() == Some(self.owner.as_str()) {
+            *guard = None;
+        }
+    }
+}
+
 /// The only drop truth on [`crate::machine::NotchMachine`].
 ///
 /// `revision` changes when the visible drop target (active/zone) or the shown rejection
 /// changes, so grounded `rune::memo` subtrees only rebuild on real highlight/outcome
-/// transitions.
+/// transitions. `drop_epoch` advances on every core reset/clear so queued hover updates from
+/// an older epoch are rejected instead of re-lighting a cleared highlight.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DropState {
     active: bool,
     zone: Option<DropZone>,
     rejection: Option<DropRejection>,
     revision: u64,
+    drop_epoch: u64,
 }
 
 impl DropState {
@@ -182,6 +271,7 @@ impl DropState {
             zone: None,
             rejection: None,
             revision: 0,
+            drop_epoch: 0,
         }
     }
 
@@ -206,6 +296,11 @@ impl DropState {
     /// Monotonic revision bumped only when the visible drop target changes.
     pub const fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// Monotonic epoch advanced by every core reset/clear of the drop state.
+    pub const fn drop_epoch(&self) -> u64 {
+        self.drop_epoch
     }
 
     /// Most recent payload rejection, if its message should still be shown.
@@ -260,8 +355,19 @@ impl DropState {
         changed
     }
 
-    /// Clears the drag session. Returns `true` when it was active.
+    /// Applies a hover update produced at `epoch`, rejecting stale epochs from before a core
+    /// reset/clear. Returns `true` when visible state changed.
+    pub fn apply_at_epoch(&mut self, target: DropTarget, epoch: u64) -> bool {
+        if epoch != self.drop_epoch {
+            return false;
+        }
+        self.apply(target)
+    }
+
+    /// Clears the drag session and advances [`Self::drop_epoch`]. Returns `true` when it was
+    /// active.
     pub fn clear(&mut self) -> bool {
+        self.drop_epoch = self.drop_epoch.saturating_add(1);
         if !self.active {
             return false;
         }

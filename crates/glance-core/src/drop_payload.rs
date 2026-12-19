@@ -924,6 +924,32 @@ impl DropCache {
     }
 }
 
+/// Lists the top-level payload files in `root`, the app-owned cache directory.
+///
+/// Exports, promise staging directories, atomic temp files and other dot-files are not
+/// payloads. A missing root is an empty list; an unreadable root is `None`, which callers
+/// treat as "unknown, protect everything" rather than "empty".
+pub fn drop_cache_payload_files_in(root: &Path) -> Option<Vec<PathBuf>> {
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Some(Vec::new()),
+        Err(_) => return None,
+    };
+    let mut files = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with('.') {
+            continue;
+        }
+        if entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            files.push(entry.path());
+        }
+    }
+    files.sort();
+    Some(files)
+}
+
 /// Computes Glance's app-owned drop cache directory under `home`:
 /// `<home>/Library/Application Support/Glance/Drop Cache`.
 pub fn drop_cache_path_for_home(home: &Path) -> PathBuf {

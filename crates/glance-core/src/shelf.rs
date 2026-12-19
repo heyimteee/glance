@@ -17,6 +17,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::data_root::{DataRoot, DataRootError};
 use crate::diag::{self, Level};
+use crate::drop_payload::{
+    DropCache, DropCacheLimits, DropCacheRetention, DropPayloadError, PayloadTrash,
+    drop_cache_payload_files_in, sanitize_file_name,
+};
 use crate::effect::Effects;
 use crate::platform::PlatformCommand;
 
@@ -724,6 +728,744 @@ impl std::error::Error for ShelfError {
             Self::Io { source, .. } => Some(source),
             Self::Json(err) => Some(err),
         }
+    }
+}
+
+/// One outbound user action that needs a concrete readable file path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum OutboundPurpose {
+    DragOut,
+    Copy,
+    Share,
+    Reveal,
+    Preview,
+}
+
+impl OutboundPurpose {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::DragOut => "drag_out",
+            Self::Copy => "copy",
+            Self::Share => "share",
+            Self::Reveal => "reveal",
+            Self::Preview => "preview",
+        }
+    }
+}
+
+/// Why one outbound action could not resolve a staged entry to a file path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OutboundError {
+    /// Text entries have no file path; callers handle text through their text channel.
+    NotAFile,
+    /// An ejected/unreadable volume entry stays on the Shelf but cannot be sent out.
+    Offline,
+    /// Neither the stored path nor its bookmark resolved to a live file.
+    MissingTarget { path: PathBuf },
+    /// A persisted bookmark existed but the platform resolver refused or failed it.
+    BookmarkResolutionFailed(String),
+}
+
+impl OutboundError {
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            Self::NotAFile => "not_a_file",
+            Self::Offline => "offline",
+            Self::MissingTarget { .. } => "missing_target",
+            Self::BookmarkResolutionFailed(_) => "bookmark_failed",
+        }
+    }
+}
+
+impl fmt::Display for OutboundError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotAFile => f.write_str("entry is not a file"),
+            Self::Offline => f.write_str("entry is offline"),
+            Self::MissingTarget { path } => {
+                write!(f, "staged file is missing: {}", path.display())
+            }
+            Self::BookmarkResolutionFailed(reason) => {
+                write!(f, "staged file bookmark failed: {reason}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for OutboundError {}
+
+/// The single resolved representation of one staged file for one outbound action.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedOutbound {
+    pub purpose: OutboundPurpose,
+    pub path: PathBuf,
+    pub display_name: String,
+    /// `true` when the stored path was gone and a persisted bookmark supplied the live path.
+    pub used_bookmark: bool,
+    /// `true` when a Glance-owned copy resolved through a friendly-name export link.
+    pub used_friendly_export: bool,
+}
+
+/// One outbound path policy for drag-out, copy, share, reveal and preview (05-F4, #136).
+///
+/// - Moved originals resolve through their persisted bookmark when the stored path is gone.
+/// - Glance-owned copies (pasted images and promised files with a friendly title) expose a
+///   friendly-name export link for drag-out, copy and share (AirDrop/Share), never the raw
+///   content-addressed cache file name.
+/// - Reveal and preview keep the stored/bookmark-resolved file path.
+/// - Every failure is logged with a stable `shelf.outbound_failed` event; the path, file name
+///   and resolver detail are personal content and are logged hashed.
+#[derive(Clone, Debug, Default)]
+pub struct ShelfOutboundResolver {
+    exports_root: Option<PathBuf>,
+}
+
+impl ShelfOutboundResolver {
+    pub const fn new() -> Self {
+        Self { exports_root: None }
+    }
+
+    /// Builds a resolver that can create/reuse friendly export links under `exports_root`
+    /// (normally [`ShelfStorage::exports_root`]) for Glance-owned copies.
+    pub fn with_exports_root(exports_root: impl Into<PathBuf>) -> Self {
+        Self {
+            exports_root: Some(exports_root.into()),
+        }
+    }
+
+    pub fn resolve(
+        &self,
+        entry: &ShelfEntry,
+        purpose: OutboundPurpose,
+        resolve_bookmark: &dyn Fn(&[u8]) -> Result<PathBuf, String>,
+    ) -> Result<ResolvedOutbound, OutboundError> {
+        let Some(file) = entry.as_file() else {
+            let error = OutboundError::NotAFile;
+            log_outbound_failure(entry.id(), purpose, None, &error, None);
+            return Err(error);
+        };
+        let result = self.resolve_file(file, purpose, resolve_bookmark);
+        if let Err(error) = &result {
+            let detail = match error {
+                OutboundError::BookmarkResolutionFailed(detail) => Some(detail.as_str()),
+                _ => None,
+            };
+            log_outbound_failure(&file.id, purpose, Some(&file.path), error, detail);
+        }
+        result
+    }
+
+    pub fn resolve_file(
+        &self,
+        file: &ShelfFile,
+        purpose: OutboundPurpose,
+        resolve_bookmark: &dyn Fn(&[u8]) -> Result<PathBuf, String>,
+    ) -> Result<ResolvedOutbound, OutboundError> {
+        if file.is_offline() {
+            return Err(OutboundError::Offline);
+        }
+
+        if matches!(
+            purpose,
+            OutboundPurpose::DragOut | OutboundPurpose::Copy | OutboundPurpose::Share
+        ) {
+            if let Some(export) = file.export_path.as_deref().filter(|path| path.is_file()) {
+                return Ok(resolved_outbound(
+                    purpose,
+                    export.to_path_buf(),
+                    false,
+                    true,
+                ));
+            }
+            if file.display_name_override.is_some()
+                && let Some(exports_root) = &self.exports_root
+                && let Some(export) = ensure_friendly_export(file, exports_root)
+            {
+                return Ok(resolved_outbound(purpose, export, false, true));
+            }
+        }
+
+        if file.path.exists() {
+            return Ok(resolved_outbound(
+                purpose,
+                normalize_path(&file.path),
+                false,
+                false,
+            ));
+        }
+
+        let Some(bookmark) = file.bookmark_bytes() else {
+            return Err(OutboundError::MissingTarget {
+                path: file.path.clone(),
+            });
+        };
+        match resolve_bookmark(&bookmark) {
+            Ok(resolved) => {
+                let normalized = normalize_path(&resolved);
+                if normalized.exists() {
+                    Ok(resolved_outbound(purpose, normalized, true, false))
+                } else {
+                    Err(OutboundError::MissingTarget { path: normalized })
+                }
+            }
+            Err(reason) => Err(OutboundError::BookmarkResolutionFailed(reason)),
+        }
+    }
+}
+
+fn resolved_outbound(
+    purpose: OutboundPurpose,
+    path: PathBuf,
+    used_bookmark: bool,
+    used_friendly_export: bool,
+) -> ResolvedOutbound {
+    let display_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_owned)
+        .unwrap_or_else(|| path.to_string_lossy().into_owned());
+    ResolvedOutbound {
+        purpose,
+        path,
+        display_name,
+        used_bookmark,
+        used_friendly_export,
+    }
+}
+
+fn ensure_friendly_export(file: &ShelfFile, exports_root: &Path) -> Option<PathBuf> {
+    let display_name = file.display_name_override.as_deref()?;
+    create_export_link_at(exports_root, &file.id, &file.path, display_name)
+}
+
+fn log_outbound_failure(
+    id: &str,
+    purpose: OutboundPurpose,
+    path: Option<&Path>,
+    error: &OutboundError,
+    detail: Option<&str>,
+) {
+    let mut event = diag::event(Level::Warn, "shelf.outbound_failed")
+        .field("purpose", purpose.label())
+        .field("reason", error.kind())
+        .field("id", id);
+    if let Some(path) = path {
+        event = event.private("path", path.display().to_string());
+    }
+    if let Some(detail) = detail {
+        event = event.private("detail", detail);
+    }
+    event.emit();
+}
+
+/// Creates (or reuses) a stable hard link with a human file name under
+/// `<cache_root>/Exports/<id>/`.
+pub fn create_export_link_in(
+    cache_root: &Path,
+    id: &str,
+    path: &Path,
+    display_name: &str,
+) -> Option<PathBuf> {
+    create_export_link_at(&cache_root.join("Exports"), id, path, display_name)
+}
+
+fn create_export_link_at(
+    exports_root: &Path,
+    id: &str,
+    path: &Path,
+    display_name: &str,
+) -> Option<PathBuf> {
+    if !path.is_file() {
+        return None;
+    }
+    let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
+    let file_name = sanitize_file_name(display_name, extension);
+    let dir = exports_root.join(id);
+    fs::create_dir_all(&dir).ok()?;
+    let export = dir.join(file_name);
+    if export.is_file() {
+        return Some(export);
+    }
+    fs::hard_link(path, &export).ok()?;
+    Some(export)
+}
+
+/// Removes app-owned export links under `<cache_root>/Exports/` that no longer back a
+/// persisted Shelf entry. Returns how many export directories were removed.
+pub fn retain_exported_paths_in(cache_root: &Path, paths: &[PathBuf]) -> usize {
+    retain_exports_at(&cache_root.join("Exports"), paths)
+}
+
+fn retain_exports_at(exports_root: &Path, paths: &[PathBuf]) -> usize {
+    let Ok(entries) = fs::read_dir(exports_root) else {
+        return 0;
+    };
+    let keep: HashSet<PathBuf> = paths
+        .iter()
+        .filter(|path| path.starts_with(exports_root))
+        .filter_map(|path| path.parent())
+        .map(|parent| fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf()))
+        .collect();
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if keep.contains(&key) {
+            continue;
+        }
+        match fs::remove_dir_all(&path) {
+            Ok(()) => removed += 1,
+            Err(err) => {
+                diag::event(Level::Warn, "shelf.export_cleanup_failed")
+                    .error(&err)
+                    .private("path", path.display().to_string())
+                    .emit();
+            }
+        }
+    }
+    removed
+}
+
+/// A payload that was moved aside from the active cache into quarantine.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuarantinedItem {
+    pub original_path: PathBuf,
+    pub stored_path: PathBuf,
+    pub reason: String,
+}
+
+/// Result of checking the retention invariant against the persisted Shelf and quarantine.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RetentionReport {
+    /// Top-level payload files found in the Drop Cache root.
+    pub cache_files: usize,
+    /// Cache files referenced by an item persisted in `shelf.json`.
+    pub referenced_by_persisted: usize,
+    /// Retained cache files accounted for as protected/quarantined pre-session payloads.
+    pub quarantined: usize,
+    /// Files held in `<cache_root>/Quarantine/`.
+    pub quarantined_dir_files: usize,
+    /// Cache files referenced by neither a persisted nor a quarantined item.
+    pub orphans: Vec<PathBuf>,
+}
+
+impl RetentionReport {
+    /// `true` when every retained cache file is referenced by a persisted or quarantined item.
+    pub fn holds(&self) -> bool {
+        self.orphans.is_empty()
+    }
+}
+
+struct ShelfStorageInner {
+    cache: DropCache,
+    quarantined: Vec<QuarantinedItem>,
+    backups: Vec<PathBuf>,
+    commits: u64,
+}
+
+/// The single writer owning the Shelf save file, the Drop Cache and its export links (#136).
+///
+/// All mutations serialize through one mutex, so a save, cache collection, export cleanup or
+/// quarantine never races another writer. Corrupt save files are quarantined to timestamped
+/// backups by [`ShelfStore`]; cache payloads that leave the active set are trash/quarantine
+/// managed by [`DropCache`], and [`Self::verify_retention_invariant`] proves every retained
+/// cache file is referenced by a persisted or quarantined item.
+pub struct ShelfStorage {
+    store: ShelfStore,
+    cache_root: PathBuf,
+    exports_root: PathBuf,
+    quarantine_root: PathBuf,
+    inner: Mutex<ShelfStorageInner>,
+}
+
+impl fmt::Debug for ShelfStorage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ShelfStorage")
+            .field("shelf_path", &self.store.path())
+            .field("cache_root", &self.cache_root)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ShelfStorage {
+    /// Creates one storage owner over `shelf_path` and `cache_root` with default cache bounds.
+    pub fn new(shelf_path: impl Into<PathBuf>, cache_root: impl Into<PathBuf>) -> Self {
+        Self::with_limits(shelf_path, cache_root, DropCacheLimits::default())
+    }
+
+    /// Creates one storage owner with explicit Drop Cache bounds.
+    pub fn with_limits(
+        shelf_path: impl Into<PathBuf>,
+        cache_root: impl Into<PathBuf>,
+        limits: DropCacheLimits,
+    ) -> Self {
+        let cache_root = normalize_path(&cache_root.into());
+        let exports_root = cache_root.join("Exports");
+        let quarantine_root = cache_root.join("Quarantine");
+        let quarantined = load_quarantine_records(&quarantine_root);
+        let cache = DropCache::new(cache_root.clone(), limits);
+        Self {
+            store: ShelfStore::new(shelf_path),
+            cache_root,
+            exports_root,
+            quarantine_root,
+            inner: Mutex::new(ShelfStorageInner {
+                cache,
+                quarantined,
+                backups: Vec::new(),
+                commits: 0,
+            }),
+        }
+    }
+
+    pub fn shelf_path(&self) -> &Path {
+        self.store.path()
+    }
+
+    pub fn cache_root(&self) -> &Path {
+        &self.cache_root
+    }
+
+    pub fn exports_root(&self) -> &Path {
+        &self.exports_root
+    }
+
+    pub fn quarantine_root(&self) -> &Path {
+        &self.quarantine_root
+    }
+
+    pub fn store(&self) -> &ShelfStore {
+        &self.store
+    }
+
+    pub fn recovery_held(&self) -> bool {
+        self.store.recovery_held()
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.store.generation()
+    }
+
+    /// Durable commits completed through [`Self::commit`].
+    pub fn commit_count(&self) -> u64 {
+        self.lock_inner().commits
+    }
+
+    pub fn record_preexisting_payloads(&self, paths: impl IntoIterator<Item = PathBuf>) {
+        self.store.record_preexisting_payloads(paths);
+    }
+
+    pub fn mark_startup_applied(&self) {
+        self.store.mark_startup_applied();
+    }
+
+    pub fn mark_validation_failed(&self) {
+        self.store.mark_validation_failed();
+    }
+
+    pub fn hold_all_collection(&self) {
+        self.store.hold_all_collection();
+    }
+
+    /// Loads the save file and records any corrupt-file quarantine backup.
+    pub fn load(&self) -> LoadedShelf {
+        let loaded = self.store.load_or_empty();
+        if let Some(backup) = loaded.quarantined.clone() {
+            let mut inner = self.lock_inner();
+            if !inner.backups.contains(&backup) {
+                inner.backups.push(backup);
+            }
+        }
+        loaded
+    }
+
+    pub fn validate_loaded(
+        &self,
+        loaded: LoadedShelf,
+        validator: impl FnMut(&ShelfFile) -> BookmarkValidation,
+    ) -> ValidatedShelf {
+        self.store.validate_loaded(loaded, validator)
+    }
+
+    /// Timestamped backups created when a corrupt save file was quarantined.
+    pub fn quarantined_backups(&self) -> Vec<PathBuf> {
+        self.lock_inner().backups.clone()
+    }
+
+    pub fn quarantined_items(&self) -> Vec<QuarantinedItem> {
+        self.lock_inner().quarantined.clone()
+    }
+
+    /// Serialized atomic save through the single storage owner.
+    pub fn save(&self, items: &[ShelfEntry]) -> Result<(), ShelfError> {
+        let _inner = self.lock_inner();
+        self.store.save(items)
+    }
+
+    /// Persists `items`, collects unreferenced cache/export payloads and counts the commit as
+    /// one durable single-writer save.
+    pub fn commit(
+        &self,
+        items: &[ShelfEntry],
+        trash: &dyn PayloadTrash,
+    ) -> Result<ShelfCommit, ShelfError> {
+        let mut inner = self.lock_inner();
+        let cache_root = self.cache_root.clone();
+        let commit = self.store.save_then_collect(items, |plan| {
+            let exported: Vec<PathBuf> = plan
+                .items
+                .iter()
+                .filter_map(|item| item.export_path().map(Path::to_path_buf))
+                .collect();
+            if plan.collect_exports {
+                retain_exported_paths_in(&cache_root, &exported);
+            }
+            let retained: Vec<PathBuf> = plan
+                .items
+                .iter()
+                .filter_map(|item| item.path().map(Path::to_path_buf))
+                .collect();
+            inner
+                .cache
+                .retain_only_except(&retained, plan.protected, trash)
+        })?;
+        inner.commits = inner.commits.wrapping_add(1);
+        Ok(commit)
+    }
+
+    pub fn materialize_bytes(
+        &self,
+        name_hint: &str,
+        extension: &str,
+        data: &[u8],
+        retention: DropCacheRetention,
+    ) -> Result<PathBuf, DropPayloadError> {
+        self.lock_inner()
+            .cache
+            .materialize_bytes(name_hint, extension, data, retention)
+    }
+
+    pub fn materialize_image(
+        &self,
+        name_hint: &str,
+        data: &[u8],
+        retention: DropCacheRetention,
+    ) -> Result<PathBuf, DropPayloadError> {
+        self.lock_inner()
+            .cache
+            .materialize_image(name_hint, data, retention)
+    }
+
+    pub fn materialize_image_content_addressed(
+        &self,
+        name_hint: &str,
+        data: &[u8],
+        retention: DropCacheRetention,
+    ) -> Result<PathBuf, DropPayloadError> {
+        self.lock_inner()
+            .cache
+            .materialize_image_content_addressed(name_hint, data, retention)
+    }
+
+    pub fn materialize_file(
+        &self,
+        source: &Path,
+        retention: DropCacheRetention,
+    ) -> Result<PathBuf, DropPayloadError> {
+        self.lock_inner().cache.materialize_file(source, retention)
+    }
+
+    /// Creates (or reuses) a friendly-name export link owned by this storage.
+    pub fn create_export_link(
+        &self,
+        id: &str,
+        source: &Path,
+        display_name: &str,
+    ) -> Option<PathBuf> {
+        create_export_link_at(&self.exports_root, id, source, display_name)
+    }
+
+    /// Removes export links no longer referenced by `items`. Returns how many were removed.
+    pub fn retain_exports(&self, items: &[ShelfEntry]) -> usize {
+        let paths: Vec<PathBuf> = items
+            .iter()
+            .filter_map(|item| item.export_path().map(Path::to_path_buf))
+            .collect();
+        retain_exports_at(&self.exports_root, &paths)
+    }
+
+    /// Moves one cache payload into `<cache_root>/Quarantine/`, records it in the manifest and
+    /// removes it from the active Drop Cache set. The user's bytes are never unlinked.
+    pub fn quarantine_cache_file(&self, path: &Path, reason: &str) -> Result<PathBuf, ShelfError> {
+        let mut inner = self.lock_inner();
+        if !path.exists() {
+            return Err(ShelfError::Io {
+                path: path.to_path_buf(),
+                source: io::Error::new(io::ErrorKind::NotFound, "cache payload is missing"),
+            });
+        }
+        fs::create_dir_all(&self.quarantine_root).map_err(|source| ShelfError::Io {
+            path: self.quarantine_root.clone(),
+            source,
+        })?;
+        let file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("payload");
+        let mut target = None;
+        for attempt in 0..1000u32 {
+            let candidate = if attempt == 0 {
+                self.quarantine_root.join(file_name)
+            } else {
+                self.quarantine_root
+                    .join(format!("{attempt:03}-{file_name}"))
+            };
+            if !candidate.exists() {
+                target = Some(candidate);
+                break;
+            }
+        }
+        let target = target.ok_or_else(|| ShelfError::Io {
+            path: self.quarantine_root.clone(),
+            source: io::Error::other("no free quarantine name"),
+        })?;
+        match fs::rename(path, &target) {
+            Ok(()) => {}
+            Err(_) => {
+                fs::copy(path, &target).map_err(|source| ShelfError::Io {
+                    path: target.clone(),
+                    source,
+                })?;
+                fs::remove_file(path).map_err(|source| ShelfError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                })?;
+            }
+        }
+        inner.cache.remove(path);
+        inner.quarantined.push(QuarantinedItem {
+            original_path: normalize_path(path),
+            stored_path: normalize_path(&target),
+            reason: reason.to_owned(),
+        });
+        write_quarantine_records(&self.quarantine_root, &inner.quarantined);
+        Ok(target)
+    }
+
+    /// Proves every retained cache file is referenced by a persisted Shelf item or is
+    /// accounted for as a quarantined/protected payload (05-F1/F4, #136).
+    pub fn verify_retention_invariant(&self) -> Result<RetentionReport, ShelfError> {
+        let inner = self.lock_inner();
+        let persisted = match self.store.load() {
+            Ok(items) => items,
+            Err(ShelfError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+                Vec::new()
+            }
+            Err(err) => return Err(err),
+        };
+        let mut persisted_keys: HashSet<PathBuf> = HashSet::new();
+        for item in &persisted {
+            if let Some(file) = item.as_file() {
+                persisted_keys.insert(shelf_key(&file.path));
+                if let Some(export) = &file.export_path {
+                    persisted_keys.insert(shelf_key(export));
+                }
+            }
+        }
+        let quarantined_keys: HashSet<PathBuf> = inner
+            .quarantined
+            .iter()
+            .flat_map(|record| {
+                [
+                    shelf_key(&record.original_path),
+                    shelf_key(&record.stored_path),
+                ]
+            })
+            .collect();
+        let clean = self.store.session.clean_load.load(Ordering::SeqCst);
+        let protected_keys: HashSet<PathBuf> = if clean {
+            HashSet::new()
+        } else {
+            self.store
+                .session
+                .preexisting_payloads
+                .lock()
+                .map(|paths| paths.iter().map(|path| shelf_key(path)).collect())
+                .unwrap_or_default()
+        };
+
+        let mut report = RetentionReport::default();
+        for file in drop_cache_payload_files_in(&self.cache_root).unwrap_or_default() {
+            report.cache_files += 1;
+            let key = shelf_key(&file);
+            if persisted_keys.contains(&key) {
+                report.referenced_by_persisted += 1;
+            } else if quarantined_keys.contains(&key) || protected_keys.contains(&key) {
+                report.quarantined += 1;
+            } else {
+                report.orphans.push(file);
+            }
+        }
+        report.quarantined_dir_files =
+            count_quarantined_files(&self.quarantine_root).unwrap_or_default();
+        Ok(report)
+    }
+
+    fn lock_inner(&self) -> std::sync::MutexGuard<'_, ShelfStorageInner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+fn shelf_key(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| normalize_path(path))
+}
+
+fn count_quarantined_files(root: &Path) -> io::Result<usize> {
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(err),
+    };
+    let mut count = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            count += count_quarantined_files(&path)?;
+        } else if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_none_or(|name| name != "records.json")
+        {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+fn load_quarantine_records(root: &Path) -> Vec<QuarantinedItem> {
+    let path = root.join("records.json");
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+fn write_quarantine_records(root: &Path, records: &[QuarantinedItem]) {
+    let Ok(encoded) = serde_json::to_string_pretty(records) else {
+        return;
+    };
+    if fs::create_dir_all(root).is_err() {
+        return;
+    }
+    let path = root.join("records.json");
+    let tmp = root.join(format!(".records.json.{}.tmp", std::process::id()));
+    if fs::write(&tmp, encoded).is_ok() && fs::rename(&tmp, &path).is_err() {
+        drop(fs::remove_file(&tmp));
     }
 }
 
@@ -1921,6 +2663,101 @@ impl ShelfSelection {
     }
 }
 
+/// Which new entries a staging batch selects and highlights.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StageSelection {
+    /// Keep the current selection/highlights (drag/drop behavior).
+    Preserve,
+    /// Select and optionally highlight the newly staged entries (paste behavior).
+    FirstNew,
+}
+
+/// Input for [`ShelfCommand::StageBatch`]: every entry of one drop/paste staged in one save.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StageBatch {
+    pub entries: Vec<ShelfEntry>,
+    pub selection: StageSelection,
+    pub highlight_new: bool,
+}
+
+impl StageBatch {
+    /// A batch of Finder/pasteboard file paths staged like a paste.
+    pub fn files(paths: impl IntoIterator<Item = impl AsRef<Path>>) -> Self {
+        Self {
+            entries: paths
+                .into_iter()
+                .map(|path| ShelfEntry::from_path(path.as_ref()))
+                .collect(),
+            selection: StageSelection::FirstNew,
+            highlight_new: true,
+        }
+    }
+
+    /// A batch of already-built entries staged like a paste.
+    pub fn entries(entries: Vec<ShelfEntry>) -> Self {
+        Self {
+            entries,
+            selection: StageSelection::FirstNew,
+            highlight_new: true,
+        }
+    }
+
+    /// A batch dropped onto the Shelf: prepend, keep the selection, do not auto-highlight.
+    pub fn dropped(paths: impl IntoIterator<Item = impl AsRef<Path>>) -> Self {
+        Self {
+            entries: paths
+                .into_iter()
+                .map(|path| ShelfEntry::from_path(path.as_ref()))
+                .collect(),
+            selection: StageSelection::Preserve,
+            highlight_new: false,
+        }
+    }
+}
+
+/// Selection click semantics for [`ShelfCommand::Select`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShelfSelectMode {
+    Replace,
+    Press,
+    Toggle,
+    Extend,
+}
+
+/// Every Shelf mutation goes through this one command set (#136).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShelfCommand {
+    StageBatch(StageBatch),
+    RemoveId(String),
+    RemoveSelected,
+    Select { id: String, mode: ShelfSelectMode },
+    Clear,
+    Validate { items: Vec<ShelfEntry>, dirty: bool },
+}
+
+/// Immutable snapshot of everything the Shelf UI renders (produced by the reducer).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShelfView {
+    pub items: Vec<ShelfEntry>,
+    pub page: usize,
+    pub page_count: usize,
+    pub selected_ids: Vec<String>,
+    pub lead_id: Option<String>,
+    pub anchor_id: Option<String>,
+    pub highlighted_ids: Vec<String>,
+    pub revision: u64,
+    pub thumbnail_epoch: u64,
+    pub thumbnail_cache_len: usize,
+    pub thumbnail_cache_bytes: usize,
+}
+
+/// Result of one reducer command: the new view and the platform effects it asks for.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShelfReduction {
+    pub view: ShelfView,
+    pub effects: Effects<PlatformCommand>,
+}
+
 /// Pure, event-driven Shelf state machine embedded in [`crate::machine::NotchMachine`].
 ///
 /// Tracks staged [`ShelfEntry`] payloads (files and text snippets), ephemeral multi-selection
@@ -1942,6 +2779,181 @@ pub struct ShelfState {
 impl ShelfState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Snapshot of everything the Shelf UI renders.
+    pub fn view(&self) -> ShelfView {
+        let highlighted_ids = self
+            .items
+            .iter()
+            .filter(|item| self.highlighted_ids.contains(item.id()))
+            .map(|item| item.id().to_owned())
+            .collect();
+        ShelfView {
+            items: self.items.clone(),
+            page: self.page,
+            page_count: self.page_count(),
+            selected_ids: self.selection.ids.clone(),
+            lead_id: self.selection.lead.clone(),
+            anchor_id: self.selection.anchor.clone(),
+            highlighted_ids,
+            revision: self.revision,
+            thumbnail_epoch: self.thumbnail_epoch,
+            thumbnail_cache_len: self.thumbnails.len(),
+            thumbnail_cache_bytes: self.thumbnails.total_bytes(),
+        }
+    }
+
+    /// The one Shelf command reducer (#136). Batched staging emits one `SaveShelf` for the
+    /// whole batch and returns the resulting [`ShelfView`].
+    pub fn apply_command(&mut self, command: ShelfCommand) -> ShelfReduction {
+        let effects = match command {
+            ShelfCommand::StageBatch(batch) => self.stage_batch(batch),
+            ShelfCommand::RemoveId(id) => self.on_remove_item(&id),
+            ShelfCommand::RemoveSelected => self.on_remove_selection(),
+            ShelfCommand::Select { id, mode } => match mode {
+                ShelfSelectMode::Replace => self.on_select_item(&id),
+                ShelfSelectMode::Press => self.on_press_item(&id),
+                ShelfSelectMode::Toggle => self.on_toggle_selection_item(&id),
+                ShelfSelectMode::Extend => self.on_extend_selection(&id),
+            },
+            ShelfCommand::Clear => self.clear_items(),
+            ShelfCommand::Validate { items, dirty } => self.validate_command(items, dirty),
+        };
+        ShelfReduction {
+            view: self.view(),
+            effects,
+        }
+    }
+
+    fn clear_items(&mut self) -> Effects<PlatformCommand> {
+        let had_items = !self.items.is_empty();
+        let had_state = had_items
+            || !self.highlighted_ids.is_empty()
+            || !self.selection.is_empty()
+            || self.page != 0
+            || !self.requested_thumbnails.is_empty();
+        if !had_state {
+            return Effects::none();
+        }
+        self.items.clear();
+        let _ = self.thumbnails.clear();
+        self.requested_thumbnails.clear();
+        self.highlighted_ids.clear();
+        self.selection.clear();
+        self.page = 0;
+        self.bump_revision();
+        if had_items {
+            Effects::one(PlatformCommand::SaveShelf(self.items.clone()))
+        } else {
+            Effects::none()
+        }
+    }
+
+    fn validate_command(
+        &mut self,
+        incoming: Vec<ShelfEntry>,
+        dirty: bool,
+    ) -> Effects<PlatformCommand> {
+        let previous = self.items.clone();
+        self.items = incoming;
+        let sanitized = sanitize_entries(&mut self.items);
+        let items_changed = previous != self.items;
+        let old_ids: HashSet<String> = previous.iter().map(|item| item.id().to_owned()).collect();
+        let keep: HashSet<String> = self.items.iter().map(|item| item.id().to_owned()).collect();
+        for id in old_ids.difference(&keep) {
+            self.thumbnails.remove(id);
+            self.requested_thumbnails.remove(id);
+        }
+        self.requested_thumbnails.retain(|id| keep.contains(id));
+        self.highlighted_ids.retain(|id| keep.contains(id));
+        let selection_changed = self.retain_live_selection();
+        let page_before = self.page;
+        self.clamp_page();
+        let changed =
+            dirty || sanitized || items_changed || selection_changed || page_before != self.page;
+        if changed {
+            self.bump_revision();
+        }
+        if dirty {
+            Effects::one(PlatformCommand::SaveShelf(self.items.clone()))
+        } else {
+            Effects::none()
+        }
+    }
+
+    fn stage_batch(&mut self, batch: StageBatch) -> Effects<PlatformCommand> {
+        let mut added: Vec<ShelfEntry> = Vec::new();
+        for entry in batch.entries {
+            if added.len() >= SHELF_MAX_ITEMS {
+                break;
+            }
+            let valid = match &entry {
+                ShelfEntry::File(file) => !file.path.as_os_str().is_empty(),
+                ShelfEntry::Text(text) => text.is_valid(),
+            };
+            if !valid
+                || self
+                    .items
+                    .iter()
+                    .chain(added.iter())
+                    .any(|existing| existing.same_content(&entry))
+            {
+                continue;
+            }
+            added.push(entry);
+        }
+        if added.is_empty() {
+            return Effects::none();
+        }
+
+        let mut effects = Effects::none();
+        let epoch = self.thumbnail_epoch;
+        for entry in &added {
+            if let Some(file) = entry.as_file() {
+                self.requested_thumbnails.insert(file.id.clone());
+                effects.push(PlatformCommand::PrepareShelfItem {
+                    id: file.id.clone(),
+                    path: file.path.clone(),
+                    epoch,
+                    export_name: file.display_name_override.clone(),
+                });
+            }
+        }
+
+        let new_ids: Vec<String> = added.iter().map(|entry| entry.id().to_owned()).collect();
+        added.append(&mut self.items);
+        self.items = added;
+        let _ = sanitize_entries(&mut self.items);
+        self.page = 0;
+        match batch.selection {
+            StageSelection::Preserve => {
+                let _ = self.retain_live_selection();
+            }
+            StageSelection::FirstNew => {
+                self.highlighted_ids = if batch.highlight_new {
+                    new_ids
+                        .iter()
+                        .filter(|id| self.items.iter().any(|item| item.id() == id.as_str()))
+                        .cloned()
+                        .collect()
+                } else {
+                    HashSet::new()
+                };
+                if let Some(first) = new_ids
+                    .iter()
+                    .find(|id| self.items.iter().any(|item| item.id() == id.as_str()))
+                {
+                    self.selection.replace(first);
+                } else {
+                    self.selection.clear();
+                }
+                let _ = self.retain_live_selection();
+            }
+        }
+        self.bump_revision();
+        effects.push(PlatformCommand::SaveShelf(self.items.clone()));
+        effects
     }
 
     pub fn items(&self) -> &[ShelfEntry] {
@@ -2127,52 +3139,7 @@ impl ShelfState {
     }
 
     pub(crate) fn on_files_dropped(&mut self, paths: Vec<PathBuf>) -> Effects<PlatformCommand> {
-        let mut added: Vec<ShelfEntry> = Vec::new();
-
-        for raw_path in paths {
-            if raw_path.as_os_str().is_empty() || added.len() >= SHELF_MAX_ITEMS {
-                continue;
-            }
-            let item = ShelfEntry::from_path(&raw_path);
-            if self
-                .items
-                .iter()
-                .chain(added.iter())
-                .any(|existing| existing.same_content(&item))
-            {
-                continue;
-            }
-            added.push(item);
-        }
-
-        if added.is_empty() {
-            return Effects::none();
-        }
-
-        let mut effects = Effects::none();
-        let epoch = self.thumbnail_epoch;
-        for item in &added {
-            if let Some(file) = item.as_file() {
-                self.requested_thumbnails.insert(file.id.clone());
-                effects.push(PlatformCommand::PrepareShelfItem {
-                    id: file.id.clone(),
-                    path: file.path.clone(),
-                    epoch,
-                    export_name: file.display_name_override.clone(),
-                });
-            }
-        }
-
-        // Prepend newly staged items in drop order so they are immediately visible on page 0.
-        added.append(&mut self.items);
-        self.items = added;
-        let _ = sanitize_entries(&mut self.items);
-        self.page = 0;
-        self.retain_live_selection();
-        self.bump_revision();
-
-        effects.push(PlatformCommand::SaveShelf(self.items.clone()));
-        effects
+        self.stage_batch(StageBatch::dropped(paths))
     }
 
     /// Stages pasted text snippets: prepends, page 0, selects the first, highlights every new
@@ -2180,51 +3147,12 @@ impl ShelfState {
     ///
     /// Text never emits `PrepareShelfItem` or `RequestShelfThumbnail`.
     pub(crate) fn on_texts_pasted(&mut self, texts: Vec<String>) -> Effects<PlatformCommand> {
-        let mut added: Vec<ShelfEntry> = Vec::new();
-        for text in texts {
-            if added.len() >= SHELF_MAX_ITEMS {
-                break;
-            }
-            let Some(entry) = ShelfEntry::text(text) else {
-                continue;
-            };
-            if self
-                .items
-                .iter()
-                .chain(added.iter())
-                .any(|existing| existing.same_content(&entry))
-            {
-                continue;
-            }
-            added.push(entry);
-        }
-
-        if added.is_empty() {
-            return Effects::none();
-        }
-
-        let new_ids: Vec<String> = added.iter().map(|entry| entry.id().to_owned()).collect();
-        added.append(&mut self.items);
-        self.items = added;
-        let _ = sanitize_entries(&mut self.items);
-        self.page = 0;
-        self.highlighted_ids = new_ids
-            .iter()
-            .filter(|id| self.items.iter().any(|item| item.id() == id.as_str()))
-            .cloned()
-            .collect();
-        if let Some(first) = new_ids
-            .iter()
-            .find(|id| self.items.iter().any(|item| item.id() == id.as_str()))
-        {
-            self.selection.replace(first);
-        } else {
-            self.selection.clear();
-        }
-        let _ = self.retain_live_selection();
-        self.bump_revision();
-
-        Effects::one(PlatformCommand::SaveShelf(self.items.clone()))
+        let entries: Vec<ShelfEntry> = texts.into_iter().filter_map(ShelfEntry::text).collect();
+        self.stage_batch(StageBatch {
+            entries,
+            selection: StageSelection::FirstNew,
+            highlight_new: true,
+        })
     }
 
     /// Stages pasted file URLs: prepends, page 0, selects the first new file, highlights every
@@ -2279,69 +3207,23 @@ impl ShelfState {
         paths: Vec<PathBuf>,
         display_name_override: Option<String>,
     ) -> Effects<PlatformCommand> {
-        let mut added: Vec<ShelfEntry> = Vec::new();
-        for raw_path in paths {
-            if raw_path.as_os_str().is_empty() || added.len() >= SHELF_MAX_ITEMS {
-                continue;
-            }
-            let mut entry = ShelfEntry::from_path(&raw_path);
-            if let Some(display_name) = &display_name_override
-                && let Some(file) = entry.as_file_mut()
-            {
-                file.display_name_override = Some(display_name.clone());
-            }
-            if self
-                .items
-                .iter()
-                .chain(added.iter())
-                .any(|existing| existing.same_content(&entry))
-            {
-                continue;
-            }
-            added.push(entry);
-        }
-
-        if added.is_empty() {
-            return Effects::none();
-        }
-
-        let mut effects = Effects::none();
-        let epoch = self.thumbnail_epoch;
-        for entry in &added {
-            if let Some(file) = entry.as_file() {
-                self.requested_thumbnails.insert(file.id.clone());
-                effects.push(PlatformCommand::PrepareShelfItem {
-                    id: file.id.clone(),
-                    path: file.path.clone(),
-                    epoch,
-                    export_name: file.display_name_override.clone(),
-                });
-            }
-        }
-
-        let new_ids: Vec<String> = added.iter().map(|entry| entry.id().to_owned()).collect();
-        added.append(&mut self.items);
-        self.items = added;
-        let _ = sanitize_entries(&mut self.items);
-        self.page = 0;
-        self.highlighted_ids = new_ids
-            .iter()
-            .filter(|id| self.items.iter().any(|item| item.id() == id.as_str()))
-            .cloned()
+        let entries: Vec<ShelfEntry> = paths
+            .into_iter()
+            .map(|raw_path| {
+                let mut entry = ShelfEntry::from_path(&raw_path);
+                if let Some(display_name) = &display_name_override
+                    && let Some(file) = entry.as_file_mut()
+                {
+                    file.display_name_override = Some(display_name.clone());
+                }
+                entry
+            })
             .collect();
-        if let Some(first) = new_ids
-            .iter()
-            .find(|id| self.items.iter().any(|item| item.id() == id.as_str()))
-        {
-            self.selection.replace(first);
-        } else {
-            self.selection.clear();
-        }
-        let _ = self.retain_live_selection();
-        self.bump_revision();
-
-        effects.push(PlatformCommand::SaveShelf(self.items.clone()));
-        effects
+        self.stage_batch(StageBatch {
+            entries,
+            selection: StageSelection::FirstNew,
+            highlight_new: true,
+        })
     }
 
     /// Selects a shelf row as the whole selection (a plain click) and clears the transient paste
@@ -2467,6 +3349,7 @@ impl ShelfState {
         let target_key = normalized.to_string_lossy().into_owned();
         let decoded_bm = bookmark_b64.as_deref().and_then(decode_base64);
         let export_path = export_path.filter(|path| !path.as_os_str().is_empty());
+        let before = self.items[idx].clone();
 
         // If canonicalization reveals this file duplicates another already-staged entry,
         // merge the fresh bookmark into the surviving entry and drop the duplicate.
@@ -2506,6 +3389,9 @@ impl ShelfState {
             if export_path.is_some() {
                 file.export_path = export_path;
             }
+        }
+        if self.items[idx] == before {
+            return Effects::none();
         }
         self.bump_revision();
         Effects::one(PlatformCommand::SaveShelf(self.items.clone()))

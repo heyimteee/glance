@@ -77,18 +77,19 @@ pub fn shell_rect(layout: &DropLayout) -> Rect {
 #[cfg(target_os = "macos")]
 mod imp {
     use std::cell::Cell;
-    use std::collections::HashSet;
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
     use glance_core::diag::{self, Level};
-    use glance_core::drop::{DropTarget, DropZone};
+    use glance_core::drop::{
+        DragDestinationRegistration, DragDestinationRegistry, DropTarget, DropZone,
+    };
     use glance_core::drop_payload::{
         DropCache, DropCacheLimits, DropCacheRetention, DropPayloadError, DropPayloadKind,
         ImageFormat, MAX_DROP_PAYLOAD_BYTES, MAX_DROP_PAYLOAD_ITEMS, MAX_DROP_PAYLOAD_TOTAL_BYTES,
-        classify_payload_types, default_drop_cache_path, sanitize_file_name,
+        classify_payload_types, default_drop_cache_path,
     };
     use glance_core::platform::PlatformEvent;
     use glance_core::worker::{WorkerConfig, WorkerHandle};
@@ -113,6 +114,11 @@ mod imp {
 
     static DROP_CACHE: OnceLock<Mutex<DropCache>> = OnceLock::new();
     static PENDING_SEQ: AtomicU64 = AtomicU64::new(0);
+    /// The overlay window's one registered drag destination (#137). A second registration is
+    /// rejected while this guard is alive instead of silently swallowing drops.
+    static OVERLAY_DESTINATION: OnceLock<DragDestinationRegistry> = OnceLock::new();
+    static OVERLAY_DESTINATION_GUARD: Mutex<Option<DragDestinationRegistration<'static>>> =
+        Mutex::new(None);
 
     fn cache_root() -> PathBuf {
         default_drop_cache_path().unwrap_or_else(|| std::env::temp_dir().join("glance-drop-cache"))
@@ -182,24 +188,7 @@ mod imp {
     /// excluded. An unreadable cache root returns `None`, which the caller treats as "unknown,
     /// protect everything" rather than "empty".
     pub fn cache_payload_files() -> Option<Vec<PathBuf>> {
-        let root = cache_root();
-        let entries = match fs::read_dir(&root) {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
-            Err(_) => return None,
-        };
-        let mut files = Vec::new();
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if name.starts_with('.') {
-                continue;
-            }
-            if entry.file_type().is_ok_and(|kind| kind.is_file()) {
-                files.push(entry.path());
-            }
-        }
-        Some(files)
+        glance_core::drop_payload::drop_cache_payload_files_in(&cache_root())
     }
 
     /// Creates (or reuses) a stable, symlink-free hard link with a human file name for a
@@ -219,19 +208,7 @@ mod imp {
         path: &Path,
         display_name: &str,
     ) -> Option<PathBuf> {
-        if !path.is_file() {
-            return None;
-        }
-        let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
-        let file_name = sanitize_file_name(display_name, extension);
-        let dir = cache_root.join("Exports").join(id);
-        fs::create_dir_all(&dir).ok()?;
-        let export = dir.join(file_name);
-        if export.is_file() {
-            return Some(export);
-        }
-        fs::hard_link(path, &export).ok()?;
-        Some(export)
+        glance_core::shelf::create_export_link_in(cache_root, id, path, display_name)
     }
 
     /// Removes app-owned export links that no longer back a persisted Shelf entry.
@@ -244,33 +221,7 @@ mod imp {
 
     /// [`retain_exported_paths`] with an explicit cache root (used by live QA).
     pub fn retain_exported_paths_in(cache_root: &Path, paths: &[PathBuf]) {
-        let root = cache_root.join("Exports");
-        let Ok(entries) = fs::read_dir(&root) else {
-            return;
-        };
-        let keep: HashSet<PathBuf> = paths
-            .iter()
-            .filter(|path| path.starts_with(&root))
-            .filter_map(|path| path.parent())
-            .map(|parent| fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf()))
-            .collect();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
-            }
-            let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-            if !keep.contains(&key)
-                && let Err(err) = fs::remove_dir_all(&path)
-            {
-                // Keep the orphan for a later retry instead of hiding the failure; the path is
-                // personal content, so the log carries its hash only.
-                diag::event(Level::Warn, "shelf.export_cleanup_failed")
-                    .error(&err)
-                    .private("path", path.display().to_string())
-                    .emit();
-            }
-        }
+        let _ = glance_core::shelf::retain_exported_paths_in(cache_root, paths);
     }
 
     /// Materializes clipboard image bytes for the Shelf off the main thread.
@@ -334,8 +285,6 @@ mod imp {
     struct DropViewIvars {
         sink: EventSink,
         drag_active: Cell<bool>,
-        last_active: Cell<bool>,
-        last_zone: Cell<Option<DropZone>>,
     }
 
     define_class!(
@@ -495,8 +444,6 @@ mod imp {
             let this = mtm.alloc().set_ivars(DropViewIvars {
                 sink,
                 drag_active: Cell::new(false),
-                last_active: Cell::new(false),
-                last_zone: Cell::new(None),
             });
             // SAFETY: `NSView`'s designated initializer runs on a freshly allocated subclass
             // whose ivars were initialized through `set_ivars`.
@@ -544,13 +491,10 @@ mod imp {
         }
 
         fn publish(&self, target: DropTarget) {
-            let ivars = self.ivars();
-            if ivars.last_active.get() == target.active && ivars.last_zone.get() == target.zone {
-                return;
-            }
-            ivars.last_active.set(target.active);
-            ivars.last_zone.set(target.zone);
-            let sink = Arc::clone(&ivars.sink);
+            // The core dedupes by value and fences stale producers by its drop epoch; the view
+            // always reports its full target so a core reset can never leave the highlight
+            // stuck on an old last_zone cache (05-F10, #137).
+            let sink = Arc::clone(&self.ivars().sink);
             sink(PlatformEvent::DropSessionChanged {
                 active: target.active,
                 zone: target.zone,
@@ -820,12 +764,43 @@ mod imp {
             return false;
         };
 
+        // winit installs an NSDraggingDestination window delegate that ignores overlay drops.
+        // Unregistering the window's dragged types leaves Glance's view as the only destination
+        // AppKit can route file drops to (05-F6, #137).
+        window.unregisterDraggedTypes();
+
         // Replacing avoids duplicate destinations when on_created fires again for a panel.
+        let mut existing = Vec::new();
         for view in content.subviews().to_vec() {
-            if let Ok(old) = view.clone().downcast::<GlanceOverlayDropView>() {
-                old.removeFromSuperview();
+            if let Ok(old) = view.downcast::<GlanceOverlayDropView>() {
+                existing.push(old);
             }
         }
+        if existing.len() > 1 {
+            diag::event(Level::Error, "drop.destination_conflict")
+                .field("owned", existing.len())
+                .emit();
+            return false;
+        }
+        for old in existing {
+            old.removeFromSuperview();
+        }
+
+        let registry = OVERLAY_DESTINATION.get_or_init(DragDestinationRegistry::new);
+        let mut active = OVERLAY_DESTINATION_GUARD
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Release our previous view's registration before claiming the single slot again.
+        *active = None;
+        let registration = match registry.register("GlanceOverlayDropView") {
+            Ok(registration) => registration,
+            Err(conflict) => {
+                diag::event(Level::Error, "drop.destination_conflict")
+                    .private("current_owner", conflict.current_owner)
+                    .emit();
+                return false;
+            }
+        };
 
         let view = GlanceOverlayDropView::new(mtm, content.bounds(), sink);
         view.setAutoresizingMask(
@@ -848,6 +823,7 @@ mod imp {
         };
         view.registerForDraggedTypes(&registered);
         content.addSubview(&view);
+        *active = Some(registration);
         true
     }
 }
