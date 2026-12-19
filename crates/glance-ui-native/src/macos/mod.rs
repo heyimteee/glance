@@ -4,9 +4,13 @@
 
 pub mod appkit_backend;
 pub mod layer_backend;
+#[cfg(target_os = "macos")]
+pub mod settings_window_native;
 
 pub use appkit_backend::AppKitBackend;
 pub use layer_backend::LayerBackend;
+#[cfg(target_os = "macos")]
+pub use settings_window_native::NativeSettingsPanel;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
