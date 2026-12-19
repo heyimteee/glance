@@ -439,7 +439,12 @@ fn the_spawned_helper_runs_in_its_own_session() {
     let helper = case.dir.join("helper");
     script(
         &helper,
-        &format!("printf '%s\\n' \"$$\" > '{}'\n", record.display()),
+        &format!(
+            "python3 -c 'import os; print(os.getsid(0))' > '{}.tmp' && mv '{}.tmp' '{}'\n",
+            record.display(),
+            record.display(),
+            record.display()
+        ),
     );
     glance_gate::watch::spawn_helper(&helper, &out, 1, &case.watcher_dir).expect("spawn");
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -447,14 +452,7 @@ fn the_spawned_helper_runs_in_its_own_session() {
         std::thread::sleep(Duration::from_millis(20));
     }
     let text = fs::read_to_string(&record).expect("session record");
-    let helper_pid: libc::pid_t = text.trim().parse().expect("helper pid");
-    let helper_session = {
-        // SAFETY: getsid only queries the session id of an existing process.
-        #[allow(unsafe_code)]
-        unsafe {
-            libc::getsid(helper_pid)
-        }
-    };
+    let helper_session: libc::pid_t = text.trim().parse().expect("helper session");
     let own_session = {
         // SAFETY: getsid with pid 0 queries this test process's session id.
         #[allow(unsafe_code)]

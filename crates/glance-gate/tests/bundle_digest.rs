@@ -2,17 +2,23 @@
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use glance_gate::digest::{bundle_shipping, bundle_whole};
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
 fn temp_bundle() -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
         .unwrap_or(0);
-    let root =
-        std::env::temp_dir().join(format!("glance-gate-bundle-{}-{nanos}", std::process::id()));
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!(
+        "glance-gate-bundle-{}-{nanos}-{id}",
+        std::process::id()
+    ));
     std::fs::create_dir_all(root.join("Contents/MacOS")).expect("bundle");
     std::fs::write(root.join("Contents/MacOS/Glance"), "binary").expect("binary");
     std::fs::write(root.join("Contents/Info.plist"), "plist").expect("plist");

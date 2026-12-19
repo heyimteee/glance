@@ -389,12 +389,11 @@ pub fn plan_for(
         }
     }
 
-    let preflight = quick_preflight(&table.preflight);
     let ordered = if candidates.is_empty() {
         Vec::new()
     } else {
         let candidate_table = StageTable {
-            preflight: preflight.clone(),
+            preflight: quick_preflight(&table.preflight, &candidates),
             stages: candidates,
             deferred: Vec::new(),
         };
@@ -425,7 +424,7 @@ pub fn plan_for(
         None
     } else {
         let final_table = StageTable {
-            preflight,
+            preflight: quick_preflight(&table.preflight, &run_stages),
             stages: run_stages,
             deferred: deferred.clone(),
         };
@@ -479,13 +478,33 @@ pub fn plan_for(
     })
 }
 
-/// The preflight checks quick keeps. Only the shipped-build guard is dropped: quick deliberately
-/// drives a quick-marked bundle, so `preflight.app.not-quick` would refuse every hidden stage.
-/// Every other app, path, canary and environment check stays intact.
-fn quick_preflight(preflight: &[PreflightCheck]) -> Vec<PreflightCheck> {
+/// The preflight checks quick keeps. The shipped-build guard is dropped because quick
+/// deliberately drives a quick-marked bundle, and a canary check is dropped unless a stage in
+/// `stages` actually uses that canary app. Every other app, path, canary and environment check
+/// stays intact.
+fn quick_preflight(preflight: &[PreflightCheck], stages: &[Stage]) -> Vec<PreflightCheck> {
+    let mut roles: BTreeSet<AppRole> = BTreeSet::new();
+    for stage in stages {
+        for input in &stage.inputs {
+            if let Input::App(role) = input {
+                roles.insert(*role);
+            }
+        }
+    }
     preflight
         .iter()
-        .filter(|check| !matches!(check.spec, PreflightSpec::AppNotQuick { .. }))
+        .filter(|check| {
+            if matches!(check.spec, PreflightSpec::AppNotQuick { .. }) {
+                return false;
+            }
+            let canary_role = match check.id.as_str() {
+                "preflight.canary.reg027" => Some(AppRole::Canary027),
+                "preflight.canary.reg076" => Some(AppRole::Pre076),
+                "preflight.canary.activation" => Some(AppRole::CanaryActivation),
+                _ => None,
+            };
+            canary_role.is_none_or(|role| roles.contains(&role))
+        })
         .cloned()
         .collect()
 }

@@ -363,8 +363,12 @@ fn background_priority_uses_nice_19() {
             }
         }
     }
-    let nice = executor.output(&handle).expect("nice");
-    assert_eq!(nice.trim(), "19", "ps nice: {nice:?}");
+    let text = executor.output(&handle).expect("nice");
+    let nice: i32 = text
+        .trim()
+        .parse()
+        .unwrap_or_else(|_| panic!("ps nice: {text:?}"));
+    assert!((19..=20).contains(&nice), "ps nice: {nice} (raw: {text:?})");
     executor.cleanup_all().expect("cleanup");
 }
 

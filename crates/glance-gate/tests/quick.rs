@@ -831,7 +831,7 @@ fn quick_plan_uses_the_quick_app_for_the_fixed_role() {
 }
 
 #[test]
-fn quick_plan_strips_only_the_app_not_quick_preflight_check() {
+fn quick_plan_strips_the_app_not_quick_and_unused_canary_preflights() {
     let host = host(glance_gate::plan::HostOs::MacOs);
     let table = real_table(&host);
     let quick = plan_for(
@@ -848,6 +848,16 @@ fn quick_plan_strips_only_the_app_not_quick_preflight_check() {
             || matches!(check.spec, PreflightSpec::AppNotQuick { .. })
     }));
     for id in [
+        "preflight.canary.reg027",
+        "preflight.canary.reg076",
+        "preflight.canary.activation",
+    ] {
+        assert!(
+            !hidden.preflight.iter().any(|check| check.id == id),
+            "{id} must be stripped when no stage uses its canary app"
+        );
+    }
+    for id in [
         "preflight.app.production-path",
         "preflight.app.exists",
         "preflight.app.not-running",
@@ -863,7 +873,105 @@ fn quick_plan_strips_only_the_app_not_quick_preflight_check() {
                 .collect::<Vec<_>>()
         );
     }
-    assert_eq!(hidden.preflight.len(), table.preflight.len() - 1);
+    assert_eq!(hidden.preflight.len(), table.preflight.len() - 4);
+}
+
+#[test]
+fn quick_first_without_canary_stages_strips_all_three_canary_preflights() {
+    let host = host(glance_gate::plan::HostOs::MacOs);
+    let table = real_table(&host);
+    for id in [
+        "preflight.canary.reg027",
+        "preflight.canary.reg076",
+        "preflight.canary.activation",
+    ] {
+        assert!(
+            table.preflight.iter().any(|check| check.id == id),
+            "the catalog table has {id}"
+        );
+    }
+    let mut request = request();
+    request.first = true;
+    let quick = plan_for(
+        &request,
+        &real_workspace(),
+        &table,
+        &host,
+        &["crates/glance-macos/src/settings_window.rs".to_owned()],
+    )
+    .expect("quick first plan");
+    let hidden = quick.hidden.as_ref().expect("hidden plan");
+    for id in [
+        "preflight.canary.reg027",
+        "preflight.canary.reg076",
+        "preflight.canary.activation",
+    ] {
+        assert!(
+            !hidden.preflight.iter().any(|check| check.id == id),
+            "{id} must be stripped for a quick --first Settings edit"
+        );
+    }
+}
+
+#[test]
+fn quick_keeps_the_canary_preflight_when_its_canary_stage_is_selected() {
+    let host = host(glance_gate::plan::HostOs::MacOs);
+    let table = real_table(&host);
+    // An unmapped change selects every hidden stage, including the canary-app stages, so all
+    // three canary preflights stay.
+    let quick = plan_for(
+        &request(),
+        &real_workspace(),
+        &table,
+        &host,
+        &["crates/glance-ui/src/lib.rs".to_owned()],
+    )
+    .expect("quick everything plan");
+    let hidden = quick.hidden.as_ref().expect("hidden plan");
+    for id in [
+        "preflight.canary.reg027",
+        "preflight.canary.reg076",
+        "preflight.canary.activation",
+    ] {
+        assert!(
+            hidden.preflight.iter().any(|check| check.id == id),
+            "{id} must stay when a canary stage is selected"
+        );
+    }
+    // A table with only the REG-027 canary stage keeps only its own canary preflight.
+    let reg027 = table
+        .stages
+        .iter()
+        .find(|stage| stage.id == "scenario.reg027.canary")
+        .cloned()
+        .expect("REG-027 canary stage");
+    let only_reg027 = StageTable {
+        preflight: table.preflight.clone(),
+        stages: vec![reg027],
+        deferred: Vec::new(),
+    };
+    let quick = plan_for(
+        &request(),
+        &real_workspace(),
+        &only_reg027,
+        &host,
+        &["crates/glance-ui/src/lib.rs".to_owned()],
+    )
+    .expect("quick REG-027 canary plan");
+    let hidden = quick.hidden.as_ref().expect("hidden plan");
+    assert!(
+        hidden
+            .preflight
+            .iter()
+            .any(|check| check.id == "preflight.canary.reg027"),
+        "the selected canary's preflight must stay"
+    );
+    for id in ["preflight.canary.reg076", "preflight.canary.activation"] {
+        assert!(
+            !hidden.preflight.iter().any(|check| check.id == id),
+            "{id} must be stripped when its canary stage is not selected"
+        );
+    }
 }
 
 #[test]
@@ -881,6 +989,22 @@ fn the_hidden_gate_keeps_the_app_not_quick_preflight_for_non_quick_runs() {
             app: host.app.fixed.to_string_lossy().into_owned(),
         }
     );
+}
+
+#[test]
+fn the_hidden_gate_keeps_all_three_canary_preflights() {
+    let host = host(glance_gate::plan::HostOs::MacOs);
+    let table = hidden_gate(&host);
+    for id in [
+        "preflight.canary.reg027",
+        "preflight.canary.reg076",
+        "preflight.canary.activation",
+    ] {
+        assert!(
+            table.preflight.iter().any(|check| check.id == id),
+            "the catalog keeps {id} for non-quick runs"
+        );
+    }
 }
 
 #[test]
