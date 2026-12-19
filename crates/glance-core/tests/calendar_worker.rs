@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use glance_core::calendar::{CalendarAuthStatus, CalendarWeekRequest};
 use glance_core::calendar_worker::{
-    CalendarBackend, CalendarService, CalendarWorker, CalendarWorkerMessage, EventSink, GrantKind,
-    PublishedAuth, StatusProbe, TrustedCalendarGrants, run_calendar_worker,
+    CalendarBackend, CalendarService, CalendarShared, CalendarWorker, CalendarWorkerMessage,
+    EventSink, GrantKind, StatusProbe, TrustedCalendarGrants, run_calendar_worker,
 };
 use glance_core::platform::PlatformEvent;
 
@@ -47,18 +47,10 @@ impl CalendarBackend for CountingBackend {
     }
 }
 
-fn wait_for_fetches(fetches: &AtomicUsize, expected: usize) -> bool {
-    let started = Instant::now();
-    while started.elapsed() < Duration::from_secs(2) {
-        if fetches.load(Ordering::SeqCst) >= expected {
-            return true;
-        }
-        thread::sleep(Duration::from_millis(2));
-    }
-    false
-}
-
 // REG-142: see docs/regressions.md
+// REG-142 (core path superseded by #138): a store-change burst still coalesces to one event
+// and re-arms for the next burst, but the worker now forwards the core store-changed event
+// instead of fetching through a private path. The core refresh is covered by calendar_service.
 #[test]
 fn two_store_change_bursts_each_refetch_the_authorized_week() {
     let (tx, rx) = mpsc::channel::<CalendarWorkerMessage>();
@@ -66,33 +58,50 @@ fn two_store_change_bursts_each_refetch_the_authorized_week() {
     let backend = CountingBackend {
         fetches: Arc::clone(&fetches),
     };
-    let sink: glance_core::calendar_worker::EventSink = Arc::new(|_event: PlatformEvent| {});
-    let worker = CalendarWorker::new(
-        backend,
-        PublishedAuth::new(),
-        sink,
-        Arc::new(Mutex::new(CalendarWeekRequest::Today)),
-    );
+    let observed = Arc::new(AtomicUsize::new(0));
+    let sink_observed = Arc::clone(&observed);
+    let sink: glance_core::calendar_worker::EventSink = Arc::new(move |event: PlatformEvent| {
+        if matches!(event, PlatformEvent::CalendarStoreChanged) {
+            sink_observed.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let worker = CalendarWorker::new(backend, CalendarShared::new(), sink);
     let handle = thread::Builder::new()
         .name("calendar-worker-test".into())
         .spawn(move || run_calendar_worker(rx, worker))
         .expect("worker thread");
 
-    // A burst of notifications is one reconcile/fetch.
+    // A burst of notifications is one core event and zero worker-private fetches.
     tx.send(CalendarWorkerMessage::StoreChanged).expect("first");
     tx.send(CalendarWorkerMessage::StoreChanged).expect("dup");
-    assert!(
-        wait_for_fetches(&fetches, 1),
-        "the coalesced burst must fetch the week once"
+    let wait = Instant::now();
+    while observed.load(Ordering::SeqCst) == 0 && wait.elapsed() < Duration::from_secs(2) {
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(
+        observed.load(Ordering::SeqCst),
+        1,
+        "the coalesced burst must forward one store-changed event"
+    );
+    assert_eq!(
+        fetches.load(Ordering::SeqCst),
+        0,
+        "the worker must not fetch privately on a store change"
     );
 
-    // A later notification must fetch again (the first store change is not a one-shot).
+    // A later notification must forward again (the first store change is not a one-shot).
     tx.send(CalendarWorkerMessage::StoreChanged)
         .expect("second");
-    assert!(
-        wait_for_fetches(&fetches, 2),
-        "a later store change must refetch, not stay latched after the first"
+    let wait = Instant::now();
+    while observed.load(Ordering::SeqCst) < 2 && wait.elapsed() < Duration::from_secs(2) {
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(
+        observed.load(Ordering::SeqCst),
+        2,
+        "a later store change must forward again, not stay latched after the first"
     );
+    assert_eq!(fetches.load(Ordering::SeqCst), 0);
 
     tx.send(CalendarWorkerMessage::Shutdown).expect("shutdown");
     handle.join().expect("worker exits");
@@ -249,6 +258,7 @@ fn recording_worker(
 ) -> (
     CalendarWorker<RecordingTrustBackend>,
     Arc<Mutex<Vec<PlatformEvent>>>,
+    CalendarShared,
 ) {
     let events = Arc::new(Mutex::new(Vec::new()));
     let sink_events = Arc::clone(&events);
@@ -257,18 +267,14 @@ fn recording_worker(
             guard.push(event);
         }
     });
-    let worker = CalendarWorker::new(
-        RecordingTrustBackend::new(auth),
-        PublishedAuth::new(),
-        sink,
-        Arc::new(Mutex::new(CalendarWeekRequest::Today)),
-    );
-    (worker, events)
+    let shared = CalendarShared::new();
+    let worker = CalendarWorker::new(RecordingTrustBackend::new(auth), shared.clone(), sink);
+    (worker, events, shared)
 }
 
 #[test]
 fn grant_completed_forwards_per_entity_trusted_grants_while_tcc_caches_not_determined() {
-    let (mut worker, events) =
+    let (mut worker, events, shared) =
         recording_worker(ScriptedAuth::both(CalendarAuthStatus::NotDetermined));
 
     // Events prompt completes with granted=true while TCC still reports NotDetermined.
@@ -302,8 +308,10 @@ fn grant_completed_forwards_per_entity_trusted_grants_while_tcc_caches_not_deter
     );
 
     // Subsequent passive refresh while TCC still caches NotDetermined preserves trusted.events.
+    let generation = shared.request_week(CalendarWeekRequest::Offset(1));
     worker.handle(CalendarWorkerMessage::Refresh {
         week: CalendarWeekRequest::Offset(1),
+        generation,
     });
     assert_eq!(
         worker.backend().fetches.last().copied(),
@@ -344,7 +352,7 @@ fn grant_completed_forwards_per_entity_trusted_grants_while_tcc_caches_not_deter
 #[test]
 fn revocation_clears_trusted_grants_and_stops_fetching() {
     for revoked in [CalendarAuthStatus::Denied, CalendarAuthStatus::Disabled] {
-        let (mut worker, events) =
+        let (mut worker, events, shared) =
             recording_worker(ScriptedAuth::both(CalendarAuthStatus::NotDetermined));
 
         worker.handle(CalendarWorkerMessage::GrantCompleted {
@@ -367,8 +375,10 @@ fn revocation_clears_trusted_grants_and_stops_fetching() {
 
         // User revokes access (or feature is disabled).
         worker.backend_mut().auth = ScriptedAuth::both(revoked);
+        let generation = shared.request_week(CalendarWeekRequest::Today);
         worker.handle(CalendarWorkerMessage::Refresh {
             week: CalendarWeekRequest::Today,
+            generation,
         });
 
         assert_eq!(
@@ -391,11 +401,13 @@ fn revocation_clears_trusted_grants_and_stops_fetching() {
             );
         }
 
-        // Even if TCC later reads NotDetermined again without a new grant, auth_trusted and
+        // Even if TCC later reads NotDetermined again without a new grant, trusted state and
         // trusted_grants stay cleared so no stale fetch happens.
         worker.backend_mut().auth = ScriptedAuth::both(CalendarAuthStatus::NotDetermined);
+        let generation = shared.request_week(CalendarWeekRequest::Today);
         worker.handle(CalendarWorkerMessage::Refresh {
             week: CalendarWeekRequest::Today,
+            generation,
         });
         assert_eq!(
             worker.backend().fetches.len(),
@@ -407,7 +419,7 @@ fn revocation_clears_trusted_grants_and_stops_fetching() {
 
 #[test]
 fn denying_reminders_after_events_grant_keeps_events_trusted_without_trusting_reminders() {
-    let (mut worker, events) =
+    let (mut worker, events, _shared) =
         recording_worker(ScriptedAuth::both(CalendarAuthStatus::NotDetermined));
 
     worker.handle(CalendarWorkerMessage::GrantCompleted {
@@ -449,7 +461,7 @@ fn denying_reminders_after_events_grant_keeps_events_trusted_without_trusting_re
 
 #[test]
 fn revoking_single_trusted_entity_prunes_that_entity_grant() {
-    let (mut worker, _events) =
+    let (mut worker, _events, shared) =
         recording_worker(ScriptedAuth::both(CalendarAuthStatus::NotDetermined));
 
     worker.handle(CalendarWorkerMessage::GrantCompleted {
@@ -463,8 +475,10 @@ fn revoking_single_trusted_entity_prunes_that_entity_grant() {
 
     // Events is revoked while Reminders remains cached NotDetermined.
     worker.backend_mut().auth.events = CalendarAuthStatus::Denied;
+    let generation = shared.request_week(CalendarWeekRequest::Today);
     worker.handle(CalendarWorkerMessage::Refresh {
         week: CalendarWeekRequest::Today,
+        generation,
     });
     assert_eq!(
         worker.trusted_grants(),
@@ -487,8 +501,10 @@ fn revoking_single_trusted_entity_prunes_that_entity_grant() {
     // Revoking Reminders as well clears everything and stops fetching.
     let fetches_before = worker.backend().fetches.len();
     worker.backend_mut().auth.reminders = CalendarAuthStatus::Denied;
+    let generation = shared.request_week(CalendarWeekRequest::Today);
     worker.handle(CalendarWorkerMessage::Refresh {
         week: CalendarWeekRequest::Today,
+        generation,
     });
     assert_eq!(worker.trusted_grants(), TrustedCalendarGrants::default());
     assert_eq!(worker.backend().fetches.len(), fetches_before);
