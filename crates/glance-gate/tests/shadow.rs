@@ -180,17 +180,16 @@ fn dynamic_release_ceilings_honor_updated_preview_and_fail_closed_on_missing_key
     with_release(root);
     let app = dev_app(root);
 
-    // The checked-in release.toml ceiling is below 23 ms; the temp copy raises it to 28 ms.
+    let baseline = glance_gate::shadow::ShadowCeilings::load(&root.join("release.toml"))
+        .expect("baseline ceilings");
+    let raised_ms = baseline.latency.preview_ms as u64 + 10;
+    let measured_ms = baseline.latency.preview_ms as u64 + 5;
     let original = release_toml_text();
-    assert!(
-        !original.contains("preview_ms = 28"),
-        "fixture expects the checked-in preview_ms to differ from 28"
-    );
     let mut raised = String::new();
     let mut replaced = false;
     for line in original.lines() {
         if line.trim_start().starts_with("preview_ms") {
-            raised.push_str("preview_ms = 28\n");
+            raised.push_str(&format!("preview_ms = {raised_ms}\n"));
             replaced = true;
         } else {
             raised.push_str(line);
@@ -201,10 +200,14 @@ fn dynamic_release_ceilings_honor_updated_preview_and_fail_closed_on_missing_key
     write_release(root, &raised);
 
     let mut obs = passing_observation();
-    obs.gate_output = obs
-        .gate_output
-        .replace("visible_ms=17 gaps=1", "visible_ms=23 gaps=1");
-    assert!(obs.gate_output.contains("visible_ms=23"));
+    obs.gate_output = obs.gate_output.replace(
+        "visible_ms=17 gaps=1",
+        &format!("visible_ms={measured_ms} gaps=1"),
+    );
+    assert!(
+        obs.gate_output
+            .contains(&format!("visible_ms={measured_ms}"))
+    );
     let (runner, out, mut ops) = write_shared_output(root, &app, obs);
     let report = runner.run(&mut ops);
     assert_eq!(report.exit_code, 0, "reason: {}", report.verdict.reason);
@@ -216,7 +219,11 @@ fn dynamic_release_ceilings_honor_updated_preview_and_fail_closed_on_missing_key
         .find(|check| check.id == "latency.preview_ms")
         .expect("preview check");
     assert!(preview_check.ok, "detail: {}", preview_check.detail);
-    assert!(preview_check.detail.contains("ceiling=28"));
+    assert!(
+        preview_check
+            .detail
+            .contains(&format!("ceiling={raised_ms}"))
+    );
     let saved: Value = serde_json::from_slice(
         &fs::read(out.path().join("shadow-verdict.json")).expect("read verdict"),
     )
@@ -237,7 +244,10 @@ fn dynamic_release_ceilings_honor_updated_preview_and_fail_closed_on_missing_key
         "error: {error}"
     );
 
-    let malformed = raised.replace("preview_ms = 28", "preview_ms = \"soon\"");
+    let malformed = raised.replace(
+        &format!("preview_ms = {raised_ms}"),
+        "preview_ms = \"soon\"",
+    );
     write_release(root, &malformed);
     let error = glance_gate::shadow::ShadowCeilings::load(&root.join("release.toml"))
         .expect_err("unparseable key must fail closed");
@@ -430,7 +440,12 @@ fn passing_fake_ops_run_writes_schema_v1_verdict_and_prints_gate_lines() {
             .is_some_and(|digest| digest.starts_with("blake3:"))
     );
     assert_eq!(saved["measurements"]["preview_ms"], 17.0);
-    assert_eq!(saved["ceilings"]["latency"]["preview_ms"], 18.0);
+    let expected = glance_gate::shadow::ShadowCeilings::load(&root.join("release.toml"))
+        .expect("expected ceilings");
+    assert_eq!(
+        saved["ceilings"]["latency"]["preview_ms"],
+        expected.latency.preview_ms
+    );
     assert_eq!(saved["panel"]["width"], 1800);
     assert_eq!(saved["panel"]["visible_height"], 1130);
     assert!(saved["reason"].is_string());
