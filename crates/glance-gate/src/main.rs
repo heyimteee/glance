@@ -372,6 +372,18 @@ impl Options {
                 approval
             });
         }
+        // A Stage host is a hidden test account: its visible work happens in a session nobody
+        // watches, so "the user is away" holds by construction. The approval is synthesized at
+        // planning time (freshness checks still apply) and is never allowed to quit a user Glance.
+        if self.approval.is_none()
+            && glance_gate::plan::HostProfile::detect() == glance_gate::plan::HostProfile::Stage
+        {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_millis() as u64)
+                .unwrap_or(0);
+            return AwayApproval::new_at("stage-host", now_ms).map_err(|error| error.to_string());
+        }
         let token = self
             .approval
             .clone()
@@ -538,6 +550,17 @@ fn plan_summary(plan: &Plan) {
     );
 }
 
+fn print_not_applicable(host: &glance_gate::plan::Host) {
+    let entries = glance_gate::catalog::not_applicable_stages(host);
+    if entries.is_empty() {
+        return;
+    }
+    println!("not applicable on this host (Stage):");
+    for (id, reason) in entries {
+        println!("  - {id}: {reason}");
+    }
+}
+
 fn print_plan(plan: &Plan) {
     plan_summary(plan);
     println!("preflight:");
@@ -545,6 +568,7 @@ fn print_plan(plan: &Plan) {
         println!("  - {}: {}", check.id, check.description);
     }
     print_deferred(&plan.deferred);
+    print_not_applicable(&plan.host);
     println!("stages:");
     for planned in &plan.stages {
         let stage = &planned.stage;
@@ -1323,11 +1347,9 @@ fn run_away_command(options: &Options, host: &Host) -> Result<i32, String> {
         )
     };
     print_away_report(&report, &journal_path);
-    // Exit 0 means certified, nothing else.
-    Ok(match report.report.exit_code {
-        0 if !report.certified => EXIT_HARNESS,
-        code => code,
-    })
+    // A Stage Host ADR 0014 regression pass exits 0 without certifying; everything else keeps
+    // the certified-or-harness rule.
+    Ok(report.process_exit_code())
 }
 
 /// Start the away run detached from this terminal. `nohup` ignores SIGHUP, so a dead SSH
@@ -1562,6 +1584,12 @@ fn print_report(report: &Report, journal_path: &std::path::Path) {
             "dropped environment: {} (not declared by any stage)",
             report.dropped_env.join(", ")
         );
+    }
+    if glance_gate::plan::HostProfile::detect() == glance_gate::plan::HostProfile::Stage {
+        println!("not applicable on this host (Stage):");
+        for (prefix, reason) in glance_gate::catalog::STAGE_HOST_NOT_APPLICABLE {
+            println!("  - {prefix}*: {reason}");
+        }
     }
     println!("preflight:");
     for outcome in &report.preflight {

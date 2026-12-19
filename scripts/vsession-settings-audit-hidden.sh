@@ -4,7 +4,7 @@
 # hidden mode and captures each window by its own window id (no forced redraw, no screen pixels).
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-OUT=${GLANCE_AUDIT_OUT:-"/tmp/opencode/vsession-audit-$(date +%Y%m%dT%H%M%S)"}
+OUT=${GLANCE_AUDIT_OUT:-"${GLANCE_TMP_ROOT:-/tmp/opencode}/vsession-audit-$(date +%Y%m%dT%H%M%S)"}
 DYLIB=${VSESSION_DYLIB:-"$ROOT/tools/vsession/build/vpointer.dylib"}
 mkdir -p "$OUT/captures" "$OUT/data"
 if [ ! -f "$DYLIB" ]; then

@@ -296,8 +296,63 @@ fn from_row(host: &Host, row: &Row) -> Vec<Stage> {
         .collect()
 }
 
-/// The stage list. The planner reorders it by likelihood divided by cost.
+/// Stages that prove a console-only mechanism, by id prefix, with the reason they do not run on
+/// a Stage host. The REG-157 negatives switch the dylib's occlusion override off to prove that
+/// hiding windows below the user's wallpaper needs it; a Stage session hides nothing from a
+/// user, and its occlusion differs (with the override off the gear still opened there, so the
+/// negative cannot fail for the reason it names). The positive REG-157 stage still runs.
+pub const STAGE_HOST_NOT_APPLICABLE: &[(&str, &str)] = &[
+    (
+        "scenario.reg157.negative.",
+        "proves the console hiding mechanism's occlusion override; a Stage host hides nothing and \
+         occludes differently (REG-157 positive stage still runs)",
+    ),
+    (
+        "away.record.calibration",
+        "writes the release calibration record; a Stage Host does not certify a release, the \
+         reference host does (ADR 0014)",
+    ),
+    (
+        "away.final",
+        "certifies the release against the absolute ceilings; only the reference host's physical \
+         panel certifies (ADR 0014; the Stage Host judges timing by away.settings.ab)",
+    ),
+    (
+        "away.quiet",
+        "waits for the console user to stop touching the input devices; a Stage host's session \
+         has no user (the console user's input never reaches it), and its listen-only detector \
+         needs an Input Monitoring grant the test account does not have",
+    ),
+];
+
+/// Why `id` does not run on `host`, if it does not.
+pub fn not_applicable(host: &Host, id: &str) -> Option<&'static str> {
+    if host.profile != crate::plan::HostProfile::Stage {
+        return None;
+    }
+    STAGE_HOST_NOT_APPLICABLE
+        .iter()
+        .find(|(prefix, _)| id.starts_with(prefix))
+        .map(|(_, reason)| *reason)
+}
+
+/// The stage ids of the full catalog that `host` leaves out, with the reason.
+pub fn not_applicable_stages(host: &Host) -> Vec<(String, &'static str)> {
+    all_stages(host)
+        .into_iter()
+        .filter_map(|stage| not_applicable(host, &stage.id).map(|reason| (stage.id, reason)))
+        .collect()
+}
+
+/// The stage list. The planner reorders it by likelihood divided by cost. A Stage host leaves out
+/// [`STAGE_HOST_NOT_APPLICABLE`].
 pub fn stages(host: &Host) -> Vec<Stage> {
+    let mut stages = all_stages(host);
+    stages.retain(|stage| not_applicable(host, &stage.id).is_none());
+    stages
+}
+
+fn all_stages(host: &Host) -> Vec<Stage> {
     let mut stages: Vec<Stage> = ROWS.iter().flat_map(|row| from_row(host, row)).collect();
 
     stages.push(

@@ -190,9 +190,21 @@ impl Default for SystemUserGlance {
 
 impl UserGlance for SystemUserGlance {
     fn inspect(&mut self) -> Result<UserGlanceState, UserGlanceError> {
+        // Only this account's processes: a Glance in another macOS session (the console user's,
+        // seen from a Stage test account) is not this run's to quit, and could not be signalled.
+        // On the console the user's Glance runs under this same uid, so nothing changes there.
+        #[allow(unsafe_code)]
+        // SAFETY: getuid has no preconditions and cannot fail.
+        let uid = unsafe { libc::getuid() };
         let output = bounded_output(
             "/bin/ps",
-            &["-axo".to_owned(), "pid=,command=".to_owned()],
+            &[
+                "-x".to_owned(),
+                "-U".to_owned(),
+                uid.to_string(),
+                "-o".to_owned(),
+                "pid=,command=".to_owned(),
+            ],
             self.command_timeout_ms,
         )?;
         if !output.status.success() {

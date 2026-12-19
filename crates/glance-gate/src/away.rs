@@ -45,6 +45,9 @@ pub const REAL_CURSOR_ROUND_MS: u64 = 23_800;
 
 const SETTINGS_VISIBLE_MS: u64 = 194_000;
 const WINDOW_ORDER_MS: u64 = 10_000;
+/// ADR 0014 A/B: 2 warm-up + 24 pairs of two ~25 s quick runs, plus the baseline build when it is
+/// not cached. The timeout allows the one-time extension to 60 pairs.
+const SETTINGS_AB_MS: u64 = 1_500_000;
 const ORACLE_MS: u64 = 30_000;
 const PEER_TIE_MS: u64 = 30_000;
 const FIDELITY_MS: u64 = 30_000;
@@ -210,7 +213,8 @@ pub fn plan_away(host: &Host, request: &AwayRequest) -> Result<AwayPlan, PlanErr
         }
     }
 
-    let stages = away_stages(host, request, &facts, &out);
+    let mut stages = away_stages(host, request, &facts, &out);
+    stages.retain(|stage| crate::catalog::not_applicable(host, &stage.id).is_none());
     let table = StageTable {
         preflight: preflight(host, &request.settings),
         stages,
@@ -464,6 +468,7 @@ fn away_stages(host: &Host, request: &AwayRequest, facts: &AwayFacts, out: &str)
         "GATE done is present and every GATE fail is the two known from v1.3.4",
         ArtifactCheck::SettingsVerdict {
             log: format!("{out}/settings-visible.log"),
+            relative_timing: host.profile == crate::plan::HostProfile::Stage,
         },
         FailureClass::Product,
     ));
@@ -530,6 +535,55 @@ fn away_stages(host: &Host, request: &AwayRequest, facts: &AwayFacts, out: &str)
         FailureClass::Harness,
     ));
 
+    if host.profile == crate::plan::HostProfile::Stage {
+        // ADR 0014: a Stage Host's timing verdict is a paired A/B against the baseline build.
+        stages.push(
+            draft(
+                "away.settings.ab",
+                "Settings timing and memory vs the baseline (paired A/B)",
+                Tier::Visible,
+                StageGroup::AwaySettings,
+                7,
+                SETTINGS_AB_MS,
+                4,
+                "the candidate's Settings timings and open memory are not worse than the baseline \
+                 build's beyond the ADR 0014 thresholds, measured interleaved in this session",
+                &[],
+                false,
+                command_with_env(
+                    &host.root.join("scripts/gate-ab-stage.sh").to_string_lossy(),
+                    &[&fixed, "--out", &format!("{out}/settings-ab")],
+                    &merged(
+                        &exported,
+                        // The baseline ref is part of the stage's key: a different baseline is a
+                        // different comparison.
+                        &[(
+                            "GLANCE_GATE_AB_BASE_REF",
+                            std::env::var("GLANCE_GATE_AB_BASE_REF")
+                                .unwrap_or_else(|_| String::from("origin/main")),
+                        )],
+                    ),
+                ),
+            )
+            .inputs(vec![
+                Input::Script("scripts/gate-ab-stage.sh".to_owned()),
+                Input::Script("scripts/gate-ab.sh".to_owned()),
+                Input::Script("scripts/gate-ab-build.sh".to_owned()),
+                Input::Script("scripts/gate_ab_stats.py".to_owned()),
+                Input::App(AppRole::Fixed),
+            ])
+            .stdout(Some(format!("{out}/settings-ab.txt")))
+            .evidence(format!("{out}/settings-ab/verdict.json"))
+            .unstorable("a paired comparison measured in this session")
+            .failure_class(FailureClass::Product)
+            // 2: usage/harness, 4: too few valid pairs, 65: the baseline cannot measure itself.
+            .exit_class(2, FailureClass::Harness)
+            .exit_class(4, FailureClass::Harness)
+            .exit_class(65, FailureClass::Harness)
+            .timeout(SETTINGS_AB_MS * 3)
+            .build(),
+        );
+    }
     stages.push(focus_stage(
         "away.focus.start",
         "record the front app baseline",
@@ -1439,6 +1493,9 @@ pub struct AwayReport {
     /// True only when the run passed and was not a diagnostic resume. Warnings are listed.
     pub certified: bool,
     pub diagnostic: bool,
+    /// The run happened on a Stage Host (ADR 0014): a passing non-diagnostic run is a regression
+    /// verdict, not a certification, and exits 0.
+    pub stage_host: bool,
     /// Peer-tie and comparison warnings, named in the final block exactly as the old path did.
     pub warnings: Vec<String>,
     /// Every planned stage that did not produce a verdict: a skipped certification stage, a
@@ -1448,6 +1505,18 @@ pub struct AwayReport {
     pub not_judged: Vec<String>,
     /// Why the positive certification list is not complete. Empty only for a certified run.
     pub certification_problems: Vec<String>,
+}
+
+impl AwayReport {
+    /// Process exit code for the away command: a Stage Host's passing ADR 0014 regression run
+    /// exits 0 without certifying a release; every other uncertified pass stays harness.
+    pub fn process_exit_code(&self) -> i32 {
+        if self.report.exit_code == 0 && !self.certified && !(self.stage_host && !self.diagnostic) {
+            crate::verdict::EXIT_HARNESS
+        } else {
+            self.report.exit_code
+        }
+    }
 }
 
 /// A copy of the plan without the certification tail, for `--resume` diagnosis. The record and
@@ -1986,7 +2055,18 @@ fn finish_away(
             }
         })
         .collect();
-    let certification_planned = request.plan.stages.iter().any(|p| p.stage.certification);
+    // A Stage Host detects regressions; it never certifies a release (ADR 0014), so its passing
+    // verdict stands as a regression verdict and is not turned into "not certified".
+    let stage_host = request.plan.host.profile == crate::plan::HostProfile::Stage;
+    if stage_host {
+        notes.push(
+            "Stage Host: a regression verdict (paired A/B and absolute invariants); it does not \
+             certify a release, which only the reference host's physical panel does (ADR 0014)"
+                .to_owned(),
+        );
+    }
+    let certification_planned =
+        !stage_host && request.plan.stages.iter().any(|p| p.stage.certification);
     let started_unix = clock.unix_ms().saturating_sub(report.elapsed_ms);
     let certification_problems = if !request.diagnostic && certification_planned {
         certification_problems(request, &report, started_unix)
@@ -2098,6 +2178,7 @@ fn finish_away(
         away_ms,
         certified,
         diagnostic: request.diagnostic,
+        stage_host,
         warnings,
         not_run,
         not_judged,
@@ -2184,6 +2265,8 @@ pub fn render_final_block(report: &AwayReport) -> String {
     let mut lines = Vec::new();
     let verdict = if report.certified {
         "PASSED"
+    } else if report.report.verdict.is_pass() && report.stage_host && !report.diagnostic {
+        "STAGE REGRESSION PASS (not certified)"
     } else if report.report.verdict.is_pass() {
         "DIAGNOSTIC ONLY (not certified)"
     } else {

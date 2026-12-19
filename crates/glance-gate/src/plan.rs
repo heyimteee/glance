@@ -103,11 +103,40 @@ impl ToolPaths {
     }
 }
 
+/// Where the Gate runs. `Console` is the user's own login session (the default). `Stage` is a
+/// Stage host: a hidden macOS test session for agents (`GLANCE_STAGE=1`), whose virtual display
+/// nobody looks at. A Stage host leaves out the stages that prove a console-only mechanism; see
+/// [`crate::catalog::STAGE_HOST_NOT_APPLICABLE`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostProfile {
+    Console,
+    Stage,
+}
+
+fn console_profile() -> HostProfile {
+    HostProfile::Console
+}
+
+impl HostProfile {
+    /// The profile this process runs on: `Stage` only for `GLANCE_STAGE=1`.
+    pub fn detect() -> Self {
+        if std::env::var_os("GLANCE_STAGE").is_some_and(|value| value == "1") {
+            Self::Stage
+        } else {
+            Self::Console
+        }
+    }
+}
+
 /// Facts the planner records and the executor uses to resolve inputs. Built from the command
 /// line and the environment; it is data, not a live probe.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Host {
     pub os: HostOs,
+    /// Console or Stage host. Old journals have no field and are console runs.
+    #[serde(default = "console_profile")]
+    pub profile: HostProfile,
     pub macos_build: Option<String>,
     pub display: Option<String>,
     pub hardware: Option<String>,
@@ -141,6 +170,7 @@ impl Host {
         };
         Self {
             os,
+            profile: HostProfile::detect(),
             // Facts the Gate measures itself. They are never read from an inherited
             // GLANCE_GATE_* variable: a stale override would make `proved` and a run disagree.
             macos_build: sw_vers(),
@@ -164,7 +194,13 @@ impl Host {
                 dylib: root.join("tools/vsession/build/vpointer.dylib"),
                 ctl: root.join("tools/vsession/build/vsessionctl"),
                 scenario: root.join("tools/vsession/build/vsession-scenario"),
-                focusprobe: home.join("dev/glance-v13/focusprobe"),
+                // A Stage host has no hand-placed probe in its home; it uses the repo build
+                // (tools/vsession/ctl/build.sh, from tools/vsession/prototype/focusprobe.swift).
+                focusprobe: if HostProfile::detect() == HostProfile::Stage {
+                    root.join("tools/vsession/build/focusprobe")
+                } else {
+                    home.join("dev/glance-v13/focusprobe")
+                },
                 canary_identity: root.join("scripts/vsession-canary-identity.sh"),
                 hidden_consistency: root.join("scripts/vsession-hidden-consistency.sh"),
                 settings_seam: root.join("scripts/vsession-settings-seam.sh"),

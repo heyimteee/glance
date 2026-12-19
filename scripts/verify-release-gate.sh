@@ -226,8 +226,8 @@ if [[ "${MODE}" == "final" ]]; then
   PROD_APP="${GLANCE_PRODUCTION_APP:-${ROOT_DIR}/dist/GlanceProduction.app}"
   # `strings | grep -q` under pipefail reports SIGPIPE as a missing marker on large
   # binaries; materialise the strings once and grep the file.
-  mkdir -p /tmp/opencode
-  FOCUS_STRINGS=$(mktemp /tmp/opencode/glance-focus-strings.XXXXXX)
+  mkdir -p ${GLANCE_TMP_ROOT:-/tmp/opencode}
+  FOCUS_STRINGS=$(mktemp ${GLANCE_TMP_ROOT:-/tmp/opencode}/glance-focus-strings.XXXXXX)
   trap 'rm -f "$FOCUS_STRINGS"' EXIT
   strings "${APP_BIN}" > "$FOCUS_STRINGS"
   if ! grep -q "CAShapeLayer" "$FOCUS_STRINGS"; then
@@ -240,19 +240,19 @@ if [[ "${MODE}" == "final" ]]; then
   fi
   if ! python3 "${ROOT_DIR}/scripts/vsession-app-identity.py" \
       --dev-app "${APP_DIR}" --prod-app "${PROD_APP}" \
-      --out "/tmp/opencode/glance-app-identity.json"; then
+      --out "${GLANCE_TMP_ROOT:-/tmp/opencode}/glance-app-identity.json"; then
     echo "ABORT: production app identity required (same code after removing signatures)" >&2
     exit 66
   fi
   if [[ "${VISIBLE_ONLY}" -eq 1 ]]; then
     if ! python3 "${ROOT_DIR}/scripts/vsession-app-identity.py" \
         --dev-app "${FIXED_APP}" --prod-app "${APP_DIR}" --pair dev-dev \
-        --out "/tmp/opencode/glance-proved-app-identity.json"; then
+        --out "${GLANCE_TMP_ROOT:-/tmp/opencode}/glance-proved-app-identity.json"; then
       echo "ABORT: the proved app and the measured app are not the same code" >&2
       exit 66
     fi
-    mkdir -p /tmp/opencode
-    PROOF_LOG="$(mktemp /tmp/opencode/glance-hidden-proof.XXXXXX)"
+    mkdir -p ${GLANCE_TMP_ROOT:-/tmp/opencode}
+    PROOF_LOG="$(mktemp ${GLANCE_TMP_ROOT:-/tmp/opencode}/glance-hidden-proof.XXXXXX)"
     RUNNER_SHA="$(shasum -a 256 "${GLANCE_GATE_BIN}" | awk '{print $1}')"
     if [[ -z "${RUNNER_SHA}" ]]; then
       echo "ABORT: could not hash GLANCE_GATE_BIN" >&2
@@ -511,8 +511,11 @@ echo "==> Running Apple M4 v1.3.5 memory release gate (${MODE}) against ${APP_BI
 
 # Keep display/idle sleep awake during automated gate sampling so macOS battery App Nap /
 # display dim does not stall Apple Silicon AGXMetalG16G background pool reclamation.
+# A Stage host (GLANCE_STAGE=1, a hidden test session) must not hold a display assertion: it is
+# machine-wide and would keep the console user's display awake. Stage's job runner already holds
+# an idle-sleep assertion (caffeinate -i) for the job's lifetime.
 CAFFEINATE_PID=""
-if command -v caffeinate >/dev/null 2>&1; then
+if [ "${GLANCE_STAGE:-}" != "1" ] && command -v caffeinate >/dev/null 2>&1; then
   caffeinate -di &
   CAFFEINATE_PID=$!
 fi

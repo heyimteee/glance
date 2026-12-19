@@ -299,9 +299,30 @@ fn main() {
                 y: frame.size.height - point.y,
             },
         );
+        deliver_to_self(&event);
+    }
+
+    /// Delivers a tagged driver event to this process. The injected dylib's `vp_post_self`
+    /// chooses the path: CGEventPostToPid normally, or this app's own event queue when
+    /// `GLANCE_VINJECT=inproc` (a Stage test session, where macOS drops CGEventPostToPid for an
+    /// off-console app). Without the dylib the event goes straight to CGEventPostToPid.
+    fn deliver_to_self(event: &objc2_core_graphics::CGEvent) {
+        use objc2_core_graphics::CGEvent;
+        let name = std::ffi::CString::new("vp_post_self").expect("symbol name");
+        // SAFETY: `RTLD_DEFAULT` resolves the vp_post_self ABI from the injected dylib; the symbol
+        // is `void (CGEventRef)`, called on the main thread with a live CGEvent. A missing symbol
+        // returns null and the direct post is used instead.
+        unsafe {
+            let symbol = libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr());
+            if !symbol.is_null() {
+                let post_self: unsafe extern "C" fn(*const CGEvent) = std::mem::transmute(symbol);
+                post_self(event as *const CGEvent);
+                return;
+            }
+        }
         CGEvent::post_to_pid(
             i32::try_from(std::process::id()).unwrap_or(i32::MAX),
-            Some(&event),
+            Some(event),
         );
     }
 
@@ -315,10 +336,7 @@ fn main() {
             CGEventField::EventSourceUserData,
             VP_TAG_LOCAL,
         );
-        CGEvent::post_to_pid(
-            i32::try_from(std::process::id()).unwrap_or(i32::MAX),
-            Some(&event),
-        );
+        deliver_to_self(&event);
     }
 
     /// True only when the virtual-session dylib is installed *and* hidden mode is on. The symbol
@@ -1039,7 +1057,33 @@ fn main() {
         settings_window::open_or_focus(request, false, Some((-10_000.0, -10_000.0)))
             .expect("open native Settings off-screen without focus");
         spin(0.3);
+        wait_page_ready(tab);
         (sink, config)
+    }
+
+    /// Waits until Settings is open and every control the requested pane declares is attached,
+    /// instead of assuming a fixed delay is enough: a Stage test session (hidden macOS session on
+    /// a virtual display) builds the staged page slower than the console, and a scenario that
+    /// clicked right after the fixed 0.3 s found no control. On timeout it returns and lets the
+    /// scenario's own assertions report what is missing.
+    fn wait_page_ready(tab: SettingsTab) {
+        let expected = settings_window::qa_tab_controls(tab);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let missing: Vec<&str> = expected
+                .iter()
+                .copied()
+                .filter(|id| control_with_id(id).is_none())
+                .collect();
+            if settings_window::is_open() && missing.is_empty() {
+                return;
+            }
+            if std::time::Instant::now() >= deadline {
+                eprintln!("settings page not ready after 5 s: missing {missing:?}");
+                return;
+            }
+            spin(0.05);
+        }
     }
 
     fn open(tab: SettingsTab) -> (Sink, AppConfig) {

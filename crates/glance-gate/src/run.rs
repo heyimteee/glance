@@ -1225,7 +1225,12 @@ pub fn run_prepared_with_lanes(
             .root
             .join("target/glance-gate/watch")
             .join(format!("user-input-{}.jsonl", plan.run_id));
-        if crate::journal::ensure_parent(&watch).is_ok()
+        // A Stage host (hidden macOS test session, `GLANCE_STAGE=1`) has no user at its input:
+        // the console user's hardware input never reaches it, and the listen-only detector would
+        // only raise an Input Monitoring prompt there. Stage watches the console instead.
+        let stage_host = std::env::var_os("GLANCE_STAGE").is_some_and(|v| v == "1");
+        if !stage_host
+            && crate::journal::ensure_parent(&watch).is_ok()
             && guard.start_user_input(&watch).is_ok()
             && watch.is_file()
         {

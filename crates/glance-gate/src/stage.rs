@@ -273,7 +273,14 @@ pub enum ArtifactCheck {
     },
     /// `GATE done` is present and every `GATE fail=` is one of the two known from v1.3.4.
     /// Anything else stops the run after this stage.
-    SettingsVerdict { log: String },
+    SettingsVerdict {
+        log: String,
+        /// A Stage Host (ADR 0014): timing and absolute-memory failures are evidence there, the
+        /// paired A/B (`away.settings.ab`) judges them; structural failures still block. Omitted
+        /// from the serialized plan when false, so console plans and keys are unchanged.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        relative_timing: bool,
+    },
     /// The visible-vs-hidden comparison keeps hidden memory explicitly deferred to the visible
     /// tier (ADR 0006 section 5).
     SettingsCompareDeferred { path: String },

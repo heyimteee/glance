@@ -30,8 +30,8 @@ SEED=${VSESSION_REPRO_SEED:-105}
 CYCLES=${VSESSION_REPRO_CYCLES:-24}
 SEQUENCE=${VSESSION_REPRO_SEQUENCE:-mixed}
 MAX_DELAY=${VSESSION_REPRO_MAX_DELAY_MS:-250}
-SOCK=${VSESSION_REPRO_SOCKET:-"/tmp/opencode/glance-clipping-$$.sock"}
-OUT=${VSESSION_REPRO_OUT:-"/tmp/opencode/glance-clipping-$$.log"}
+SOCK=${VSESSION_REPRO_SOCKET:-"${GLANCE_TMP_ROOT:-/tmp/opencode}/glance-clipping-$$.sock"}
+OUT=${VSESSION_REPRO_OUT:-"${GLANCE_TMP_ROOT:-/tmp/opencode}/glance-clipping-$$.log"}
 ID=${VSESSION_REPRO_ID:-clipping-repro-$SEED-$$}
 
 if [ -z "$APP" ]; then

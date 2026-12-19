@@ -15,8 +15,8 @@ case "$PHASE" in construct|layout|raster) ;; *) echo "usage: $0 [construct|layou
 APP=${VSESSION_HARNESS_APP:-}
 V=${VSESSION_CTL:-"$ROOT/tools/vsession/build/vsessionctl"}
 PY=${PYTHON:-python3}
-SOCK=${VSESSION_HARNESS_SOCKET:-"/tmp/opencode/glance-page-build-$$.sock"}
-OUT=${VSESSION_HARNESS_OUT:-"/tmp/opencode/glance-page-build-$$.log"}
+SOCK=${VSESSION_HARNESS_SOCKET:-"${GLANCE_TMP_ROOT:-/tmp/opencode}/glance-page-build-$$.sock"}
+OUT=${VSESSION_HARNESS_OUT:-"${GLANCE_TMP_ROOT:-/tmp/opencode}/glance-page-build-$$.log"}
 ID=${VSESSION_HARNESS_ID:-page-build-$PHASE}
 
 if [ -z "$APP" ]; then

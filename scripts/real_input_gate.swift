@@ -194,6 +194,95 @@ func screenObstacles() -> [CGRect] {
     return result
 }
 
+/// Scratch files: this account's own root (`GLANCE_TMP_ROOT`, set on a Stage host) or the
+/// console default. A fixed /tmp path belongs to whichever account created it first.
+let scratch: String = {
+    let root = ProcessInfo.processInfo.environment["GLANCE_TMP_ROOT"].flatMap { $0.isEmpty ? nil : $0 }
+        ?? "/tmp/opencode"
+    try? FileManager.default.createDirectory(atPath: root, withIntermediateDirectories: true)
+    return root
+}()
+
+/// A Stage host (GLANCE_STAGE=1) is a hidden test account without a PostEvent grant. Its real
+/// input goes through Stage's `stage-input serve`: one local Screen Sharing connection into this
+/// session only, genuine HID-level events, one acknowledged line per event so the down/up and key
+/// timing stays exactly as with CGEventPost. Coordinates are CG global points (top-left).
+let stageHost = ProcessInfo.processInfo.environment["GLANCE_STAGE"] == "1"
+
+final class StageInput {
+    private let process = Process()
+    private let input = Pipe()
+    private let output = Pipe()
+
+    init?(path: String) {
+        process.executableURL = URL(fileURLWithPath: path)
+        process.arguments = ["--settle", "1.0", "serve"]
+        process.standardInput = input
+        process.standardOutput = output
+        do { try process.run() } catch { return nil }
+    }
+
+    /// Send one line and wait for its answer; false on `err`, EOF or a dead helper.
+    func send(_ line: String) -> Bool {
+        guard process.isRunning, let data = (line + "\n").data(using: .utf8) else { return false }
+        input.fileHandleForWriting.write(data)
+        var answer = Data()
+        while true {
+            let byte = output.fileHandleForReading.readData(ofLength: 1)
+            if byte.isEmpty { return false }
+            if byte.first == 0x0A { break }
+            answer.append(byte)
+        }
+        return String(data: answer, encoding: .utf8) == "ok"
+    }
+
+    func close() {
+        if process.isRunning, let data = "quit\n".data(using: .utf8) {
+            input.fileHandleForWriting.write(data)
+            process.waitUntilExit()
+        }
+    }
+}
+
+var stageInputSession: StageInput?
+
+/// Send one Stage input line. `fatal` aborts the run like a refused post; release paths pass
+/// false so a failing helper cannot recurse into restore().
+@discardableResult
+func stageSend(_ line: String, fatal: Bool = true) -> Bool {
+    if stageInputSession == nil {
+        let path = ProcessInfo.processInfo.environment["GLANCE_STAGE_INPUT"]
+            ?? "/Users/Shared/glance-lab/apps/stage-input"
+        stageInputSession = StageInput(path: path)
+    }
+    let ok = stageInputSession?.send(line) ?? false
+    if !ok && fatal {
+        print("REAL ABORT stage_input_failed line=\(line)")
+        restore()
+        exit(7)
+    }
+    return ok
+}
+
+func stagePoint(_ point: CGPoint) -> String {
+    "\(Int(point.x.rounded())) \(Int(point.y.rounded()))"
+}
+
+/// CG virtual key codes this gate posts, by RFB key name. Anything else is refused on Stage.
+func stageKeyName(_ code: CGKeyCode) -> String? {
+    switch code {
+    case 0: return "a"
+    case 36, 76: return "return"
+    case 48: return "tab"
+    case 53: return "escape"
+    case 123: return "left"
+    case 124: return "right"
+    case 125: return "down"
+    case 126: return "up"
+    default: return nil
+    }
+}
+
 func quartz(_ point: CGPoint) -> CGPoint {
     CGPoint(x: point.x, y: screenHeight - point.y)
 }
@@ -206,6 +295,17 @@ func sleepMs(_ ms: Int) {
 /// Release a button or key this gate posted, at the point it went down. Called from every
 /// abort path and at the top of `restore`: a TERM between down and up must not leave either held.
 func releaseHeldInput() {
+    if stageHost {
+        if let code = pressedKey {
+            pressedKey = nil
+            if let name = stageKeyName(code) { stageSend("keyup \(name)", fatal: false) }
+        }
+        guard press.isDown else { return }
+        press.ended()
+        if let point = pressDownPoint { stageSend("up \(stagePoint(point))", fatal: false) }
+        pressDownPoint = nil
+        return
+    }
     if let code = pressedKey {
         pressedKey = nil
         let source = CGEventSource(stateID: .hidSystemState)
@@ -260,6 +360,19 @@ func abortIfUserWindow(_ topLeft: CGPoint, _ where_: String, click: Bool) {
 
 func postMouse(_ type: CGEventType, at point: CGPoint) {
     abortIfUserWindow(quartz(point), "postMouse", click: type != .mouseMoved)
+    if stageHost {
+        let verb = type == .leftMouseDown ? "down" : type == .leftMouseUp ? "up" : "move"
+        stageSend("\(verb) \(stagePoint(quartz(point)))")
+        if type == .leftMouseDown {
+            press.began()
+            pressDownPoint = quartz(point)
+        } else if type == .leftMouseUp {
+            press.ended()
+            pressDownPoint = nil
+        }
+        expectedCursor = quartz(point)
+        return
+    }
     // Plain moves (nil source) match the standalone probe that successfully wakes the passive
     // notch edge monitor; clicks keep the HID source.
     let source: CGEventSource? = type == .mouseMoved ? nil : CGEventSource(stateID: .hidSystemState)
@@ -290,7 +403,9 @@ func click(_ point: CGPoint) {
 
 func quartzMove(_ point: CGPoint) {
     abortIfUserWindow(point, "quartzMove", click: false)
-    if let event = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved,
+    if stageHost {
+        stageSend("move \(stagePoint(point))")
+    } else if let event = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved,
                            mouseCursorPosition: point, mouseButton: .left) {
         event.setIntegerValueField(.eventSourceUserData, value: harnessEventTag)
         event.post(tap: .cghidEventTap)
@@ -302,6 +417,17 @@ func quartzMove(_ point: CGPoint) {
 func quartzClick(_ point: CGPoint) {
     quartzMove(point)
     sleepMs(40)
+    if stageHost {
+        stageSend("down \(stagePoint(point))")
+        press.began()
+        pressDownPoint = point
+        sleepMs(70)
+        stageSend("up \(stagePoint(point))")
+        press.ended()
+        pressDownPoint = nil
+        sleepMs(160)
+        return
+    }
     if let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown,
                           mouseCursorPosition: point, mouseButton: .left) {
         down.setIntegerValueField(.eventSourceUserData, value: harnessEventTag)
@@ -332,6 +458,20 @@ func key(_ code: CGKeyCode, flags: CGEventFlags = []) {
             restore()
             exit(6)
         }
+    }
+    if stageHost {
+        guard flags.isEmpty, let name = stageKeyName(code) else {
+            print("REAL ABORT stage_input_key_unsupported code=\(code) flags=\(flags.rawValue)")
+            restore()
+            exit(7)
+        }
+        stageSend("keydown \(name)")
+        pressedKey = code
+        sleepMs(35)
+        stageSend("keyup \(name)")
+        pressedKey = nil
+        sleepMs(70)
+        return
     }
     let source = CGEventSource(stateID: .hidSystemState)
     if let down = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: true) {
@@ -784,10 +924,10 @@ if let value = env["GLANCE_REAL_INPUT_PEER_APP"], !value.isEmpty {
     exit(64)
 }
 let peerBundle = "com.heyimteee.glance.dev.peer"
-let peerOut = "/tmp/opencode/glance-real-input-peer.json"
-let peerKeyOut = "/tmp/opencode/glance-real-input-peer-keys.json"
+let peerOut = scratch + "/glance-real-input-peer.json"
+let peerKeyOut = scratch + "/glance-real-input-peer-keys.json"
 let expectedBuildId = env["GLANCE_REAL_INPUT_BUILD_ID"] ?? ""
-let defaultReportPath = "/tmp/opencode/glance-real-input-report.txt"
+let defaultReportPath = scratch + "/glance-real-input-report.txt"
 let (gateArguments, argumentError) = parseGateArguments(CommandLine.arguments)
 guard let parsedGateArguments = gateArguments else {
     print("PREFLIGHT_FAILED \(argumentError ?? "arguments=invalid"); real input requires --user-approved-away <token> [--runs N] [--report-out F]")
@@ -827,13 +967,22 @@ var userTextEditWindows: [Int: UserWindow] = [:]
 var didRestore = false
 var expectedCursor: CGPoint?
 
-guard CGPreflightPostEventAccess() else {
+if stageHost {
+    print("REAL preflight stage_input=serve (Stage host; no PostEvent grant used)")
+} else if !CGPreflightPostEventAccess() {
     print("PREFLIGHT_FAILED post_event_access=false binary=\(CommandLine.arguments[0])")
     print("Grant Accessibility/PostEvent permission to the exact binary above, then re-run.")
     exit(2)
 }
 let cursor = CGEvent(source: nil)?.location ?? .zero
-print("REAL preflight post_event_access=true cursor=\(cursor.x),\(cursor.y)")
+print("REAL preflight post_event_access=\(!stageHost) cursor=\(cursor.x),\(cursor.y)")
+if stageHost {
+    // Connect now, before the app launches and before any coordinate is read: a Screen Sharing
+    // connection adds its own menu-bar item, which shifts every status item to its left. The
+    // one connection then stays open for the whole run, so the menu bar layout cannot change.
+    stageSend("move \(stagePoint(cursor))")
+    print("REAL stage_input connected (menu bar layout settled before launch)")
+}
 
 let userGlanceWasRunning = running("com.heyimteee.glance") != nil
 let heliumWasRunning = running("net.imput.helium") != nil
@@ -942,6 +1091,10 @@ func allUserWindowMap() -> [Int: UserWindow] {
               let b = window[kCGWindowBounds as String] as? [String: Any],
               let x = b["X"] as? Double, let y = b["Y"] as? Double,
               let w = b["Width"] as? Double, let h = b["Height"] as? Double else { continue }
+        // On a Stage host our own stage-input connection puts up Screen Sharing's indicator
+        // (SSMenuAgent's "screen is being controlled" popover), which then closes by itself.
+        // It is not a user window there; on the console it is never ignored.
+        if stageHost, (window[kCGWindowOwnerName as String] as? String) == "SSMenuAgent" { continue }
         records.append(WindowRecord(number: number, ownerPID: owner,
                                     ownerIsWindowServer: processIsWindowServer(owner),
                                     layer: layer, onscreen: on,
@@ -982,6 +1135,10 @@ func restore() {
     }()
     if userReturned {
         print("REAL user_returned cursor=\(current.x),\(current.y) expected=\(expectedCursor?.x ?? 0),\(expectedCursor?.y ?? 0); releasing held input only")
+    } else if stageHost {
+        stageSend("move \(stagePoint(cursor))", fatal: false)
+        stageInputSession?.close()
+        stageInputSession = nil
     } else if ProcessInfo.processInfo.environment["GLANCE_REAL_INPUT_ABOVE_USER"] == "1" {
         CGWarpMouseCursorPosition(cursor)
     } else {
@@ -1045,8 +1202,8 @@ func launchDev() -> Bool {
     }
     if let dylib = ProcessInfo.processInfo.environment["GLANCE_REAL_INPUT_DYLIB"], !dylib.isEmpty {
         environment["DYLD_INSERT_LIBRARIES"] = dylib
-        environment["GLANCE_VPOINTER_LOG"] = "/tmp/opencode/glance-real-vp.jsonl"
-        try? "".write(toFile: "/tmp/opencode/glance-real-vp.jsonl", atomically: true,
+        environment["GLANCE_VPOINTER_LOG"] = scratch + "/glance-real-vp.jsonl"
+        try? "".write(toFile: scratch + "/glance-real-vp.jsonl", atomically: true,
                       encoding: .utf8)
         environment["GLANCE_RAISED"] = "1"
         environment["GLANCE_RAISED_BASE"] = "\(calibrationBase)"
@@ -1136,7 +1293,7 @@ func readLevelForSegment(_ segment: String, window: Int, raised: Bool) -> Int? {
 
 func lastIntendedLevel(window: Int) -> Int? {
     guard window > 0,
-          let text = try? String(contentsOfFile: "/tmp/opencode/glance-real-vp.jsonl",
+          let text = try? String(contentsOfFile: scratch + "/glance-real-vp.jsonl",
                                  encoding: .utf8) else { return nil }
     var result: Int?
     for line in text.split(separator: "\n") where line.contains("raised_level") {
@@ -1398,6 +1555,13 @@ func scrollSettingsPage(targets: Targets) {
     guard let window = targets.window else { return }
     let point = CGPoint(x: window.midX + 120, y: window.midY)
     abortIfUserWindow(quartz(point), "scroll", click: false)
+    if stageHost {
+        // RFB has no pixel wheel: 40 line ticks down cover the same 800 px page scroll.
+        stageSend("scroll \(stagePoint(quartz(point))) 40")
+        expectedCursor = quartz(point)
+        sleepMs(300)
+        return
+    }
     let source = CGEventSource(stateID: .hidSystemState)
     if let event = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 1, wheel1: -800, wheel2: 0, wheel3: 0) {
         event.location = quartz(point)
@@ -1742,10 +1906,10 @@ for run in 0..<runs {
         let top = screenHeight - (window.origin.y + window.height)
         let capture = Process()
         capture.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-        capture.arguments = ["-x", "-R\(window.origin.x),\(top),\(window.width),\(window.height)", "/tmp/opencode/settings-debug.png"]
+        capture.arguments = ["-x", "-R\(window.origin.x),\(top),\(window.width),\(window.height)", scratch + "/settings-debug.png"]
         try? capture.run()
         capture.waitUntilExit()
-        print("REAL capture=/tmp/opencode/settings-debug.png")
+        print("REAL capture=\(scratch)/settings-debug.png")
     }
 
     // Controls, back on General (row 0).
