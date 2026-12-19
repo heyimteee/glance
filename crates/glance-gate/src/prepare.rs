@@ -544,8 +544,7 @@ pub fn prepare(
         "chain".to_owned(),
         "--app".to_owned(),
         host.app(crate::stage::AppRole::Fixed),
-        "--activation-debug".to_owned(),
-        "immediate".to_owned(),
+        "--no-settings-qa".to_owned(),
         "--id".to_owned(),
         "prepare-hidden-chain".to_owned(),
     ]);

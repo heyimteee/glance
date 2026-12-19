@@ -201,7 +201,7 @@ impl Fixture {
                 "away.evidence",
                 3,
                 Action::Command {
-                    command: command("/bin/true"),
+                    command: command(true_program()),
                 },
                 None,
             )
@@ -616,6 +616,26 @@ pub fn stage(id: &str, order: u32, action: Action, stdout: Option<String>) -> St
 
 pub fn check_stage(id: &str, order: u32, check: ArtifactCheck) -> Stage {
     stage(id, order, Action::Check { check }, None)
+}
+
+/// `/usr/bin/true` where it exists (macOS 27 has no `/bin/true`), else `/bin/true`. This tree
+/// cannot share `tests/support` (each test crate declares its own modules), so the helper is
+/// duplicated there.
+pub fn true_program() -> &'static str {
+    if Path::new("/usr/bin/true").exists() {
+        "/usr/bin/true"
+    } else {
+        "/bin/true"
+    }
+}
+
+/// `/usr/bin/false` where it exists (macOS 27 has no `/bin/false`), else `/bin/false`.
+pub fn false_program() -> &'static str {
+    if Path::new("/usr/bin/false").exists() {
+        "/usr/bin/false"
+    } else {
+        "/bin/false"
+    }
 }
 
 pub fn command(program: &str) -> CommandSpec {

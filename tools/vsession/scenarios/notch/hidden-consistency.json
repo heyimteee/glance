@@ -1,0 +1,20 @@
+{
+  "name": "hidden-consistency",
+  "description": "Hidden-band consistency across dormant, expanded and collapsed states: every own window stays unroutable and below wallpaper in all three.",
+  "settings_qa": false,
+  "activation_debug": null,
+  "tests_time_itself": false,
+  "required_paths": ["notch-hover"],
+  "steps": [
+    { "kind": "check-unroutable", "check_id": "dormant_notch_unroutable" },
+    { "kind": "check-below-wallpaper", "check_id": "dormant_notch_below_wallpaper" },
+    { "kind": "hover-notch" },
+    { "kind": "wait-for", "predicate": { "kind": "notch-expanded" }, "timeout_ms": 2000, "check_id": "expanded_notch_expands" },
+    { "kind": "check-unroutable", "check_id": "expanded_notch_unroutable" },
+    { "kind": "check-below-wallpaper", "check_id": "expanded_notch_below_wallpaper" },
+    { "kind": "park-pointer" },
+    { "kind": "wait-for", "predicate": { "kind": "notch-collapsed" }, "timeout_ms": 3000, "check_id": "notch_collapses_after_park" },
+    { "kind": "check-unroutable", "check_id": "collapsed_notch_unroutable" },
+    { "kind": "check-below-wallpaper", "check_id": "collapsed_notch_below_wallpaper" }
+  ]
+}

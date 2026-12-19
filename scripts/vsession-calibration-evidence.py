@@ -8,6 +8,10 @@ Settings comparison (settings-compare.json). The script reads the files in `--ou
 `DIR/calibration-evidence.json`, prints each flag and exits 0 only when every flag is true.
 
 Run: scripts/vsession-calibration-evidence.py --out DIR --build-id SHA
+     [--real-cursor-rounds N]
+
+#164: `--real-cursor-rounds` is the explicit rounds switch, default strictly 10 and
+never below 3 (exit 64), mirroring the calibration record's own switch.
 """
 import argparse
 import json
@@ -92,7 +96,23 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--out", required=True, help="the away run directory")
     parser.add_argument("--build-id", required=True, help="the certified app executable SHA-256")
+    parser.add_argument(
+        "--real-cursor-rounds",
+        default="10",
+        help="required real-cursor rounds (default 10, minimum 3)",
+    )
     args = parser.parse_args()
+    # Default strictly 10; an explicit switch below 3 is refused (exit 64) before
+    # any evidence is read, mirroring check-release.sh and the calibration record.
+    if not (args.real_cursor_rounds.isascii() and args.real_cursor_rounds.isdigit()) or int(
+        args.real_cursor_rounds
+    ) < 3:
+        print(
+            "calibration evidence refused: --real-cursor-rounds needs at least 3 (default 10)",
+            file=sys.stderr,
+        )
+        return 64
+    required_rounds = int(args.real_cursor_rounds)
     out = Path(args.out).resolve()
     if not out.is_dir():
         print(f"calibration evidence refused: not a directory: {out}", file=sys.stderr)
@@ -109,7 +129,7 @@ def main() -> int:
         "real_cursor": bool(
             real["cursor_restored"]
             and real["user_windows_unchanged"]
-            and runs >= 10
+            and runs >= required_rounds
         ),
         "keeps": real["keeps"] == runs,
         "takes": real["takes"] == runs,
@@ -128,6 +148,7 @@ def main() -> int:
         "schema": 1,
         "build_id": args.build_id,
         "runs": runs,
+        "required_real_cursor_rounds": required_rounds,
         "calibration": flags,
         "settings": settings,
     }

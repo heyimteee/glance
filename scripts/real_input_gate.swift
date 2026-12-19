@@ -1588,6 +1588,7 @@ func noteRoundTiming(run: Int, cold: Bool, result: String, watch: Stopwatch) {
 }
 
 var passKeeps = 0, passTakes = 0, passClick = 0, passRow2 = 0, passRow0 = 0, passSwitch = 0, passPopup = 0, passSpeed = 0, passPreview = 0, passRekey = 0, passTab = 0, passEsc = 0, passGear = 0, passMenu = 0, passFront = 0, passLevel = 0, passReach = 0, passBottomLeft = 0
+var popupDirectionDown = true
 var openLatencies: [UInt64] = [], clickLatencies: [UInt64] = []
 var reachSeen: [String: Bool] = [:]
 var framesSeen: Set<String> = []
@@ -1928,22 +1929,46 @@ for run in 0..<runs {
     watch.lap("switch")
 
     let popupLog = logOffset(logPath)
+    // A single connected display (or a config starting on either item) can make one direction
+    // close the popup on the current item instead of moving the selection. Try the direction
+    // that worked last round first, then the other one once; a popup that ignores keys or
+    // closes early still fails because the selection fingerprint must change (#186).
+    let primaryKey: CGKeyCode = popupDirectionDown ? 125 : 126
+    let fallbackKey: CGKeyCode = popupDirectionDown ? 126 : 125
     _ = clickControl("display", targets: targets)
     // The Down/Return need the popup menu open. Keep the old fixed 300 ms: a menu that closes
     // early must still be closed when the keys arrive, not merely when the first condition was
     // observed (FAST-135 item 20).
     sleepMs(300)
-    key(125)
+    key(primaryKey)
     key(36)
     // Wait for the selection's fingerprint; a selection that never lands still fails.
     _ = waitFor(0.3) {
         let h = lastHash(in: readState(from: popupLog))
         return !h.isEmpty && h != hashBefore
     }
-    let popupLines = readState(from: popupLog)
-    let hashAfterPopup = lastHash(in: popupLines)
-    let popupOK = !hashAfterPopup.isEmpty && hashAfterPopup != hashBefore
-    if popupOK { passPopup += 1 }
+    var popupLines = readState(from: popupLog)
+    var hashAfterPopup = lastHash(in: popupLines)
+    var popupOK = !hashAfterPopup.isEmpty && hashAfterPopup != hashBefore
+    var usedDown = primaryKey == 125
+    if !popupOK {
+        _ = clickControl("display", targets: targets)
+        sleepMs(300)
+        key(fallbackKey)
+        key(36)
+        _ = waitFor(0.3) {
+            let h = lastHash(in: readState(from: popupLog))
+            return !h.isEmpty && h != hashBefore
+        }
+        popupLines = readState(from: popupLog)
+        hashAfterPopup = lastHash(in: popupLines)
+        popupOK = !hashAfterPopup.isEmpty && hashAfterPopup != hashBefore
+        usedDown = fallbackKey == 125
+    }
+    if popupOK {
+        passPopup += 1
+        popupDirectionDown = !usedDown
+    }
     hashBefore = hashAfterPopup
     watch.lap("popup")
 

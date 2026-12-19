@@ -121,6 +121,12 @@ pub fn app_bundle_id(app: &Path) -> Fact<String> {
     plist_string(app, "CFBundleIdentifier")
 }
 
+/// The bundle's own executable name (`CFBundleExecutable`). Best-effort for callers such as
+/// the user-app inspector: a missing plist is `Missing`, never an error.
+pub fn bundle_executable(app: &Path) -> Fact<String> {
+    plist_string(app, "CFBundleExecutable")
+}
+
 /// SHA-256 of the app executable, the value the calibration record calls `app_code_sha256`.
 pub fn app_code_sha256(app: &Path) -> Fact<String> {
     let executable = match plist_string(app, "CFBundleExecutable") {

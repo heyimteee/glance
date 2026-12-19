@@ -37,9 +37,12 @@ use crate::verdict::{FailureClass, StageOutcome, Verdict};
 pub const QUIET_FLOOR_SECONDS: u64 = 30;
 /// The new default, replacing the old ten minutes.
 pub const DEFAULT_QUIET_SECONDS: u64 = 30;
-/// The real cursor keeps ten rounds: a 10 % failure is caught with 65 % probability in ten
-/// rounds and only 27 % in three. Faster rounds are allowed; fewer are not.
+/// The real cursor keeps ten rounds by default: a 10 % failure is caught with 65 % probability
+/// in ten rounds and only 27 % in three. Three rounds is an explicit switch (#164), never the
+/// default, and fewer than three are refused everywhere.
 pub const REAL_CURSOR_ROUNDS: u32 = 10;
+/// The floor for the explicit `--real-cursor-rounds` switch. Below this is refused.
+pub const REAL_CURSOR_MIN_ROUNDS: u32 = 3;
 /// The measured cost of one real-cursor round (238 s / 10) on the reference Mac.
 pub const REAL_CURSOR_ROUND_MS: u64 = 23_800;
 
@@ -93,10 +96,10 @@ impl AwaySettings {
                 minimum: QUIET_FLOOR_SECONDS,
             });
         }
-        if self.real_cursor_rounds < REAL_CURSOR_ROUNDS {
+        if self.real_cursor_rounds < REAL_CURSOR_MIN_ROUNDS {
             return Err(PlanError::RealCursorRoundsTooFew {
                 rounds: self.real_cursor_rounds,
-                minimum: REAL_CURSOR_ROUNDS,
+                minimum: REAL_CURSOR_MIN_ROUNDS,
             });
         }
         Ok(())
@@ -197,7 +200,7 @@ pub fn plan_away(host: &Host, request: &AwayRequest) -> Result<AwayPlan, PlanErr
                     0,
                     "the dry run names the fact a real away run must resolve",
                     Action::Command {
-                        command: CommandSpec::new("/bin/true"),
+                        command: CommandSpec::new(portable_true_program()),
                     },
                 ),
                 reason: format!("the dry run has no {name}; a real run must resolve it"),
@@ -901,6 +904,8 @@ fn away_stages(host: &Host, request: &AwayRequest, facts: &AwayFacts, out: &str)
                     out,
                     "--build-id",
                     &facts.app_code_sha256,
+                    "--real-cursor-rounds",
+                    &rounds,
                 ],
                 &exported,
             ),
@@ -992,6 +997,8 @@ fn away_stages(host: &Host, request: &AwayRequest, facts: &AwayFacts, out: &str)
                     &facts.app_commit,
                     "--app-code-sha256",
                     &facts.app_code_sha256,
+                    "--real-cursor-rounds",
+                    &rounds,
                 ],
                 &exported,
             ),
@@ -1031,7 +1038,10 @@ fn away_stages(host: &Host, request: &AwayRequest, facts: &AwayFacts, out: &str)
                     .join("scripts/verify-release-gate.sh")
                     .to_string_lossy(),
                 &["--final", "--visible-only", "--user-approved-away", words],
-                &final_stage_env(host, words),
+                &merged(
+                    &final_stage_env(host, words),
+                    &[("GLANCE_REAL_CURSOR_ROUNDS", rounds.clone())],
+                ),
             ),
         )
         .inputs(vec![
@@ -1159,6 +1169,17 @@ fn command_with_env(program: &str, args: &[&str], env: &[(&str, String)]) -> Com
         command = command.env(*key, value.clone());
     }
     command
+}
+
+/// `/usr/bin/true` where it exists (macOS 27 has no `/bin/true`), else `/bin/true`. The
+/// synthetic deferred stages below carry this program; they are never executed in a dry run,
+/// but a real execution must still resolve on both hosts.
+fn portable_true_program() -> &'static str {
+    if std::path::Path::new("/usr/bin/true").exists() {
+        "/usr/bin/true"
+    } else {
+        "/bin/true"
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1534,7 +1555,7 @@ pub fn diagnostic_plan(plan: &Plan) -> Plan {
             RECORD_MS + FINAL_MS,
             "a resumed run is diagnosis only; it can never write a record or certify a release",
             Action::Command {
-                command: CommandSpec::new("/bin/true"),
+                command: CommandSpec::new(portable_true_program()),
             },
         ),
         reason: "the run used --resume; the away certification is one uninterrupted run".to_owned(),

@@ -1,0 +1,16 @@
+{
+  "name": "activation",
+  "description": "With --activation-debug immediate, opening Settings via the gear grants app activation and the key window.",
+  "settings_qa": true,
+  "activation_debug": "immediate",
+  "tests_time_itself": false,
+  "required_paths": ["notch-hover", "notch-gear-click", "activation-request"],
+  "steps": [
+    { "kind": "hover-notch" },
+    { "kind": "wait-for", "predicate": { "kind": "notch-expanded" }, "timeout_ms": 2000, "check_id": "setup_hover_expands" },
+    { "kind": "click-gear" },
+    { "kind": "wait-for", "predicate": { "kind": "settings-open", "require_key": false }, "timeout_ms": 3000, "check_id": "setup_gear_opens_settings" },
+    { "kind": "wait-for", "predicate": { "kind": "app-active" }, "timeout_ms": 2500, "check_id": "settings_activation_grants_active" },
+    { "kind": "wait-for", "predicate": { "kind": "settings-key" }, "timeout_ms": 2500, "check_id": "settings_becomes_key" }
+  ]
+}

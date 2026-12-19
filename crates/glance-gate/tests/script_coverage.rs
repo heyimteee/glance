@@ -406,8 +406,7 @@ fn the_catalog_matches_the_real_hidden_gate_and_soak_scripts() {
                 "chain".to_owned(),
                 "--app".to_owned(),
                 fixed.to_string_lossy().into_owned(),
-                "--activation-debug".to_owned(),
-                "immediate".to_owned(),
+                "--no-settings-qa".to_owned(),
                 "--id".to_owned(),
                 format!("soak-{}-chain", index + 1),
             ]

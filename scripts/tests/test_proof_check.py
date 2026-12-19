@@ -607,6 +607,7 @@ class ProofCheckTest(ProofCheckBase, unittest.TestCase):
             if line.strip() and not line.strip().startswith("#")
         ]
         self.assertIn("soak.chained-10", ids)
+        self.assertIn("scenario.hidden-flow.blank.canary", ids)
         self.assertEqual(len(ids), len(set(ids)))
         self.assertGreaterEqual(len(ids), 30)
 

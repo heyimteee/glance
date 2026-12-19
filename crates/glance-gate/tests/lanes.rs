@@ -419,14 +419,14 @@ fn the_reported_estimate_table_is_what_the_plan_costs() {
             .map(|planned| planned.stage.cost_ms)
             .sum()
     };
-    assert_eq!(serial(&full), 1_041_100, "the full hidden gate today");
+    assert_eq!(serial(&full), 1_047_100, "the full hidden gate today");
     assert_eq!(
         serial(&without_soak),
-        753_100,
+        759_100,
         "the hidden gate without the soak"
     );
-    assert_eq!(serial(&settings), 267_000, "a Settings edit");
-    assert_eq!(serial(&notch), 104_000, "a Notch edit");
+    assert_eq!(serial(&settings), 273_000, "a Settings edit");
+    assert_eq!(serial(&notch), 110_000, "a Notch edit");
 
     println!("\n#166 estimates (ms); serial is today's one-lane cost\n");
     println!(

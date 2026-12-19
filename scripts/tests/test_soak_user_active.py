@@ -140,10 +140,13 @@ class SoakUserActiveTest(unittest.TestCase):
         self.ctl.chmod(0o755)
         self.state = self.temp / "state.json"
         self.calls_file = self.temp / "calls"
+        self.argv_file = self.temp / "argv.jsonl"
         self.scenario = self.temp / "scenario"
         self.scenario.write_text(
             "#!/usr/bin/env python3\n"
             "import json, os, pathlib, sys\n"
+            "with open(os.environ['SOAK_ARGV'], 'a') as fh:\n"
+            "    fh.write(json.dumps(sys.argv[1:]) + '\\n')\n"
             "state = json.loads(pathlib.Path(os.environ['SOAK_STATE']).read_text())\n"
             "calls = pathlib.Path(os.environ['SOAK_CALLS'])\n"
             "index = int(calls.read_text()) if calls.exists() else 0\n"
@@ -179,6 +182,7 @@ class SoakUserActiveTest(unittest.TestCase):
             VSESSION_FIXED=str(self.app),
             SOAK_STATE=str(self.state),
             SOAK_CALLS=str(self.calls_file),
+            SOAK_ARGV=str(self.argv_file),
         )
         if max_invalid is not None:
             env["VSESSION_SOAK_MAX_INVALID"] = str(max_invalid)
@@ -275,6 +279,16 @@ class SoakUserActiveTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertEqual(self.calls_count(), 1)
         self.assertNotIn("invalid_user_runs=1", result.stdout)
+
+    def test_soak_runs_with_no_settings_qa_and_no_activation_debug(self):
+        # #175: both chained and fresh soak runs must exercise the shipped focus path.
+        result = self.run_soak(2, [GOOD] * 5, mode="alternate")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        invocations = [json.loads(line) for line in self.argv_file.read_text().splitlines()]
+        self.assertEqual(len(invocations), 5)
+        for argv in invocations:
+            self.assertIn("--no-settings-qa", argv)
+            self.assertNotIn("--activation-debug", argv)
 
 
 if __name__ == "__main__":

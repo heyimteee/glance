@@ -7,6 +7,7 @@ bound to the committed ceilings in release.toml (ADR 0006), so a final run canno
 record measured against different limits.
 REG-194, REG-197: see docs/regressions.md
 """
+import hashlib
 import importlib.util
 import json
 import os
@@ -182,8 +183,10 @@ class CalibrationRecordTest(unittest.TestCase):
             self.assertEqual(key["protocol"], 2)
             self.assertEqual(
                 set(key["tools"]),
-                {"dylib", "ctl", "scenario", "user_input", "peer", "real_gate"},
+                {"dylib", "ctl", "user_input", "peer", "real_gate"},
             )
+            # #164: the scenario binary is provenance only, never part of the key.
+            self.assertNotIn("scenario", json.dumps(key))
             self.assertNotIn("app", json.dumps(key))
             self.assertNotIn("provenance", json.dumps(key))
 
@@ -225,21 +228,95 @@ class CalibrationRecordTest(unittest.TestCase):
             self.assertEqual(checked.returncode, 0, checked.stderr)
             self.assertIn("calibration OK", checked.stdout)
 
-    def test_scenario_binary_change_invalidates(self):
-        # REG-194
+    def test_scenario_binary_change_does_not_invalidate(self):
+        # #164: an app or Scenario change must not retire the record; the scenario
+        # binary is recorded as provenance only and never keys the record.
         with tempfile.TemporaryDirectory() as tmp:
             fixture(Path(tmp))
             run_dir = Path(tmp) / "run"
             evidence(run_dir)
             written = write_record(tmp, run_dir)
             self.assertEqual(written.returncode, 0, written.stderr)
+            record = json.loads(record_files(tmp)[0].read_text(encoding="utf-8"))
+            self.assertNotIn("scenario", record["key"]["tools"])
+            self.assertEqual(
+                record["provenance"]["scenario_sha256"],
+                hashlib.sha256(b"scenario-v1\n").hexdigest(),
+            )
+            self.assertEqual(record["required_real_cursor_rounds"], 10)
+            scenario_source = Path(tmp) / "tools/vsession/scenario/Sources/Scenarios.swift"
+            scenario_source.write_text(
+                scenario_source.read_text(encoding="utf-8") + "// a new scenario\n",
+                encoding="utf-8",
+            )
             (Path(tmp) / "tools/vsession/build/vsession-scenario").write_bytes(
                 b"scenario-v2\n"
             )
             checked = run("check", "--root", tmp, *env_args())
-            self.assertEqual(checked.returncode, 1)
-            self.assertIn("tools.scenario", checked.stderr)
-            self.assertIn("calibration required", checked.stderr)
+            self.assertEqual(checked.returncode, 0, checked.stderr)
+            self.assertIn("calibration OK", checked.stdout)
+            # A missing scenario binary cannot retire the pointer-path record either.
+            (Path(tmp) / "tools/vsession/build/vsession-scenario").unlink()
+            checked = run("check", "--root", tmp, *env_args())
+            self.assertEqual(checked.returncode, 0, checked.stderr)
+
+    def test_pointer_path_tool_changes_invalidate(self):
+        # #164: every compiled pointer-path tool keys the record.
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture(Path(tmp))
+            run_dir = Path(tmp) / "run"
+            evidence(run_dir)
+            written = write_record(tmp, run_dir)
+            self.assertEqual(written.returncode, 0, written.stderr)
+            for relative, role in (
+                ("tools/vsession/build/vpointer.dylib", "dylib"),
+                ("tools/vsession/build/vsessionctl", "ctl"),
+                ("tools/vsession/user-input/build/user-input-detect", "user_input"),
+                (
+                    "tools/vsession/peer/dist/GlancePeer.app/Contents/MacOS/GlancePeer",
+                    "peer",
+                ),
+                ("tools/vsession/build/real-input-gate", "real_gate"),
+            ):
+                path = Path(tmp) / relative
+                path.write_bytes(b"pointer-tool-v2\n")
+                checked = run("check", "--root", tmp, *env_args())
+                self.assertEqual(checked.returncode, 1, role)
+                self.assertIn(f"tools.{role}", checked.stderr)
+                self.assertIn("calibration required", checked.stderr)
+                path.write_bytes(BINARIES[relative])
+                restored = run("check", "--root", tmp, *env_args())
+                self.assertEqual(restored.returncode, 0, role)
+
+    def test_legacy_scenario_keyed_record_survives_a_scenario_change(self):
+        # A record written before #164 (scenario in its key) is not retired by the
+        # scenario binary alone, but a pointer-tool change still retires it.
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture(Path(tmp))
+            run_dir = Path(tmp) / "run"
+            evidence(run_dir)
+            written = write_record(tmp, run_dir)
+            self.assertEqual(written.returncode, 0, written.stderr)
+            record_file = record_files(tmp)[0]
+            record = json.loads(record_file.read_text(encoding="utf-8"))
+            scenario = Path(tmp) / "tools/vsession/build/vsession-scenario"
+            record["key"]["tools"]["scenario"] = cal._sha256(scenario)
+            record["key_id"] = cal.key_digest(record["key"])
+            legacy_path = cal.record_path(Path(tmp), record["key"])
+            record_file.write_text(
+                json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+            )
+            record_file.rename(legacy_path)
+            shutil.move(
+                str(record_file.with_suffix(".d")), str(legacy_path.with_suffix(".d"))
+            )
+            scenario.write_bytes(b"scenario-v2\n")
+            checked = run("check", "--root", tmp, *env_args())
+            self.assertEqual(checked.returncode, 0, checked.stderr)
+            (Path(tmp) / "tools/vsession/build/vpointer.dylib").write_bytes(b"v2\n")
+            stale = run("check", "--root", tmp, *env_args())
+            self.assertEqual(stale.returncode, 1)
+            self.assertIn("tools.dylib", stale.stderr)
 
     def test_app_build_is_provenance_not_key(self):
         # REG-194
@@ -474,6 +551,107 @@ class CalibrationRecordTest(unittest.TestCase):
             refused = write_record(tmp, run_dir)
             self.assertNotEqual(refused.returncode, 0)
             self.assertIn("real_current", refused.stderr)
+
+    def test_three_round_switch_is_explicit_and_the_default_refuses_it(self):
+        # #164: 3 rounds is a switch, default strictly 10 until the user says yes.
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture(Path(tmp))
+            run_dir = Path(tmp) / "run"
+            evidence(run_dir, current_runs=3)
+            written = write_record(tmp, run_dir, "--real-cursor-rounds", "3")
+            self.assertEqual(written.returncode, 0, written.stderr)
+            record = json.loads(record_files(tmp)[0].read_text(encoding="utf-8"))
+            self.assertEqual(record["required_real_cursor_rounds"], 3)
+            self.assertEqual(record["results"]["real_current"]["runs"], 3)
+            self.assertEqual(record["results"]["real_current"]["required_runs"], 3)
+
+            refused = run("check", "--root", tmp, *env_args())
+            self.assertEqual(refused.returncode, 1)
+            self.assertIn("calibration required", refused.stderr)
+            self.assertIn("requires 10", refused.stderr)
+            self.assertIn("3 rounds", refused.stderr)
+
+            switched = run(
+                "check", "--root", tmp, *env_args(), "--real-cursor-rounds", "3"
+            )
+            self.assertEqual(switched.returncode, 0, switched.stderr)
+            self.assertIn("calibration OK", switched.stdout)
+
+            for rounds in ("4", "10"):
+                refused = run(
+                    "check", "--root", tmp, *env_args(),
+                    "--real-cursor-rounds", rounds,
+                )
+                self.assertEqual(refused.returncode, 1, rounds)
+                self.assertIn(f"requires {rounds}", refused.stderr)
+
+    def test_explicit_three_round_check_accepts_a_ten_round_record(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture(Path(tmp))
+            run_dir = Path(tmp) / "run"
+            evidence(run_dir)
+            written = write_record(tmp, run_dir)
+            self.assertEqual(written.returncode, 0, written.stderr)
+            checked = run(
+                "check", "--root", tmp, *env_args(), "--real-cursor-rounds", "3"
+            )
+            self.assertEqual(checked.returncode, 0, checked.stderr)
+            self.assertIn("calibration OK", checked.stdout)
+
+    def test_real_cursor_rounds_below_three_are_refused_everywhere(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture(Path(tmp))
+            run_dir = Path(tmp) / "run"
+            evidence(run_dir, current_runs=3)
+            for rounds in ("2", "0"):
+                refused_write = write_record(
+                    tmp, run_dir, "--real-cursor-rounds", rounds
+                )
+                self.assertEqual(refused_write.returncode, 64, rounds)
+                self.assertIn("--real-cursor-rounds", refused_write.stderr)
+                refused_check = run(
+                    "check", "--root", tmp, *env_args(),
+                    "--real-cursor-rounds", rounds,
+                )
+                self.assertEqual(refused_check.returncode, 64, rounds)
+                self.assertIn("--real-cursor-rounds", refused_check.stderr)
+
+    def test_three_round_switch_still_needs_three_passing_rounds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture(Path(tmp))
+            run_dir = Path(tmp) / "run"
+            evidence(run_dir, current_runs=2)
+            refused = write_record(tmp, run_dir, "--real-cursor-rounds", "3")
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("real_current", refused.stderr)
+            evidence(run_dir, current_runs=3)
+            current = run_dir / "real-current.txt"
+            current.write_text(
+                current.read_text(encoding="utf-8").replace(
+                    "runs=3 keeps=3 takes=3", "runs=3 keeps=2 takes=3"
+                ),
+                encoding="utf-8",
+            )
+            refused = write_record(tmp, run_dir, "--real-cursor-rounds", "3")
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("real_current", refused.stderr)
+
+    def test_required_rounds_tamper_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture(Path(tmp))
+            run_dir = Path(tmp) / "run"
+            evidence(run_dir)
+            written = write_record(tmp, run_dir)
+            self.assertEqual(written.returncode, 0, written.stderr)
+            record_file = record_files(tmp)[0]
+            record = json.loads(record_file.read_text(encoding="utf-8"))
+            record["required_real_cursor_rounds"] = 3
+            record_file.write_text(
+                json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+            )
+            checked = run("check", "--root", tmp, *env_args())
+            self.assertEqual(checked.returncode, 1)
+            self.assertIn("required_real_cursor_rounds", checked.stderr)
 
     def test_every_real_cursor_round_must_pass(self):
         with tempfile.TemporaryDirectory() as tmp:

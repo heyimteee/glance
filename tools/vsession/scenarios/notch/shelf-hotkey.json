@@ -1,0 +1,21 @@
+{
+  "name": "shelf-hotkey",
+  "description": "REG-047 shelf hotkey: stage text on the private pasteboard, hover registers the hotkey, Cmd+V stages the shelf item, and parking releases the hotkey.",
+  "settings_qa": false,
+  "activation_debug": null,
+  "tests_time_itself": false,
+  "required_paths": ["notch-hover", "shelf-paste-hotkey"],
+  "steps": [
+    { "kind": "private-paste", "text": "hidden-shelf-probe-168" },
+    { "kind": "hover-notch" },
+    { "kind": "wait-for", "predicate": { "kind": "notch-expanded" }, "timeout_ms": 2000, "check_id": "setup_hover_expands" },
+    { "kind": "wait-for", "predicate": { "kind": "hotkey-registered" }, "timeout_ms": 2000, "check_id": "hotkey_registered_when_expanded" },
+    { "kind": "check-hotkey-active", "expected": true, "check_id": "hotkey_active_when_expanded" },
+    { "kind": "hotkey-paste" },
+    { "kind": "wait-for", "predicate": { "kind": "shelf-text-staged", "text": "hidden-shelf-probe-168" }, "timeout_ms": 3000, "check_id": "shelf_cmd_v_stages_private_item" },
+    { "kind": "park-pointer" },
+    { "kind": "wait-for", "predicate": { "kind": "notch-collapsed" }, "timeout_ms": 2000, "check_id": "notch_collapses_after_park" },
+    { "kind": "wait-for", "predicate": { "kind": "hotkey-released" }, "timeout_ms": 2000, "check_id": "hotkey_released_after_reset" },
+    { "kind": "check-hotkey-active", "expected": false, "check_id": "hotkey_inactive_after_reset" }
+  ]
+}

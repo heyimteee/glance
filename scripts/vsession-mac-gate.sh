@@ -75,6 +75,13 @@ run() {
 
 "$ROOT/scripts/vsession-hidden-consistency.sh"
 run "hidden-flow fixed" "$S" hidden-flow --app "$FIXED" --activation-debug immediate --id gate-hidden-flow
+# REG-T104-1 blank-capture canary (C8): GLANCE_VCAPTUREBLANK makes every capture's statistics
+# those of a blank opaque window (coverage 1.0, luminance 255, stddev 0). The content check must
+# fail hidden_settings_captured and nothing else; --expect-fail passes only on exactly that set,
+# so a capture certified by opacity alone fails this gate instead of passing silently.
+run "hidden-flow blank-capture canary" "$S" hidden-flow --app "$FIXED" \
+    --activation-debug immediate --id gate-hidden-flow-blank-canary \
+    --env GLANCE_VCAPTUREBLANK=1 --expect-fail=hidden_settings_captured
 run "reg027 fixed" "$S" reg027 --app "$FIXED" --activation-debug immediate --id gate-reg027-fixed
 run "reg027 canary" "$S" reg027 --app "$CANARY027" --activation-debug immediate --id gate-reg027-canary --expect-fail=hover_opens_with_settings_behind_another_app
 run "reg076 fixed" "$S" reg076 --app "$FIXED" --activation-debug immediate --id gate-reg076-fixed

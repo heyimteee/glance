@@ -144,6 +144,19 @@ if [[ "${MODE}" == "final" ]]; then
   fi
 fi
 
+# #164: the real-cursor rounds switch, default strictly 10. GLANCE_REAL_CURSOR_ROUNDS
+# forwards to check-release.sh below; below 3 (or non-numeric) is refused here, before
+# the macOS stage, exactly like the ceiling-override refusals above.
+REAL_CURSOR_ROUNDS="${GLANCE_REAL_CURSOR_ROUNDS:-10}"
+if [[ ! "${REAL_CURSOR_ROUNDS}" =~ ^[0-9]+$ ]]; then
+  echo "ABORT: GLANCE_REAL_CURSOR_ROUNDS must be a number of at least 3 (default 10): ${GLANCE_REAL_CURSOR_ROUNDS}" >&2
+  exit 64
+fi
+if [[ $((10#${REAL_CURSOR_ROUNDS})) -lt 3 ]]; then
+  echo "ABORT: GLANCE_REAL_CURSOR_ROUNDS must be at least 3 (default 10): ${GLANCE_REAL_CURSOR_ROUNDS}" >&2
+  exit 64
+fi
+
 if [[ "$(uname -s)" != "Darwin" ]]; then
   echo "error: scripts/verify-release-gate.sh must run on macOS" >&2
   exit 1
@@ -209,6 +222,7 @@ if [[ "${MODE}" == "final" ]]; then
     # The record's provenance must name the same app that will be proved: a stored pass for a
     # different build is exactly the shortcut FAST-135 forbids.
     if ! "${ROOT_DIR}/scripts/check-release.sh" --root "${ROOT_DIR}" \
+        --real-cursor-rounds "${REAL_CURSOR_ROUNDS}" \
         --require-live-app --app-commit "${FIXED_COMMIT}" --app-code-sha256 "${FIXED_SHA}"; then
       if [[ "${STOP_AFTER_PROOF}" -eq 1 ]]; then
         # A check before the away run can't have this run's record yet. It goes on to the proof
@@ -219,7 +233,7 @@ if [[ "${MODE}" == "final" ]]; then
       exit 65
       fi
     fi
-  elif ! "${ROOT_DIR}/scripts/check-release.sh" --root "${ROOT_DIR}"; then
+  elif ! "${ROOT_DIR}/scripts/check-release.sh" --root "${ROOT_DIR}" --real-cursor-rounds "${REAL_CURSOR_ROUNDS}"; then
     echo "ABORT: calibration required (record invalid; see the reason above)" >&2
     exit 65
   fi

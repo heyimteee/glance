@@ -34,8 +34,9 @@ fi
 rm -f "$SOCK"
 mkdir -p "$(dirname "$SOCK")"
 START=""
+RUN_DIR=""
 cleanup() {
-    [ -n "$START" ] && "$V" stop >/dev/null 2>&1 || true
+    [ -n "$RUN_DIR" ] && "$V" stop --session "$RUN_DIR" >/dev/null 2>&1 || true
     rm -f "$SOCK"
 }
 trap cleanup EXIT INT TERM

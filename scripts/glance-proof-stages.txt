@@ -8,6 +8,7 @@ hidden.consistency
 scenario.preflight.fixed
 scenario.reg-t155.fixed
 scenario.hidden-flow.fixed
+scenario.hidden-flow.blank.canary
 scenario.reg027.fixed
 scenario.reg076.fixed
 scenario.activation.fixed

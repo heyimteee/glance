@@ -57,7 +57,7 @@ fn scene_later(path: &str) -> Stage {
         "away.later",
         2,
         Action::Command {
-            command: CommandSpec::new("/bin/true"),
+            command: CommandSpec::new(fixture::true_program()),
         },
         Some(path.to_owned()),
     )
@@ -543,6 +543,97 @@ fn the_user_glance_running_is_allowed_with_quit_permission() {
     );
 }
 
+fn user_glance_outcome(fixture: &Fixture, command: &str, allowed: bool) -> Outcome {
+    let plan = fixture.plan();
+    let approval = if allowed {
+        fixture.approval().clone().allowing_quitting_user_glance()
+    } else {
+        fixture.approval().clone()
+    };
+    let mut facts = fixture::facts_with_process(ProcessFact {
+        pid: 35449,
+        command: command.to_owned(),
+    });
+    facts.os = HostOs::MacOs;
+    facts.environment = fixture.facts.environment.clone();
+    facts.calibration = fixture.facts.calibration.clone();
+    rehearse(&Request {
+        scope: Scope::Away,
+        plan: &plan,
+        settings: fixture.settings(),
+        approval: &approval,
+        root: &fixture.root,
+        token_path: None,
+        now_ms: fixture.now_ms,
+        facts: &facts,
+        schedule: ScheduleOptions::default(),
+    })
+}
+
+/// The installed app runs GlanceProduction (its CFBundleExecutable), not only Glance: the
+/// rehearsal must treat it as the user's Glance (PID 35449 during v136-rc1-away1).
+#[test]
+fn the_glance_production_executable_needs_and_uses_quit_permission() {
+    let fixture = Fixture::mac();
+    let command = "/Applications/Glance.app/Contents/MacOS/GlanceProduction";
+    let refused = user_glance_outcome(&fixture, command, false);
+    assert!(
+        refused.findings.iter().any(|finding| {
+            finding.code == "approval.scope" && finding.problem.contains("35449")
+        }),
+        "findings: {:#?}",
+        refused.findings
+    );
+    let allowed = user_glance_outcome(&fixture, command, true);
+    assert!(
+        !allowed
+            .findings
+            .iter()
+            .any(|finding| finding.code == "approval.scope"),
+        "findings: {:#?}",
+        allowed.findings
+    );
+    assert!(
+        allowed
+            .notes
+            .iter()
+            .any(|note| { note.code == "approval.quit" && note.detail.contains("35449") }),
+        "notes: {:#?}",
+        allowed.notes
+    );
+}
+
+/// A dev build, a subdirectory executable, or the production path named only as another
+/// process's argument is not the user's Glance: the run leaves it alone.
+#[test]
+fn a_dev_build_or_an_argument_mention_is_not_the_user_glance() {
+    let fixture = Fixture::mac();
+    for command in [
+        "/Users/tristan/dev/glance-v13/phase2/dist/GlanceProduction.app/Contents/MacOS/GlanceProduction",
+        "/Applications/Glance.app/Contents/MacOS/sub/GlanceProduction",
+        "/usr/bin/editor /Applications/Glance.app/Contents/MacOS/GlanceProduction",
+        "/Applications/Other.app/Contents/MacOS/Other",
+    ] {
+        let outcome = user_glance_outcome(&fixture, command, false);
+        assert!(
+            !outcome
+                .findings
+                .iter()
+                .any(|finding| finding.code == "approval.scope"),
+            "{command}: findings: {:#?}",
+            outcome.findings
+        );
+        assert!(
+            !outcome
+                .notes
+                .iter()
+                .any(|note| note.code == "approval.quit"),
+            "{command}: notes: {:#?}",
+            outcome.notes
+        );
+    }
+}
+
 #[test]
 fn a_live_session_lock_names_its_pid() {
     let fixture = Fixture::mac();
@@ -696,7 +787,7 @@ fn the_real_input_cursor_fixture_failure_is_reported() {
             "away.real",
             1,
             Action::Command {
-                command: CommandSpec::new("/bin/true"),
+                command: CommandSpec::new(fixture::true_program()),
             },
             None,
         )
@@ -738,7 +829,7 @@ fn a_check_reading_a_later_output_is_reported() {
         "away.later",
         2,
         Action::Command {
-            command: CommandSpec::new("/bin/true"),
+            command: CommandSpec::new(fixture::true_program()),
         },
         Some(format!("{out}/later.log")),
     );
@@ -766,7 +857,7 @@ fn a_document_the_earlier_stage_declares_in_its_environment_is_produced() {
     fixture.settings_mut().out_dir = fixture.root.join("target/glance-gate/away/prep7");
     let out = fixture.settings().out_dir.to_string_lossy().into_owned();
     let log = format!("{out}/settings-visible.log");
-    let mut producer = CommandSpec::new("/bin/true");
+    let mut producer = CommandSpec::new(fixture::true_program());
     producer
         .env
         .insert("GLANCE_GATE_OUT".to_owned(), log.clone());
@@ -780,7 +871,8 @@ fn a_document_the_earlier_stage_declares_in_its_environment_is_produced() {
         "away.settings.compare",
         2,
         Action::Command {
-            command: CommandSpec::new("/bin/true").args(["--visible".to_owned(), log.clone()]),
+            command: CommandSpec::new(fixture::true_program())
+                .args(["--visible".to_owned(), log.clone()]),
         },
         None,
     );
@@ -806,7 +898,7 @@ fn a_document_the_earlier_stage_declares_as_an_output_argument_is_produced() {
         "away.real.current",
         1,
         Action::Command {
-            command: CommandSpec::new("/bin/true")
+            command: CommandSpec::new(fixture::true_program())
                 .args(["--report-out".to_owned(), report.clone()]),
         },
         None,
@@ -815,7 +907,8 @@ fn a_document_the_earlier_stage_declares_as_an_output_argument_is_produced() {
         "away.real.check",
         2,
         Action::Command {
-            command: CommandSpec::new("/bin/true").args(["--report".to_owned(), report.clone()]),
+            command: CommandSpec::new(fixture::true_program())
+                .args(["--report".to_owned(), report.clone()]),
         },
         None,
     );
@@ -843,7 +936,7 @@ fn an_unproduced_file_under_away_out_is_still_refused() {
         "away.settings.compare",
         1,
         Action::Command {
-            command: CommandSpec::new("/bin/true")
+            command: CommandSpec::new(fixture::true_program())
                 .args(["--visible".to_owned(), format!("{out}/never-produced.log")]),
         },
         None,
@@ -1068,7 +1161,7 @@ fn version_labels_must_all_match_the_workspace() {
 #[test]
 fn a_stage_whose_app_bundle_id_does_not_match_is_reported() {
     let fixture = Fixture::mac();
-    let mut command = CommandSpec::new("/bin/true");
+    let mut command = CommandSpec::new(fixture::true_program());
     command.env.insert(
         "GLANCE_REAL_INPUT_APP".to_owned(),
         fixture
@@ -1357,7 +1450,7 @@ fn a_missing_record_stage_is_reported() {
         "away.step",
         1,
         Action::Command {
-            command: CommandSpec::new("/bin/true"),
+            command: CommandSpec::new(fixture::true_program()),
         },
         None,
     )]);
@@ -1373,7 +1466,7 @@ fn a_missing_record_stage_is_reported() {
 fn the_token_key_ignores_the_approval_words() {
     let fixture = Fixture::mac();
     let stage_with = |words: &str| {
-        let mut command = CommandSpec::new("/bin/true");
+        let mut command = CommandSpec::new(fixture::true_program());
         command.args = vec!["--user-approved-away".to_owned(), words.to_owned()];
         fixture::stage("away.approval", 1, Action::Command { command }, None)
     };

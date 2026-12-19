@@ -1,0 +1,16 @@
+{
+  "name": "wake",
+  "description": "REG-157 cold first hover right after launch: one hover expands the frame, the expanded regions publish under the occlusion override, and the gear click opens Settings.",
+  "settings_qa": false,
+  "activation_debug": null,
+  "tests_time_itself": false,
+  "required_paths": ["notch-hover", "notch-gear-click"],
+  "steps": [
+    { "kind": "hover-notch" },
+    { "kind": "wait-for", "predicate": { "kind": "notch-expanded" }, "timeout_ms": 2000, "check_id": "frame_expands" },
+    { "kind": "wait-for", "predicate": { "kind": "expanded-regions-ready" }, "timeout_ms": 2000, "check_id": "rune_regions_expanded_after_wake" },
+    { "kind": "assert", "check_id": "occlusion_override_applied", "predicate": { "kind": "occlusion-override-applied" } },
+    { "kind": "click-gear" },
+    { "kind": "wait-for", "predicate": { "kind": "settings-open", "require_key": false }, "timeout_ms": 3000, "check_id": "gear_opens_settings_right_after_wake" }
+  ]
+}

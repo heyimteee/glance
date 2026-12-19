@@ -1,0 +1,31 @@
+{
+  "name": "open",
+  "description": "Hover the notch, click the gear, open Settings the way a user does (non-key while inactive), click to key, toggle, Tab, capture, Esc close, and re-hover.",
+  "settings_qa": false,
+  "activation_debug": null,
+  "tests_time_itself": false,
+  "required_paths": ["notch-hover", "notch-gear-click", "routed-settings-click", "keyboard"],
+  "steps": [
+    { "kind": "resign" },
+    { "kind": "hover-notch" },
+    { "kind": "wait-for", "predicate": { "kind": "notch-expanded" }, "timeout_ms": 2000, "check_id": "hover_expands_notch" },
+    { "kind": "wait-for", "predicate": { "kind": "expanded-regions-ready" }, "timeout_ms": 2000, "check_id": "expanded_regions_ready" },
+    { "kind": "click-gear" },
+    { "kind": "wait-for", "predicate": { "kind": "settings-open", "require_key": false }, "timeout_ms": 3000, "check_id": "settings_opens_after_gear" },
+    { "kind": "assert", "check_id": "settings_open_stays_non_key", "predicate": { "kind": "settings-non-key" } },
+    { "kind": "activate" },
+    { "kind": "wait-for", "predicate": { "kind": "app-active" }, "timeout_ms": 1000, "check_id": "setup_active_for_hidden_route" },
+    { "kind": "click-settings-body" },
+    { "kind": "wait-for", "predicate": { "kind": "settings-key" }, "timeout_ms": 2000, "check_id": "click_makes_settings_key" },
+    { "kind": "click-toggle" },
+    { "kind": "assert", "check_id": "toggle_click_persisted", "predicate": { "kind": "toggle-changed" } },
+    { "kind": "key", "code": 48, "flags": [] },
+    { "kind": "assert", "check_id": "tab_moves_focus", "predicate": { "kind": "first-responder-moved" } },
+    { "kind": "capture-settings" },
+    { "kind": "assert", "check_id": "hidden_settings_captured", "predicate": { "kind": "capture-has-content" } },
+    { "kind": "close-settings" },
+    { "kind": "wait-for", "predicate": { "kind": "settings-closed" }, "timeout_ms": 2000, "check_id": "esc_closes_settings" },
+    { "kind": "hover-notch" },
+    { "kind": "wait-for", "predicate": { "kind": "notch-expanded" }, "timeout_ms": 2000, "check_id": "hover_works_after_escape" }
+  ]
+}

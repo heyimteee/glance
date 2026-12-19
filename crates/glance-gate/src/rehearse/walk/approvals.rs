@@ -24,11 +24,14 @@ pub(super) fn check_user_glance(
     findings: &mut Vec<Finding>,
     notes: &mut Vec<Note>,
 ) {
-    let Some(process) = processes.iter().find(|process| {
-        process
-            .command
-            .contains("/Applications/Glance.app/Contents/MacOS/Glance")
-    }) else {
+    // The user's Glance is any direct child of the configured bundle's Contents/MacOS
+    // (Glance, GlanceProduction, ...): the command's first token must be that executable, so
+    // a dev build, a subdirectory, or a mere argument mention never matches.
+    let app = crate::user_app::configured_app_path();
+    let Some(process) = processes
+        .iter()
+        .find(|process| crate::user_app::command_runs_bundle_executable(&process.command, &app))
+    else {
         return;
     };
     if request.approval.allows_quitting_user_glance() {

@@ -34,7 +34,7 @@ TMP=$(mktemp -d /tmp/vsession-fidelity.XXXXXX)
 PIDFILE="$TMP/pid"
 cleanup() {
     if [ -s "$PIDFILE" ]; then
-        "$V" stop >/dev/null 2>&1 || true
+        "$V" stop --session "$(cat "$PIDFILE")" >/dev/null 2>&1 || true
     fi
 }
 trap cleanup EXIT INT TERM
@@ -45,20 +45,20 @@ capture() {
     if [ -n "${VSESSION_MEDIA_ADAPTER:-}" ]; then
         set -- "$@" --env "GLANCE_MEDIAREMOTE_ADAPTER_DIR=$VSESSION_MEDIA_ADAPTER"
     fi
-    "$V" start --app "$APP" --id "fidelity-$name" \
-        --env RUNE_OVERLAY_TRACE_INPUT=1 --env GLANCE_WAKE_TRACE=1 "$@" \
-        >/dev/null 2>&1 || { echo "fidelity $name start failed" >&2; exit 1; }
-    D=$(cat "$HOME/Library/Caches/glance-vsession/current")
-    PID=$(python3 -c "import json;print(json.load(open('$D/session.json'))['pid'])")
+    START=$("$V" start --app "$APP" --id "fidelity-$name" \
+        --env RUNE_OVERLAY_TRACE_INPUT=1 --env GLANCE_WAKE_TRACE=1 "$@") \
+        || { echo "fidelity $name start failed" >&2; exit 1; }
+    D=$(printf '%s' "$START" | python3 -c 'import json,sys; print(json.load(sys.stdin)["session"]["runDir"])')
+    PID=$(printf '%s' "$START" | python3 -c 'import json,sys; print(json.load(sys.stdin)["session"]["pid"])')
     printf '%s\n' "$D" > "$PIDFILE"
     # Park the virtual pointer outside before the app can interpret its launch-time pointer
     # position: a real cursor near the notch otherwise opens it during startup and the hover
     # sequence below would never run a fresh expansion. Then give the app its startup time and
     # the leave/collapse delay before entering.
-    "$V" move 900 600 1 >/dev/null
+    "$V" move 900 600 1 --session "$D" >/dev/null
     sleep 5
     SINCE=$(python3 "$ROOT/scripts/vsession_settled.py" mark --dir "$D")
-    "$V" move 900 8 20 >/dev/null
+    "$V" move 900 8 20 --session "$D" >/dev/null
     # Wait for a fresh product `reason=expanded` decision plus a stable hit region and panel
     # flag; a timeout is a clear FIDELITY FAIL, never a longer sleep or a retry.
     python3 "$ROOT/scripts/vsession_settled.py" observe --dir "$D" --ctl "$V" \
@@ -74,7 +74,7 @@ capture() {
             exit 1
         }
     fi
-    "$V" stop >/dev/null 2>&1
+    "$V" stop --session "$D" >/dev/null 2>&1
     : > "$PIDFILE"
 }
 

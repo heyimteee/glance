@@ -71,9 +71,14 @@ static BOOL routing_sanity(NSMutableArray *checks) {
 
 // In hidden mode WindowServer must not hand any point over one of our windows to this process;
 // that is the machine-checkable definition of "nothing is visible over the wallpaper".
+// ADR 0013: with parallel sibling slots, WindowServer answering with ANY pid whose layer is in
+// the hidden band is a leak (a sibling at the same point must not mask our own), so the band
+// check replaces the old own-pid check and records the owner pid and layer.
 static BOOL hidden_not_routable(NSMutableArray *checks) {
     BOOL ok = YES;
     NSUInteger windows = 0, leaks = 0;
+    pid_t firstOwnerPid = 0;
+    int firstLayer = 0;
     CGFloat height = NSScreen.screens.firstObject.frame.size.height;
     for (NSWindow *window in NSApp.windows) {
         if (!window.isVisible || window.windowNumber <= 0 || window.windowNumber > UINT32_MAX) {
@@ -88,13 +93,20 @@ static BOOL hidden_not_routable(NSMutableArray *checks) {
                                             top + frame.size.height * iy / 10.0);
                 vp_ws_answer ws;
                 vp_ws_answer_at(point, &ws);
-                if (ws.pid == getpid()) {
+                if (ws.pid == getpid() ||
+                    (ws.wid != 0 && vp_route_in_hidden_band(ws.level, vp_route_hidden_base()))) {
+                    if (leaks == 0) {
+                        firstOwnerPid = ws.pid;
+                        firstLayer = ws.level;
+                    }
                     leaks++;
                     vp_log_event(@"preflight_leak", @{
                         @"window": @(window.windowNumber),
                         @"x": @(point.x),
                         @"y": @(point.y),
                         @"ws_wid": @(ws.wid),
+                        @"ws_pid": @(ws.pid),
+                        @"ws_layer": @(ws.level),
                     });
                 }
             }
@@ -102,8 +114,14 @@ static BOOL hidden_not_routable(NSMutableArray *checks) {
     }
     BOOL present = windows > 0;
     add_check(checks, @"window_present", present, @{ @"windows": @(windows) });
-    add_check(checks, @"hidden_not_routable", leaks == 0 && present,
-              @{ @"sample_points": @(windows * 9), @"leaks": @(leaks) });
+    NSMutableDictionary *routableDetail = [NSMutableDictionary dictionary];
+    routableDetail[@"sample_points"] = @(windows * 9);
+    routableDetail[@"leaks"] = @(leaks);
+    if (leaks > 0) {
+        routableDetail[@"owner_pid"] = @(firstOwnerPid);
+        routableDetail[@"layer"] = @(firstLayer);
+    }
+    add_check(checks, @"hidden_not_routable", leaks == 0 && present, routableDetail);
     ok = present && leaks == 0;
     return ok;
 }

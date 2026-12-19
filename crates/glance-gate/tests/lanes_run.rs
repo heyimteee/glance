@@ -161,7 +161,7 @@ fn one_lane_is_todays_serial_run() {
 fn a_failing_serial_run_matches_the_lane_runner_with_one_lane() {
     let mut failing = stage("fails", Tier::Hidden, Phase::Normal, 5, 100);
     failing.action = glance_gate::stage::Action::Command {
-        command: command("/bin/false"),
+        command: command(support::false_program()),
     };
     let plan = hidden_plan(vec![
         stage("pass", Tier::Hidden, Phase::Normal, 5, 100),

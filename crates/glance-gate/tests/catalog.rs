@@ -14,8 +14,8 @@ fn the_hidden_gate_has_the_expected_stage_and_invocation_counts() {
     let plan = plan(&table, &Request::hidden("counts"), &host).expect("hidden plan");
 
     assert_eq!(plan.preflight.len(), 17);
-    assert_eq!(plan.stages.len(), 40);
-    assert_eq!(plan.invocation_count(), 49);
+    assert_eq!(plan.stages.len(), 41);
+    assert_eq!(plan.invocation_count(), 50);
     assert!(plan.deferred.is_empty(), "no hidden check is deferred");
     assert!(
         plan.stages
@@ -210,7 +210,9 @@ fn scripts_that_build_from_the_tree_are_storable_and_the_live_probe_is_not() {
             Input::App(role) => Some(*role),
             _ => None,
         });
-        let control = stage.id.contains("leak-canary") || stage.id.contains("off-canary");
+        let control = stage.id.contains("leak-canary")
+            || stage.id.contains("off-canary")
+            || stage.id.contains("blank.canary");
         if stage.id.contains(".canary") && !control {
             assert_ne!(
                 app,
@@ -219,7 +221,7 @@ fn scripts_that_build_from_the_tree_are_storable_and_the_live_probe_is_not() {
                 stage.id
             );
         }
-        if stage.id.contains("leak-canary") || stage.id.contains("off-canary") {
+        if control {
             assert_eq!(
                 app,
                 Some(AppRole::Fixed),
@@ -245,6 +247,56 @@ fn a_hidden_plan_is_pure_and_serialises_with_the_schema() {
     assert_eq!(json["schema"], 2);
     assert_eq!(json["mode"], "hidden");
     assert_eq!(json["deferred"], serde_json::json!([]));
+}
+
+#[test]
+fn the_blank_capture_canary_must_fail_hidden_settings_captured() {
+    use glance_gate::stage::{AppRole, Input, ScenarioExpectation};
+
+    let host = host(HostOs::MacOs);
+    let table = hidden_gate(&host);
+    let stage = table
+        .stages
+        .iter()
+        .find(|stage| stage.id == "scenario.hidden-flow.blank.canary")
+        .expect("the blank-capture canary stage is present (C8)");
+    let Action::Scenario {
+        command,
+        scenario,
+        expectation,
+    } = &stage.action
+    else {
+        panic!("blank-capture canary is a scenario stage");
+    };
+    assert_eq!(scenario, "hidden-flow");
+    assert_eq!(
+        *expectation,
+        ScenarioExpectation::Canary {
+            must_fail: vec!["hidden_settings_captured".to_owned()],
+        },
+        "the canary passes only when exactly hidden_settings_captured fails"
+    );
+    assert_eq!(
+        command.args,
+        vec![
+            "hidden-flow".to_owned(),
+            "--app".to_owned(),
+            host.app(AppRole::Fixed),
+            "--activation-debug".to_owned(),
+            "immediate".to_owned(),
+            "--id".to_owned(),
+            "gate-hidden-flow-blank-canary".to_owned(),
+            "--env".to_owned(),
+            "GLANCE_VCAPTUREBLANK=1".to_owned(),
+            "--expect-fail=hidden_settings_captured".to_owned(),
+        ],
+        "argv must match vsession-mac-gate.sh exactly (id, then --env, then --expect-fail)"
+    );
+    assert!(stage.covers.contains(&"REG-T104-1".to_owned()));
+    assert!(stage.inputs.contains(&Input::Constant(
+        "app-env.GLANCE_VCAPTUREBLANK=1".to_owned()
+    )));
+    assert!(stage.inputs.contains(&Input::App(AppRole::Fixed)));
 }
 
 #[test]

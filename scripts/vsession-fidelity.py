@@ -78,9 +78,14 @@ def check_away(where):
 
 
 
-def real_input_events():
+def real_input_events(run_dir=None):
+    # With a run dir, count only that session's log. Without one (the pre-run baseline,
+    # before any session of ours exists) fall back to the legacy shared slot-0 pointer.
     try:
-        run = Path((Path.home() / "Library/Caches/glance-vsession/current").read_text().strip())
+        if run_dir is not None:
+            run = Path(run_dir)
+        else:
+            run = Path(CURRENT.read_text().strip())
         text = (run / "vp.jsonl").read_text(errors="ignore")
     except Exception:
         return 0
@@ -97,8 +102,21 @@ def ctl(*args, timeout=30):
     return json.loads(text) if text.startswith("{") else {"raw": text}
 
 
-def current_dir():
-    return Path(CURRENT.read_text().strip())
+def run_dir_from_start_output(text):
+    """The run directory this start created, from the start JSON (ADR 0013).
+
+    Never resolve a session through the shared `current` pointer: with parallel slots it
+    may name another lane's run. A start reply without `session.runDir` is a hard error.
+    """
+    try:
+        document = json.loads(text)
+    except Exception as error:
+        raise RuntimeError(f"start did not return JSON: {text}") from error
+    session = document.get("session") if isinstance(document, dict) else None
+    run_dir = session.get("runDir") if isinstance(session, dict) else None
+    if not run_dir:
+        raise RuntimeError(f"start did not report session.runDir: {text}")
+    return Path(run_dir)
 
 
 def start(hidden, ident, extra_env=(), app_args=()):
@@ -113,15 +131,19 @@ def start(hidden, ident, extra_env=(), app_args=()):
     result = subprocess.run(args, capture_output=True, text=True, timeout=40)
     if result.returncode != 0:
         raise RuntimeError(f"start {ident} failed: {result.stdout}{result.stderr}")
-    return current_dir()
+    return run_dir_from_start_output(result.stdout)
 
 
-def stop():
-    subprocess.run([str(V), "stop"], capture_output=True, text=True, timeout=15)
+def stop(run_dir):
+    if run_dir is None or str(run_dir) == "":
+        raise RuntimeError(
+            "stop needs an explicit run_dir (--session); refusing unqualified stop")
+    subprocess.run([str(V), "stop", "--session", str(run_dir)],
+                   capture_output=True, text=True, timeout=15)
 
 
-def move(x, y, steps):
-    ctl("move", x, y, steps, timeout=20)
+def move(x, y, steps, run_dir):
+    ctl("move", x, y, steps, "--session", str(run_dir), timeout=20)
 
 
 def session_info(run_dir):
@@ -198,13 +220,13 @@ def hover_log(run_dir):
 
 
 def measure(run_dir):
-    move(900, 600, 1)
+    move(900, 600, 1, run_dir)
     # A `reason=expanded` decision older than this mark belongs to the launch/previous
     # hover, not to the entry below.
     since = vsession_settled.hover_mark(run_dir)
     time.sleep(0.2)
     started = time.monotonic()
-    move(900, 8, 20)
+    move(900, 8, 20, run_dir)
     log_path = run_dir / "app.log"
     region_ms = None
     deadline = started + 3.0
@@ -252,15 +274,19 @@ def run_pacing(hidden):
     result = subprocess.run(args, capture_output=True, text=True, timeout=40)
     if result.returncode != 0:
         raise RuntimeError(f"pacing start {ident} failed: {result.stdout}{result.stderr}")
-    run_dir = current_dir()
+    run_dir = run_dir_from_start_output(result.stdout)
     path = run_dir / "app.log"
-    deadline = time.monotonic() + 60
-    while time.monotonic() < deadline:
-        if path.exists() and "PACING_PROBE_SUMMARY" in path.read_text(errors="ignore"):
-            break
-        time.sleep(0.2)
-    text = path.read_text(errors="ignore") if path.exists() else ""
-    stop()
+    text = ""
+    try:
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            if path.exists() and "PACING_PROBE_SUMMARY" in path.read_text(errors="ignore"):
+                break
+            time.sleep(0.2)
+        text = path.read_text(errors="ignore") if path.exists() else ""
+    finally:
+        # A failure here must never leave this session's slot lock behind.
+        stop(run_dir)
     summary = {}
     for line in text.splitlines():
         if line.startswith("PACING_PROBE_SUMMARY"):
@@ -512,7 +538,7 @@ def run_measure(hidden, ident, extra_env=()):
     try:
         return measure(run_dir)
     finally:
-        stop()
+        stop(run_dir)
 
 
 def report(reference, candidate, ref_pacing, cnd_pacing, ref_dir, cnd_dir, start_events):
@@ -594,7 +620,12 @@ def report(reference, candidate, ref_pacing, cnd_pacing, ref_dir, cnd_dir, start
     else:
         note("TIMING: hidden differs; timing-sensitive assertions are OUT OF SCOPE for hidden "
              "mode and stay in the visible/real tier (never silently accepted)")
-    if real_input_events() > start_events:
+    try:
+        reference_events = real_input_events(reference["run_dir"])
+    except TypeError:
+        # Test doubles may keep the pre-slot no-argument signature.
+        reference_events = real_input_events()
+    if reference_events > start_events:
         fail("real user input during the visible reference")
     note(f"raw visible={ref_dir} hidden={cnd_dir}")
     return 0

@@ -1,0 +1,28 @@
+{
+  "name": "keys",
+  "description": "REG-T155: an inactive open stays non-key, an inactive keystroke is dropped, the first sidebar click changes the page before key handover, Tab moves focus, and Esc closes with no activation request.",
+  "settings_qa": false,
+  "activation_debug": null,
+  "tests_time_itself": false,
+  "required_paths": ["notch-hover", "notch-gear-click", "routed-settings-click", "keyboard", "activation-request"],
+  "steps": [
+    { "kind": "resign" },
+    { "kind": "hover-notch" },
+    { "kind": "wait-for", "predicate": { "kind": "notch-expanded" }, "timeout_ms": 2000, "check_id": "hover_expands_notch" },
+    { "kind": "click-gear" },
+    { "kind": "wait-for", "predicate": { "kind": "settings-open", "require_key": false }, "timeout_ms": 3000, "check_id": "settings_opens_while_inactive" },
+    { "kind": "assert", "check_id": "settings_not_key_while_inactive", "predicate": { "kind": "settings-non-key" } },
+    { "kind": "key", "code": 0, "flags": [] },
+    { "kind": "assert", "check_id": "inactive_keystroke_not_consumed", "predicate": { "kind": "inactive-keystroke-dropped" } },
+    { "kind": "activate" },
+    { "kind": "wait-for", "predicate": { "kind": "app-active" }, "timeout_ms": 1000, "check_id": "setup_active_for_hidden_route" },
+    { "kind": "click-sidebar-row", "row": 1 },
+    { "kind": "assert", "check_id": "first_click_changes_page_before_key", "predicate": { "kind": "first-click-page-before-key" } },
+    { "kind": "assert", "check_id": "first_click_may_key_settings", "predicate": { "kind": "settings-key" } },
+    { "kind": "key", "code": 48, "flags": [] },
+    { "kind": "assert", "check_id": "tab_after_handover_moves_focus", "predicate": { "kind": "first-responder-moved" } },
+    { "kind": "close-settings" },
+    { "kind": "wait-for", "predicate": { "kind": "settings-closed" }, "timeout_ms": 2000, "check_id": "page_first_esc_closes" },
+    { "kind": "assert", "check_id": "close_requests_no_activation", "predicate": { "kind": "no-activation-requests" } }
+  ]
+}

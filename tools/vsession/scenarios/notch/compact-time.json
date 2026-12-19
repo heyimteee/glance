@@ -1,0 +1,23 @@
+{
+  "name": "compact-time",
+  "description": "REG-T154 compact pill at rest: launched with --glance-harness=compact-time and the compact-time probe env (synthetic MediaRemote adapter generated under a per-run {tmp} root, as in scripts/vsession-compact-time-hidden.sh), with that script's launch shape (settings QA on, activation-debug immediate), parked away from the notch, the app-side probe captures both durations and reports ok=true. The probe quits the app when it finishes, so no post-result window capture is attempted; the probe's own pixel-checked captures are the capture proof.",
+  "settings_qa": true,
+  "activation_debug": "immediate",
+  "tests_time_itself": false,
+  "app_args": ["--glance-harness=compact-time"],
+  "env": {
+    "GLANCE_COMPACT_TIME_ADVANCE": "{tmp}/advance",
+    "GLANCE_COMPACT_TIME_OUT": "{tmp}/captures",
+    "GLANCE_COMPACT_TIME_PROBE": "1",
+    "GLANCE_MEDIAREMOTE_ADAPTER_DIR": "{tmp}/adapter"
+  },
+  "config": {
+    "fullscreen_auto_hide": "\"never\""
+  },
+  "required_paths": [],
+  "steps": [
+    { "kind": "park-pointer" },
+    { "kind": "wait-for", "predicate": { "kind": "compact-time-row-present" }, "timeout_ms": 30000, "check_id": "compact_time_row_present" },
+    { "kind": "assert", "check_id": "compact_time_row_present_confirmed", "predicate": { "kind": "compact-time-row-present" } }
+  ]
+}

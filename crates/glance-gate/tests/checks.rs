@@ -18,7 +18,7 @@ fn contents(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
 /// (scripts/real_input_gate.swift:1581 there): runs=, keeps= and takes= replaced key=.
 fn real(restored: &str, windows: bool, ok: bool) -> String {
     format!(
-        "noise\nREAL_SUMMARY runs=10 keeps=10 takes=10 click=10 row2=10 row0=10 tab=10 esc=10 gear=10 menu=10\n\
+        "noise\nREAL_SUMMARY runs=10 keeps=10 takes=10 click=10 row2=10 row0=10 switch=10 popup=10 speed=10 preview=10 rekey=10 tab=10 esc=10 gear=10 menu=10\n\
          REAL restored cursor=10.0,20.0 cursor_now={restored} user_windows_unchanged={windows} user_ok={ok}\nfront=com.test.front\n"
     )
 }
@@ -27,7 +27,7 @@ fn real(restored: &str, windows: bool, ok: bool) -> String {
 /// renewal/integration is merged.
 fn real_today(restored: &str, windows: bool, ok: bool) -> String {
     format!(
-        "noise\nREAL_SUMMARY runs=10 key=10 click=10 row2=10 row0=10 tab=10 esc=10 gear=10 menu=10\n\
+        "noise\nREAL_SUMMARY runs=10 key=10 click=10 row2=10 row0=10 switch=10 popup=10 speed=10 preview=10 rekey=10 tab=10 esc=10 gear=10 menu=10\n\
          REAL restored cursor=10.0,20.0 cursor_now={restored} user_windows_unchanged={windows} user_ok={ok}\nfront=com.test.front\n"
     )
 }
@@ -372,4 +372,52 @@ fn both_real_summary_forms_are_accepted() {
         );
         assert!(reg.iter().all(|check| check.ok), "{text}: {reg:?}");
     }
+}
+
+#[test]
+fn the_real_cursor_popup_check_requires_every_run_to_change_the_selection() {
+    let header = |popup: &str| {
+        format!(
+            "REAL_SUMMARY runs=10 keeps=10 takes=10 click=10 row2=10 row0=10 switch=10 {popup} speed=10 preview=10 rekey=10 tab=10 esc=10 gear=10 menu=10\n\
+             REAL restored cursor=10.0,20.0 cursor_now=10.4,20.4 user_windows_unchanged=true user_ok=true\nfront=com.test.front\n"
+        )
+    };
+    // (a) full popup count passes
+    let ok = evaluate(
+        &ArtifactCheck::RealCursorReport {
+            path: "real.txt".to_owned(),
+        },
+        &contents(&[("real.txt", &header("popup=10"))]),
+    );
+    assert!(
+        ok.iter()
+            .any(|check| check.id == "real_cursor_popup" && check.ok),
+        "popup=10 must pass: {ok:?}"
+    );
+    // (b) one missed popup selection fails
+    let partial = evaluate(
+        &ArtifactCheck::RealCursorReport {
+            path: "real.txt".to_owned(),
+        },
+        &contents(&[("real.txt", &header("popup=1"))]),
+    );
+    assert!(
+        partial
+            .iter()
+            .any(|check| check.id == "real_cursor_popup" && !check.ok),
+        "popup=1 of 10 must fail: {partial:?}"
+    );
+    // (c) missing popup= fails closed
+    let missing = evaluate(
+        &ArtifactCheck::RealCursorReport {
+            path: "real.txt".to_owned(),
+        },
+        &contents(&[("real.txt", &header(""))]),
+    );
+    assert!(
+        missing
+            .iter()
+            .any(|check| check.id == "real_cursor_popup" && !check.ok),
+        "missing popup= must fail: {missing:?}"
+    );
 }
