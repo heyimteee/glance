@@ -21,7 +21,7 @@ pub use crate::media_artwork::{
 };
 pub use crate::media_clock::{
     CONTENT_DURATION_TOLERANCE, DEFAULT_CLOCK_DRIFT_TOLERANCE, PlaybackClock, PlaybackContent,
-    PlaybackObservation, PlaybackObservationAge,
+    PlaybackObservation, PlaybackObservationAge, clamp_playback_rate,
 };
 
 /// Default pause idle grace window before a paused music compact pill returns to Tier 0 Dormant.
@@ -272,11 +272,7 @@ impl MediaTrack {
             return;
         }
         if self.playback_state == PlaybackState::Playing && self.position_known {
-            let rate = if self.playback_rate.is_finite() && self.playback_rate > 0.0 {
-                self.playback_rate.clamp(0.1, 4.0)
-            } else {
-                1.0
-            };
+            let rate = clamp_playback_rate(self.playback_rate);
             let age = if captured_age_secs.is_finite() {
                 captured_age_secs.max(0.0)
             } else {
@@ -342,6 +338,214 @@ impl MediaTrack {
             self.provider.display_name()
         } else {
             label
+        }
+    }
+}
+
+/// Default liveness window before a source that stops reporting becomes [`SourceHealth::Stale`].
+pub const DEFAULT_SOURCE_TTL: Duration = Duration::from_secs(60);
+
+/// Liveness of one media source in [`MediaSourceTable`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SourceHealth {
+    /// The source reported within its TTL and has not run past its known end.
+    Healthy,
+    /// The source stopped reporting past its TTL.
+    Stale,
+    /// The playing source ran past its duration + tolerance with no fresh update, or was
+    /// cleared.
+    Ended,
+}
+
+/// A source-owned partial snapshot: `None` means the source did not report that field.
+///
+/// Merging a partial snapshot never overwrites a known value with an absent field or a
+/// fabricated default (unlike a full-snapshot replacement).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct MediaPartialSnapshot {
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub duration_secs: Option<f64>,
+    pub position_secs: Option<f64>,
+    pub position_known: Option<bool>,
+    pub playback_state: Option<PlaybackState>,
+    pub playback_rate: Option<f64>,
+    pub shuffle: Option<bool>,
+    pub repeat: Option<RepeatMode>,
+    pub source_bundle_id: Option<String>,
+    pub source_label: Option<String>,
+    pub timestamp_secs: Option<f64>,
+}
+
+impl MediaPartialSnapshot {
+    /// Merges this partial snapshot into `track`. Absent fields stay untouched.
+    fn merge_into(&self, track: &mut MediaTrack, now_secs: f64) {
+        if let Some(title) = &self.title {
+            track.title.clone_from(title);
+        }
+        if let Some(artist) = &self.artist {
+            track.artist.clone_from(artist);
+        }
+        if let Some(album) = &self.album {
+            track.album.clone_from(album);
+        }
+        if let Some(duration) = self.duration_secs
+            && duration.is_finite()
+            && duration > 0.0
+        {
+            track.duration_secs = duration;
+        }
+        if let Some(state) = self.playback_state {
+            track.playback_state = state;
+        }
+        if let Some(rate) = self.playback_rate
+            && rate.is_finite()
+        {
+            track.playback_rate = rate;
+        }
+        if let Some(shuffle) = self.shuffle {
+            track.shuffle = Some(shuffle);
+        }
+        if let Some(repeat) = self.repeat {
+            track.repeat = Some(repeat);
+        }
+        if let Some(bundle) = &self.source_bundle_id {
+            track.source_bundle_id = Some(bundle.clone());
+        }
+        if let Some(label) = &self.source_label {
+            track.source_label.clone_from(label);
+        }
+        let has_new_position = self.position_secs.is_some();
+        if let Some(position) = self.position_secs
+            && position.is_finite()
+        {
+            track.position_secs = position;
+        }
+        match self.position_known {
+            Some(known) => track.position_known = known,
+            None if has_new_position => track.position_known = true,
+            None => {}
+        }
+        if let Some(timestamp) = self.timestamp_secs
+            && timestamp.is_finite()
+        {
+            track.position_timestamp_secs = timestamp;
+        } else if has_new_position && now_secs.is_finite() {
+            track.position_timestamp_secs = now_secs;
+        }
+    }
+}
+
+/// One per-provider entry in [`MediaSourceTable`]: its last-known track, liveness and TTL.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MediaSourceEntry {
+    pub track: Option<MediaTrack>,
+    pub health: SourceHealth,
+    pub last_seen_secs: f64,
+    pub ttl: Duration,
+}
+
+impl MediaSourceEntry {
+    pub fn new(ttl: Duration) -> Self {
+        Self {
+            track: None,
+            health: SourceHealth::Healthy,
+            last_seen_secs: 0.0,
+            ttl,
+        }
+    }
+}
+
+/// Per-`MediaProvider` source table carrying each source's last-known track, health,
+/// last-report instant and TTL. Replaces ad-hoc native/system slots.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MediaSourceTable {
+    apple_music: MediaSourceEntry,
+    spotify: MediaSourceEntry,
+    media_remote: MediaSourceEntry,
+}
+
+impl Default for MediaSourceTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MediaSourceTable {
+    pub fn new() -> Self {
+        Self::with_ttl(DEFAULT_SOURCE_TTL)
+    }
+
+    pub fn with_ttl(ttl: Duration) -> Self {
+        Self {
+            apple_music: MediaSourceEntry::new(ttl),
+            spotify: MediaSourceEntry::new(ttl),
+            media_remote: MediaSourceEntry::new(ttl),
+        }
+    }
+
+    pub fn entry(&self, provider: MediaProvider) -> &MediaSourceEntry {
+        match provider {
+            MediaProvider::AppleMusic => &self.apple_music,
+            MediaProvider::Spotify => &self.spotify,
+            MediaProvider::MediaRemote => &self.media_remote,
+        }
+    }
+
+    pub fn entry_mut(&mut self, provider: MediaProvider) -> &mut MediaSourceEntry {
+        match provider {
+            MediaProvider::AppleMusic => &mut self.apple_music,
+            MediaProvider::Spotify => &mut self.spotify,
+            MediaProvider::MediaRemote => &mut self.media_remote,
+        }
+    }
+
+    pub fn health(&self, provider: MediaProvider) -> SourceHealth {
+        self.entry(provider).health
+    }
+
+    pub fn track(&self, provider: MediaProvider) -> Option<&MediaTrack> {
+        self.entry(provider).track.as_ref()
+    }
+
+    pub fn any_track(&self) -> bool {
+        [
+            MediaProvider::AppleMusic,
+            MediaProvider::Spotify,
+            MediaProvider::MediaRemote,
+        ]
+        .into_iter()
+        .any(|provider| self.entry(provider).track.is_some())
+    }
+
+    /// Records a fresh track for `provider`: health resets to healthy at `now_secs`.
+    pub fn record(&mut self, provider: MediaProvider, track: MediaTrack, now_secs: f64) {
+        let entry = self.entry_mut(provider);
+        entry.track = Some(track);
+        entry.health = SourceHealth::Healthy;
+        entry.last_seen_secs = if now_secs.is_finite() {
+            now_secs.max(0.0)
+        } else {
+            0.0
+        };
+    }
+
+    /// Clears one provider's track and marks it ended, preserving its TTL configuration.
+    pub fn clear_provider(&mut self, provider: MediaProvider) {
+        let entry = self.entry_mut(provider);
+        entry.track = None;
+        entry.health = SourceHealth::Ended;
+        entry.last_seen_secs = 0.0;
+    }
+
+    pub fn clear_all(&mut self) {
+        for provider in [
+            MediaProvider::AppleMusic,
+            MediaProvider::Spotify,
+            MediaProvider::MediaRemote,
+        ] {
+            self.clear_provider(provider);
         }
     }
 }
@@ -690,11 +894,7 @@ pub fn estimate_elapsed_secs_at_rate(
             } else {
                 0.0
             };
-            let rate = if rate.is_finite() && rate > 0.0 {
-                rate.clamp(0.1, 4.0)
-            } else {
-                1.0
-            };
+            let rate = clamp_playback_rate(rate);
             base + delta * rate
         }
     };
@@ -750,20 +950,6 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     if hash == 0 { 1 } else { hash }
 }
 
-/// Distinguishes native Apple Music/Spotify from system Now Playing reports.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MediaSourceSlot {
-    Native,
-    System,
-}
-
-fn source_slot(provider: MediaProvider) -> MediaSourceSlot {
-    match provider {
-        MediaProvider::AppleMusic | MediaProvider::Spotify => MediaSourceSlot::Native,
-        MediaProvider::MediaRemote => MediaSourceSlot::System,
-    }
-}
-
 /// A provider measurement age waiting to be applied on the next clock reconcile.
 ///
 /// It is consumed once, then the stored track holds the clock's receipt-anchored position so
@@ -804,8 +990,7 @@ pub(crate) struct MediaTransition {
 #[derive(Clone, Debug)]
 pub struct MediaState {
     track: Option<MediaTrack>,
-    native_source: Option<MediaTrack>,
-    system_source: Option<MediaTrack>,
+    sources: MediaSourceTable,
     pending_measurement: Option<PendingMeasurement>,
     accent: OklchAccent,
     artwork: ArtworkStore,
@@ -832,8 +1017,7 @@ impl MediaState {
         };
         Self {
             track: None,
-            native_source: None,
-            system_source: None,
+            sources: MediaSourceTable::new(),
             pending_measurement: None,
             accent: OklchAccent::DEFAULT_NEUTRAL,
             artwork: ArtworkStore::new(),
@@ -848,6 +1032,30 @@ impl MediaState {
 
     pub fn track(&self) -> Option<&MediaTrack> {
         self.track.as_ref()
+    }
+
+    /// Per-provider source table carrying liveness, last-seen and TTL.
+    pub fn sources(&self) -> &MediaSourceTable {
+        &self.sources
+    }
+
+    /// Alias for [`Self::sources`].
+    pub fn source_table(&self) -> &MediaSourceTable {
+        &self.sources
+    }
+
+    pub fn source_health(&self, provider: MediaProvider) -> SourceHealth {
+        self.sources.health(provider)
+    }
+
+    pub fn source_track(&self, provider: MediaProvider) -> Option<&MediaTrack> {
+        self.sources.track(provider)
+    }
+
+    /// Configures how long `provider` may stay silent before [`Self::evaluate_staleness`]
+    /// demotes a playing source.
+    pub fn set_source_ttl(&mut self, provider: MediaProvider, ttl: Duration) {
+        self.sources.entry_mut(provider).ttl = ttl;
     }
 
     pub const fn accent(&self) -> OklchAccent {
@@ -905,13 +1113,23 @@ impl MediaState {
         &self.helper_info
     }
 
-    pub(crate) fn on_helper_status(&mut self, info: MediaHelperInfo) -> bool {
+    /// Updates helper diagnostics (status + last measured RSS) without bumping the media
+    /// view revision: helper memory telemetry never triggers a Rune redraw or present.
+    pub fn set_helper_info(&mut self, info: MediaHelperInfo) -> bool {
         if self.helper_info == info {
             return false;
         }
         self.helper_info = info;
-        self.revision = self.revision.wrapping_add(1);
         true
+    }
+
+    /// Alias for [`Self::set_helper_info`] for callers naming the telemetry update path.
+    pub fn on_helper_info_updated(&mut self, info: MediaHelperInfo) -> bool {
+        self.set_helper_info(info)
+    }
+
+    pub(crate) fn on_helper_status(&mut self, info: MediaHelperInfo) -> bool {
+        self.set_helper_info(info)
     }
 
     pub const fn revision(&self) -> u64 {
@@ -933,8 +1151,7 @@ impl MediaState {
         artwork: Option<DecodedArtwork>,
         now_secs: f64,
     ) {
-        self.native_source = None;
-        self.system_source = None;
+        self.sources.clear_all();
         self.pending_measurement = None;
         self.track = None;
         self.artwork.clear_source();
@@ -943,10 +1160,7 @@ impl MediaState {
         self.fallback = None;
         if let Some(track) = track {
             let identity = MediaIdentity::from_track(&track);
-            match source_slot(track.provider) {
-                MediaSourceSlot::Native => self.native_source = Some(track.clone()),
-                MediaSourceSlot::System => self.system_source = Some(track.clone()),
-            }
+            self.sources.record(track.provider, track.clone(), now_secs);
             self.artwork.sync_identity(Some(identity.clone()));
             if let Some(artwork) = artwork {
                 let key = ArtworkKey::from_fingerprint(artwork.fingerprint);
@@ -981,32 +1195,29 @@ impl MediaState {
         next: MediaTrack,
         currently_active: bool,
     ) -> MediaTransition {
-        let slot = source_slot(next.provider);
-        if slot == MediaSourceSlot::System
-            && next.resolved_bundle_id().is_some_and(|bundle| {
-                self.native_source
-                    .as_ref()
-                    .and_then(|native| native.resolved_bundle_id())
-                    .is_some_and(|native| native.eq_ignore_ascii_case(bundle))
-            })
+        let provider = next.provider;
+        let suppressed = provider == MediaProvider::MediaRemote && self.system_suppressed(&next);
+        let now_secs = if next.position_timestamp_secs.is_finite() {
+            next.position_timestamp_secs.max(0.0)
+        } else {
+            0.0
+        };
+        // A receipt-aged update supersedes any unconsumed measurement for the same provider.
+        if self
+            .pending_measurement
+            .is_some_and(|pending| pending.provider == provider)
         {
+            self.pending_measurement = None;
+        }
+        // Keep even a deduplicated system report in the source table: it is only
+        // suppressed while the matching native source is healthy, never forever.
+        self.sources.record(provider, next, now_secs);
+        if suppressed {
             return MediaTransition {
                 active: currently_active,
                 effects: Effects::none(),
                 pause_grace: PauseGraceAction::Keep,
             };
-        }
-
-        // A receipt-aged update supersedes any unconsumed measurement for the same provider.
-        if self
-            .pending_measurement
-            .is_some_and(|pending| pending.provider == next.provider)
-        {
-            self.pending_measurement = None;
-        }
-        match slot {
-            MediaSourceSlot::Native => self.native_source = Some(next),
-            MediaSourceSlot::System => self.system_source = Some(next),
         }
         self.reconcile_selection(currently_active)
     }
@@ -1023,15 +1234,15 @@ impl MediaState {
         receipt_latency_secs: f64,
         currently_active: bool,
     ) -> MediaTransition {
-        let slot = source_slot(next.provider);
-        if slot == MediaSourceSlot::System
-            && next.resolved_bundle_id().is_some_and(|bundle| {
-                self.native_source
-                    .as_ref()
-                    .and_then(|native| native.resolved_bundle_id())
-                    .is_some_and(|native| native.eq_ignore_ascii_case(bundle))
-            })
-        {
+        let provider = next.provider;
+        let suppressed = provider == MediaProvider::MediaRemote && self.system_suppressed(&next);
+        let now_secs = if next.position_timestamp_secs.is_finite() {
+            next.position_timestamp_secs.max(0.0)
+        } else {
+            0.0
+        };
+        if suppressed {
+            self.sources.record(provider, next, now_secs);
             return MediaTransition {
                 active: currently_active,
                 effects: Effects::none(),
@@ -1040,7 +1251,7 @@ impl MediaState {
         }
 
         self.pending_measurement = Some(PendingMeasurement {
-            provider: next.provider,
+            provider,
             // NaN/negative ages fall back to zero; an infinite age is rejected by the clock
             // and replaced with this capture's receipt latency.
             measured_age_secs: measured_age_secs.max(0.0),
@@ -1050,10 +1261,7 @@ impl MediaState {
                 0.0
             },
         });
-        match slot {
-            MediaSourceSlot::Native => self.native_source = Some(next),
-            MediaSourceSlot::System => self.system_source = Some(next),
-        }
+        self.sources.record(provider, next, now_secs);
         self.reconcile_selection(currently_active)
     }
 
@@ -1069,10 +1277,8 @@ impl MediaState {
         {
             self.pending_measurement = None;
         }
-        let removed = match source_slot(provider) {
-            MediaSourceSlot::Native => self.native_source.take().is_some(),
-            MediaSourceSlot::System => self.system_source.take().is_some(),
-        };
+        let removed = self.sources.entry_mut(provider).track.take().is_some();
+        self.sources.entry_mut(provider).health = SourceHealth::Ended;
         if !removed {
             return MediaTransition {
                 active: currently_active,
@@ -1083,15 +1289,176 @@ impl MediaState {
         self.reconcile_selection(currently_active)
     }
 
+    /// Applies a source-owned partial snapshot for `provider` at receipt instant `now_secs`.
+    ///
+    /// Absent (`None`) fields preserve the last known value instead of overwriting it with
+    /// `None` or a fabricated default; the source entry becomes [`SourceHealth::Healthy`]
+    /// with `last_seen_secs == now_secs`. Returns whether the visible state changed.
+    pub fn apply_partial_snapshot(
+        &mut self,
+        provider: MediaProvider,
+        partial: MediaPartialSnapshot,
+        now_secs: f64,
+    ) -> bool {
+        let now = if now_secs.is_finite() {
+            now_secs.max(0.0)
+        } else {
+            0.0
+        };
+        if self
+            .pending_measurement
+            .is_some_and(|pending| pending.provider == provider)
+        {
+            self.pending_measurement = None;
+        }
+
+        let mut track = match self.sources.entry(provider).track.clone() {
+            Some(track) => track,
+            None => MediaTrack {
+                provider,
+                source_bundle_id: None,
+                source_label: String::new(),
+                track_id: String::new(),
+                title: String::new(),
+                artist: String::new(),
+                album: String::new(),
+                duration_secs: 0.0,
+                position_secs: 0.0,
+                position_timestamp_secs: now,
+                position_known: false,
+                playback_state: PlaybackState::Stopped,
+                playback_rate: 1.0,
+                shuffle: None,
+                repeat: None,
+                artwork_key: None,
+            },
+        };
+        track.provider = provider;
+        partial.merge_into(&mut track, now);
+        let suppressed = provider == MediaProvider::MediaRemote && self.system_suppressed(&track);
+        self.sources.record(provider, track, now);
+        if suppressed {
+            return false;
+        }
+
+        let before = self.revision;
+        let currently_active = self.is_playing();
+        self.reconcile_selection(currently_active);
+        self.revision != before
+    }
+
+    /// Evaluates per-source staleness at local instant `now_secs`.
+    ///
+    /// A playing source that stops reporting past its TTL becomes [`SourceHealth::Stale`];
+    /// one that runs past its known duration plus [`CONTENT_DURATION_TOLERANCE`] with no fresh
+    /// update becomes [`SourceHealth::Ended`]. Non-healthy sources are demoted out of playing
+    /// and are never selected, so a silent source cannot leave the pill at 100% and a stale
+    /// native entry cannot suppress a playing system source indefinitely.
+    pub fn evaluate_staleness(&mut self, now_secs: f64) -> bool {
+        if !now_secs.is_finite() {
+            return false;
+        }
+        let now = now_secs.max(0.0);
+        let mut any_changed = false;
+        for provider in [
+            MediaProvider::AppleMusic,
+            MediaProvider::Spotify,
+            MediaProvider::MediaRemote,
+        ] {
+            let next_health = {
+                let entry = self.sources.entry(provider);
+                let Some(track) = entry.track.as_ref() else {
+                    continue;
+                };
+                let age = (now - entry.last_seen_secs).max(0.0);
+                let past_ttl = age > entry.ttl.as_secs_f64();
+                let past_end = track.playback_state == PlaybackState::Playing
+                    && Self::track_past_end(track, entry.last_seen_secs, now);
+                if past_end {
+                    SourceHealth::Ended
+                } else if past_ttl {
+                    if track.playback_state == PlaybackState::Stopped {
+                        SourceHealth::Ended
+                    } else {
+                        SourceHealth::Stale
+                    }
+                } else {
+                    entry.health
+                }
+            };
+            let entry = self.sources.entry_mut(provider);
+            let mut changed = false;
+            if next_health != entry.health {
+                entry.health = next_health;
+                changed = true;
+            }
+            if entry.health != SourceHealth::Healthy
+                && entry
+                    .track
+                    .as_ref()
+                    .is_some_and(|track| track.playback_state == PlaybackState::Playing)
+            {
+                if let Some(track) = entry.track.as_mut() {
+                    if track.position_known {
+                        let elapsed = track.estimated_position_at(now);
+                        track.position_secs = elapsed;
+                        track.position_timestamp_secs = now;
+                    }
+                    track.playback_state = PlaybackState::Paused;
+                }
+                changed = true;
+            }
+            if changed {
+                any_changed = true;
+            }
+        }
+        if !any_changed {
+            return false;
+        }
+        if self
+            .pending_measurement
+            .is_some_and(|pending| self.sources.health(pending.provider) != SourceHealth::Healthy)
+        {
+            self.pending_measurement = None;
+        }
+        let currently_active = self.is_playing();
+        self.reconcile_selection(currently_active);
+        true
+    }
+
+    fn track_past_end(track: &MediaTrack, last_seen_secs: f64, now_secs: f64) -> bool {
+        if !track.position_known || !(track.duration_secs.is_finite() && track.duration_secs > 0.0)
+        {
+            return false;
+        }
+        let rate = clamp_playback_rate(track.playback_rate);
+        let base = if track.position_secs.is_finite() {
+            track.position_secs.max(0.0)
+        } else {
+            0.0
+        };
+        let anchor = if track.position_timestamp_secs.is_finite() {
+            track.position_timestamp_secs
+        } else {
+            last_seen_secs
+        };
+        let position_at_last_seen = if last_seen_secs > anchor {
+            base + (last_seen_secs - anchor) * rate
+        } else {
+            base
+        };
+        let remaining = (track.duration_secs - position_at_last_seen).max(0.0);
+        let wall_to_end = remaining / rate;
+        let tolerance = CONTENT_DURATION_TOLERANCE.as_secs_f64();
+        now_secs > last_seen_secs + wall_to_end + tolerance
+    }
+
     /// Clears the active media session (player exited or stopped) and requests pause-grace cancellation.
     pub(crate) fn on_playback_cleared(&mut self) -> PauseGraceAction {
-        let had_data = self.track.is_some()
-            || self.artwork.has_current()
-            || self.native_source.is_some()
-            || self.system_source.is_some();
+        let had_data =
+            self.track.is_some() || self.artwork.has_current() || self.sources.any_track();
         self.track = None;
-        self.native_source = None;
-        self.system_source = None;
+        self.sources.clear_all();
         self.pending_measurement = None;
         self.clock.clear();
         self.artwork.clear_source();
@@ -1103,22 +1470,54 @@ impl MediaState {
         PauseGraceAction::Cancel
     }
 
-    /// Arbitration order: playing native > playing system > paused native > paused system.
-    /// Stopped or absent sources are never selected.
-    fn select_source(&self) -> Option<&MediaTrack> {
-        let native = self
-            .native_source
-            .as_ref()
-            .filter(|track| track.playback_state != PlaybackState::Stopped);
-        let system = self
-            .system_source
-            .as_ref()
-            .filter(|track| track.playback_state != PlaybackState::Stopped);
+    fn system_suppressed(&self, next: &MediaTrack) -> bool {
+        let Some(bundle) = next.resolved_bundle_id() else {
+            return false;
+        };
+        [MediaProvider::AppleMusic, MediaProvider::Spotify]
+            .into_iter()
+            .any(|provider| {
+                let entry = self.sources.entry(provider);
+                entry.health == SourceHealth::Healthy
+                    && entry
+                        .track
+                        .as_ref()
+                        .and_then(|native| native.resolved_bundle_id())
+                        .is_some_and(|native| native.eq_ignore_ascii_case(bundle))
+            })
+    }
 
-        native
-            .filter(|track| track.playback_state == PlaybackState::Playing)
+    /// Arbitration order: playing native > playing system > paused native > paused system.
+    /// Stopped, absent and non-healthy sources are never selected; a system source matching a
+    /// healthy native bundle is suppressed only while that native source stays healthy.
+    fn select_source(&self) -> Option<&MediaTrack> {
+        let native_entry = |provider: MediaProvider| {
+            let entry = self.sources.entry(provider);
+            (entry.health == SourceHealth::Healthy)
+                .then_some(entry.track.as_ref())
+                .flatten()
+                .filter(|track| track.playback_state != PlaybackState::Stopped)
+        };
+        let native = [
+            native_entry(MediaProvider::AppleMusic),
+            native_entry(MediaProvider::Spotify),
+        ];
+        let system_entry = self.sources.entry(MediaProvider::MediaRemote);
+        let system = (system_entry.health == SourceHealth::Healthy)
+            .then_some(system_entry.track.as_ref())
+            .flatten()
+            .filter(|track| track.playback_state != PlaybackState::Stopped)
+            .filter(|track| !self.system_suppressed(track));
+
+        let native_playing = native
+            .iter()
+            .flatten()
+            .copied()
+            .find(|track| track.playback_state == PlaybackState::Playing);
+        let native_any = native.iter().flatten().copied().next();
+        native_playing
             .or_else(|| system.filter(|track| track.playback_state == PlaybackState::Playing))
-            .or(native)
+            .or(native_any)
             .or(system)
     }
 
@@ -1255,14 +1654,13 @@ impl MediaState {
         let Some(track) = self.track.clone() else {
             return;
         };
-        let slot = match source_slot(track.provider) {
-            MediaSourceSlot::Native => self.native_source.as_mut(),
-            MediaSourceSlot::System => self.system_source.as_mut(),
-        };
-        if let Some(entry) = slot
-            && entry.provider == track.provider
+        let entry = self.sources.entry_mut(track.provider);
+        if entry
+            .track
+            .as_ref()
+            .is_some_and(|existing| existing.provider == track.provider)
         {
-            *entry = track;
+            entry.track = Some(track);
         }
     }
     pub(crate) fn set_universal_media_remote(
@@ -1296,7 +1694,13 @@ impl MediaState {
         // Disabling Browser & System Media is a real source removal: do not keep a
         // selected MediaRemote track/clock/cover that no helper will ever clear.
         self.pending_measurement = None;
-        let had_system = self.system_source.take().is_some()
+        let had_system_entry = self
+            .sources
+            .entry(MediaProvider::MediaRemote)
+            .track
+            .is_some();
+        self.sources.clear_provider(MediaProvider::MediaRemote);
+        let had_system = had_system_entry
             || self
                 .track
                 .as_ref()

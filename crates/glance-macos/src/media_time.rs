@@ -299,7 +299,7 @@ mod imp {
     use glance_core::media_time::{
         COMPACT_SYNTH_BARS, CompactMediaGeometry, CompactMediaTimeStyle, CompactSynth,
         MediaTimeFrame, MediaTimeGeometry, MediaTimeStyle, MediaTimeUpdate, RgbaSrgb,
-        TRACK_END_SETTLE_SECS, TrackEndProbeGuard, clamp_elapsed_to_duration,
+        TRACK_END_SETTLE_SECS, TrackEndProbeGuard, clamp_elapsed_to_duration, clamp_playback_rate,
         compact_synth_key_times, compact_time_line_height, next_compact_tick,
     };
     use objc2::rc::{Retained, Weak};
@@ -1355,7 +1355,7 @@ mod imp {
                 .compact_base
                 .take()
                 .unwrap_or((frame.elapsed_secs, now));
-            let rate = frame.playback_rate.clamp(0.1, 4.0);
+            let rate = clamp_playback_rate(frame.playback_rate);
             let raw = (base + now.saturating_duration_since(at).as_secs_f64() * rate).max(0.0);
             // Never display past a known duration (`3:53 / 3:22`, #183); the
             // schedule pass below then stops the label timer at the end.
