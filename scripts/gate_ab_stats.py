@@ -37,8 +37,10 @@ TIME_METRICS = (
     "preview_visible_ms",
 )
 MEMORY_METRIC = "open_first_mb"
-# Ratio-judged memory: open footprint and the footprint after the first close.
-MEMORY_METRICS = (MEMORY_METRIC, "close_first_mb")
+# Primary memory metric judged by ratio: open footprint. `close_first_mb` is still computed
+# and reported with `primary: false, verdict: "advisory"` (ADR 0014 Amendment 2): its lazy
+# release swings 30-84 MB between identical arms on a Stage Host.
+MEMORY_METRICS = (MEMORY_METRIC,)
 # Difference-judged memory (ADR 0014 amendment 1): live Rust heap growth (KB) from the close
 # after the first reopen cycle to the close after the fourth. It sits near 0, so it is compared as
 # the paired difference candidate - baseline, not as a ratio. (Footprint growth, close_growth_mb,
@@ -289,8 +291,19 @@ def time_metric_verdict(median_ratio, ci95, p_value):
     return "pass"
 
 
-def memory_metric_verdict(median_ratio, median_delta, ci95):
-    if median_ratio >= 1.05 and median_delta >= 1.5 and ci95[0] > 1.00:
+def memory_metric_verdict(median_ratio, median_delta, ci95, p_value):
+    """Ratio/delta memory rule with the Amendment 2 significance guard.
+
+    A regression requires the effect-size thresholds, a CI above 1.00 and Wilcoxon
+    p < 0.05. A borderline non-significant result stays inconclusive so the run extends to
+    60 pairs instead of silently passing.
+    """
+    if (
+        median_ratio >= 1.05
+        and median_delta >= 1.5
+        and ci95[0] > 1.00
+        and p_value < 0.05
+    ):
         return "regression"
     if median_ratio >= 1.025 and median_delta >= 0.75:
         return "inconclusive"
@@ -412,7 +425,9 @@ def _metric_record(metric, pairs, seed, iterations):
     elif len(ratios) < MIN_PAIRS:
         verdict = "insufficient"
     elif metric in MEMORY_METRICS:
-        verdict = memory_metric_verdict(median_ratio, median_delta, ci95)
+        verdict = memory_metric_verdict(
+            median_ratio, median_delta, ci95, p_value
+        )
     else:
         verdict = time_metric_verdict(median_ratio, ci95, p_value)
     return {

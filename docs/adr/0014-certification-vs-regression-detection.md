@@ -117,6 +117,23 @@ checks (`target7 cycle=`, `target7 three_cycle_growth`) therefore fail at random
   host. The console's checks are unchanged.
 - Red proof: `tools/gate-ab/canaries/leak-close.patch` (600 KB of written memory leaked per close).
 
+## Amendment 2 — `memory_metric_verdict` significance guard and `close_first_mb` advisory status (2026-12-20)
+
+The post-merge `origin/main` `2e44dd9` away run produced an A/A false regression on `r6`
+(identical arms) from bimodal 30-84 MB lazy-release swings in the footprint metrics with
+`wilcoxon_p=0.05264 > 0.05`. With 3/3 cross-pair agreement (GATES, STAGE, LEAD) and
+autonomous GATES-remit sign-off (2026-12-20), ADR 0014 Decision 2 is amended:
+
+- `memory_metric_verdict` requires the Wilcoxon signed-rank `p < 0.05` in addition to median
+  ratio >= 1.05, median delta >= 1.5 MB and `ci95[0] > 1.00` to report `regression`. A
+  borderline non-significant result stays `inconclusive` (ratio >= 1.025 and median delta
+  >= 0.75 MB), triggering the one-time 60-pair extension rather than silently passing.
+- `close_first_mb` leaves `MEMORY_METRICS` and is reported with `primary: false,
+  verdict: "advisory"` (superseding its ratio-rule primary status in Amendment 1); this
+  keeps bimodal 30-84 MB swings on identical arms from failing the overall verdict.
+  `open_first_mb` and `close_heap_growth_kb` remain primary.
+- All `release.toml` console ceilings remain unchanged.
+
 ## Evidence (2026-12-14, Stage Host, visible tier, 24 pairs each)
 
 | Comparison | Verdict | `pane_raster` ratio, CI95, p | Other primaries |

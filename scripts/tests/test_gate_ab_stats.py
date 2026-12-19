@@ -156,20 +156,34 @@ class VerdictRulesTest(unittest.TestCase):
 
     def test_memory_threshold_edges(self):
         self.assertEqual(
-            gab.memory_metric_verdict(1.05, 1.5, [1.01, 1.20]), "regression"
+            gab.memory_metric_verdict(1.05, 1.5, [1.01, 1.20], 0.049),
+            "regression",
         )
         self.assertEqual(
-            gab.memory_metric_verdict(1.05, 1.49, [1.01, 1.20]), "inconclusive"
-        )
-        self.assertEqual(
-            gab.memory_metric_verdict(1.05, 1.5, [1.00, 1.20]), "inconclusive"
-        )
-        self.assertEqual(
-            gab.memory_metric_verdict(1.025, 0.75, [0.99, 1.20]),
+            gab.memory_metric_verdict(1.05, 1.49, [1.01, 1.20], 0.049),
             "inconclusive",
         )
         self.assertEqual(
-            gab.memory_metric_verdict(1.024, 2.0, [0.99, 1.20]), "pass"
+            gab.memory_metric_verdict(1.05, 1.5, [1.00, 1.20], 0.049),
+            "inconclusive",
+        )
+        self.assertEqual(
+            gab.memory_metric_verdict(1.025, 0.75, [0.99, 1.20], 0.049),
+            "inconclusive",
+        )
+        self.assertEqual(
+            gab.memory_metric_verdict(1.024, 2.0, [0.99, 1.20], 0.049), "pass"
+        )
+
+    def test_open_first_mb_requires_wilcoxon_significance(self):
+        self.assertIn("open_first_mb", gab.PRIMARY_SET)
+        self.assertEqual(
+            gab.memory_metric_verdict(1.05, 1.5, [1.01, 1.20], 0.05264),
+            "inconclusive",
+        )
+        self.assertEqual(
+            gab.memory_metric_verdict(1.05, 1.5, [1.01, 1.20], 0.0499),
+            "regression",
         )
 
 
@@ -277,6 +291,25 @@ class GateAbStatsCliTest(unittest.TestCase):
         record = data["metrics"]["open_first_mb"]
         self.assertEqual(record["verdict"], "pass")
         self.assertAlmostEqual(record["median_delta"], 0.5, places=9)
+
+    def test_bimodal_close_first_mb_is_advisory_and_does_not_fail_overall(self):
+        self.assertNotIn("close_first_mb", gab.PRIMARY_SET)
+        self.assertIn("close_heap_growth_kb", gab.PRIMARY_SET)
+
+        def bimodal_close(baseline, candidate, index):
+            baseline["close_first_mb"] = 30.0 if index % 2 == 0 else 84.0
+            candidate["close_first_mb"] = 84.0 if index % 2 == 0 else 30.0
+
+        result, data = self.run_verdict(make_rows(24, bimodal_close))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(data["overall"], "pass")
+        record = data["metrics"]["close_first_mb"]
+        self.assertFalse(record["primary"])
+        self.assertEqual(record["verdict"], "advisory")
+        self.assertEqual(data["metrics"]["open_first_mb"]["verdict"], "pass")
+        self.assertEqual(
+            data["metrics"]["close_heap_growth_kb"]["verdict"], "pass"
+        )
 
     def test_candidate_above_two_and_a_half_times_budget_is_broken(self):
         def triple_budget(baseline, candidate, index):
