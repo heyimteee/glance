@@ -499,6 +499,61 @@ fn the_user_glance_running_needs_quit_permission() {
     );
 }
 
+#[test]
+fn a_stage_host_ignores_the_console_users_glance_in_approval_scope() {
+    let fixture = Fixture::mac();
+    let mut facts = fixture::facts_with_process(ProcessFact {
+        pid: 1310,
+        command: "/Applications/Glance.app/Contents/MacOS/Glance".to_owned(),
+    });
+    facts.os = HostOs::MacOs;
+    facts.environment = fixture.facts.environment.clone();
+    facts.calibration = fixture.facts.calibration.clone();
+
+    let outcome_for = |profile: glance_gate::plan::HostProfile| {
+        let mut plan = fixture.plan();
+        plan.host.profile = profile;
+        rehearse(&Request {
+            scope: Scope::Away,
+            plan: &plan,
+            settings: fixture.settings(),
+            approval: fixture.approval(),
+            root: &fixture.root,
+            token_path: None,
+            now_ms: fixture.now_ms,
+            facts: &facts,
+            schedule: ScheduleOptions::default(),
+        })
+    };
+
+    let stage_outcome = outcome_for(glance_gate::plan::HostProfile::Stage);
+    assert!(
+        !stage_outcome
+            .findings
+            .iter()
+            .any(|finding| finding.code == "approval.scope"),
+        "Stage Host must ignore the cross-session console Glance: {:#?}",
+        stage_outcome.findings
+    );
+    assert!(
+        !stage_outcome
+            .notes
+            .iter()
+            .any(|note| note.code == "approval.quit"),
+        "Stage Host must not schedule quitting the console Glance: {:#?}",
+        stage_outcome.notes
+    );
+
+    let console_outcome = outcome_for(glance_gate::plan::HostProfile::Console);
+    assert!(
+        console_outcome.findings.iter().any(|finding| {
+            finding.code == "approval.scope" && finding.problem.contains("1310")
+        }),
+        "Console Host must still refuse without quit permission: {:#?}",
+        console_outcome.findings
+    );
+}
+
 /// The other half of `approval.scope`: the permission is the only thing that changes the
 /// verdict. A standalone `rehearse --for away` with an approval that allows quitting the user's
 /// Glance reports a note, not a finding. Prepare's synthetic permission never weakens this.
