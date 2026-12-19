@@ -163,6 +163,10 @@ fn push_live_memory_50x_updates_all_memory_live_leaves_with_zero_extra_commits_o
         .find(|row| row.tone == glance_core::settings::SubsystemTone::Runtime)
         .map(|row| row.value.clone())
         .expect("runtime subsystem row");
+    assert_ne!(
+        last_presentation.resident_rss_label, expected_runtime,
+        "fixture must distinguish dedicated resident RSS from the runtime row"
+    );
     let mut last_values: BTreeMap<String, LiveValue> = BTreeMap::new();
     for (binding, value) in host.backend().live_updates()[live_updates_before..].iter() {
         last_values.insert(binding.as_str().to_owned(), value.clone());
@@ -173,7 +177,10 @@ fn push_live_memory_50x_updates_all_memory_live_leaves_with_zero_extra_commits_o
             last_presentation.footprint_label.clone(),
         ),
         (MEMORY_GRAPHICS_BINDING, expected_graphics),
-        (MEMORY_RSS_BINDING, expected_runtime),
+        (
+            MEMORY_RSS_BINDING,
+            last_presentation.resident_rss_label.clone(),
+        ),
     ] {
         assert_eq!(
             last_values.get(binding),
@@ -335,6 +342,7 @@ fn live_binding_keys_match_memory_leaf_constants() {
     };
     assert!(model.update_telemetry(telemetry));
     let presentation = memory_presentation_for_model(&model);
+    assert_eq!(presentation.resident_rss_label, "48.0 MB");
     assert_eq!(host.push_live_memory(&presentation), 3);
     let updates = host.backend().live_updates();
     assert!(
@@ -347,11 +355,10 @@ fn live_binding_keys_match_memory_leaf_constants() {
             .iter()
             .any(|(binding, _)| { binding == &LiveBindingKey::new(MEMORY_GRAPHICS_BINDING) })
     );
-    assert!(
-        updates
-            .iter()
-            .any(|(binding, _)| { binding == &LiveBindingKey::new(MEMORY_RSS_BINDING) })
-    );
+    assert!(updates.iter().any(|(binding, value)| {
+        binding == &LiveBindingKey::new(MEMORY_RSS_BINDING)
+            && value == &LiveValue::Text(presentation.resident_rss_label.clone())
+    }));
     // Pushing live memory outside the Memory tab applies nothing.
     let _ = host.select(SettingsTab::General, &model, &motion);
     assert_eq!(host.push_live_memory(&presentation), 0);

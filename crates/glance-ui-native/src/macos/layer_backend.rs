@@ -2,7 +2,7 @@
 //! `NodeKey`, with zero Metal, zero `CAMetalLayer` and no `NSView` per element. Live bindings
 //! update `CATextLayer` strings or synth-bar layers directly.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ptr;
 
 use objc2::rc::Retained;
@@ -91,6 +91,25 @@ impl LayerBackend {
             .as_ref()
             .and_then(|key| self.handles.get(key))
             .map(|handle| handle.layer())
+    }
+
+    /// Handle keys retained by the backend that are absent from `tree`.
+    pub fn orphan_keys(&self, tree: &UiTree) -> Vec<NodeKey> {
+        let tree_keys: BTreeSet<&str> = tree.nodes.iter().map(|node| node.key.as_str()).collect();
+        self.handles
+            .keys()
+            .filter(|key| !tree_keys.contains(key.as_str()))
+            .cloned()
+            .collect()
+    }
+
+    /// Tree keys that have no mounted backend handle.
+    pub fn missing_handle_keys(&self, tree: &UiTree) -> Vec<NodeKey> {
+        tree.nodes
+            .iter()
+            .filter(|node| !self.handles.contains_key(&node.key))
+            .map(|node| node.key.clone())
+            .collect()
     }
 
     fn apply_inner(&mut self, patches: &PatchList) -> Result<(), BackendError> {

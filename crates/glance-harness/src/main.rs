@@ -68,6 +68,7 @@ fn usage() -> &'static str {
      compact-time, media-time, dormant, wake-autopilot, live-e2e, harness\n\
      Portable harness modes: clock-scenarios (--clock-scenario <name>, --list-clock-scenarios),\n\
      ui-foundation-proto (declarative Settings pages + action/live-binding measurement),\n\
+     notch-layer-proto (native Notch host + layer/recording lifecycle + live-binding measurement),\n\
      shadow-check (--shadow-check or --glance-harness=shadow-check; STAGE_SHADOW=1 contract)\n\
      Headless scenes: --scene <name> --snap <png> --tree <json> (--list-scenes)\n"
 }
@@ -78,6 +79,33 @@ fn ui_proto_command(invocation: &Invocation) -> Option<i32> {
         return None;
     }
     match ui_proto::run_ui_foundation_proto("auto") {
+        Ok(report) => {
+            let json = match serde_json::to_string(&report) {
+                Ok(json) => json,
+                Err(error) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({"ok": false, "error": error.to_string()})
+                    );
+                    return Some(1);
+                }
+            };
+            println!("{json}");
+            Some(if report.ok { 0 } else { 1 })
+        }
+        Err(error) => {
+            println!("{}", serde_json::json!({"ok": false, "error": error}));
+            Some(1)
+        }
+    }
+}
+
+/// Portable native Notch layer prototype measurement mode (#131).
+fn notch_layer_proto_command(invocation: &Invocation) -> Option<i32> {
+    if invocation.harness.as_deref() != Some("notch-layer-proto") {
+        return None;
+    }
+    match ui_proto::run_notch_layer_proto("auto") {
         Ok(report) => {
             let json = match serde_json::to_string(&report) {
                 Ok(json) => json,
@@ -225,6 +253,9 @@ fn dispatch(args: &[String]) -> i32 {
     if let Some(code) = ui_proto_command(&invocation) {
         return code;
     }
+    if let Some(code) = notch_layer_proto_command(&invocation) {
+        return code;
+    }
     if let Some(code) = clock_scenarios_command(&invocation) {
         return code;
     }
@@ -249,6 +280,9 @@ fn dispatch(args: &[String]) -> i32 {
         return 0;
     }
     if let Some(code) = ui_proto_command(&invocation) {
+        return code;
+    }
+    if let Some(code) = notch_layer_proto_command(&invocation) {
         return code;
     }
     if let Some(code) = clock_scenarios_command(&invocation) {

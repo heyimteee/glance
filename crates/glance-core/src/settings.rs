@@ -461,6 +461,7 @@ pub struct LedgerItem {
 #[derive(Clone, Debug, PartialEq)]
 pub struct MemoryPresentation {
     pub footprint_label: String,
+    pub resident_rss_label: String,
     pub measuring: bool,
     pub settled_note: &'static str,
     pub ceiling_label: String,
@@ -1047,6 +1048,7 @@ pub fn memory_presentation(session: &SettingsSession) -> MemoryPresentation {
             || String::from(MEASURING_FOOTPRINT_LABEL),
             |mb| format!("{mb:.1} MB"),
         ),
+        resident_rss_label: format_mb(telemetry.resident_bytes),
         measuring,
         settled_note: if measuring {
             "First-paint peak excluded · settles in 2.5 s"
@@ -1169,6 +1171,7 @@ pub fn memory_presentation_for_model(model: &SettingsModel) -> MemoryPresentatio
         / 1000.0;
     MemoryPresentation {
         footprint_label: format_mb(telemetry.footprint_bytes),
+        resident_rss_label: format_mb(telemetry.resident_bytes),
         measuring: false,
         settled_note: "Live sample from the surface · values update without a view rebuild",
         ceiling_label: format!("Budget ≤ {:.0} MB", V1MemoryCeilings::SETTINGS_BUDGET_MB),

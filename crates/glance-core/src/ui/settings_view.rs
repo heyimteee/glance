@@ -907,7 +907,7 @@ fn memory_summary_card(model: &SettingsModel, _motion: &MotionContext) -> View {
     let presentation = memory_presentation_for_model(model);
     let telemetry = model.telemetry();
     let footprint_initial = format_mb(telemetry.footprint_bytes);
-    let rss_initial = format_mb(telemetry.resident_bytes);
+    let rss_initial = presentation.resident_rss_label.clone();
     let footprint = View::live_text(
         MEMORY_FOOTPRINT_KEY,
         MEMORY_FOOTPRINT_BINDING,

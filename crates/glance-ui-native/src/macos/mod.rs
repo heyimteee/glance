@@ -5,10 +5,14 @@
 pub mod appkit_backend;
 pub mod layer_backend;
 #[cfg(target_os = "macos")]
+pub mod notch_panel_native;
+#[cfg(target_os = "macos")]
 pub mod settings_window_native;
 
 pub use appkit_backend::AppKitBackend;
 pub use layer_backend::LayerBackend;
+#[cfg(target_os = "macos")]
+pub use notch_panel_native::NativeNotchPanel;
 #[cfg(target_os = "macos")]
 pub use settings_window_native::NativeSettingsPanel;
 

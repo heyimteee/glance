@@ -183,14 +183,7 @@ impl<B: UiBackend> NativeSettingsHost<B> {
         {
             applied += 1;
         }
-        // `MemoryPresentation` currently exposes no dedicated resident-memory string; the
-        // runtime subsystem row is the closest formatted process-memory readout available.
-        if let Some(row) = presentation
-            .subsystems
-            .iter()
-            .find(|row| row.tone == SubsystemTone::Runtime)
-            && self.push_live_text(MEMORY_RSS_BINDING, &row.value)
-        {
+        if self.push_live_text(MEMORY_RSS_BINDING, &presentation.resident_rss_label) {
             applied += 1;
         }
         applied

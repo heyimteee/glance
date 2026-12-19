@@ -6,6 +6,7 @@
 //! ([`macos::LayerBackend`]), all driven by one [`runtime::SurfaceSession`].
 
 pub mod backend;
+pub mod notch_host;
 pub mod recording;
 pub mod runtime;
 pub mod settings_host;

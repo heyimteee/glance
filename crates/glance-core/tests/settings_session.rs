@@ -562,6 +562,8 @@ fn memory_presentation_withholds_the_peak_until_settled_and_separates_the_gpu_po
     session.poll(2.5);
     let settled = memory_presentation(&session);
     assert_eq!(settled.footprint_label, "17.0 MB");
+    assert_eq!(measuring.resident_rss_label, "52.0 MB");
+    assert_eq!(settled.resident_rss_label, "52.0 MB");
     assert!(!settled.measuring);
     assert_eq!(settled.phase_label, "Notch: Compact Pill");
     assert_eq!(settled.ceiling_label, "Budget ≤ 55 MB");
