@@ -39,6 +39,8 @@ pub const FORBIDDEN_SHADOW_ENV: [&str; 6] = [
     "GLANCE_VINJECT",
 ];
 
+/// `kCGMinimumWindowLevel` on the measured panel (base + 0); the hidden band starts here.
+pub const SHADOW_MIN_WINDOW_LEVEL: i64 = -2_147_483_643;
 /// `kCGDesktopWindowLevel` on the measured panel (base + 20); Shadow windows sit one below it.
 pub const DESKTOP_WINDOW_LEVEL: i64 = -2_147_483_623;
 pub const SHADOW_WINDOW_LEVEL: i64 = DESKTOP_WINDOW_LEVEL - 1;
@@ -439,6 +441,7 @@ impl ShadowRunner {
             .clone()
             .unwrap_or_else(|| std::env::vars().collect());
         let app = validate_shadow_preflight_with_env(&config.app, &env)?;
+        let _ = parse_shadow_band_top(config.band_top.as_deref())?;
         let harness = config
             .harness_override
             .clone()
@@ -741,11 +744,17 @@ impl ShadowRunner {
             u64::from(latency.standard_switch_drops),
         );
 
-        checks.push(exact_i64(
+        let upper = shadow_window_level_upper(self.config.band_top.as_deref());
+        let window_level_ok = measurements
+            .window_level
+            .is_some_and(|level| (SHADOW_MIN_WINDOW_LEVEL..=upper).contains(&level));
+        checks.push(ShadowCheck::new(
             "window.level",
-            measurements.window_level,
-            SHADOW_WINDOW_LEVEL,
-            "kCGDesktopWindowLevel - 1 (below wallpaper)",
+            window_level_ok,
+            format!(
+                "measured={:?} allowed={SHADOW_MIN_WINDOW_LEVEL}..={upper}",
+                measurements.window_level
+            ),
         ));
         checks.push(exact_bool("window.key", measurements.key, false));
         checks.push(exact_bool("window.main", measurements.main, false));
@@ -837,19 +846,31 @@ fn upper_u64(checks: &mut Vec<ShadowCheck>, id: &str, measured: Option<u64>, cei
     checks.push(ShadowCheck::new(id, ok, detail));
 }
 
-fn exact_i64(id: &str, measured: Option<i64>, expected: i64, note: &str) -> ShadowCheck {
-    match measured {
-        Some(value) => ShadowCheck::new(
-            id,
-            value == expected,
-            format!("measured={value} expected={expected} ({note})"),
-        ),
-        None => ShadowCheck::new(
-            id,
-            false,
-            format!("measurement missing; expected={expected}"),
-        ),
+fn parse_shadow_band_top(raw: Option<&str>) -> Result<Option<i64>, ShadowError> {
+    let Some(value) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    let parsed = value.parse::<i64>().map_err(|_| {
+        ShadowError::new(format!(
+            "shadow preflight: STAGE_SHADOW_BAND_TOP={value} is not an integer"
+        ))
+    })?;
+    if parsed < SHADOW_MIN_WINDOW_LEVEL {
+        return Err(ShadowError::new(format!(
+            "shadow preflight: STAGE_SHADOW_BAND_TOP={parsed} is below \
+             SHADOW_MIN_WINDOW_LEVEL {SHADOW_MIN_WINDOW_LEVEL}"
+        )));
     }
+    Ok(Some(parsed))
+}
+
+fn shadow_window_level_upper(raw: Option<&str>) -> i64 {
+    parse_shadow_band_top(raw)
+        .ok()
+        .flatten()
+        .map_or(SHADOW_WINDOW_LEVEL, |parsed| {
+            parsed.min(SHADOW_WINDOW_LEVEL)
+        })
 }
 
 fn exact_bool(id: &str, measured: Option<bool>, expected: bool) -> ShadowCheck {

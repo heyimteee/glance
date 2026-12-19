@@ -7,9 +7,9 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use glance_gate::shadow::{
-    FORBIDDEN_SHADOW_ENV, REQUIRED_SHADOW_BUNDLE_ID, SHADOW_WINDOW_LEVEL, ShadowConfig,
-    ShadowError, ShadowExit, ShadowLaunch, ShadowProcessOps, ShadowRunObservation, ShadowRunner,
-    preflight_failure_report, validate_shadow_preflight_with_env,
+    FORBIDDEN_SHADOW_ENV, REQUIRED_SHADOW_BUNDLE_ID, SHADOW_MIN_WINDOW_LEVEL, SHADOW_WINDOW_LEVEL,
+    ShadowConfig, ShadowError, ShadowExit, ShadowLaunch, ShadowProcessOps, ShadowRunObservation,
+    ShadowRunner, preflight_failure_report, validate_shadow_preflight_with_env,
 };
 use serde_json::Value;
 
@@ -634,6 +634,139 @@ fn preflight_failure_report_writes_fail_verdict_and_exit_two() {
     assert_eq!(saved["schema_version"], 1);
     assert_eq!(saved["overall"], "fail");
     assert_eq!(saved["app"]["path"], "/Applications/Glance.app");
+}
+
+fn observation_with_window_level(level: i64) -> ShadowRunObservation {
+    let mut obs = passing_observation();
+    obs.gate_output = obs.gate_output.replace(
+        "GATE window level=-2147483624",
+        &format!("GATE window level={level}"),
+    );
+    assert!(
+        obs.gate_output
+            .contains(&format!("GATE window level={level}"))
+    );
+    obs
+}
+
+fn run_shadow_at_window_level(
+    level: i64,
+    band_top: Option<&str>,
+) -> glance_gate::shadow::ShadowReport {
+    let temp = TempDir::new("window-level");
+    let root = temp.path();
+    with_release(root);
+    let app = dev_app(root);
+    let mut cfg = config(root, &app, &temp.path().join("out"));
+    cfg.band_top = band_top.map(str::to_owned);
+    let runner = ShadowRunner::new(cfg).expect("shadow runner");
+    let mut ops = FakeOps::ok(observation_with_window_level(level));
+    runner.run(&mut ops)
+}
+
+#[test]
+fn window_level_interval_honors_band_top_and_rejects_outside_values() {
+    assert_eq!(SHADOW_MIN_WINDOW_LEVEL, -2_147_483_643);
+    assert_eq!(SHADOW_WINDOW_LEVEL, -2_147_483_624);
+    let minimum_plus_15 = -2_147_483_628;
+    let desktop_minus_1 = -2_147_483_624;
+    let wallpaper = -2_147_483_623;
+    let below_minimum = -2_147_483_644;
+
+    let without = run_shadow_at_window_level(minimum_plus_15, None);
+    assert_eq!(without.exit_code, 0, "reason: {}", without.verdict.reason);
+    let with = run_shadow_at_window_level(minimum_plus_15, Some("-2147483628"));
+    assert_eq!(with.exit_code, 0, "reason: {}", with.verdict.reason);
+
+    let desktop_without = run_shadow_at_window_level(desktop_minus_1, None);
+    assert_eq!(
+        desktop_without.exit_code, 0,
+        "reason: {}",
+        desktop_without.verdict.reason
+    );
+    let desktop_with = run_shadow_at_window_level(desktop_minus_1, Some("-2147483628"));
+    assert_eq!(
+        desktop_with.exit_code, 1,
+        "band top must refuse desktop level"
+    );
+    let check = desktop_with
+        .verdict
+        .checks
+        .iter()
+        .find(|check| check.id == "window.level")
+        .expect("window level check");
+    assert!(!check.ok);
+    assert!(
+        check.detail.contains("allowed=-2147483643..=-2147483628"),
+        "detail: {}",
+        check.detail
+    );
+
+    for level in [wallpaper, below_minimum] {
+        let report = run_shadow_at_window_level(level, None);
+        assert_eq!(report.exit_code, 1, "level {level}");
+        let check = report
+            .verdict
+            .checks
+            .iter()
+            .find(|check| check.id == "window.level")
+            .expect("window level check");
+        assert!(!check.ok, "level {level} must fail");
+    }
+}
+
+#[test]
+fn malformed_band_top_fails_preflight_closed_with_exit_two() {
+    let temp = TempDir::new("band-top-malformed");
+    let root = temp.path();
+    with_release(root);
+    let app = dev_app(root);
+
+    for bad in ["not-an-integer", "12.5", "-2147483644"] {
+        let mut cfg = config(root, &app, &temp.path().join("out"));
+        cfg.band_top = Some(bad.to_owned());
+        let error = ShadowRunner::new(cfg)
+            .err()
+            .expect("malformed band top must fail closed");
+        assert!(
+            error.message().contains("STAGE_SHADOW_BAND_TOP"),
+            "error: {error}"
+        );
+    }
+
+    let out = root.join("cli-out");
+    let output = Command::new(env!("CARGO_BIN_EXE_glance-gate"))
+        .args(["run", "--mode", "shadow", "--root"])
+        .arg(root)
+        .arg("--app")
+        .arg(&app)
+        .arg("--out")
+        .arg(&out)
+        .env_remove("GLANCE_STAGE")
+        .env_remove("GLANCE_SIMULATED_NOTCH")
+        .env_remove("DYLD_INSERT_LIBRARIES")
+        .env_remove("VSESSION_INJECT")
+        .env_remove("GLANCE_HIDDEN_APP")
+        .env_remove("GLANCE_VINJECT")
+        .env("STAGE_SHADOW_BAND_TOP", "not-an-integer")
+        .output()
+        .expect("run glance-gate run --mode shadow");
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let saved: Value =
+        serde_json::from_slice(&fs::read(out.join("shadow-verdict.json")).expect("verdict"))
+            .expect("verdict JSON");
+    assert_eq!(saved["overall"], "fail");
+    assert!(
+        saved["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("STAGE_SHADOW_BAND_TOP"))
+    );
 }
 
 // Ensure the constant used in the passing fixture stays aligned with the parser.
