@@ -290,9 +290,9 @@ mod imp {
     use std::rc::Rc;
 
     use glance_core::display::{DisplayGeometry, Rect};
-    use objc2::MainThreadMarker;
     use objc2::rc::Retained;
     use objc2::runtime::AnyObject;
+    use objc2::{ClassType, MainThreadMarker, msg_send};
     use objc2_app_kit::{
         NSApplication, NSEvent, NSEventMask, NSEventType, NSPasteboard, NSPasteboardNameDrag,
         NSPasteboardType, NSPasteboardTypeFileURL, NSPasteboardTypeString, NSPasteboardTypeURL,
@@ -312,6 +312,8 @@ mod imp {
         /// (AppKit bottom-up points), so a synthetic pointer can be parked without moving the
         /// real cursor.
         pointer_override: Option<(f32, f32)>,
+        global_token: Option<Retained<AnyObject>>,
+        local_token: Option<Retained<AnyObject>>,
     }
 
     impl MonitorState {
@@ -324,13 +326,52 @@ mod imp {
         }
     }
 
+    fn handle_edge_event(state: &Rc<RefCell<MonitorState>>, ev: &NSEvent) {
+        let kind = ev.r#type();
+        let (wake_event, callback) = {
+            let mut st = state.borrow_mut();
+            let wake = match kind {
+                NSEventType::MouseMoved => {
+                    let p = NSEvent::mouseLocation();
+                    st.tracker.on_mouse_moved_appkit(p.x as f32, p.y as f32)
+                }
+                NSEventType::LeftMouseDown => {
+                    let count = st.drag_pasteboard.changeCount();
+                    st.tracker.on_left_mouse_down(count);
+                    None
+                }
+                NSEventType::LeftMouseDragged => {
+                    let p = NSEvent::mouseLocation();
+                    let MonitorState {
+                        tracker,
+                        drag_pasteboard,
+                        valid_drag_types,
+                        ..
+                    } = &mut *st;
+                    let count = drag_pasteboard.changeCount();
+                    tracker.on_left_mouse_dragged_appkit(p.x as f32, p.y as f32, count, || {
+                        drag_pasteboard
+                            .availableTypeFromArray(valid_drag_types)
+                            .is_some()
+                    })
+                }
+                NSEventType::LeftMouseUp => st.tracker.on_left_mouse_up(),
+                _ => None,
+            };
+            (wake, wake.map(|_| Rc::clone(&st.on_event)))
+        };
+
+        if let (Some(ev), Some(cb)) = (wake_event, callback) {
+            cb(ev);
+        }
+    }
+
     /// Main-thread RAII passive global top-edge monitor (`NSEvent` global mouse/drag monitor).
     ///
     /// Unregisters its AppKit monitor token whenever disabled or dropped so zero callbacks
     /// run while the notch is expanded and zero monitor handles leak on shutdown.
     pub struct GlobalEdgeMonitor {
         state: Rc<RefCell<MonitorState>>,
-        token: Option<Retained<AnyObject>>,
     }
 
     impl GlobalEdgeMonitor {
@@ -362,13 +403,16 @@ mod imp {
                 valid_drag_types,
                 on_event: Rc::new(on_event),
                 pointer_override: None,
+                global_token: None,
+                local_token: None,
             }));
 
-            Self { state, token: None }
+            Self { state }
         }
 
         pub fn is_enabled(&self) -> bool {
-            self.token.is_some()
+            let state = self.state.borrow();
+            state.global_token.is_some() || state.local_token.is_some()
         }
 
         /// The exact compact-pill focus rect currently driving hover, if any.
@@ -384,10 +428,10 @@ mod imp {
         /// Test seam: routes one AppKit mouse sample through the exact passive tracker and
         /// callback the global monitor uses. A disabled monitor stays inert, proving the
         /// hover path is armed rather than bypassing it.
-        pub fn inject_mouse_moved_appkit(&mut self, x: f32, y: f32) {
+        pub fn inject_mouse_moved_appkit(&self, x: f32, y: f32) {
             let (wake_event, callback) = {
                 let mut state = self.state.borrow_mut();
-                if self.token.is_none() {
+                if state.global_token.is_none() && state.local_token.is_none() {
                     return;
                 }
                 let wake = state.tracker.on_mouse_moved_appkit(x, y);
@@ -400,18 +444,18 @@ mod imp {
 
         /// Test seam: park a synthetic cursor in top-down screen points so subsequent
         /// `set_focus_rect`/`set_enabled` rechecks use it instead of the real pointer.
-        pub fn park_test_pointer_top_down(&mut self, x: f32, y: f32) {
+        pub fn park_test_pointer_top_down(&self, x: f32, y: f32) {
             let mut state = self.state.borrow_mut();
             let height = state.tracker.primary_height();
             state.pointer_override = Some((x, height - y));
         }
 
         /// Test seam in top-down screen points, the coordinate space live tests use.
-        pub fn inject_mouse_moved_top_down(&mut self, x: f32, y: f32) {
+        pub fn inject_mouse_moved_top_down(&self, x: f32, y: f32) {
             self.park_test_pointer_top_down(x, y);
             let (wake_event, callback) = {
                 let mut state = self.state.borrow_mut();
-                if self.token.is_none() {
+                if state.global_token.is_none() && state.local_token.is_none() {
                     return;
                 }
                 let wake = state.tracker.on_mouse_moved_top_down(x, y);
@@ -422,11 +466,11 @@ mod imp {
             }
         }
 
-        pub fn set_displays(&mut self, displays: Vec<DisplayGeometry>) {
+        pub fn set_displays(&self, displays: Vec<DisplayGeometry>) {
             let mut state = self.state.borrow_mut();
             let target = state.target_display_id;
             state.tracker.set_displays(&displays, target);
-            let armed_inside = if self.token.is_some() {
+            let armed_inside = if state.global_token.is_some() || state.local_token.is_some() {
                 let (x, y) = state.pointer_location();
                 Some(state.tracker.sync_initial_pointer_appkit(x, y))
             } else {
@@ -441,10 +485,10 @@ mod imp {
 
         /// Restricts passive hover (and the click-through boundary) to the compact pill's
         /// exact visible shape while it is shown. `None` restores the top-edge notch band.
-        pub fn set_focus_rect(&mut self, focus: Option<Rect>) {
+        pub fn set_focus_rect(&self, focus: Option<Rect>) {
             let mut state = self.state.borrow_mut();
             state.tracker.set_focus_rect(focus);
-            let event = if self.token.is_some() {
+            let event = if state.global_token.is_some() || state.local_token.is_some() {
                 let (x, y) = state.pointer_location();
                 // A focus change is a tracking re-arm: report the current inside state so a
                 // parked cursor still arms the reveal and an outside cursor clears any
@@ -462,12 +506,12 @@ mod imp {
             }
         }
 
-        pub fn set_target_display(&mut self, display_id: Option<u32>) {
+        pub fn set_target_display(&self, display_id: Option<u32>) {
             let mut state = self.state.borrow_mut();
             state.target_display_id = display_id;
             let displays = state.displays.clone();
             state.tracker.set_displays(&displays, display_id);
-            let armed_inside = if self.token.is_some() {
+            let armed_inside = if state.global_token.is_some() || state.local_token.is_some() {
                 let (x, y) = state.pointer_location();
                 Some(state.tracker.sync_initial_pointer_appkit(x, y))
             } else {
@@ -479,10 +523,10 @@ mod imp {
             }
         }
 
-        /// Enables or disables the AppKit global mouse monitor cleanly.
-        pub fn set_enabled(&mut self, enabled: bool) {
+        /// Enables or disables the AppKit global/local mouse monitors cleanly.
+        pub fn set_enabled(&self, enabled: bool) {
             if enabled {
-                if self.token.is_some() {
+                if self.is_enabled() {
                     return;
                 }
                 let pointer_inside = {
@@ -498,48 +542,7 @@ mod imp {
                         // SAFETY: AppKit invokes the global monitor block on the main thread
                         // with a valid, non-null `NSEvent` reference for the call duration.
                         let ev = unsafe { event.as_ref() };
-                        let kind = ev.r#type();
-                        let (wake_event, callback) = {
-                            let mut st = state.borrow_mut();
-                            let wake = match kind {
-                                NSEventType::MouseMoved => {
-                                    let p = NSEvent::mouseLocation();
-                                    st.tracker.on_mouse_moved_appkit(p.x as f32, p.y as f32)
-                                }
-                                NSEventType::LeftMouseDown => {
-                                    let count = st.drag_pasteboard.changeCount();
-                                    st.tracker.on_left_mouse_down(count);
-                                    None
-                                }
-                                NSEventType::LeftMouseDragged => {
-                                    let p = NSEvent::mouseLocation();
-                                    let MonitorState {
-                                        tracker,
-                                        drag_pasteboard,
-                                        valid_drag_types,
-                                        ..
-                                    } = &mut *st;
-                                    let count = drag_pasteboard.changeCount();
-                                    tracker.on_left_mouse_dragged_appkit(
-                                        p.x as f32,
-                                        p.y as f32,
-                                        count,
-                                        || {
-                                            drag_pasteboard
-                                                .availableTypeFromArray(valid_drag_types)
-                                                .is_some()
-                                        },
-                                    )
-                                }
-                                NSEventType::LeftMouseUp => st.tracker.on_left_mouse_up(),
-                                _ => None,
-                            };
-                            (wake, wake.map(|_| Rc::clone(&st.on_event)))
-                        };
-
-                        if let (Some(ev), Some(cb)) = (wake_event, callback) {
-                            cb(ev);
-                        }
+                        handle_edge_event(&state, ev);
                     },
                 );
 
@@ -548,19 +551,59 @@ mod imp {
                     | NSEventMask::LeftMouseDragged
                     | NSEventMask::LeftMouseUp;
 
-                self.token = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(mask, &block);
+                let global_token =
+                    NSEvent::addGlobalMonitorForEventsMatchingMask_handler(mask, &block);
+
+                let local_state = Rc::clone(&self.state);
+                let local_block = crate::objc_guard::guarded_block1_ret(
+                    "hover.local_monitor",
+                    |event: *mut NSEvent| event,
+                    move |event: *mut NSEvent| -> *mut NSEvent {
+                        // SAFETY: AppKit passes a valid NSEvent to the local monitor on the main thread.
+                        if let Some(ev) = unsafe { event.as_ref() } {
+                            handle_edge_event(&local_state, ev);
+                        }
+                        event
+                    },
+                );
+                // SAFETY: installed on the main thread; the block always returns the event unmodified.
+                let local_token: Option<Retained<AnyObject>> = unsafe {
+                    msg_send![
+                        NSEvent::class(),
+                        addLocalMonitorForEventsMatchingMask: mask,
+                        handler: &*local_block
+                    ]
+                };
+
+                {
+                    let mut st = self.state.borrow_mut();
+                    st.global_token = global_token;
+                    st.local_token = local_token;
+                }
                 self.announce_armed(pointer_inside);
-            } else if let Some(token) = self.token.take() {
-                // SAFETY: `token` was returned by `addGlobalMonitorForEventsMatchingMask_handler`
-                // and is removed exactly once on the main thread.
+            } else {
+                let (global_token, local_token) = {
+                    let mut st = self.state.borrow_mut();
+                    (st.global_token.take(), st.local_token.take())
+                };
+                // SAFETY: both tokens were returned by the monitor add methods above and are
+                // removed exactly once while no `MonitorState` borrow is held.
                 unsafe {
-                    NSEvent::removeMonitor(&token);
+                    if let Some(token) = global_token.as_ref() {
+                        NSEvent::removeMonitor(token);
+                    }
+                    if let Some(token) = local_token.as_ref() {
+                        NSEvent::removeMonitor(token);
+                    }
                 }
             }
         }
 
         fn announce_armed(&self, pointer_inside: bool) {
-            let callback = Rc::clone(&self.state.borrow().on_event);
+            let callback = {
+                let state = self.state.borrow();
+                Rc::clone(&state.on_event)
+            };
             callback(EdgeWakeEvent::Armed { pointer_inside });
         }
     }

@@ -1682,8 +1682,8 @@ fn wire_overlay_command_sink(
             cmd_overlay.set_display(target);
             #[cfg(target_os = "macos")]
             EDGE_MONITOR.with(|slot| {
-                if let Ok(mut guard) = slot.try_borrow_mut()
-                    && let Some(monitor) = guard.as_mut()
+                if let Ok(guard) = slot.try_borrow()
+                    && let Some(monitor) = guard.as_ref()
                 {
                     monitor.set_target_display(display_id);
                 }
@@ -1697,8 +1697,8 @@ fn wire_overlay_command_sink(
                 let active_uuid = snapshot.active_display_uuid;
                 let fullscreen_states = snapshot.fullscreen_states;
                 EDGE_MONITOR.with(|slot| {
-                    if let Ok(mut guard) = slot.try_borrow_mut()
-                        && let Some(monitor) = guard.as_mut()
+                    if let Ok(guard) = slot.try_borrow()
+                        && let Some(monitor) = guard.as_ref()
                     {
                         monitor.set_displays(updated_displays.clone());
                     }
@@ -1797,8 +1797,8 @@ fn wire_overlay_command_sink(
         PlatformCommand::SetPassiveEdgeMonitor { enabled } => {
             #[cfg(target_os = "macos")]
             EDGE_MONITOR.with(|slot| {
-                if let Ok(mut guard) = slot.try_borrow_mut()
-                    && let Some(monitor) = guard.as_mut()
+                if let Ok(guard) = slot.try_borrow()
+                    && let Some(monitor) = guard.as_ref()
                 {
                     monitor.set_enabled(enabled);
                 }
@@ -1809,8 +1809,8 @@ fn wire_overlay_command_sink(
         PlatformCommand::SetPassiveEdgeFocus(focus) => {
             #[cfg(target_os = "macos")]
             EDGE_MONITOR.with(|slot| {
-                if let Ok(mut guard) = slot.try_borrow_mut()
-                    && let Some(monitor) = guard.as_mut()
+                if let Ok(guard) = slot.try_borrow()
+                    && let Some(monitor) = guard.as_ref()
                 {
                     monitor.set_focus_rect(focus);
                 }
@@ -2360,21 +2360,18 @@ pub(crate) fn edge_monitor_state() -> Option<EdgeMonitorState> {
 }
 
 /// Live-harness seam: deliver one pointer sample through the real passive tracker on the main
-/// thread, with the monitor temporarily released so a resulting command can re-enter it.
+/// thread. The monitor methods take `&self` and release their inner borrow before invoking the
+/// callback, so a resulting command can re-enter the shared slot with an immutable borrow.
 #[cfg(target_os = "macos")]
 pub(crate) fn inject_edge_pointer_now(x: f32, y: f32) {
-    let monitor = EDGE_MONITOR.with(|slot| slot.borrow_mut().take());
-    if let Some(mut monitor) = monitor {
-        monitor.park_test_pointer_top_down(x, y);
-        monitor.inject_mouse_moved_top_down(x, y);
-        EDGE_MONITOR.with(|slot| {
-            if let Ok(mut guard) = slot.try_borrow_mut()
-                && guard.is_none()
-            {
-                *guard = Some(monitor);
-            }
-        });
-    }
+    EDGE_MONITOR.with(|slot| {
+        if let Ok(guard) = slot.try_borrow()
+            && let Some(monitor) = guard.as_ref()
+        {
+            monitor.park_test_pointer_top_down(x, y);
+            monitor.inject_mouse_moved_top_down(x, y);
+        }
+    });
 }
 
 /// Quit hook for the headless notch host, whose state type is not `()`.
@@ -3675,8 +3672,8 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
             glance_macos::display::install_screen_change_observer(move |updated_displays| {
                 let active_uuid = glance_macos::display::current_active_display_uuid();
                 EDGE_MONITOR.with(|slot| {
-                    if let Ok(mut guard) = slot.try_borrow_mut()
-                        && let Some(monitor) = guard.as_mut()
+                    if let Ok(guard) = slot.try_borrow()
+                        && let Some(monitor) = guard.as_ref()
                     {
                         monitor.set_displays(updated_displays.clone());
                     }
@@ -5753,7 +5750,7 @@ fn spawn_release_gate(
                 // counters change. Timing targets and every assertion are unchanged.
                 let seeded = overlay.surface_stats().totals;
                 let mut last_tick = Some((seeded.presents, seeded.redraws, seeded.wakes));
-                let mut check_tick = |last_tick: &mut Option<(u64, u64, u64)>| {
+                let check_tick = |last_tick: &mut Option<(u64, u64, u64)>| {
                     let totals = overlay.surface_stats().totals;
                     let current = (totals.presents, totals.redraws, totals.wakes);
                     if *last_tick != Some(current) {

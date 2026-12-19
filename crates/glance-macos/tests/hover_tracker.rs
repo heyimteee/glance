@@ -305,3 +305,75 @@ fn compact_pill_focus_rect_wakes_on_the_wings_not_only_the_notch_band() {
         Some(EdgeWakeEvent::PointerLeft)
     );
 }
+
+#[test]
+fn duplicate_pointer_samples_at_the_same_position_emit_at_most_one_crossing() {
+    let displays = vec![macbook_display()];
+    let mut tracker = PassiveEdgeTracker::new(&displays, Some(1));
+
+    // Both a global and a local AppKit monitor can observe the same pointer position. Repeated
+    // samples at the same coordinates must emit the crossing strictly once.
+    assert_eq!(
+        tracker.on_mouse_moved_top_down(756.0, 10.0),
+        Some(EdgeWakeEvent::PointerEntered)
+    );
+    assert_eq!(tracker.on_mouse_moved_top_down(756.0, 10.0), None);
+    assert_eq!(tracker.on_mouse_moved_top_down(756.0, 10.0), None);
+    assert_eq!(
+        tracker.on_mouse_moved_top_down(756.0, 10.0),
+        None,
+        "inside duplicates cannot emit a second PointerEntered"
+    );
+
+    assert_eq!(
+        tracker.on_mouse_moved_top_down(756.0, 500.0),
+        Some(EdgeWakeEvent::PointerLeft)
+    );
+    assert_eq!(tracker.on_mouse_moved_top_down(756.0, 500.0), None);
+    assert_eq!(tracker.on_mouse_moved_top_down(756.0, 500.0), None);
+    assert_eq!(
+        tracker.on_mouse_moved_top_down(756.0, 500.0),
+        None,
+        "outside duplicates cannot emit a second PointerLeft"
+    );
+
+    // One more crossing in each direction still works after the duplicate samples.
+    assert_eq!(
+        tracker.on_mouse_moved_top_down(756.0, 10.0),
+        Some(EdgeWakeEvent::PointerEntered)
+    );
+    assert_eq!(
+        tracker.on_mouse_moved_top_down(756.0, 500.0),
+        Some(EdgeWakeEvent::PointerLeft)
+    );
+}
+
+#[test]
+fn passive_monitor_installs_guarded_global_and_local_passthrough_monitors() {
+    let source = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/hover.rs"))
+        .expect("hover.rs must be readable");
+    assert!(
+        source.contains("addGlobalMonitorForEventsMatchingMask_handler(mask, &block)"),
+        "the passive monitor must install the global AppKit monitor through a guarded block"
+    );
+    assert!(
+        source.contains("addLocalMonitorForEventsMatchingMask: mask,"),
+        "the passive monitor must install the local AppKit monitor for when Glance is active"
+    );
+    assert!(
+        source.contains("guarded_block1(") && source.contains("\"hover.global_monitor\""),
+        "the global monitor block must be built through objc_guard::guarded_block1"
+    );
+    assert!(
+        source.contains("guarded_block1_ret(") && source.contains("\"hover.local_monitor\""),
+        "the local monitor block must be built through objc_guard::guarded_block1_ret"
+    );
+    assert!(
+        source.contains("|event: *mut NSEvent| event"),
+        "the local monitor fallback must return the event unmodified"
+    );
+    assert!(
+        source.contains("handler: &*local_block"),
+        "the local monitor block must be installed as the handler"
+    );
+}
