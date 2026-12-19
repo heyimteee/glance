@@ -38,6 +38,7 @@ pub mod media_session;
 pub mod media_time;
 pub mod motion;
 pub mod platform;
+pub mod presence;
 pub mod presentation;
 pub mod scheduler;
 pub mod settings;

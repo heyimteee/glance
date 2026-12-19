@@ -524,6 +524,193 @@ pub struct DisplayFullscreenState {
     pub app_bundle_ids: Vec<String>,
 }
 
+/// Single revisioned snapshot of all display, focus and full-screen state.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DisplaySnapshot {
+    pub revision: u64,
+    pub displays: Vec<DisplayGeometry>,
+    pub active_display: Option<DisplayGeometry>,
+    pub focused_display_uuid: Option<String>,
+    pub fullscreen_states: Vec<DisplayFullscreenState>,
+}
+
+/// Single-copy ownership inventory for [`DisplayWorld`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DisplayWorldInventory {
+    pub displays_copies: usize,
+    pub active_display_copies: usize,
+    pub fullscreen_state_copies: usize,
+}
+
+impl DisplayWorldInventory {
+    pub const fn total_copies(&self) -> usize {
+        self.displays_copies + self.active_display_copies + self.fullscreen_state_copies
+    }
+}
+
+/// Sole owner of connected displays, the target/active display, focused-display UUID and
+/// per-display full-screen state.
+///
+/// Every mutation that actually changes state bumps `revision`; identical notifications are
+/// strict no-ops, so observers and logs can diff on the revision instead of tracking their own
+/// copies.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DisplayWorld {
+    revision: u64,
+    displays: Vec<DisplayGeometry>,
+    focused_display_uuid: Option<String>,
+    fullscreen_states: Vec<DisplayFullscreenState>,
+    target_display: Option<DisplayGeometry>,
+}
+
+impl DisplayWorld {
+    pub const fn new() -> Self {
+        Self {
+            revision: 0,
+            displays: Vec::new(),
+            focused_display_uuid: None,
+            fullscreen_states: Vec::new(),
+            target_display: None,
+        }
+    }
+
+    pub const fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn bump_revision(&mut self) {
+        self.revision = self.revision.saturating_add(1);
+    }
+
+    /// Replaces the connected display list. Returns `true` when the list changed.
+    pub fn apply_displays(&mut self, displays: Vec<DisplayGeometry>) -> bool {
+        if self.displays == displays {
+            return false;
+        }
+        self.displays = displays;
+        self.bump_revision();
+        true
+    }
+
+    /// Replaces the focused display UUID (`NSScreen.mainScreen`). Returns `true` on change.
+    pub fn apply_focused_display(&mut self, display_uuid: Option<String>) -> bool {
+        if self.focused_display_uuid == display_uuid {
+            return false;
+        }
+        self.focused_display_uuid = display_uuid;
+        self.bump_revision();
+        true
+    }
+
+    /// Replaces per-display full-screen states. Returns `true` on change.
+    pub fn apply_fullscreen_states(&mut self, states: Vec<DisplayFullscreenState>) -> bool {
+        if self.fullscreen_states == states {
+            return false;
+        }
+        self.fullscreen_states = states;
+        self.bump_revision();
+        true
+    }
+
+    /// Applies one observation batch from the native monitor atomically, bumping the revision
+    /// at most once when any field differs.
+    pub fn apply_observation(
+        &mut self,
+        displays: Vec<DisplayGeometry>,
+        focused_display_uuid: Option<String>,
+        fullscreen_states: Vec<DisplayFullscreenState>,
+    ) -> bool {
+        let changed = self.displays != displays
+            || self.focused_display_uuid != focused_display_uuid
+            || self.fullscreen_states != fullscreen_states;
+        if !changed {
+            return false;
+        }
+        self.displays = displays;
+        self.focused_display_uuid = focused_display_uuid;
+        self.fullscreen_states = fullscreen_states;
+        self.bump_revision();
+        true
+    }
+
+    /// Resolves and stores the target display using the current displays and focused UUID.
+    pub fn resolve_target(
+        &mut self,
+        preferred_uuid: Option<&str>,
+        auto_switch: bool,
+    ) -> DisplaySelection {
+        let selection = resolve_target_display(
+            &self.displays,
+            preferred_uuid,
+            auto_switch,
+            self.focused_display_uuid.as_deref(),
+        );
+        let next_target = selection.display().cloned();
+        if next_target != self.target_display {
+            self.target_display = next_target;
+            self.bump_revision();
+        }
+        selection
+    }
+
+    /// Full revisioned snapshot (one owned copy in the world, one clone per read).
+    pub fn snapshot(&self) -> DisplaySnapshot {
+        DisplaySnapshot {
+            revision: self.revision,
+            displays: self.displays.clone(),
+            active_display: self.target_display.clone(),
+            focused_display_uuid: self.focused_display_uuid.clone(),
+            fullscreen_states: self.fullscreen_states.clone(),
+        }
+    }
+
+    pub fn displays(&self) -> &[DisplayGeometry] {
+        &self.displays
+    }
+
+    pub fn active_display(&self) -> Option<&DisplayGeometry> {
+        self.target_display.as_ref()
+    }
+
+    pub fn focused_display_uuid(&self) -> Option<&str> {
+        self.focused_display_uuid.as_deref()
+    }
+
+    pub fn fullscreen_states(&self) -> &[DisplayFullscreenState] {
+        &self.fullscreen_states
+    }
+
+    /// Whether the current target display hosts a full-screen Space/window.
+    pub fn is_target_fullscreen(&self) -> bool {
+        let Some(target) = self.target_display.as_ref() else {
+            return false;
+        };
+        self.fullscreen_states.iter().any(|state| {
+            state.is_fullscreen && state.display_uuid.eq_ignore_ascii_case(&target.uuid)
+        })
+    }
+
+    /// Exact compact-pill hover/click-through shape for the target display.
+    pub fn compact_pill_focus_rect(&self, layout: CompactPillLayout) -> Option<Rect> {
+        let display = self
+            .target_display
+            .as_ref()
+            .or_else(|| self.displays.first())?;
+        let geometry = NotchGeometry::from_display(display);
+        Some(display.compact_pill_rect_for_layout(geometry, layout))
+    }
+
+    /// Single-copy ownership inventory: one displays list, one active display, one full-screen
+    /// list.
+    pub const fn inventory(&self) -> DisplayWorldInventory {
+        DisplayWorldInventory {
+            displays_copies: 1,
+            active_display_copies: 1,
+            fullscreen_state_copies: 1,
+        }
+    }
+}
+
 /// Evaluates whether the closed compact pill should be auto-hidden on `active_display_uuid`
 /// according to the user's [`FullscreenAutoHide`] preference.
 pub fn should_auto_hide_for_fullscreen(

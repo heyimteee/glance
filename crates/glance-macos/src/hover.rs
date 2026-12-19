@@ -8,6 +8,7 @@
 
 use glance_core::display::{DisplayGeometry, Rect, appkit_point_to_top_down};
 use glance_core::platform::PlatformEvent;
+use glance_core::presence::{PresenceEvent, PresenceSignal, PresenceState, ShapeSet};
 
 /// Boundary-crossing wake events emitted by the passive top-edge monitor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,35 +38,30 @@ impl EdgeWakeEvent {
 /// Pure, allocation-free boundary-crossing and drag-content filter driving passive edge wakes.
 ///
 /// Separated from AppKit `NSEvent` FFI so every boundary condition, multi-monitor switch,
-/// top-edge clamping rule, and drag-pasteboard filter is exhaustively unit-tested.
+/// top-edge clamping rule, and drag-pasteboard filter is exhaustively unit-tested. All pointer
+/// presence state and containment logic live in [`PresenceState`]; this adapter only converts
+/// display geometry and AppKit coordinates.
 #[derive(Clone, Debug)]
 pub struct PassiveEdgeTracker {
-    wake_rect: Option<Rect>,
-    leave_rect: Option<Rect>,
-    /// Exact compact-pill shape while it is the visible surface. Overrides the notch band.
-    focus_rect: Option<Rect>,
+    presence: PresenceState,
     primary_height: f32,
-    pointer_inside: bool,
-    drag_baseline: Option<isize>,
-    content_drag_active: bool,
-    drag_inside: bool,
+}
+
+fn edge_event_for(signal: PresenceSignal) -> Option<EdgeWakeEvent> {
+    match signal {
+        PresenceSignal::None => None,
+        PresenceSignal::Entered => Some(EdgeWakeEvent::PointerEntered),
+        PresenceSignal::Left => Some(EdgeWakeEvent::PointerLeft),
+        PresenceSignal::DragEntered => Some(EdgeWakeEvent::DragEntered),
+        PresenceSignal::DragLeft => Some(EdgeWakeEvent::DragLeft),
+    }
 }
 
 impl PassiveEdgeTracker {
-    /// Small upward tolerance (pt) above `frame.y` so AppKit sub-pixel top-edge cursor
-    /// clamping (`NSEvent::mouseLocation().y >= primary_height`) never misses entry.
-    const TOP_EDGE_TOLERANCE: f32 = 1.0;
-
     pub fn new(displays: &[DisplayGeometry], target_display_id: Option<u32>) -> Self {
         let mut tracker = Self {
-            wake_rect: None,
-            leave_rect: None,
-            focus_rect: None,
+            presence: PresenceState::new(),
             primary_height: 0.0,
-            pointer_inside: false,
-            drag_baseline: None,
-            content_drag_active: false,
-            drag_inside: false,
         };
         tracker.set_displays(displays, target_display_id);
         tracker
@@ -86,41 +82,53 @@ impl PassiveEdgeTracker {
                 .or_else(|| displays.first()),
         };
 
-        let next_rect = active.map(DisplayGeometry::top_edge_wake_rect);
+        let next_wake = active.map(DisplayGeometry::top_edge_wake_rect);
         let next_leave = active.map(DisplayGeometry::top_edge_hysteresis_rect);
         // A screen-parameter notification that does not move the target display must not drop
-        // the compact pill's focus rect: the machine only re-pushes it when the target changed,
-        // so clearing it here would leave the pill's wings dead until the pill changed phase
-        // (07-F2). Only a genuinely retargeted geometry invalidates the pill shape.
-        let target_changed = next_rect != self.wake_rect || next_leave != self.leave_rect;
+        // the compact pill's focus rect or the pointer state. Only a genuinely retargeted
+        // geometry invalidates the pill shape and silently resets pointer/drag containment.
+        let shapes = self.presence.shapes();
+        let target_changed = next_wake != shapes.wake || next_leave != shapes.leave;
         self.primary_height = next_primary_height;
         if target_changed {
-            self.focus_rect = None;
-            self.wake_rect = next_rect;
-            self.leave_rect = next_leave;
-            self.pointer_inside = false;
-            self.drag_inside = false;
+            // Clear focus explicitly; `ShapesChanged` otherwise preserves it.
+            self.presence.set_focus(None);
+            self.presence.step(PresenceEvent::ShapesChanged(ShapeSet {
+                wake: next_wake,
+                leave: next_leave,
+                focus: None,
+            }));
         }
     }
 
     pub const fn wake_rect(&self) -> Option<Rect> {
-        self.wake_rect
+        self.presence.shapes().wake
     }
 
     /// The compact pill's exact input shape, or `None` when the notch band owns the pointer.
     pub const fn focus_rect(&self) -> Option<Rect> {
-        self.focus_rect
+        self.presence.shapes().focus
     }
 
     /// Replaces the passive hover shape. `Some` covers the whole visible compact pill (both
     /// wings), so hovering a wing expands exactly like hovering the notch core.
     pub fn set_focus_rect(&mut self, focus: Option<Rect>) {
-        self.focus_rect = focus;
+        match focus {
+            Some(focus) => {
+                let shapes = self.presence.shapes();
+                self.presence.step(PresenceEvent::ShapesChanged(ShapeSet {
+                    wake: shapes.wake,
+                    leave: shapes.leave,
+                    focus: Some(focus),
+                }));
+            }
+            None => self.presence.set_focus(None),
+        }
     }
 
     /// Inset band the pointer must leave once it is already inside the wake zone.
     pub const fn leave_rect(&self) -> Option<Rect> {
-        self.leave_rect
+        self.presence.shapes().leave
     }
 
     pub const fn primary_height(&self) -> f32 {
@@ -129,7 +137,7 @@ impl PassiveEdgeTracker {
 
     /// Whether the last sample was inside the active wake/focus shape.
     pub const fn pointer_inside(&self) -> bool {
-        self.pointer_inside
+        self.presence.inside()
     }
 
     /// Synchronizes initial inside/outside state from the current top-down pointer position
@@ -139,11 +147,7 @@ impl PassiveEdgeTracker {
     /// one) can be debounced rather than firing instantly; a deliberate dismissal still
     /// requires leaving the wake zone first.
     pub fn sync_initial_pointer_top_down(&mut self, x: f32, y: f32) -> bool {
-        self.pointer_inside = self.contains_point(x, y, false);
-        self.drag_baseline = None;
-        self.content_drag_active = false;
-        self.drag_inside = false;
-        self.pointer_inside
+        self.presence.sync_initial_pointer(x, y)
     }
 
     /// AppKit bottom-up variant of [`Self::sync_initial_pointer_top_down`].
@@ -156,24 +160,14 @@ impl PassiveEdgeTracker {
     /// drag. Returns whether the pointer is inside the active shape.
     pub fn sync_focus_pointer_appkit(&mut self, x: f32, y: f32) -> bool {
         let (tx, ty) = appkit_point_to_top_down(self.primary_height, x, y);
-        self.pointer_inside = self.contains_point(tx, ty, false);
-        self.pointer_inside
+        self.presence.sync_pointer(tx, ty)
     }
 
     /// Processes a passive `MouseMoved` sample in top-down screen points.
     ///
     /// Returns `Some` strictly on `outside -> inside` or `inside -> outside` crossings.
     pub fn on_mouse_moved_top_down(&mut self, x: f32, y: f32) -> Option<EdgeWakeEvent> {
-        let inside = self.contains_point(x, y, self.pointer_inside);
-        if inside == self.pointer_inside {
-            return None;
-        }
-        self.pointer_inside = inside;
-        Some(if inside {
-            EdgeWakeEvent::PointerEntered
-        } else {
-            EdgeWakeEvent::PointerLeft
-        })
+        edge_event_for(self.presence.step(PresenceEvent::Moved { x, y }))
     }
 
     /// Processes a passive `MouseMoved` sample in AppKit bottom-up coordinates.
@@ -186,15 +180,14 @@ impl PassiveEdgeTracker {
     /// `PointerEntered` while the cursor is already parked on the pill is what makes a
     /// click without prior movement reach Glance.
     pub fn recheck_focus_appkit(&mut self, x: f32, y: f32) -> Option<EdgeWakeEvent> {
-        self.pointer_inside = false;
-        self.on_mouse_moved_appkit(x, y)
+        let (tx, ty) = appkit_point_to_top_down(self.primary_height, x, y);
+        edge_event_for(self.presence.recheck_pointer(tx, ty))
     }
 
     /// Snapshots `NSPasteboardNameDrag.changeCount()` at `LeftMouseDown`.
     pub fn on_left_mouse_down(&mut self, drag_change_count: isize) {
-        self.drag_baseline = Some(drag_change_count);
-        self.content_drag_active = false;
-        self.drag_inside = false;
+        self.presence
+            .step(PresenceEvent::LeftMouseDown { drag_change_count });
     }
 
     /// Processes a `LeftMouseDragged` event in top-down screen points.
@@ -209,30 +202,17 @@ impl PassiveEdgeTracker {
         drag_change_count: isize,
         has_valid_drag_types: impl FnOnce() -> bool,
     ) -> Option<EdgeWakeEvent> {
-        if !self.content_drag_active {
-            let baseline = self.drag_baseline?;
-            if drag_change_count == baseline {
-                return None;
-            }
-            if has_valid_drag_types() {
-                self.content_drag_active = true;
-            } else {
-                // Unsupported drag payload for this drag session; avoid re-querying until mouse-up.
-                self.drag_baseline = Some(drag_change_count);
-                return None;
-            }
-        }
-
-        let inside = self.contains_point(x, y, self.drag_inside);
-        if inside == self.drag_inside {
-            return None;
-        }
-        self.drag_inside = inside;
-        Some(if inside {
-            EdgeWakeEvent::DragEntered
+        let has_valid_drag_types = if self.presence.should_query_drag_types(drag_change_count) {
+            has_valid_drag_types()
         } else {
-            EdgeWakeEvent::DragLeft
-        })
+            false
+        };
+        edge_event_for(self.presence.step(PresenceEvent::LeftMouseDragged {
+            x,
+            y,
+            drag_change_count,
+            has_valid_drag_types,
+        }))
     }
 
     /// AppKit bottom-up variant of [`Self::on_left_mouse_dragged_top_down`].
@@ -249,37 +229,7 @@ impl PassiveEdgeTracker {
 
     /// Resets drag tracking on `LeftMouseUp`, emitting `DragLeft` if the drag ended inside.
     pub fn on_left_mouse_up(&mut self) -> Option<EdgeWakeEvent> {
-        self.drag_baseline = None;
-        self.content_drag_active = false;
-        if self.drag_inside {
-            self.drag_inside = false;
-            Some(EdgeWakeEvent::DragLeft)
-        } else {
-            None
-        }
-    }
-
-    fn contains_point(&self, x: f32, y: f32, already_inside: bool) -> bool {
-        let rect = if let Some(focus) = self.focus_rect {
-            let extra = if already_inside { 4.0 } else { 2.0 };
-            Some(Rect::new(
-                focus.x - extra,
-                focus.y,
-                focus.width + 2.0 * extra,
-                focus.height + extra,
-            ))
-        } else if already_inside {
-            self.leave_rect
-        } else {
-            self.wake_rect
-        };
-        let Some(rect) = rect else {
-            return false;
-        };
-        x >= rect.x
-            && x < rect.x + rect.width
-            && y >= rect.y - Self::TOP_EDGE_TOLERANCE
-            && y < rect.y + rect.height
+        edge_event_for(self.presence.step(PresenceEvent::LeftMouseUp))
     }
 }
 
