@@ -296,7 +296,7 @@ func scenarioCLI() throws {
             // another app back in front before the next real-path scenario.
             runner.prepareForNextChainedScenario()
             _ = scenarioNamed(scenario, runner)
-            let required = scenarioPaths[scenario] ?? []
+            let required = declaredPaths(scenario)
             let missing = required.subtracting(runner.paths)
             runner.check("declared_paths_exercised", missing.isEmpty,
                          ["missing": missing.map { $0.rawValue },
@@ -321,7 +321,7 @@ func scenarioCLI() throws {
     let known = scenarioNamed(name, runner)
     if !known { throw fail("unknown scenario: \(name)") }
 
-    let required = scenarioPaths[name] ?? []
+    let required = declaredPaths(name)
     let missing = required.subtracting(runner.paths)
     runner.check("declared_paths_exercised", missing.isEmpty,
                  ["missing": missing.map { $0.rawValue },

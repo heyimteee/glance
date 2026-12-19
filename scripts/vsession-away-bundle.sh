@@ -156,7 +156,7 @@ env GLANCE_DATA_DIR="$DATA" GLANCE_REAL_INPUT_APP="$FIXED" \
     GLANCE_REAL_INPUT_PEER_APP="$PEER" \
     GLANCE_REAL_INPUT_BUNDLE_ID="$BID" GLANCE_REAL_INPUT_BUILD_ID="$BUILD_ID" \
     "$GATE" --user-approved-away "$APPROVAL" "$RUNS" > "$OUT/real-current.txt" 2>&1 || CURRENT_RC=$?
-cp /tmp/opencode/glance-real-input-report.txt "$OUT/real-current-report.txt" 2>/dev/null || true
+cp ${GLANCE_TMP_ROOT:-/tmp/opencode}/glance-real-input-report.txt "$OUT/real-current-report.txt" 2>/dev/null || true
 grep "REAL_SUMMARY" "$OUT/real-current.txt" | tee -a "$LOG" || true
 if [ "$CURRENT_RC" -ne 0 ]; then
     echo "ABORT: current real-cursor gate exited $CURRENT_RC" | tee -a "$LOG"
@@ -218,7 +218,7 @@ PY
         "$GATE" --user-approved-away "$APPROVAL" "$REG154_RUNS" > "$OUT/real-reg154.txt" 2>&1 || REG154_RC=$?
     printf 'REG154_APP path=%s bundle=%s sha256=%s commit=%s\n' \
         "$OLD_APP" "$OLD_BID" "$OLD_ID" "$OLD_COMMIT" >> "$OUT/real-reg154.txt"
-    cp /tmp/opencode/glance-real-input-report.txt "$OUT/real-reg154-report.txt" 2>/dev/null || true
+    cp ${GLANCE_TMP_ROOT:-/tmp/opencode}/glance-real-input-report.txt "$OUT/real-reg154-report.txt" 2>/dev/null || true
     grep "REAL_SUMMARY" "$OUT/real-reg154.txt" | tee -a "$LOG" || true
     python3 - "$OUT" <<'PY'
 import re, sys

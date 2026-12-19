@@ -1,7 +1,7 @@
 use glance_core::config::CompactPillLayout;
 use glance_core::display::{
-    DisplayGeometry, NotchDimensions, NotchGeometry, Rect, appkit_point_to_top_down,
-    appkit_rect_to_top_down,
+    DisplayGeometry, NotchDimensions, NotchGeometry, Rect, SimulatedNotch,
+    appkit_point_to_top_down, appkit_rect_to_top_down,
 };
 
 #[test]
@@ -307,4 +307,80 @@ fn compact_pill_layout_full_and_none_keep_the_shipped_460_pt_pill_and_minimal_is
         (wide_minimal.core_width - wide.width) * 0.5,
         NotchDimensions::COMPACT_MINIMAL_WING_WIDTH
     );
+}
+
+fn virtual_stage_display() -> DisplayGeometry {
+    DisplayGeometry {
+        uuid: "stage-virtual".into(),
+        display_id: 7,
+        name: Some(" (AirPlay)".into()),
+        frame: Rect::new(0.0, 0.0, 1800.0, 1169.0),
+        visible_frame: Rect::new(0.0, 30.0, 1800.0, 1139.0),
+        scale: 2.0,
+        safe_area_top: 0.0,
+        aux_top_left_width: 0.0,
+        aux_top_right_width: 0.0,
+        is_primary: true,
+    }
+}
+
+#[test]
+fn simulated_notch_parses_the_built_in_panel_metrics() {
+    assert_eq!(
+        SimulatedNotch::parse("38,790,790"),
+        Some(SimulatedNotch {
+            safe_area_top: 38.0,
+            aux_top_left_width: 790.0,
+            aux_top_right_width: 790.0
+        })
+    );
+    assert_eq!(
+        SimulatedNotch::parse(" 38 , 790 ,790 ").map(|s| s.safe_area_top),
+        Some(38.0)
+    );
+    for bad in [
+        "",
+        "38",
+        "38,790",
+        "38,790,790,1",
+        "0,790,790",
+        "-38,790,790",
+        "a,b,c",
+        "NaN,790,790",
+        "inf,790,790",
+    ] {
+        assert_eq!(SimulatedNotch::parse(bad), None, "{bad:?}");
+    }
+}
+
+#[test]
+fn simulated_notch_on_a_virtual_display_resolves_the_real_panel_geometry() {
+    let mut display = virtual_stage_display();
+    let fallback = NotchGeometry::from_display(&display);
+    assert!(!fallback.has_hardware_notch);
+    assert_eq!(fallback.width, NotchGeometry::DEFAULT_FALLBACK_WIDTH);
+
+    let Some(sim) = SimulatedNotch::parse("38,790,790") else {
+        panic!("the built-in panel metrics must parse");
+    };
+    assert!(sim.apply(&mut display));
+    let notch = NotchGeometry::from_display(&display);
+    assert!(notch.has_hardware_notch);
+    // 1800 - 790 - 790 + 4 pt bezel padding, exactly what the real 14" panel resolves to.
+    assert_eq!(notch.width, 224.0);
+    assert_eq!(notch.height, 38.0);
+}
+
+#[test]
+fn simulated_notch_never_overrides_a_real_hardware_notch() {
+    let mut real = virtual_stage_display();
+    real.safe_area_top = 38.0;
+    real.aux_top_left_width = 657.0;
+    real.aux_top_right_width = 657.0;
+    let Some(sim) = SimulatedNotch::parse("50,100,100") else {
+        panic!("valid metrics must parse");
+    };
+    assert!(!sim.apply(&mut real));
+    assert_eq!(real.safe_area_top, 38.0);
+    assert_eq!(real.aux_top_left_width, 657.0);
 }

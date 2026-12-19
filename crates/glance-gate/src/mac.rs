@@ -105,7 +105,32 @@ pub fn parse_screen_lock(output: Option<&str>) -> bool {
     !(value.starts_with("No") || value.starts_with("<false/>"))
 }
 
+/// The lock state of one account's own session, from `ioreg -n Root -d 1`'s `IOConsoleUsers`
+/// (one dictionary per logged-in session). A Stage host judges its own hidden session, not the
+/// console's. A missing session or unreadable output is locked.
+pub fn parse_session_lock(output: Option<&str>, uid: u32) -> bool {
+    let Some(output) = output else {
+        return true;
+    };
+    let Some(users) = output.find("IOConsoleUsers").map(|index| &output[index..]) else {
+        return true;
+    };
+    let needle = format!("\"kCGSSessionUserIDKey\"={uid}");
+    for session in users.split('{').skip(1) {
+        let session = session.split('}').next().unwrap_or_default();
+        let ours = session.split(',').any(|field| field.trim() == needle);
+        if ours {
+            return parse_screen_lock(Some(&format!("IOConsoleUsers {session}")));
+        }
+    }
+    true
+}
+
 pub struct SystemGuard {
+    /// A Stage host (a hidden test account, `GLANCE_STAGE=1`): the console user's Discord,
+    /// devices, screen lock, playing video and HID input are another session's and cannot be
+    /// disturbed by this one, so visible/away samples judge only this session's own lock.
+    stage_host: bool,
     root: PathBuf,
     watcher_dir: PathBuf,
     ps: PathBuf,
@@ -136,6 +161,7 @@ impl SystemGuard {
             std::process::id()
         ));
         Self {
+            stage_host: crate::plan::HostProfile::detect() == crate::plan::HostProfile::Stage,
             root,
             watcher_dir,
             ps: PathBuf::from("/bin/ps"),
@@ -185,6 +211,21 @@ impl SystemGuard {
             return Err(GuardError::new("unrecognized pmset output"));
         }
         Ok(parse_assertions(Some(&text)))
+    }
+
+    fn own_session_locked(&self) -> Result<bool, GuardError> {
+        let output = bounded_output(&self.ioreg.to_string_lossy(), &["-n", "Root", "-d", "1"])
+            .map_err(GuardError::new)?;
+        if !output.status.success() {
+            return Err(GuardError::new("ioreg failed"));
+        }
+        #[allow(unsafe_code)]
+        // SAFETY: getuid has no preconditions and cannot fail.
+        let uid = unsafe { libc::getuid() };
+        Ok(parse_session_lock(
+            Some(&String::from_utf8_lossy(&output.stdout)),
+            uid,
+        ))
     }
 
     fn screen_locked(&self) -> Result<bool, GuardError> {
@@ -307,7 +348,8 @@ impl SystemGuard {
         let stop = self.watcher_dir.join("STOP");
         std::fs::write(&stop, b"stop\n")
             .map_err(|error| GuardError::new(format!("write {}: {error}", stop.display())))?;
-        let pid = std::fs::read_to_string(self.watcher_dir.join("watch.pid"))
+        let pid_file = self.watcher_dir.join("watch.pid");
+        let pid = std::fs::read_to_string(&pid_file)
             .ok()
             .and_then(|text| text.trim().parse::<i32>().ok());
         let Some(pid) = pid else {
@@ -315,6 +357,18 @@ impl SystemGuard {
         };
         for _ in 0..20 {
             if !pid_alive(pid) {
+                // Remove the gone watcher's pid file: a stale pid could later match an unrelated
+                // process reusing that macOS PID while visible stages run.
+                match std::fs::remove_file(&pid_file) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(GuardError::new(format!(
+                            "remove {}: {error}",
+                            pid_file.display()
+                        )));
+                    }
+                }
                 return Ok(());
             }
             std::thread::sleep(std::time::Duration::from_millis(500));
@@ -345,8 +399,11 @@ impl SystemGuard {
             return Ok(());
         }
         let watcher = self.watcher_dir.join("hidden-watch");
+        // The watcher outlives this run: start it in its own directory so it never pins the
+        // checkout it was started from (a checkout replace must not orphan its cwd).
         let child = Command::new(&watcher)
             .args(["--interval", "0.1", "--seconds", "43200"])
+            .current_dir(&self.watcher_dir)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .stdin(Stdio::null())
@@ -391,6 +448,23 @@ impl Guard for SystemGuard {
 
     fn sample(&mut self, sample: GuardSample) -> Result<GuardSnapshot, GuardError> {
         let watcher = self.watcher();
+        if self.stage_host
+            && matches!(
+                sample,
+                GuardSample::AwayStart | GuardSample::VisibleStart | GuardSample::Visible
+            )
+        {
+            return Ok(GuardSnapshot {
+                discord_process: None,
+                microphone: DeviceUse::Idle,
+                camera: DeviceUse::Idle,
+                screen_locked: self.own_session_locked()?,
+                video_playing: false,
+                real_input_since_last: false,
+                hidden_watcher: watcher,
+                hid_idle: None,
+            });
+        }
         match sample {
             GuardSample::HiddenWatch => Ok(GuardSnapshot {
                 discord_process: None,
@@ -469,6 +543,20 @@ impl Guard for SystemGuard {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_stage_session_lock_is_read_from_its_own_console_users_entry() {
+        let two = r#"+-o Root  <class IORegistryEntry>
+    "IOConsoleLocked" = No
+    "IOConsoleUsers" = ({"kCGSSessionOnConsoleKey"=No,"kCGSSessionUserNameKey"="glance-stage","kCGSSessionUserIDKey"=502,"CGSSessionScreenIsLocked"=Yes},{"kCGSSessionOnConsoleKey"=Yes,"kCGSSessionUserNameKey"="tristan","kCGSSessionUserIDKey"=501})"#;
+        assert!(super::parse_session_lock(Some(two), 502));
+        assert!(!super::parse_session_lock(Some(two), 501));
+        assert!(
+            super::parse_session_lock(Some(two), 503),
+            "a missing session is locked"
+        );
+        assert!(super::parse_session_lock(None, 502));
+    }
+
     use super::*;
     use std::time::{Duration, Instant};
 

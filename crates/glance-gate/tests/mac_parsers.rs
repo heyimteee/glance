@@ -277,6 +277,7 @@ fn the_hidden_watcher_stops_on_stop_and_comes_back_on_restart() {
         .with_commands(&safe.ps, &safe.pmset, &safe.ioreg);
     guard.stop_watcher().expect("stop");
     assert!(dir.join("STOP").exists());
+    assert!(!dir.join("watch.pid").exists());
     assert_ne!(
         glance_gate::mac::watcher_health(&dir),
         glance_gate::guard::WatcherHealth::Healthy
@@ -440,7 +441,20 @@ fn a_running_detector_keeps_its_watch_file_until_it_exits() {
     let second = watch_dir.join("second.jsonl");
     let mut guard = glance_gate::mac::SystemGuard::with_watcher_dir(dir.clone(), dir.clone())
         .with_commands(&safe.ps, &safe.pmset, &safe.ioreg);
-    guard.start_user_input(&first).expect("first detector");
+    // The fake detector was written a moment ago: under a parallel test run another thread's
+    // fork can still hold its write handle, and exec then fails with ETXTBSY (os error 26). Retry
+    // only that, briefly; any other error still fails the test.
+    let mut started = guard.start_user_input(&first);
+    for _ in 0..20 {
+        match &started {
+            Err(error) if error.to_string().contains("os error 26") => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                started = guard.start_user_input(&first);
+            }
+            _ => break,
+        }
+    }
+    started.expect("first detector");
     assert_eq!(guard.user_input_watch(), Some(first.as_path()));
     guard
         .start_user_input(&second)

@@ -166,6 +166,8 @@ static BOOL vp_command(NSString *line, NSDictionary **result) {
         out[@"result"] = @{ @"pressed": @(vp_ax_press(needle)) };
     } else if ([verb isEqualToString:@"ax-hit"] && tokens.count >= 3) {
         out[@"result"] = vp_ax_hit([tokens[1] doubleValue], [tokens[2] doubleValue]);
+    } else if ([verb isEqualToString:@"status-press"]) {
+        out[@"result"] = @{ @"pressed": @(vp_status_press()) };
     } else if ([verb isEqualToString:@"menu-action"] && tokens.count >= 2) {
         NSString *needle = [[tokens subarrayWithRange:NSMakeRange(1, tokens.count - 1)]
             componentsJoinedByString:@" "];
@@ -238,6 +240,22 @@ static BOOL vp_command(NSString *line, NSDictionary **result) {
         uint32_t wid = (uint32_t)[tokens[1] longLongValue];
         if (gSky.get_tags) gSky.get_tags(gSky.main_cid(), wid, tags, 64);
         out[@"result"] = @{ @"window": @(wid), @"tags0": @(tags[0]), @"tags1": @(tags[1]) };
+    } else if ([verb isEqualToString:@"inject-cg"] && tokens.count >= 3) {
+        // In-process delivery for off-console (Stage) sessions: the driver serialises the exact
+        // CGEvent it would have posted with CGEventPostToPid, plus its source tag (serialisation
+        // does not keep kCGEventSourceUserData).
+        int64_t tag = [tokens[1] longLongValue];
+        NSData *data = [[NSData alloc] initWithBase64EncodedString:tokens[2] options:0];
+        CGEventRef event = data ? CGEventCreateFromData(NULL, (__bridge CFDataRef)data) : NULL;
+        if (event) {
+            BOOL posted = vp_inject_event(event, tag);
+            out[@"result"] = @{ @"type": @(CGEventGetType(event)), @"posted": @(posted) };
+            ok = posted;
+            CFRelease(event);
+        } else {
+            ok = NO;
+            out[@"error"] = @"bad_event_data";
+        }
     } else if ([verb isEqualToString:@"windows"]) {
         NSMutableArray *windows = [NSMutableArray array];
         for (NSWindow *window in NSApp.windows) {
@@ -290,7 +308,14 @@ void vp_commands_install(void) {
                 NSString *line = [[NSString stringWithUTF8String:buffer]
                     stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
                 if (!line.length) continue;
-                dispatch_sync(dispatch_get_main_queue(), ^{ vp_command_line(line); });
+                // Injected input must not wait for the main thread: a modal menu tracking loop
+                // holds it until exactly these events arrive. Everything else runs on main.
+                if ([line rangeOfString:@" inject-cg "].location != NSNotFound ||
+                    [line hasPrefix:@"inject-cg "]) {
+                    vp_command_line(line);
+                } else {
+                    dispatch_sync(dispatch_get_main_queue(), ^{ vp_command_line(line); });
+                }
             }
             fclose(file);
         }

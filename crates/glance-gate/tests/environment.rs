@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use glance_gate::environment::stage_environment;
+use glance_gate::environment::{self, stage_environment};
 
 fn map(entries: &[(&str, &str)]) -> BTreeMap<String, String> {
     entries
@@ -158,4 +158,43 @@ fn only_the_allowlist_and_declared_values_are_passed() {
         "nothing in the gate needs SSH; do not pass an agent socket"
     );
     assert_eq!(environment.values.get("RANDOM_PARENT_VALUE"), None);
+}
+
+#[test]
+fn the_stage_host_description_reaches_every_stage_and_is_keyed() {
+    // A Stage host (hidden macOS test session) needs in-process input and a simulated notch in
+    // every hidden stage, and those values change what a stage observes.
+    for name in ["GLANCE_STAGE", "VSESSION_INJECT", "GLANCE_SIMULATED_NOTCH"] {
+        assert!(
+            environment::is_allowlisted(name),
+            "{name} must pass through"
+        );
+        assert!(environment::is_keyed(name), "{name} must be a key input");
+    }
+    let parent = map(&[
+        ("GLANCE_STAGE", "1"),
+        ("VSESSION_INJECT", "inproc"),
+        ("GLANCE_SIMULATED_NOTCH", "38,790,790"),
+        ("GLANCE_SECRET", "leak"),
+    ]);
+    let environment = environment::stage_environment(&parent, &BTreeMap::new());
+    assert_eq!(
+        environment
+            .values
+            .get("VSESSION_INJECT")
+            .map(String::as_str),
+        Some("inproc")
+    );
+    assert_eq!(
+        environment
+            .values
+            .get("GLANCE_SIMULATED_NOTCH")
+            .map(String::as_str),
+        Some("38,790,790")
+    );
+    assert_eq!(environment.values.get("GLANCE_SECRET"), None);
+    assert_eq!(
+        environment.dropped,
+        BTreeSet::from(["GLANCE_SECRET".to_owned()])
+    );
 }

@@ -96,7 +96,11 @@ func restoreCursorIfAllowed() {
     savedCursor = nil
     placedCursor = nil
     guard !userReturned, pendingSignal == 0 else { return }
-    CGWarpMouseCursorPosition(cursor)
+    if stageHost {
+        _ = stageInputRun(["move"] + pointArgs(cursor))
+    } else {
+        CGWarpMouseCursorPosition(cursor)
+    }
 }
 
 func restore() {
@@ -173,17 +177,46 @@ func run(_ executable: String, _ arguments: [String]) -> Int32 {
     }
 }
 
+/// A Stage host (GLANCE_STAGE=1) is a hidden test account with no PostEvent grant: its real
+/// click goes through Stage's `stage-input` (genuine HID input over a local Screen Sharing
+/// connection into this session only). Coordinates are top-left global points, like CGEvent's.
+let stageHost = ProcessInfo.processInfo.environment["GLANCE_STAGE"] == "1"
+let stageInput = ProcessInfo.processInfo.environment["GLANCE_STAGE_INPUT"]
+    ?? "/Users/Shared/glance-lab/apps/stage-input"
+
+func stageInputRun(_ actions: [String]) -> Bool {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: stageInput)
+    process.arguments = ["--settle", "1.0"] + actions
+    process.standardOutput = FileHandle.nullDevice
+    do {
+        try process.run()
+        process.waitUntilExit()
+        return process.terminationStatus == 0
+    } catch {
+        return false
+    }
+}
+
+func pointArgs(_ point: CGPoint) -> [String] {
+    [String(Int(point.x.rounded())), String(Int(point.y.rounded()))]
+}
+
+/// Only this account's processes: another macOS session's Discord or Glance (the console user's,
+/// seen from a Stage account) is not disturbed by this one. On the console it is the same set.
+let ownUid = String(getuid())
+
 let token = arg("--user-approved-away") ?? ""
 guard !token.isEmpty, !token.hasPrefix("--") else {
     die("visible order check requires --user-approved-away <token>; idle time never authorizes")
 }
-if run("/usr/bin/pgrep", ["-f", "Discord.app/Contents/MacOS/Discord"]) == 0 {
+if run("/usr/bin/pgrep", ["-U", ownUid, "-f", "Discord.app/Contents/MacOS/Discord"]) == 0 {
     die("refusing to start: a Discord process exists")
 }
-if run("/usr/bin/pgrep", ["-f", "/Applications/Glance.app/Contents/MacOS/Glance"]) == 0 {
+if run("/usr/bin/pgrep", ["-U", ownUid, "-f", "/Applications/Glance.app/Contents/MacOS/Glance"]) == 0 {
     die("refusing to start: the user's production Glance is running; quit it first")
 }
-if !CGPreflightPostEventAccess() {
+if !stageHost && !CGPreflightPostEventAccess() {
     die("refusing to start: no permission to post events for the peer click")
 }
 
@@ -383,11 +416,22 @@ guard let owner = topmost?.pid, owner == peerPid else {
     } ?? "none"
     die("the topmost window at the click point is not our peer (\(detail)); nothing was posted")
 }
-CGWarpMouseCursorPosition(clickPoint)
-placedCursor = clickPoint
-sleepMs(80)
+if stageHost {
+    // One genuine click (move, press, release) in this session; stage-input owns the button, so
+    // no press is left for restore() to release.
+    placedCursor = clickPoint
+    guard stageInputRun(["click"] + pointArgs(clickPoint)) else {
+        dev.terminate()
+        peer.terminate()
+        die("stage-input could not deliver the peer click at \(clickPoint)")
+    }
+} else {
+    CGWarpMouseCursorPosition(clickPoint)
+    placedCursor = clickPoint
+    sleepMs(80)
+}
 let source = CGEventSource(stateID: .hidSystemState)
-for type in [CGEventType.leftMouseDown, .leftMouseUp] {
+for type in [CGEventType.leftMouseDown, .leftMouseUp] where !stageHost {
     guard let event = CGEvent(
         mouseEventSource: source,
         mouseType: type,

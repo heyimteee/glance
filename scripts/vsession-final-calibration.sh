@@ -7,7 +7,7 @@ TOKEN=${1:?token}
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 APP=${FINAL_DEV_APP:-"$HOME/dev/glance-v13/final2/dist/Glance.app"}
 PROD=${FINAL_PROD_APP:-"$HOME/dev/glance-v13/final2/dist/GlanceProduction.app"}
-OUT=${GLANCE_FINAL_OUT:-"/tmp/opencode/final-calibration-$(date +%Y%m%dT%H%M%S)"}
+OUT=${GLANCE_FINAL_OUT:-"${GLANCE_TMP_ROOT:-/tmp/opencode}/final-calibration-$(date +%Y%m%dT%H%M%S)"}
 mkdir -p "$OUT"
 "$ROOT/tools/vsession/dylib/build.sh" >/dev/null 2>&1 || { echo "dylib build failed" >&2; exit 1; }
 "$ROOT/tools/vsession/ctl/build.sh" >/dev/null 2>&1 || { echo "ctl build failed" >&2; exit 1; }
