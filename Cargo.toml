@@ -18,8 +18,6 @@ license = "MIT"
 [workspace.dependencies]
 procwatch = { git = "https://github.com/heyimteee/rune", rev = "da8d46ef3a26fb425c725ff7c49c2ed28ec02193", features = ["release-gauges"] }
 rune = { git = "https://github.com/heyimteee/rune", rev = "da8d46ef3a26fb425c725ff7c49c2ed28ec02193", default-features = false, features = ["metal-backend"] }
-rune-core = { git = "https://github.com/heyimteee/rune", rev = "da8d46ef3a26fb425c725ff7c49c2ed28ec02193" }
-rune-motion = { git = "https://github.com/heyimteee/rune", rev = "da8d46ef3a26fb425c725ff7c49c2ed28ec02193", default-features = false }
 rune-text = { git = "https://github.com/heyimteee/rune", rev = "da8d46ef3a26fb425c725ff7c49c2ed28ec02193", default-features = false }
 
 # Shared macOS FFI crates unified with Rune's objc2 0.6 / 0.3.x graph

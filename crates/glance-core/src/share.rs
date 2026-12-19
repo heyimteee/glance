@@ -9,8 +9,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-use rune_core::machine::Effects;
-
+use crate::effect::Effects;
 use crate::platform::PlatformCommand;
 use crate::shelf::normalize_path;
 

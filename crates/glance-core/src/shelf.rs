@@ -13,11 +13,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rune_core::machine::Effects;
 use serde::{Deserialize, Serialize};
 
 use crate::data_root::{DataRoot, DataRootError};
 use crate::diag::{self, Level};
+use crate::effect::Effects;
 use crate::platform::PlatformCommand;
 
 static SHELF_ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1728,7 +1728,7 @@ impl ThumbnailCache {
     }
 
     /// Total resident RGBA8 bytes currently retained across all cached thumbnails.
-    /// Ready for direct reporting into `procwatch::Gauge` (Ticket #11).
+    /// Ready for direct reporting into the telemetry gauge (Ticket #11).
     pub const fn total_bytes(&self) -> usize {
         self.total_bytes
     }

@@ -1,24 +1,24 @@
 //! Conditional allocation counting (#120, audit 11-F2 / 06-F12).
 //!
-//! The shipped app used to install `procwatch::alloc::Counting` unconditionally, so every
+//! The shipped app used to install a counting global allocator unconditionally, so every
 //! allocation paid several atomic read-modify-writes on shared cache lines to feed one
 //! Settings readout that is almost always closed. This gate replaces it:
 //!
 //! - **OFF (the default, and the state whenever Settings is not showing Memory &
 //!   Performance):** the global allocator in `glance-macos::alloc_gate` delegates straight
 //!   to `std::alloc::System`. The only gate cost is one relaxed load of [`AllocGate::enabled`]
-//!   per call - no `fetch_add`/`fetch_sub`, no `procwatch` accounting.
+//!   per call - no `fetch_add`/`fetch_sub`, no counting-allocator accounting.
 //! - **ON (exactly while Settings is visible on the Memory & Performance tab, or while a
 //!   diagnostic RAII guard holds it):** the wrapper records into signed *session* counters.
 //!
 //! ## The alloc-off / free-on problem, and the session-delta solution
 //!
-//! `procwatch::alloc::Counting` keeps one process-global signed `LIVE` counter: `alloc`
-//! adds, `dealloc` subtracts, unconditionally. Gating it naively corrupts it - an object
+//! The counting allocator keeps one process-global signed `LIVE` counter: `alloc` adds,
+//! `dealloc` subtracts, unconditionally. Gating it naively corrupts it - an object
 //! allocated while counting was OFF and freed while ON subtracts bytes that were never
 //! added (skewing `live`, tags and big-block counts negative), and the mirror case leaks
-//! phantom bytes. The Memory page displays exactly two heap-derived fields from
-//! `procwatch::Snapshot`: `heap.live` (the "Rust Heap" row) and, through
+//! phantom bytes. The Memory page displays exactly two heap-derived fields from the native
+//! process snapshot: `heap.live` (the "Rust Heap" row) and, through
 //! `Snapshot::unaccounted()`, `footprint - heap.live - gauges` (the "OS & Metal Runtime"
 //! row and the "Unaccounted Δ since open" leak signal). Everything else the page shows
 //! (footprint, peak, resident, CPU, fds, artwork/shelf gauges) is counting-independent.
@@ -28,8 +28,8 @@
 //! subtract, and freeing a pre-enable allocation legitimately drives the delta negative -
 //! no unsigned underflow is possible because the counter is `i64`. Absolute heap while the
 //! page is open is `baseline + delta`, where `baseline` is seeded once per session by the
-//! sampler from `malloc_zone_statistics` default-zone `size_in_use` (see
-//! `glance-macos::memory::sample_procwatch_telemetry`): `baseline = zone_live - delta_now`,
+//! sampler from `malloc_zone_statistics` default-zone `size_in_use` (see the telemetry sampler in
+//! `glance-macos::memory`): `baseline = zone_live - delta_now`,
 //! so `baseline + delta_now == zone_live` at the seed instant regardless of what happened
 //! before the gate opened, and afterwards the window tracks Rust allocation traffic
 //! exactly. Non-Rust malloc growth during the session stays in "unaccounted", where the

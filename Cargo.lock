@@ -705,9 +705,6 @@ version = "1.3.5"
 dependencies = [
  "base64",
  "image",
- "procwatch",
- "rune-core",
- "rune-motion",
  "serde",
  "serde_json",
  "toml",
@@ -751,7 +748,6 @@ dependencies = [
  "objc2-quartz-core 0.3.2",
  "objc2-quick-look-thumbnailing",
  "procwatch",
- "rune-core",
  "serde_json",
 ]
 

@@ -7,9 +7,9 @@
 use std::cmp::Ordering;
 use std::time::Duration;
 
-use rune_core::machine::{Attempt, Effects, Seq};
 use serde::{Deserialize, Serialize};
 
+use crate::effect::{Attempt, Effects, Seq};
 use crate::platform::{PlatformCommand, TimerKind};
 
 /// Number of seconds in a nominal 24-hour day.

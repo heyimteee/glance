@@ -10,6 +10,7 @@ use glance_core::calendar::{CalendarAuthStatus, CalendarWeekSnapshot};
 use glance_core::config::{AppConfig, CompactPillLayout};
 use glance_core::display::{DisplayGeometry, NotchDimensions, NotchGeometry, Rect};
 use glance_core::drop::{DropLayout, DropTarget, DropZone};
+use glance_core::effect::{Attempt, Effects};
 use glance_core::machine::{NotchConfig, NotchMachine, NotchPhase, NotchTab};
 use glance_core::media::{DecodedArtwork, MediaCommand, MediaIdentity, MediaTrack};
 use glance_core::media_time::{
@@ -23,10 +24,9 @@ use glance_core::share::{ActiveShareSession, ShareOutcome};
 use glance_core::shelf::{ShelfEntry, ThumbnailImage};
 use glance_core::telemetry::set_shelf_thumbnail_bytes;
 use glance_core::wake::{WakeStage, WakeTrace};
-use rune::machine::{Attempt, Effects};
 use rune::{
-    Cursor, Cx, Drag, El, Key, KeyEvent, Pixels, Spring, Transition, Tx, col, el, hairline, row,
-    spacer, text,
+    Cursor, Cx, Drag, El, Key, KeyEvent, Pixels, Transition, Tx, col, el, hairline, row, spacer,
+    text,
 };
 
 use crate::music::{
@@ -1783,7 +1783,7 @@ pub fn view(state: &NotchShellState, cx: &mut Cx<NotchShellState>) -> El {
     let top_r = dims.top_corner_radius;
     let bottom_r = dims.bottom_corner_radius;
     let shell_spring = if park_settle.is_some() {
-        Spring::NONE
+        glance_core::motion::Spring::NONE
     } else if collapsing {
         motion.notch_exit
     } else if expanded {
@@ -1791,6 +1791,7 @@ pub fn view(state: &NotchShellState, cx: &mut Cx<NotchShellState>) -> El {
     } else {
         motion.compact_pill
     };
+    let shell_spring = crate::to_rune_spring(shell_spring);
 
     let left_shoulder = icons::icon(&icons::NOTCH_SHOULDER_LEFT, top_r, theme::NOTCH_BLACK)
         .key(KEY_NOTCH_SHOULDER_LEFT)
@@ -1964,7 +1965,7 @@ fn tab_button(spec: &TabSpec, active: bool, count: usize, motion: MotionSpec) ->
                 .h(1.0)
                 .fill(theme::notch::accent())
                 .matched(KEY_TAB_ACTIVE_UNDERLINE)
-                .motion(motion.tab_capsule)
+                .motion(crate::to_rune_spring(motion.tab_capsule))
                 .transition(Transition::none()),
         );
     }
@@ -2006,7 +2007,7 @@ fn expanded_body_frame(
         .w(target.core_width)
         .h(target.height)
         .offset(0.0, reveal_offset)
-        .offset_motion(motion.content_reveal)
+        .offset_motion(crate::to_rune_spring(motion.content_reveal))
         .transition(Transition::none())
         .child(body);
     if expanded_opacity < 1.0 {
@@ -2067,7 +2068,7 @@ fn expanded_body(state: &NotchShellState, motion: MotionSpec) -> El {
         .size(20.0, 20.0)
         .radius(4.0)
         .hover(theme::notch::ink_primary().alpha(0.06))
-        .motion(motion.control)
+        .motion(crate::to_rune_spring(motion.control))
         .press_scale(0.94)
         .cursor(Cursor::Pointer)
         .center()
@@ -2086,7 +2087,7 @@ fn expanded_body(state: &NotchShellState, motion: MotionSpec) -> El {
         .px(2.0)
         .radius(3.0)
         .hover(theme::notch::ink_primary().alpha(0.06))
-        .motion(motion.control)
+        .motion(crate::to_rune_spring(motion.control))
         .press_scale(0.94)
         .cursor(Cursor::Pointer)
         .center()
@@ -2142,7 +2143,7 @@ fn expanded_body(state: &NotchShellState, motion: MotionSpec) -> El {
         .key("notch-expanded-inner")
         .w_full()
         .h_full()
-        .motion(motion.content_reveal)
+        .motion(crate::to_rune_spring(motion.content_reveal))
         .px(DropLayout::CONTENT_PADDING)
         .pt(DropLayout::INNER_TOP_PADDING)
         .pb(DropLayout::INNER_BOTTOM_PADDING)

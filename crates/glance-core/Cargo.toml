@@ -18,9 +18,6 @@ toml = { workspace = true }
 [dependencies]
 base64 = { workspace = true }
 image = { workspace = true }
-procwatch = { workspace = true }
-rune-core = { workspace = true }
-rune-motion = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 toml = { workspace = true }

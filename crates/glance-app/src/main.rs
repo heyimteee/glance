@@ -25,9 +25,26 @@ use std::time::{Duration, Instant};
 
 #[cfg(all(feature = "harness", target_os = "macos"))]
 mod harness_socket;
+// The hidden-gate guard's live consumer is `glance-macos/tests/settings_interaction_live.rs`.
+#[allow(dead_code)]
+mod hidden_gate;
 mod live_e2e;
 
 static RELEASE_GATE_FAILED: AtomicBool = AtomicBool::new(false);
+
+static ARTWORK_RGBA_GAUGE: procwatch::Gauge =
+    procwatch::Gauge::new(glance_core::telemetry::GAUGE_ARTWORK_RGBA);
+static SHELF_THUMBNAILS_GAUGE: procwatch::Gauge =
+    procwatch::Gauge::new(glance_core::telemetry::GAUGE_SHELF_THUMBNAILS);
+
+/// Mirrors the pure `glance-core` cache gauges into `procwatch` for the Settings telemetry view.
+fn forward_gauge_to_procwatch(name: &'static str, bytes: usize) {
+    match name {
+        glance_core::telemetry::GAUGE_ARTWORK_RGBA => ARTWORK_RGBA_GAUGE.set(bytes),
+        glance_core::telemetry::GAUGE_SHELF_THUMBNAILS => SHELF_THUMBNAILS_GAUGE.set(bytes),
+        _ => {}
+    }
+}
 
 /// Explicit key requests that reached the native overlay. The background gate requires zero.
 static FORWARDED_KEY_REQUESTS: AtomicU64 = AtomicU64::new(0);
@@ -8687,6 +8704,7 @@ fn try_spawn_share_helper(
 }
 
 fn main() {
+    glance_core::telemetry::install_gauge_sink(forward_gauge_to_procwatch);
     // #184 delimited: ephemeral share-helper mode first, before identity, the diagnostic
     // log, Rune/Metal, the overlay, tray, media, calendar, or Shelf exist in this process.
     if glance_core::share_helper::args_contain_share_helper(std::env::args_os()) {

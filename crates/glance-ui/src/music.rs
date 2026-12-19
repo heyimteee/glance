@@ -570,7 +570,9 @@ pub fn compact_pill_view(state: &NotchShellState) -> El {
             SPECTRUM_HEIGHT,
         )
         .live_opacity(&visuals.compact_left_opacity)
-        .motion(state.motion_spec_for(state.reduced_motion()).media_spectrum)
+        .motion(crate::to_rune_spring(
+            state.motion_spec_for(state.reduced_motion()).media_spectrum,
+        ))
         .on_layout_tx(|s: &mut NotchShellState, rect: [f32; 4], tx| {
             s.set_compact_spectrum_layout(rect, tx);
         });

@@ -8,7 +8,6 @@
 
 use std::hash::{Hash, Hasher};
 
-use rune_motion::Spring;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// Lowest supported animation-speed multiplier (`Calm`).
@@ -162,6 +161,43 @@ impl<'de> Deserialize<'de> for MotionSpeed {
     {
         f32::deserialize(deserializer).map(Self::new)
     }
+}
+
+/// A critically/under/over-damped spring with mass 1, described by perceptual duration and
+/// bounce.
+///
+/// `Spring::new(duration, bounce)` maps exactly like SwiftUI's `Spring(duration:bounce:)`:
+///
+/// ```text
+/// ω = 2π / duration          stiffness k = ω²   (mass 1)
+/// ζ = 1 − bounce             (bounce ≥ 0)       damping   c = 2ζω
+/// ζ = 1 / (1 + bounce)       (bounce < 0, overdamped)
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Spring {
+    /// Perceptual duration in seconds (the undamped period).
+    pub duration: f32,
+    /// −1 < bounce < 1. 0 is critically damped, > 0 overshoots, < 0 is overdamped.
+    pub bounce: f32,
+}
+
+impl Spring {
+    /// `Spring(duration:bounce:)`. Panics (also in `const` contexts) on a non-positive duration
+    /// or a bounce outside (−1, 1).
+    pub const fn new(duration: f32, bounce: f32) -> Spring {
+        assert!(
+            duration > 0.0 && duration < 1e4,
+            "spring duration must be positive seconds"
+        );
+        assert!(
+            bounce > -1.0 && bounce < 1.0,
+            "spring bounce must be in (-1, 1)"
+        );
+        Spring { duration, bounce }
+    }
+
+    /// No motion: enters and leaves in the frame it starts.
+    pub const NONE: Spring = Spring::new(1e-6, 0.0);
 }
 
 /// Every named spring and duration in Glance's motion language.

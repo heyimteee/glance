@@ -2,7 +2,7 @@
 //! durations together; Reduce Motion replaces travel with instant/short feedback.
 
 use glance_core::motion::{
-    MOTION_SPEED_MAX, MOTION_SPEED_MIN, MotionSpec, MotionSpeed, MotionSpeedTier,
+    MOTION_SPEED_MAX, MOTION_SPEED_MIN, MotionSpec, MotionSpeed, MotionSpeedTier, Spring,
 };
 
 fn approx(actual: f64, expected: f64) {
@@ -161,11 +161,11 @@ fn reduce_motion_removes_large_travel_and_keeps_short_controls() {
 
     assert!(reduced.is_reduced());
     assert!(!reduced.speed_control_enabled());
-    assert_eq!(reduced.notch_enter, rune_motion::Spring::NONE);
-    assert_eq!(reduced.notch_exit, rune_motion::Spring::NONE);
-    assert_eq!(reduced.compact_pill, rune_motion::Spring::NONE);
-    assert_eq!(reduced.tab_capsule, rune_motion::Spring::NONE);
-    assert_eq!(reduced.drop_zone, rune_motion::Spring::NONE);
+    assert_eq!(reduced.notch_enter, Spring::NONE);
+    assert_eq!(reduced.notch_exit, Spring::NONE);
+    assert_eq!(reduced.compact_pill, Spring::NONE);
+    assert_eq!(reduced.tab_capsule, Spring::NONE);
+    assert_eq!(reduced.drop_zone, Spring::NONE);
 
     for (name, spring) in [
         ("content_reveal", reduced.content_reveal),
@@ -194,6 +194,31 @@ fn reduce_motion_removes_large_travel_and_keeps_short_controls() {
     assert!(
         MotionSpec::resolved(MotionSpeed::new(2.0), false).speed_control_enabled(),
         "the speed control is only disabled under Reduce Motion"
+    );
+}
+
+#[test]
+fn spring_owns_its_duration_bounce_fields_and_none_constant() {
+    let spring = Spring::new(0.36, 0.04);
+    assert_eq!(
+        spring,
+        Spring {
+            duration: 0.36,
+            bounce: 0.04,
+        }
+    );
+    assert_eq!(spring.duration, 0.36);
+    assert_eq!(spring.bounce, 0.04);
+    assert_eq!(
+        Spring::NONE,
+        Spring {
+            duration: 1e-6,
+            bounce: 0.0,
+        }
+    );
+    assert_eq!(
+        format!("{spring:?}"),
+        "Spring { duration: 0.36, bounce: 0.04 }"
     );
 }
 

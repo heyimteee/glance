@@ -1,6 +1,5 @@
 use std::time::Duration;
 
-use rune_core::machine::{Attempt, Effects, Seq};
 use serde::{Deserialize, Serialize};
 
 use crate::battery::{BatterySnapshot, BatteryState};
@@ -12,6 +11,7 @@ use crate::display::{
     Rect, resolve_target_display, should_auto_hide_for_fullscreen,
 };
 use crate::drop::{DropLayout, DropState, DropTarget, DropZone};
+use crate::effect::{Attempt, Effects, Seq};
 use crate::media::{
     DecodedArtwork, MediaCommand, MediaIdentity, MediaProvider, MediaState, MediaTrack,
     PlaybackState,
@@ -143,7 +143,7 @@ enum ShelfClick {
 /// expanded notch lifecycle.
 ///
 /// All delayed transitions (`HoverEnter`, `HoverLeave`, `DeepDormant`) are fenced with
-/// [`rune_core::machine::Attempt`] tokens from [`Seq`] so stale timer completions can
+/// [`Attempt`] tokens from [`Seq`] so stale timer completions can
 /// never mutate state out of order, and zero timers remain active while resting in
 /// `DeepDormant`, `CompactPill`, or `ExpandedNotch`.
 #[derive(Clone, Debug)]

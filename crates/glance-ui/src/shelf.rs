@@ -506,7 +506,7 @@ fn build_airdrop_slot(state: &NotchShellState) -> El {
         .py(10.0)
         .fill(fill_color)
         .border(border_width, border_color)
-        .motion(motion.drop_zone)
+        .motion(crate::to_rune_spring(motion.drop_zone))
         .transition(Transition::none())
         .center()
         .gap(5.5)
@@ -616,7 +616,7 @@ fn build_file_tray(state: &NotchShellState) -> El {
                 theme::notch::hairline()
             },
         )
-        .motion(motion.drop_zone)
+        .motion(crate::to_rune_spring(motion.drop_zone))
         .transition(Transition::none())
         .on_any_press(|s: &mut NotchShellState, button, press, tx| {
             // A plain mouse-down selects the tile under the pointer before Rune can start a
@@ -1002,7 +1002,7 @@ fn shelf_item_tile(state: &NotchShellState, entry: &ShelfEntry) -> El {
         .hover(theme::notch::ink_primary().alpha(0.04))
         .border(1.0, border_color)
         .press_scale(0.96)
-        .motion(motion.shelf_card)
+        .motion(crate::to_rune_spring(motion.shelf_card))
         .items_center()
         .justify_center()
         .gap(3.0)

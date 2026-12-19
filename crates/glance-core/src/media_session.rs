@@ -7,7 +7,7 @@
 
 use std::time::Duration;
 
-use rune_core::machine::Effects;
+use crate::effect::Effects;
 
 /// How long a loaded track (including a paused one) keeps the helper alive after audio stops.
 pub const MEDIA_SESSION_PAUSE_GRACE: Duration = Duration::from_secs(30);

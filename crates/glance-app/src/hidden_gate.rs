@@ -6,7 +6,7 @@
 //! the virtual session's band `[base, lowest_wallpaper)`. This module decides those rules from
 //! snapshots; the live capture lives in the matrix test.
 
-use crate::focus::FrontmostApp;
+use glance_core::focus::FrontmostApp;
 
 /// The virtual session's below-wallpaper band. `lowest_wallpaper` is the lowest full-screen
 /// wallpaper layer; a window at or above it would be visible to the user.

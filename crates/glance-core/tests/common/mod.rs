@@ -13,8 +13,8 @@
 //! walks look dead to the others.
 #![allow(dead_code)]
 
+use glance_core::effect::Attempt;
 use glance_core::platform::{FakePlatform, PlatformEvent, TimerKind};
-use rune_core::machine::Attempt;
 
 /// Seeds every walk runs in addition to the seed it was written with (see [`walk_seeds`]).
 ///

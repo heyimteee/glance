@@ -441,26 +441,14 @@ fn memory_ranges_report_above_the_floor_and_still_fail_over_the_maximum() {
 }
 
 #[test]
-fn static_procwatch_gauges_track_artwork_and_shelf_thumbnails_accurately() {
+fn static_gauges_track_artwork_and_shelf_thumbnails_accurately() {
     set_artwork_rgba_bytes(123_904);
     set_shelf_thumbnail_bytes(294_912);
 
     assert_eq!(artwork_rgba_bytes(), 123_904);
     assert_eq!(shelf_thumbnail_bytes(), 294_912);
-
-    let gauges = procwatch::gauges();
-    assert!(
-        gauges
-            .iter()
-            .any(|&(name, val)| name == GAUGE_ARTWORK_RGBA && val == 123_904),
-        "expected {GAUGE_ARTWORK_RGBA} gauge in {gauges:?}"
-    );
-    assert!(
-        gauges
-            .iter()
-            .any(|&(name, val)| name == GAUGE_SHELF_THUMBNAILS && val == 294_912),
-        "expected {GAUGE_SHELF_THUMBNAILS} gauge in {gauges:?}"
-    );
+    assert_eq!(GAUGE_ARTWORK_RGBA, "artwork_rgba");
+    assert_eq!(GAUGE_SHELF_THUMBNAILS, "shelf_thumbnails");
 
     set_artwork_rgba_bytes(0);
     set_shelf_thumbnail_bytes(0);
