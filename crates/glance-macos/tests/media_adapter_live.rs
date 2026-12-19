@@ -78,6 +78,7 @@ fn main() {
             max_health_attempts: 2,
             probe_timeout: Duration::from_millis(1500),
             confirm_timeout: Duration::from_millis(2500),
+            audio_stop_verify: Duration::from_millis(600),
         },
         Arc::new(move |update| {
             if let Ok(mut guard) = sink_updates.lock() {
@@ -176,6 +177,7 @@ fn main() {
             max_health_attempts: 2,
             probe_timeout: Duration::from_millis(1500),
             confirm_timeout: Duration::from_millis(2500),
+            audio_stop_verify: Duration::from_millis(600),
         },
         Arc::new(move |update| {
             if let Ok(mut guard) = probe_sink.lock() {
@@ -240,6 +242,7 @@ fn main() {
             max_health_attempts: 2,
             probe_timeout: Duration::from_millis(500),
             confirm_timeout: Duration::from_millis(2500),
+            audio_stop_verify: Duration::from_millis(600),
         },
         Arc::new(|_| {}),
     );

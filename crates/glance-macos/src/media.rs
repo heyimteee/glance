@@ -28,6 +28,45 @@ pub const APPLE_MUSIC_NOTIFICATION: &str = "com.apple.Music.playerInfo";
 /// Distributed notification emitted by Spotify on playback/metadata changes.
 pub const SPOTIFY_NOTIFICATION: &str = "com.spotify.client.PlaybackStateChanged";
 
+/// Pure decision for an `NSWorkspaceDidTerminateApplicationNotification`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerminatedAppAction {
+    ClearProvider(MediaProvider),
+    ProbeMediaRemote,
+    Ignore,
+}
+
+/// Decides what a terminated application means for the current media source.
+pub fn terminated_media_action(
+    terminated_bundle_id: &str,
+    active_provider: Option<MediaProvider>,
+    active_source_bundle_id: Option<&str>,
+) -> TerminatedAppAction {
+    let terminated = terminated_bundle_id.trim();
+    if terminated.is_empty() {
+        return TerminatedAppAction::Ignore;
+    }
+    if terminated.eq_ignore_ascii_case(APPLE_MUSIC_BUNDLE_ID) {
+        return TerminatedAppAction::ClearProvider(MediaProvider::AppleMusic);
+    }
+    if terminated.eq_ignore_ascii_case(SPOTIFY_BUNDLE_ID) {
+        return TerminatedAppAction::ClearProvider(MediaProvider::Spotify);
+    }
+    if active_provider != Some(MediaProvider::MediaRemote) {
+        return TerminatedAppAction::Ignore;
+    }
+    match active_source_bundle_id
+        .map(str::trim)
+        .filter(|bundle| !bundle.is_empty())
+    {
+        Some(active_bundle) if terminated.eq_ignore_ascii_case(active_bundle) => {
+            TerminatedAppAction::ClearProvider(MediaProvider::MediaRemote)
+        }
+        Some(_) => TerminatedAppAction::Ignore,
+        None => TerminatedAppAction::ProbeMediaRemote,
+    }
+}
+
 /// Updates delivered from the native macOS media adapter across the bridge boundary.
 #[derive(Clone, Debug)]
 pub enum MediaUpdate {
@@ -189,17 +228,21 @@ mod imp {
     use objc2::AnyThread;
     use objc2::rc::{Retained, autoreleasepool};
     use objc2::runtime::{AnyObject, ProtocolObject};
-    use objc2_app_kit::NSRunningApplication;
+    use objc2_app_kit::{
+        NSRunningApplication, NSWorkspace, NSWorkspaceApplicationKey,
+        NSWorkspaceDidTerminateApplicationNotification,
+    };
     use objc2_foundation::{
         NSAppleEventDescriptor, NSAppleScript, NSDictionary, NSDistributedNotificationCenter,
-        NSNotification, NSNumber, NSObjectProtocol, NSString,
+        NSNotification, NSNumber, NSObjectProtocol, NSOperationQueue, NSString,
     };
 
     use glance_core::media_adapter::artwork_url_is_fetchable;
 
     use super::{
         APPLE_MUSIC_BUNDLE_ID, APPLE_MUSIC_NOTIFICATION, MediaUpdate, RawNotificationFields,
-        SPOTIFY_BUNDLE_ID, SPOTIFY_NOTIFICATION, parse_notification_fields,
+        SPOTIFY_BUNDLE_ID, SPOTIFY_NOTIFICATION, TerminatedAppAction, parse_notification_fields,
+        terminated_media_action,
     };
     use crate::media_adapter::fetch_artwork_url_async;
     use crate::media_adapter::{AdapterPaths, HelperTimings, SystemMediaSupervisor};
@@ -208,6 +251,8 @@ mod imp {
 
     /// Delay after mutating transport AppleScript so player state settles before lightweight re-query.
     const POST_COMMAND_SETTLE_DELAY: Duration = Duration::from_millis(80);
+    /// Short non-blocking refresh delay after a successful MediaRemote transport command.
+    const MEDIA_REMOTE_POST_COMMAND_REFRESH: Duration = Duration::from_millis(350);
     /// Retry an unresolved artwork URL after this long without adding a timer.
     const ARTWORK_URL_RETRY: Duration = Duration::from_secs(30);
     /// Maximum time `MediaMonitor::shutdown` / `Drop` waits for an in-flight AppleScript
@@ -251,6 +296,131 @@ mod imp {
         }
     }
 
+    #[derive(Default)]
+    struct ActiveMediaSource {
+        provider: Option<MediaProvider>,
+        bundle_id: Option<String>,
+    }
+
+    /// Keeps the active source in sync on every playback and clear before forwarding.
+    fn wrap_media_sink(
+        downstream: UpdateSink,
+        active_source: Arc<Mutex<ActiveMediaSource>>,
+    ) -> UpdateSink {
+        Arc::new(move |update: MediaUpdate| {
+            if let Ok(mut source) = active_source.lock() {
+                match &update {
+                    MediaUpdate::Playback { track, .. } => {
+                        source.provider = Some(track.provider);
+                        source.bundle_id = track
+                            .resolved_bundle_id()
+                            .map(str::trim)
+                            .filter(|bundle| !bundle.is_empty())
+                            .map(str::to_string);
+                    }
+                    MediaUpdate::Cleared { provider } => {
+                        if source.provider == Some(*provider) {
+                            source.provider = None;
+                            source.bundle_id = None;
+                        }
+                    }
+                    MediaUpdate::Artwork { .. } | MediaUpdate::HelperStatus(_) => {}
+                }
+            }
+            downstream(update);
+        })
+    }
+
+    struct WorkspaceObserver {
+        token: Retained<ProtocolObject<dyn NSObjectProtocol>>,
+    }
+
+    impl Drop for WorkspaceObserver {
+        fn drop(&mut self) {
+            let center = NSWorkspace::sharedWorkspace().notificationCenter();
+            // SAFETY: `self.token` was returned by `addObserverForName_object_queue_usingBlock`
+            // on `NSWorkspace::sharedWorkspace().notificationCenter()` and has not been removed
+            // yet.
+            unsafe {
+                center.removeObserver(self.token.as_ref());
+            }
+        }
+    }
+
+    fn register_workspace_observer(
+        active_source: Arc<Mutex<ActiveMediaSource>>,
+        sink: UpdateSink,
+        system: Arc<SystemMediaSupervisor>,
+    ) -> WorkspaceObserver {
+        let center = NSWorkspace::sharedWorkspace().notificationCenter();
+        let queue = NSOperationQueue::mainQueue();
+        let active = Arc::clone(&active_source);
+        let block = crate::objc_guard::guarded_notification_block(
+            "media.workspace_terminate",
+            move |notification: NonNull<NSNotification>| {
+                // SAFETY: `NSWorkspace` delivers a valid `NSNotification` pointer for the
+                // duration of the observer block invocation.
+                let notif = unsafe { notification.as_ref() };
+                let Some(dict) = notif.userInfo() else {
+                    return;
+                };
+                // SAFETY: `NSWorkspaceApplicationKey` is a static AppKit `NSString`; the cast
+                // only re-types the key for the untyped notification dictionary lookup.
+                let key: &AnyObject =
+                    unsafe { &*(NSWorkspaceApplicationKey as *const NSString as *const AnyObject) };
+                let Some(object) = dict.objectForKey(key) else {
+                    return;
+                };
+                let Ok(app) = object.downcast::<NSRunningApplication>() else {
+                    return;
+                };
+                let Some(bundle) = app.bundleIdentifier() else {
+                    return;
+                };
+                let terminated = bundle.to_string();
+                let (active_provider, active_bundle) = active
+                    .lock()
+                    .ok()
+                    .map(|source| (source.provider, source.bundle_id.clone()))
+                    .unwrap_or((None, None));
+                match terminated_media_action(
+                    &terminated,
+                    active_provider,
+                    active_bundle.as_deref(),
+                ) {
+                    TerminatedAppAction::ClearProvider(provider) => {
+                        if let Ok(mut source) = active.lock()
+                            && source.provider == Some(provider)
+                        {
+                            source.provider = None;
+                            source.bundle_id = None;
+                        }
+                        sink(MediaUpdate::Cleared { provider });
+                        if provider == MediaProvider::MediaRemote {
+                            system.on_source_app_terminated();
+                        }
+                    }
+                    TerminatedAppAction::ProbeMediaRemote => {
+                        system.force_probe_now_playing();
+                    }
+                    TerminatedAppAction::Ignore => {}
+                }
+            },
+        );
+        // SAFETY: `NSWorkspaceDidTerminateApplicationNotification` is a static AppKit
+        // notification name constant; `addObserverForName_object_queue_usingBlock` copies the
+        // block and returns an opaque observer token removed in `Drop`.
+        let token = unsafe {
+            center.addObserverForName_object_queue_usingBlock(
+                Some(NSWorkspaceDidTerminateApplicationNotification),
+                None,
+                Some(&queue),
+                &block,
+            )
+        };
+        WorkspaceObserver { token }
+    }
+
     struct MediaRemoteHandle {
         lib: *mut c_void,
         send_command: Option<unsafe extern "C" fn(c_int, *const c_void) -> bool>,
@@ -289,32 +459,37 @@ mod imp {
             }
         }
 
-        fn execute(&self, command: MediaCommand) {
+        fn execute(&self, command: MediaCommand) -> bool {
             match command {
                 MediaCommand::Play => self.call_cmd(0),
                 MediaCommand::Pause => self.call_cmd(1),
                 MediaCommand::PlayPause => self.call_cmd(2),
                 MediaCommand::NextTrack => self.call_cmd(4),
                 MediaCommand::PreviousTrack => self.call_cmd(5),
-                MediaCommand::Seek { position_secs } => {
-                    if let Some(f) = self.set_elapsed {
+                MediaCommand::Seek { position_secs } => match self.set_elapsed {
+                    Some(f) => {
                         // SAFETY: Resolved `MRMediaRemoteSetElapsedTime(double)` symbol.
                         unsafe { f(position_secs.max(0.0)) };
+                        true
                     }
-                }
+                    None => false,
+                },
                 // Advance commands let the player cycle its own shuffle/repeat modes;
-                // never a hardcoded `MRMediaRemoteSet*Mode(3)`. `call_cmd` no-ops cleanly
+                // never a hardcoded `MRMediaRemoteSet*Mode(3)`. `call_cmd` reports `false`
                 // when `MRMediaRemoteSendCommand` could not be resolved.
                 MediaCommand::ToggleShuffle => self.call_cmd(MEDIA_REMOTE_ADVANCE_SHUFFLE_COMMAND),
                 MediaCommand::CycleRepeat => self.call_cmd(MEDIA_REMOTE_ADVANCE_REPEAT_COMMAND),
             }
         }
 
-        fn call_cmd(&self, code: c_int) {
-            if let Some(f) = self.send_command {
-                // SAFETY: Resolved `MRMediaRemoteSendCommand(int, CFDictionaryRef)` symbol;
-                // NULL userInfo dictionary is explicitly permitted by MediaRemote.
-                let _ = unsafe { f(code, ptr::null()) };
+        fn call_cmd(&self, code: c_int) -> bool {
+            match self.send_command {
+                Some(f) => {
+                    // SAFETY: Resolved `MRMediaRemoteSendCommand(int, CFDictionaryRef)` symbol;
+                    // NULL userInfo dictionary is explicitly permitted by MediaRemote.
+                    unsafe { f(code, ptr::null()) }
+                }
+                None => false,
             }
         }
     }
@@ -374,9 +549,10 @@ mod imp {
     pub struct MediaMonitor {
         sink: UpdateSink,
         observers: Vec<DistributedObserver>,
+        _workspace_observer: WorkspaceObserver,
         worker: Arc<Mutex<WorkerSlot>>,
         media_remote: Arc<Mutex<Option<MediaRemoteHandle>>>,
-        system: SystemMediaSupervisor,
+        system: Arc<SystemMediaSupervisor>,
     }
 
     impl MediaMonitor {
@@ -389,12 +565,14 @@ mod imp {
             } else {
                 None
             }));
-            let system = SystemMediaSupervisor::new(
+            let active_source = Arc::new(Mutex::new(ActiveMediaSource::default()));
+            let sink = wrap_media_sink(sink, Arc::clone(&active_source));
+            let system = Arc::new(SystemMediaSupervisor::new(
                 universal_media_remote,
                 AdapterPaths::bundled(),
                 HelperTimings::default(),
                 Arc::clone(&sink),
-            );
+            ));
 
             let am_obs = register_provider_observer(
                 APPLE_MUSIC_NOTIFICATION,
@@ -402,6 +580,7 @@ mod imp {
                 Arc::clone(&sink),
                 Arc::clone(&worker),
                 Arc::clone(&media_remote),
+                Arc::clone(&system),
             );
             let sp_obs = register_provider_observer(
                 SPOTIFY_NOTIFICATION,
@@ -409,11 +588,15 @@ mod imp {
                 Arc::clone(&sink),
                 Arc::clone(&worker),
                 Arc::clone(&media_remote),
+                Arc::clone(&system),
             );
+            let workspace_observer =
+                register_workspace_observer(active_source, Arc::clone(&sink), Arc::clone(&system));
 
             Self {
                 sink,
                 observers: vec![am_obs, sp_obs],
+                _workspace_observer: workspace_observer,
                 worker,
                 media_remote,
                 system,
@@ -457,6 +640,7 @@ mod imp {
                         &self.worker,
                         &self.sink,
                         &self.media_remote,
+                        &self.system,
                         WorkerMsg::RefreshProvider {
                             provider,
                             fetch_artwork: true,
@@ -478,12 +662,14 @@ mod imp {
             if let Some(bundle_id) = provider.bundle_id()
                 && !is_app_running(bundle_id)
             {
+                (self.sink)(MediaUpdate::Cleared { provider });
                 return;
             }
             enqueue_worker(
                 &self.worker,
                 &self.sink,
                 &self.media_remote,
+                &self.system,
                 WorkerMsg::SendCommand { provider, command },
             );
         }
@@ -520,6 +706,7 @@ mod imp {
         worker_slot: &Arc<Mutex<WorkerSlot>>,
         sink: &UpdateSink,
         media_remote: &Arc<Mutex<Option<MediaRemoteHandle>>>,
+        system: &Arc<SystemMediaSupervisor>,
         msg: WorkerMsg,
     ) {
         let Ok(mut guard) = worker_slot.lock() else {
@@ -530,11 +717,12 @@ mod imp {
             WorkerSlot::Idle => {
                 let worker_sink = Arc::clone(sink);
                 let worker_mr = Arc::clone(media_remote);
+                let worker_system = Arc::clone(system);
                 let config = WorkerConfig::new("glance-media")
                     .with_shutdown_grace(MEDIA_WORKER_SHUTDOWN_GRACE);
                 if let Ok((tx, handle)) =
                     WorkerHandle::spawn_with_mailbox(config, move |rx, token| {
-                        run_media_worker(rx, token, worker_sink, worker_mr);
+                        run_media_worker(rx, token, worker_sink, worker_mr, worker_system);
                     })
                 {
                     *guard = WorkerSlot::Running(MediaWorker { tx, handle });
@@ -553,6 +741,7 @@ mod imp {
         sink: UpdateSink,
         worker: Arc<Mutex<WorkerSlot>>,
         media_remote: Arc<Mutex<Option<MediaRemoteHandle>>>,
+        system: Arc<SystemMediaSupervisor>,
     ) -> DistributedObserver {
         let center = NSDistributedNotificationCenter::defaultCenter();
         let ns_name = NSString::from_str(notif_name);
@@ -578,6 +767,7 @@ mod imp {
                         &worker,
                         &sink,
                         &media_remote,
+                        &system,
                         WorkerMsg::RefreshProvider {
                             provider,
                             fetch_artwork: true,
@@ -740,6 +930,7 @@ mod imp {
         token: ShutdownToken,
         sink: UpdateSink,
         media_remote: Arc<Mutex<Option<MediaRemoteHandle>>>,
+        system: Arc<SystemMediaSupervisor>,
     ) {
         let mut state = WorkerState::new();
         let current_identity = Arc::new(Mutex::new(None));
@@ -765,10 +956,21 @@ mod imp {
                     });
                 }
                 WorkerMsg::SendCommand { provider, command } => {
-                    autoreleasepool(|_| {
-                        execute_transport(provider, command, &media_remote);
-                    });
-                    if post_command_refresh_required(provider, command) {
+                    let executed =
+                        autoreleasepool(|_| execute_transport(provider, command, &media_remote));
+                    if provider == MediaProvider::MediaRemote {
+                        if !executed {
+                            system.force_probe_now_playing();
+                        } else if matches!(
+                            command,
+                            MediaCommand::Play | MediaCommand::PlayPause | MediaCommand::Pause
+                        ) {
+                            if token.wait_timeout(MEDIA_REMOTE_POST_COMMAND_REFRESH) {
+                                break;
+                            }
+                            system.force_probe_now_playing();
+                        }
+                    } else if post_command_refresh_required(provider, command) {
                         if token.wait_timeout(POST_COMMAND_SETTLE_DELAY) {
                             break;
                         }
@@ -1187,11 +1389,11 @@ mod imp {
         provider: MediaProvider,
         command: MediaCommand,
         media_remote: &Arc<Mutex<Option<MediaRemoteHandle>>>,
-    ) {
+    ) -> bool {
         match provider {
             MediaProvider::AppleMusic => {
                 if !is_app_running(APPLE_MUSIC_BUNDLE_ID) {
-                    return;
+                    return false;
                 }
                 let script = match command {
                     MediaCommand::PlayPause => {
@@ -1227,10 +1429,11 @@ mod imp {
                     ),
                 };
                 let _ = run_applescript(&script);
+                true
             }
             MediaProvider::Spotify => {
                 if !is_app_running(SPOTIFY_BUNDLE_ID) {
-                    return;
+                    return false;
                 }
                 let script = match command {
                     MediaCommand::PlayPause => {
@@ -1258,12 +1461,15 @@ mod imp {
                     ),
                 };
                 let _ = run_applescript(&script);
+                true
             }
             MediaProvider::MediaRemote => {
                 if let Ok(guard) = media_remote.lock()
                     && let Some(handle) = guard.as_ref()
                 {
-                    handle.execute(command);
+                    handle.execute(command)
+                } else {
+                    false
                 }
             }
         }
@@ -1343,7 +1549,10 @@ pub use imp::{MediaMonitor, is_app_running};
 
 #[cfg(test)]
 mod tests {
-    use super::{MediaProvider, RawNotificationFields, parse_notification_fields};
+    use super::{
+        MediaProvider, RawNotificationFields, TerminatedAppAction, parse_notification_fields,
+        terminated_media_action,
+    };
 
     fn fields(position: Option<f64>) -> RawNotificationFields {
         RawNotificationFields {
@@ -1398,5 +1607,95 @@ mod tests {
             );
             assert_eq!(track.position_secs, 0.0);
         }
+    }
+
+    #[test]
+    fn apple_music_termination_clears_apple_music() {
+        assert_eq!(
+            terminated_media_action("com.apple.Music", None, None),
+            TerminatedAppAction::ClearProvider(MediaProvider::AppleMusic)
+        );
+        assert_eq!(
+            terminated_media_action(
+                "com.apple.Music",
+                Some(MediaProvider::MediaRemote),
+                Some("net.imput.helium"),
+            ),
+            TerminatedAppAction::ClearProvider(MediaProvider::AppleMusic)
+        );
+    }
+
+    #[test]
+    fn spotify_termination_clears_spotify() {
+        assert_eq!(
+            terminated_media_action("com.spotify.client", None, None),
+            TerminatedAppAction::ClearProvider(MediaProvider::Spotify)
+        );
+        assert_eq!(
+            terminated_media_action(
+                "com.spotify.client",
+                Some(MediaProvider::Spotify),
+                Some("com.spotify.client"),
+            ),
+            TerminatedAppAction::ClearProvider(MediaProvider::Spotify)
+        );
+    }
+
+    #[test]
+    fn media_remote_source_termination_matches_the_active_bundle_case_insensitively() {
+        for (terminated, active) in [
+            ("net.imput.helium", "NET.IMPUT.HELIUM"),
+            ("com.google.Chrome", "  com.google.Chrome  "),
+            (
+                "com.google.Chrome.app.youtube-music-pwa",
+                "COM.GOOGLE.CHROME.APP.YOUTUBE-MUSIC-PWA",
+            ),
+        ] {
+            assert_eq!(
+                terminated_media_action(terminated, Some(MediaProvider::MediaRemote), Some(active),),
+                TerminatedAppAction::ClearProvider(MediaProvider::MediaRemote),
+                "terminated={terminated} active={active}"
+            );
+        }
+    }
+
+    #[test]
+    fn unrelated_app_termination_while_helium_is_active_is_ignored() {
+        assert_eq!(
+            terminated_media_action(
+                "com.apple.finder",
+                Some(MediaProvider::MediaRemote),
+                Some("net.imput.helium"),
+            ),
+            TerminatedAppAction::Ignore
+        );
+    }
+
+    #[test]
+    fn unknown_media_remote_bundle_id_probes_media_remote() {
+        assert_eq!(
+            terminated_media_action("net.imput.helium", Some(MediaProvider::MediaRemote), None),
+            TerminatedAppAction::ProbeMediaRemote
+        );
+        assert_eq!(
+            terminated_media_action(
+                "net.imput.helium",
+                Some(MediaProvider::MediaRemote),
+                Some("   "),
+            ),
+            TerminatedAppAction::ProbeMediaRemote
+        );
+    }
+
+    #[test]
+    fn empty_terminated_bundle_id_is_ignored() {
+        assert_eq!(
+            terminated_media_action("", Some(MediaProvider::MediaRemote), None),
+            TerminatedAppAction::Ignore
+        );
+        assert_eq!(
+            terminated_media_action("   ", Some(MediaProvider::MediaRemote), None),
+            TerminatedAppAction::Ignore
+        );
     }
 }
