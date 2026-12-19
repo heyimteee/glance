@@ -32,6 +32,7 @@ use glance_core::media_adapter::{
 };
 use glance_core::media_session::{
     MediaGraceKind, MediaSession, MediaSessionAction, MediaSessionEvent, MediaSessionPhase,
+    MediaSessionPlayback,
 };
 
 use crate::audio_activity::AudioActivityMonitor;
@@ -56,6 +57,8 @@ pub const ADAPTER_HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
 pub const ADAPTER_GET_TIMEOUT: Duration = Duration::from_secs(8);
 /// Notch-open probe budget: recovery must beat the 1.5 s recognition target.
 pub const ADAPTER_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Bounded verification delay after CoreAudio output stops while a session still reports Playing.
+pub const HELPER_AUDIO_STOP_VERIFY: Duration = Duration::from_millis(1500);
 /// How long a helper started purely from audio may wait for a real now-playing track.
 pub const HELPER_CONFIRM_TIMEOUT: Duration = Duration::from_secs(4);
 /// Minimum spacing between notch-open probes while the helper is idle.
@@ -189,6 +192,8 @@ pub struct HelperTimings {
     pub probe_timeout: Duration,
     /// An audio-started helper must deliver a real track within this window.
     pub confirm_timeout: Duration,
+    /// Bounded verification delay after audio stops while the session reports Playing.
+    pub audio_stop_verify: Duration,
 }
 
 impl Default for HelperTimings {
@@ -202,6 +207,7 @@ impl Default for HelperTimings {
             max_health_attempts: HELPER_MAX_HEALTH_ATTEMPTS,
             probe_timeout: ADAPTER_PROBE_TIMEOUT,
             confirm_timeout: HELPER_CONFIRM_TIMEOUT,
+            audio_stop_verify: HELPER_AUDIO_STOP_VERIFY,
         }
     }
 }
@@ -235,11 +241,19 @@ pub fn probe_now_playing(paths: &AdapterPaths) -> Result<AdapterNowPlaying, Stri
     probe_now_playing_with_timeout(paths, ADAPTER_GET_TIMEOUT)
 }
 
-/// Reads one bounded Now Playing snapshot with an explicit budget.
-pub fn probe_now_playing_with_timeout(
+/// Result of one bounded `get` probe: a real snapshot or an authoritative source clear.
+#[derive(Debug, PartialEq)]
+pub enum ProbeOutcome {
+    Snapshot(Box<AdapterNowPlaying>),
+    Cleared,
+}
+
+/// Reads one bounded Now Playing outcome with an explicit budget, preserving `Cleared`
+/// separately from genuine adapter errors.
+pub fn probe_now_playing_outcome_with_timeout(
     paths: &AdapterPaths,
     timeout: Duration,
-) -> Result<AdapterNowPlaying, String> {
+) -> Result<ProbeOutcome, String> {
     if !paths.is_complete() {
         return Err("adapter files are missing from the app bundle".to_string());
     }
@@ -258,11 +272,22 @@ pub fn probe_now_playing_with_timeout(
     // The local spawn instant is the capture anchor: process runtime is playback age,
     // not an unknown amount of unaccounted drift.
     match parse_adapter_line_at(stdout.trim(), output.captured_at) {
-        AdapterEvent::Snapshot(snapshot) => Ok(*snapshot),
-        AdapterEvent::Cleared => Err("adapter reports no active now-playing session".to_string()),
+        AdapterEvent::Snapshot(snapshot) => Ok(ProbeOutcome::Snapshot(snapshot)),
+        AdapterEvent::Cleared => Ok(ProbeOutcome::Cleared),
         AdapterEvent::Ignored => {
             Err("adapter returned a malformed now-playing payload".to_string())
         }
+    }
+}
+
+/// Reads one bounded Now Playing snapshot with an explicit budget.
+pub fn probe_now_playing_with_timeout(
+    paths: &AdapterPaths,
+    timeout: Duration,
+) -> Result<AdapterNowPlaying, String> {
+    match probe_now_playing_outcome_with_timeout(paths, timeout)? {
+        ProbeOutcome::Snapshot(snapshot) => Ok(*snapshot),
+        ProbeOutcome::Cleared => Err("adapter reports no active now-playing session".to_string()),
     }
 }
 
@@ -459,6 +484,8 @@ enum Msg {
     OutputActive(bool),
     Reader(ReaderEvent),
     ProbeNowPlaying,
+    ForceProbeNowPlaying,
+    SourceAppTerminated,
     Enable,
     Disable,
     Stop,
@@ -772,6 +799,23 @@ impl SystemMediaSupervisor {
         }
     }
 
+    /// Forced now-playing probe that bypasses the idle throttle.
+    pub fn force_probe_now_playing(&self) {
+        if self.shared.enabled.load(Ordering::Relaxed) {
+            drop(self.shared.tx.send(Msg::ForceProbeNowPlaying));
+        }
+    }
+
+    /// Clears the active Browser & System Media state immediately after its source
+    /// application quits and resets the running session's loaded track.
+    pub fn on_source_app_terminated(&self) {
+        self.shared.reset_artwork();
+        self.shared.sink_ref()(MediaUpdate::Cleared {
+            provider: MediaProvider::MediaRemote,
+        });
+        drop(self.shared.tx.send(Msg::SourceAppTerminated));
+    }
+
     pub fn shutdown(&self) {
         self.shared.stopping.store(true, Ordering::SeqCst);
         drop(self.shared.tx.send(Msg::Stop));
@@ -830,7 +874,11 @@ fn run_supervisor(shared: Arc<Shared>, rx: Receiver<Msg>) {
                         shared.set_status(idle_status(&shared));
                         return;
                     }
-                    Msg::OutputActive(_) | Msg::ProbeNowPlaying | Msg::Reader(_) => {}
+                    Msg::OutputActive(_)
+                    | Msg::ProbeNowPlaying
+                    | Msg::ForceProbeNowPlaying
+                    | Msg::SourceAppTerminated
+                    | Msg::Reader(_) => {}
                 }
             }
             MediaSessionPhase::Idle => {
@@ -863,6 +911,12 @@ fn run_supervisor(shared: Arc<Shared>, rx: Receiver<Msg>) {
                             begin_helper_session(&shared, &rx, &mut session, true);
                         }
                     }
+                    Msg::ForceProbeNowPlaying => {
+                        if probe_session(&shared, &mut session) {
+                            begin_helper_session(&shared, &rx, &mut session, true);
+                        }
+                    }
+                    Msg::SourceAppTerminated => {}
                     Msg::Enable => {
                         session.handle(MediaSessionEvent::Enabled);
                         shared.set_status(idle_status(&shared));
@@ -909,7 +963,10 @@ fn run_supervisor(shared: Arc<Shared>, rx: Receiver<Msg>) {
                     Ok(Msg::OutputActive(active)) => {
                         session.handle(MediaSessionEvent::AudioOutput { active });
                     }
-                    Ok(Msg::ProbeNowPlaying) | Ok(Msg::Reader(_)) => {}
+                    Ok(Msg::ProbeNowPlaying)
+                    | Ok(Msg::ForceProbeNowPlaying)
+                    | Ok(Msg::SourceAppTerminated)
+                    | Ok(Msg::Reader(_)) => {}
                     Err(RecvTimeoutError::Disconnected) => return,
                 }
             }
@@ -943,7 +1000,8 @@ fn wait_for_sustained(
                     return SustainedOutcome::Cancelled;
                 }
             }
-            Ok(Msg::ProbeNowPlaying) => probe = true,
+            Ok(Msg::ProbeNowPlaying) | Ok(Msg::ForceProbeNowPlaying) => probe = true,
+            Ok(Msg::SourceAppTerminated) => {}
             Ok(Msg::Disable) => {
                 session.handle(MediaSessionEvent::Disabled);
                 shared.set_status(MediaHelperInfo::disabled());
@@ -980,8 +1038,9 @@ fn probe_session(shared: &Arc<Shared>, session: &mut MediaSession) -> bool {
         return false;
     };
     shared.set_status(MediaHelperInfo::probing());
-    match probe_now_playing_with_timeout(&paths, shared.timings.probe_timeout) {
-        Ok(snapshot) => {
+    match probe_now_playing_outcome_with_timeout(&paths, shared.timings.probe_timeout) {
+        Ok(ProbeOutcome::Snapshot(snapshot)) => {
+            let snapshot = *snapshot;
             let playing = snapshot.track.playback_state == PlaybackState::Playing;
             deliver_snapshot(shared, snapshot);
             session.handle(MediaSessionEvent::ProbeFinished { found: true });
@@ -992,6 +1051,15 @@ fn probe_session(shared: &Arc<Shared>, session: &mut MediaSession) -> bool {
                 let _ = session.handle(MediaSessionEvent::AudioOutput { active: false });
             }
             true
+        }
+        Ok(ProbeOutcome::Cleared) => {
+            shared.reset_artwork();
+            shared.sink_ref()(MediaUpdate::Cleared {
+                provider: MediaProvider::MediaRemote,
+            });
+            session.handle(MediaSessionEvent::ProbeFinished { found: false });
+            shared.set_status(idle_status(shared));
+            false
         }
         Err(_reason) => {
             session.handle(MediaSessionEvent::ProbeFinished { found: false });
@@ -1011,20 +1079,35 @@ fn refresh_active_now_playing(
     session: &mut MediaSession,
     grace_deadline: &mut Option<Instant>,
     stop_for_grace: &mut bool,
+    had_snapshot: &mut bool,
+    force: bool,
 ) {
-    if !shared.can_probe_now() {
+    if !force && !shared.can_probe_now() {
         return;
     }
     let Some(paths) = shared.paths.clone() else {
         return;
     };
-    let Ok(snapshot) = probe_now_playing_with_timeout(&paths, shared.timings.probe_timeout) else {
-        return;
-    };
-    let playing = snapshot.track.playback_state == PlaybackState::Playing;
-    deliver_snapshot(shared, snapshot);
-    let effects = session.handle(MediaSessionEvent::Snapshot { playing });
-    apply_session_effects(&effects, &shared.timings, grace_deadline, stop_for_grace);
+    match probe_now_playing_outcome_with_timeout(&paths, shared.timings.probe_timeout) {
+        Ok(ProbeOutcome::Snapshot(snapshot)) => {
+            let snapshot = *snapshot;
+            let playing = snapshot.track.playback_state == PlaybackState::Playing;
+            deliver_snapshot(shared, snapshot);
+            *had_snapshot = true;
+            let effects = session.handle(MediaSessionEvent::Snapshot { playing });
+            apply_session_effects(&effects, &shared.timings, grace_deadline, stop_for_grace);
+        }
+        Ok(ProbeOutcome::Cleared) => {
+            *had_snapshot = false;
+            shared.reset_artwork();
+            let effects = session.handle(MediaSessionEvent::TrackCleared);
+            apply_session_effects(&effects, &shared.timings, grace_deadline, stop_for_grace);
+            shared.sink_ref()(MediaUpdate::Cleared {
+                provider: MediaProvider::MediaRemote,
+            });
+        }
+        Err(_reason) => {}
+    }
 }
 
 fn begin_helper_session(
@@ -1148,6 +1231,7 @@ fn run_helper_session_loop(
     let mut next_memory_sample = Instant::now() + memory_refresh;
     let mut measured_memory = false;
     let mut had_snapshot = false;
+    let mut audio_stop_probe_deadline: Option<Instant> = None;
     let mut confirm_deadline = Some(Instant::now() + shared.timings.confirm_timeout);
 
     loop {
@@ -1157,9 +1241,25 @@ fn run_helper_session_loop(
         let confirm_wait = confirm_deadline
             .map(|deadline| deadline.saturating_duration_since(Instant::now()))
             .unwrap_or(Duration::from_secs(3_600));
+        let audio_stop_wait = audio_stop_probe_deadline
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+            .unwrap_or(Duration::from_secs(3_600));
         let memory_wait = next_memory_sample.saturating_duration_since(Instant::now());
-        match rx.recv_timeout(grace_wait.min(confirm_wait).min(memory_wait)) {
+        match rx.recv_timeout(
+            grace_wait
+                .min(confirm_wait)
+                .min(audio_stop_wait)
+                .min(memory_wait),
+        ) {
             Ok(Msg::OutputActive(active)) => {
+                if active {
+                    audio_stop_probe_deadline = None;
+                } else if session.playback() == MediaSessionPlayback::Playing
+                    && audio_stop_probe_deadline.is_none()
+                {
+                    audio_stop_probe_deadline =
+                        Some(Instant::now() + shared.timings.audio_stop_verify);
+                }
                 let effects = session.handle(MediaSessionEvent::AudioOutput { active });
                 apply_session_effects(
                     &effects,
@@ -1177,11 +1277,35 @@ fn run_helper_session_loop(
                     session,
                     &mut grace_deadline,
                     &mut stop_for_grace,
+                    &mut had_snapshot,
+                    false,
+                );
+            }
+            Ok(Msg::ForceProbeNowPlaying) => {
+                refresh_active_now_playing(
+                    shared,
+                    session,
+                    &mut grace_deadline,
+                    &mut stop_for_grace,
+                    &mut had_snapshot,
+                    true,
+                );
+            }
+            Ok(Msg::SourceAppTerminated) => {
+                had_snapshot = false;
+                audio_stop_probe_deadline = None;
+                let effects = session.handle(MediaSessionEvent::TrackCleared);
+                apply_session_effects(
+                    &effects,
+                    &shared.timings,
+                    &mut grace_deadline,
+                    &mut stop_for_grace,
                 );
             }
             Ok(Msg::Enable) => {}
             Ok(Msg::Reader(ReaderEvent::Snapshot(event))) => match event {
                 AdapterEvent::Snapshot(snapshot) => {
+                    audio_stop_probe_deadline = None;
                     let snapshot = *snapshot;
                     let playing = snapshot.track.playback_state == PlaybackState::Playing;
                     deliver_snapshot(shared, snapshot);
@@ -1204,6 +1328,7 @@ fn run_helper_session_loop(
                     }
                 }
                 AdapterEvent::Cleared => {
+                    audio_stop_probe_deadline = None;
                     if had_snapshot {
                         // A helper that starts and immediately reports no session did not
                         // own the current cover; only a clear after this helper delivered a
@@ -1253,6 +1378,17 @@ fn run_helper_session_loop(
             }
             Err(RecvTimeoutError::Timeout) => {
                 let now = Instant::now();
+                if audio_stop_probe_deadline.is_some_and(|deadline| now >= deadline) {
+                    audio_stop_probe_deadline = None;
+                    refresh_active_now_playing(
+                        shared,
+                        session,
+                        &mut grace_deadline,
+                        &mut stop_for_grace,
+                        &mut had_snapshot,
+                        true,
+                    );
+                }
                 if now >= next_memory_sample {
                     // Covers adapters that stay active without a now-playing snapshot,
                     // and keeps the Settings value honest while media is playing.
@@ -1286,6 +1422,49 @@ fn run_helper_session_loop(
             }
         }
         if stop_for_grace {
+            // One final bounded probe before stopping the helper: an authoritative clear
+            // erases the retained track, a still-playing snapshot cancels the stop, and a
+            // paused snapshot is delivered before the helper stops cleanly.
+            if let Some(paths) = shared.paths.clone() {
+                match probe_now_playing_outcome_with_timeout(&paths, shared.timings.probe_timeout) {
+                    Ok(ProbeOutcome::Cleared) => {
+                        shared.reset_artwork();
+                        if had_snapshot {
+                            shared.sink_ref()(MediaUpdate::Cleared {
+                                provider: MediaProvider::MediaRemote,
+                            });
+                        }
+                    }
+                    Ok(ProbeOutcome::Snapshot(snapshot)) => {
+                        let snapshot = *snapshot;
+                        let playing = snapshot.track.playback_state == PlaybackState::Playing;
+                        deliver_snapshot(shared, snapshot);
+                        if playing {
+                            had_snapshot = true;
+                            stop_for_grace = false;
+                            if !session.is_active() {
+                                let effects = session.handle(MediaSessionEvent::AudioSustained);
+                                apply_session_effects(
+                                    &effects,
+                                    &shared.timings,
+                                    &mut grace_deadline,
+                                    &mut stop_for_grace,
+                                );
+                            }
+                            let effects =
+                                session.handle(MediaSessionEvent::Snapshot { playing: true });
+                            apply_session_effects(
+                                &effects,
+                                &shared.timings,
+                                &mut grace_deadline,
+                                &mut stop_for_grace,
+                            );
+                            continue;
+                        }
+                    }
+                    Err(_reason) => {}
+                }
+            }
             break;
         }
     }
@@ -1610,5 +1789,428 @@ fn current_os_version() -> String {
     #[cfg(not(target_os = "macos"))]
     {
         String::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    use glance_core::media::MediaProvider;
+    use glance_core::media_adapter::MediaHelperStatus;
+
+    use super::*;
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+    const ONE_PIXEL_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+    struct StubAdapter {
+        dir: PathBuf,
+    }
+
+    impl StubAdapter {
+        fn new(tag: &str, script: &str) -> Self {
+            let id = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "glance-media-adapter-unit-{}-{tag}-{id}",
+                std::process::id()
+            ));
+            fs::create_dir_all(dir.join("MediaRemoteAdapter.framework"))
+                .expect("create stub framework dir");
+            fs::write(
+                dir.join("MediaRemoteAdapter.framework")
+                    .join("MediaRemoteAdapter"),
+                b"stub",
+            )
+            .expect("write framework marker");
+            fs::write(dir.join("mediaremote-adapter.pl"), script).expect("write stub adapter");
+            fs::write(dir.join("MediaRemoteAdapterTestClient"), b"stub")
+                .expect("write test client marker");
+            Self { dir }
+        }
+
+        fn paths(&self) -> AdapterPaths {
+            AdapterPaths::new(&self.dir)
+        }
+    }
+
+    impl Drop for StubAdapter {
+        fn drop(&mut self) {
+            if let Err(err) = fs::remove_dir_all(&self.dir) {
+                eprintln!("stub adapter cleanup {}: {err}", self.dir.display());
+            }
+        }
+    }
+
+    fn timings(audio_stop_verify: Duration, pause_grace: Duration) -> HelperTimings {
+        HelperTimings {
+            sustained_output: Duration::from_millis(20),
+            idle_grace: Duration::from_secs(5),
+            pause_grace,
+            memory_refresh: Duration::from_secs(30),
+            backoff_base: Duration::from_millis(20),
+            max_health_attempts: 2,
+            probe_timeout: Duration::from_millis(400),
+            confirm_timeout: Duration::from_secs(2),
+            audio_stop_verify,
+        }
+    }
+
+    fn updates_sink() -> (Arc<Mutex<Vec<MediaUpdate>>>, UpdateSink) {
+        let updates: Arc<Mutex<Vec<MediaUpdate>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink_updates = Arc::clone(&updates);
+        let sink: UpdateSink = Arc::new(move |update| {
+            if let Ok(mut guard) = sink_updates.lock() {
+                guard.push(update);
+            }
+        });
+        (updates, sink)
+    }
+
+    fn wait_until(timeout: Duration, mut predicate: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if predicate() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        predicate()
+    }
+
+    fn playback_count(updates: &Arc<Mutex<Vec<MediaUpdate>>>) -> usize {
+        updates
+            .lock()
+            .map(|guard| {
+                guard
+                    .iter()
+                    .filter(|update| matches!(update, MediaUpdate::Playback { .. }))
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    fn artwork_count(updates: &Arc<Mutex<Vec<MediaUpdate>>>) -> usize {
+        updates
+            .lock()
+            .map(|guard| {
+                guard
+                    .iter()
+                    .filter(|update| matches!(update, MediaUpdate::Artwork { .. }))
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    fn cleared_count(updates: &Arc<Mutex<Vec<MediaUpdate>>>) -> usize {
+        updates
+            .lock()
+            .map(|guard| {
+                guard
+                    .iter()
+                    .filter(|update| {
+                        matches!(
+                            update,
+                            MediaUpdate::Cleared {
+                                provider: MediaProvider::MediaRemote
+                            }
+                        )
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    const NULL_GET_SCRIPT: &str = r#"#!/usr/bin/perl
+use strict;
+use warnings;
+$| = 1;
+my $framework = shift @ARGV;
+my $command = shift @ARGV;
+if ($command =~ /TestClient/ || $command eq 'test') { exit 0; }
+if ($command eq 'get') { print "null\n"; exit 0; }
+if ($command eq 'stream') {
+    while (1) { select undef, undef, undef, 0.2; }
+}
+exit 0;
+"#;
+
+    fn artwork_stream_with_reemit_script(delay_secs: f64, get_body: &str) -> String {
+        format!(
+            r#"#!/usr/bin/perl
+use strict;
+use warnings;
+$| = 1;
+my $framework = shift @ARGV;
+my $command = shift @ARGV;
+if ($command =~ /TestClient/ || $command eq 'test') {{ exit 0; }}
+if ($command eq 'get') {{ {get_body} exit 0; }}
+if ($command eq 'stream') {{
+    my $track = '{{"title":"Artwork Track","artist":"M83","album":"Hurry Up","duration":120,"elapsedTime":3,"playbackRate":1,"playing":true,"bundleIdentifier":"test.browser","artworkData":"{ONE_PIXEL_PNG_B64}","artworkMimeType":"image/png"}}';
+    print '{{"type":"data","diff":false,"payload":', $track, '}}', "\n";
+    select undef, undef, undef, {delay_secs};
+    print '{{"type":"data","diff":false,"payload":', $track, '}}', "\n";
+    while (1) {{ select undef, undef, undef, 0.2; }}
+}}
+exit 0;
+"#
+        )
+    }
+
+    fn playing_stream_script() -> String {
+        r#"#!/usr/bin/perl
+use strict;
+use warnings;
+$| = 1;
+my $framework = shift @ARGV;
+my $command = shift @ARGV;
+if ($command =~ /TestClient/ || $command eq 'test') { exit 0; }
+if ($command eq 'get') {
+    print '{"title":"Playing Track","artist":"M83","duration":120,"elapsedTime":2,"playbackRate":1,"playing":true,"bundleIdentifier":"test.browser"}', "\n";
+    exit 0;
+}
+if ($command eq 'stream') {
+    print '{"type":"data","diff":false,"payload":{"title":"Playing Track","artist":"M83","duration":120,"elapsedTime":2,"playbackRate":1,"playing":true,"bundleIdentifier":"test.browser"}}', "\n";
+    while (1) { select undef, undef, undef, 0.2; }
+}
+exit 0;
+"#
+        .to_string()
+    }
+
+    fn playing_stream_null_get_script() -> String {
+        playing_stream_script().replace(
+            "print '{\"title\":\"Playing Track\",\"artist\":\"M83\",\"duration\":120,\"elapsedTime\":2,\"playbackRate\":1,\"playing\":true,\"bundleIdentifier\":\"test.browser\"}', \"\\n\";",
+            "print \"null\\n\";",
+        )
+    }
+
+    #[test]
+    fn probe_outcome_preserves_cleared_and_errors_while_snapshot_wrapper_stays_compatible() {
+        let adapter = StubAdapter::new("outcome-null", NULL_GET_SCRIPT);
+        assert_eq!(
+            probe_now_playing_outcome_with_timeout(&adapter.paths(), Duration::from_secs(1)),
+            Ok(ProbeOutcome::Cleared)
+        );
+        let error = probe_now_playing_with_timeout(&adapter.paths(), Duration::from_secs(1))
+            .expect_err("the compatibility wrapper still reports Cleared as an error");
+        assert!(error.contains("no active now-playing session"));
+
+        let malformed = StubAdapter::new(
+            "outcome-malformed",
+            r#"#!/usr/bin/perl
+use strict;
+use warnings;
+$| = 1;
+my $framework = shift @ARGV;
+my $command = shift @ARGV;
+if ($command =~ /TestClient/ || $command eq 'test') { exit 0; }
+if ($command eq 'get') { print "not json\n"; exit 0; }
+exit 0;
+"#,
+        );
+        assert!(
+            probe_now_playing_outcome_with_timeout(&malformed.paths(), Duration::from_secs(1))
+                .is_err(),
+            "malformed adapter output must stay a genuine error, never Cleared"
+        );
+    }
+
+    #[test]
+    fn idle_probe_session_cleared_emits_cleared_and_stays_idle() {
+        let adapter = StubAdapter::new("idle-clear", NULL_GET_SCRIPT);
+        let (updates, sink) = updates_sink();
+        let supervisor = SystemMediaSupervisor::new_injected(
+            true,
+            Some(adapter.paths()),
+            timings(Duration::from_secs(5), Duration::from_secs(5)),
+            sink,
+        );
+
+        supervisor.probe_now_playing();
+        assert!(
+            wait_until(Duration::from_secs(2), || cleared_count(&updates) >= 1),
+            "an idle probe answered with adapter Cleared must emit MediaUpdate::Cleared; \
+             updates={}",
+            updates.lock().map(|guard| guard.len()).unwrap_or(0)
+        );
+        assert_eq!(
+            supervisor.status().status,
+            MediaHelperStatus::Idle,
+            "a cleared idle probe must leave the helper idle"
+        );
+        supervisor.shutdown();
+    }
+
+    #[test]
+    fn active_refresh_cleared_emits_cleared_and_resets_artwork() {
+        let script = artwork_stream_with_reemit_script(0.7, "print \"null\\n\";");
+        let adapter = StubAdapter::new("active-clear", &script);
+        let (updates, sink) = updates_sink();
+        let supervisor = SystemMediaSupervisor::new_injected(
+            true,
+            Some(adapter.paths()),
+            timings(Duration::from_secs(5), Duration::from_secs(5)),
+            sink,
+        );
+
+        supervisor.on_audio_output(true);
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                playback_count(&updates) >= 1 && artwork_count(&updates) >= 1
+            }),
+            "the stream must deliver the playing artwork track first"
+        );
+        supervisor.force_probe_now_playing();
+        assert!(
+            wait_until(Duration::from_secs(2), || cleared_count(&updates) >= 1),
+            "an active forced refresh answered with Cleared must emit MediaUpdate::Cleared"
+        );
+        assert!(
+            wait_until(Duration::from_secs(2), || artwork_count(&updates) >= 2),
+            "clearing must reset artwork delivery state so the same cover is delivered again"
+        );
+        supervisor.shutdown();
+    }
+
+    #[test]
+    fn output_stop_while_playing_runs_bounded_verify_probe_and_clears_when_source_is_gone() {
+        let adapter = StubAdapter::new("audio-stop-clear", &playing_stream_null_get_script());
+        let (updates, sink) = updates_sink();
+        let supervisor = SystemMediaSupervisor::new_injected(
+            true,
+            Some(adapter.paths()),
+            timings(Duration::from_millis(120), Duration::from_secs(5)),
+            sink,
+        );
+
+        supervisor.on_audio_output(true);
+        assert!(
+            wait_until(Duration::from_secs(3), || playback_count(&updates) >= 1),
+            "the stream must deliver its playing snapshot"
+        );
+        let stopped_at = Instant::now();
+        supervisor.on_audio_output(false);
+        assert!(
+            wait_until(Duration::from_secs(2), || cleared_count(&updates) >= 1),
+            "OutputActive(false) while Playing must run the bounded audio_stop_verify probe \
+             and clear the stale track"
+        );
+        assert!(
+            stopped_at.elapsed() < Duration::from_secs(2),
+            "the verify probe must fire well before the pause grace, took {:?}",
+            stopped_at.elapsed()
+        );
+        supervisor.shutdown();
+    }
+
+    #[test]
+    fn grace_deadline_final_verification_clears_when_source_is_gone() {
+        let adapter = StubAdapter::new("grace-final-clear", &playing_stream_null_get_script());
+        let (updates, sink) = updates_sink();
+        let supervisor = SystemMediaSupervisor::new_injected(
+            true,
+            Some(adapter.paths()),
+            timings(Duration::from_secs(5), Duration::from_millis(150)),
+            sink,
+        );
+
+        supervisor.on_audio_output(true);
+        assert!(
+            wait_until(Duration::from_secs(3), || playback_count(&updates) >= 1),
+            "the stream must deliver its playing snapshot"
+        );
+        supervisor.on_audio_output(false);
+        assert!(
+            wait_until(Duration::from_secs(2), || cleared_count(&updates) >= 1),
+            "grace expiry must run one final bounded verification probe and clear a gone source"
+        );
+        assert!(
+            wait_until(Duration::from_secs(2), || {
+                supervisor.status().status == MediaHelperStatus::Idle
+            }),
+            "the helper must stop after the final verification; status={:?}",
+            supervisor.status()
+        );
+        supervisor.shutdown();
+    }
+
+    #[test]
+    fn grace_deadline_final_verification_cancels_stop_when_snapshot_is_still_playing() {
+        let adapter = StubAdapter::new("grace-final-playing", &playing_stream_script());
+        let (updates, sink) = updates_sink();
+        let supervisor = SystemMediaSupervisor::new_injected(
+            true,
+            Some(adapter.paths()),
+            timings(Duration::from_secs(5), Duration::from_millis(150)),
+            sink,
+        );
+
+        supervisor.on_audio_output(true);
+        assert!(
+            wait_until(Duration::from_secs(3), || playback_count(&updates) >= 1),
+            "the stream must deliver its playing snapshot"
+        );
+        supervisor.on_audio_output(false);
+        assert!(
+            wait_until(Duration::from_secs(2), || playback_count(&updates) >= 2),
+            "the grace-expiry verification probe must deliver its authoritative playing snapshot"
+        );
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(
+            supervisor.status().status,
+            MediaHelperStatus::Active,
+            "a still-playing verification snapshot must cancel the grace stop"
+        );
+        assert_eq!(
+            cleared_count(&updates),
+            0,
+            "a still-playing verification snapshot must not clear the track"
+        );
+        supervisor.shutdown();
+    }
+
+    #[test]
+    fn on_source_app_terminated_immediately_clears_resets_artwork_and_disarms_stop_verify() {
+        let script = artwork_stream_with_reemit_script(0.7, "print \"null\\n\";");
+        let adapter = StubAdapter::new("terminated", &script);
+        let (updates, sink) = updates_sink();
+        let supervisor = SystemMediaSupervisor::new_injected(
+            true,
+            Some(adapter.paths()),
+            timings(Duration::from_millis(200), Duration::from_secs(5)),
+            sink,
+        );
+
+        supervisor.on_audio_output(true);
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                playback_count(&updates) >= 1 && artwork_count(&updates) >= 1
+            }),
+            "the stream must deliver the track and its artwork"
+        );
+        let before_artwork = artwork_count(&updates);
+        supervisor.on_audio_output(false);
+        supervisor.on_source_app_terminated();
+        assert!(
+            cleared_count(&updates) >= 1,
+            "on_source_app_terminated must emit MediaUpdate::Cleared immediately"
+        );
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            cleared_count(&updates),
+            1,
+            "source termination must disarm the pending audio_stop_verify probe"
+        );
+        assert!(
+            wait_until(Duration::from_secs(2), || {
+                artwork_count(&updates) > before_artwork
+            }),
+            "source termination must reset artwork delivery state"
+        );
+        supervisor.shutdown();
     }
 }

@@ -73,6 +73,7 @@ $| = 1;
 my $framework = shift @ARGV;
 my $command = shift @ARGV;
 my $track = '{"bundleIdentifier":"test.browser","title":"Stub Browser Track","artist":"Deterministic Channel","duration":120,"elapsedTime":3,"playbackRate":1}';
+my $paused_track = '{"bundleIdentifier":"test.browser","title":"Stub Browser Track","artist":"Deterministic Channel","duration":120,"elapsedTime":3,"playbackRate":0,"playing":false}';
 if ($command =~ /TestClient/ || $command eq 'test') {
     my $file = '__HEALTH_FILE__';
     my $fails = __HEALTH_FAILS__;
@@ -88,7 +89,7 @@ if ($command =~ /TestClient/ || $command eq 'test') {
     }
     exit 0;
 }
-if ($command eq 'get') { print $track, "\n"; exit 0; }
+if ($command eq 'get') { print $paused_track, "\n"; exit 0; }
 if ($command eq 'stream') {
     select undef, undef, undef, 0.3;
     print '{"type":"data","diff":false,"payload":', $track, '}', "\n";
@@ -216,6 +217,7 @@ fn injected_audio_starts_the_helper_without_coreaudio_and_samples_after_the_firs
             max_health_attempts: 2,
             probe_timeout: Duration::from_millis(1000),
             confirm_timeout: Duration::from_millis(2500),
+            audio_stop_verify: Duration::from_millis(300),
         },
         Arc::new(move |update| {
             if let Ok(mut guard) = sink_updates.lock() {
@@ -337,6 +339,7 @@ fn a_genuine_trigger_failure_surfaces_instead_of_being_masked() {
             max_health_attempts: 1,
             probe_timeout: Duration::from_millis(500),
             confirm_timeout: Duration::from_millis(2500),
+            audio_stop_verify: Duration::from_millis(300),
         },
         Arc::new(move |update| {
             if let Ok(mut guard) = sink_updates.lock() {
@@ -365,6 +368,7 @@ fn a_genuine_trigger_failure_surfaces_instead_of_being_masked() {
             max_health_attempts: 1,
             probe_timeout: Duration::from_millis(500),
             confirm_timeout: Duration::from_millis(2500),
+            audio_stop_verify: Duration::from_millis(300),
         },
         Arc::new(|_| {}),
     );
@@ -488,6 +492,7 @@ exit 0;
             max_health_attempts: 2,
             probe_timeout: Duration::from_millis(800),
             confirm_timeout: Duration::from_millis(2500),
+            audio_stop_verify: Duration::from_millis(300),
         },
         Arc::new(move |update| {
             if let Ok(mut guard) = sink_updates.lock() {
@@ -543,6 +548,7 @@ exit 0;
             max_health_attempts: 2,
             probe_timeout: Duration::from_millis(800),
             confirm_timeout: Duration::from_millis(2500),
+            audio_stop_verify: Duration::from_millis(300),
         },
         Arc::new(move |update| {
             if let Ok(mut guard) = sink_updates.lock() {
@@ -583,6 +589,7 @@ fn notch_probe_recovers_a_track_in_under_the_recognition_budget() {
             max_health_attempts: 2,
             probe_timeout: Duration::from_millis(800),
             confirm_timeout: Duration::from_millis(2500),
+            audio_stop_verify: Duration::from_millis(300),
         },
         Arc::new(move |update| {
             if let Ok(mut guard) = sink_updates.lock() {
@@ -667,6 +674,7 @@ exit 0;
             max_health_attempts: 2,
             probe_timeout: Duration::from_millis(800),
             confirm_timeout: Duration::from_millis(2500),
+            audio_stop_verify: Duration::from_millis(300),
         },
         Arc::new(move |update| {
             if let Ok(mut guard) = sink_updates.lock() {
@@ -733,6 +741,7 @@ fn paused_track_keeps_the_helper_for_the_pause_grace_then_stops_without_clearing
             max_health_attempts: 2,
             probe_timeout: Duration::from_millis(800),
             confirm_timeout: Duration::from_millis(2500),
+            audio_stop_verify: Duration::from_millis(300),
         },
         Arc::new(move |update| {
             if let Ok(mut guard) = sink_updates.lock() {
@@ -801,6 +810,7 @@ fn health_failures_back_off_then_start_a_healthy_stream() {
             max_health_attempts: 3,
             probe_timeout: Duration::from_millis(500),
             confirm_timeout: Duration::from_millis(2500),
+            audio_stop_verify: Duration::from_millis(300),
         },
         Arc::new(move |update| {
             if let Ok(mut guard) = sink_updates.lock() {
@@ -857,6 +867,7 @@ fn orphan_child_harness() {
             max_health_attempts: 2,
             probe_timeout: Duration::from_millis(500),
             confirm_timeout: Duration::from_millis(2500),
+            audio_stop_verify: Duration::from_millis(300),
         },
         Arc::new(|_| {}),
     );
@@ -969,6 +980,7 @@ fn a_helper_restart_that_starts_with_a_null_clear_retains_the_previous_session()
             max_health_attempts: 2,
             probe_timeout: Duration::from_millis(500),
             confirm_timeout: Duration::from_millis(2500),
+            audio_stop_verify: Duration::from_millis(300),
         },
         Arc::new(move |update| {
             if let Ok(mut guard) = sink_updates.lock() {
@@ -1021,6 +1033,7 @@ exit 0;
             max_health_attempts: 2,
             probe_timeout: Duration::from_millis(400),
             confirm_timeout: Duration::from_millis(350),
+            audio_stop_verify: Duration::from_millis(200),
         },
         Arc::new(move |update| {
             if let Ok(mut guard) = sink_updates.lock() {
