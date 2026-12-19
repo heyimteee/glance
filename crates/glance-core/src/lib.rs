@@ -50,5 +50,6 @@ pub mod share_helper;
 pub mod shelf;
 pub mod store;
 pub mod telemetry;
+pub mod ui;
 pub mod wake;
 pub mod worker;
