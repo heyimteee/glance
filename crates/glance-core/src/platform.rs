@@ -1,13 +1,12 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use rune_core::machine::Attempt;
-
 use crate::battery::BatterySnapshot;
 use crate::calendar::{CalendarAuthStatus, CalendarWeekRequest, CalendarWeekSnapshot};
 use crate::config::AppConfig;
 use crate::display::{DisplayFullscreenState, DisplayGeometry, Rect};
 use crate::drop::DropZone;
+use crate::effect::Attempt;
 use crate::machine::NotchTab;
 use crate::media::{DecodedArtwork, MediaCommand, MediaIdentity, MediaProvider, MediaTrack};
 use crate::media_adapter::MediaHelperInfo;

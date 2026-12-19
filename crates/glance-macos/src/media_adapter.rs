@@ -1308,7 +1308,7 @@ fn run_helper_session_loop(
 }
 
 fn apply_session_effects(
-    effects: &rune_core::machine::Effects<MediaSessionAction>,
+    effects: &glance_core::effect::Effects<MediaSessionAction>,
     timings: &HelperTimings,
     grace_deadline: &mut Option<Instant>,
     stop_for_grace: &mut bool,
@@ -1333,7 +1333,7 @@ fn apply_session_effects(
 }
 
 fn actions_contain(
-    effects: &rune_core::machine::Effects<MediaSessionAction>,
+    effects: &glance_core::effect::Effects<MediaSessionAction>,
     expected: MediaSessionAction,
 ) -> bool {
     effects.clone().into_iter().any(|action| action == expected)
@@ -1341,7 +1341,7 @@ fn actions_contain(
 
 fn finish_start_failure(
     shared: &Shared,
-    effects: &rune_core::machine::Effects<MediaSessionAction>,
+    effects: &glance_core::effect::Effects<MediaSessionAction>,
     reason: String,
 ) {
     if actions_contain(effects, MediaSessionAction::MarkUnavailable) {

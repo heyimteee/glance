@@ -477,7 +477,7 @@ fn day_cell(
         .min_w(0.0)
         .h(WEEK_STRIP_HEIGHT)
         .hover(theme::notch::ink_primary().alpha(0.04))
-        .motion(motion.calendar_selection)
+        .motion(crate::to_rune_spring(motion.calendar_selection))
         .press_scale(0.97)
         .cursor(Cursor::Pointer)
         .on_press_tx(move |s: &mut NotchShellState, tx| {

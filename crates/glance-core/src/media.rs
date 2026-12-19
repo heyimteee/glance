@@ -9,9 +9,9 @@ use std::time::Duration;
 
 use image::imageops::FilterType;
 use image::{DynamicImage, GenericImageView, ImageReader, Limits, RgbaImage};
-use rune_core::machine::{Attempt, Effects, Seq};
 use serde::{Deserialize, Serialize};
 
+use crate::effect::{Attempt, Effects, Seq};
 use crate::media_adapter::MediaHelperInfo;
 use crate::platform::{PlatformCommand, TimerKind};
 

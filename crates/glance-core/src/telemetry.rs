@@ -1,7 +1,12 @@
 //! Pure memory telemetry models, v1 Apple M4 release-gate ceiling evaluation,
-//! and static `procwatch::Gauge` hooks for Glance's bounded media/shelf caches.
+//! and pure atomic gauges for Glance's bounded media/shelf caches.
+//!
+//! The app may install a [`GaugeSink`] at startup to mirror updates into an external telemetry
+//! registry (for example a process sampler's named gauges).
 
-use procwatch::Gauge;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use serde::{Deserialize, Serialize};
 
 use crate::ceilings::{COMMITTED, MemoryRange, MemoryVerdict};
@@ -18,33 +23,54 @@ pub const CURRENT_FOOTPRINT_LABEL: &str = "CURRENT FOOTPRINT";
 /// Label for the process lifetime maximum, kept textually separate from the current footprint.
 pub const LIFETIME_PEAK_LABEL: &str = "Lifetime peak";
 
-/// Exact `procwatch::Gauge` name tracking the single reused album artwork `Pixels` slot.
+/// Exact gauge name tracking the single reused album artwork `Pixels` slot.
 pub const GAUGE_ARTWORK_RGBA: &str = "artwork_rgba";
 
-/// Exact `procwatch::Gauge` name tracking the 16-item QuickLook thumbnail LRU cache.
+/// Exact gauge name tracking the 16-item QuickLook thumbnail LRU cache.
 pub const GAUGE_SHELF_THUMBNAILS: &str = "shelf_thumbnails";
 
-static ARTWORK_RGBA_GAUGE: Gauge = Gauge::new(GAUGE_ARTWORK_RGBA);
-static SHELF_THUMBNAILS_GAUGE: Gauge = Gauge::new(GAUGE_SHELF_THUMBNAILS);
+/// Current byte count for the single reused album artwork RGBA slot.
+pub static ARTWORK_RGBA_BYTES: AtomicU64 = AtomicU64::new(0);
 
-/// Updates the process-wide `procwatch` gauge for the single reused album artwork RGBA slot.
+/// Current byte count for the 16-item QuickLook thumbnail LRU cache.
+pub static SHELF_THUMBNAIL_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Receives each gauge update as `(gauge name, bytes)`.
+pub type GaugeSink = fn(&'static str, usize);
+
+static GAUGE_SINK: OnceLock<GaugeSink> = OnceLock::new();
+
+/// Installs the optional process-wide gauge sink. The first installed sink wins.
+pub fn install_gauge_sink(sink: GaugeSink) {
+    if GAUGE_SINK.set(sink).is_err() {}
+}
+
+fn notify_gauge(name: &'static str, bytes: usize) {
+    if let Some(sink) = GAUGE_SINK.get() {
+        sink(name, bytes);
+    }
+}
+
+/// Updates the process-wide gauge for the single reused album artwork RGBA slot.
 pub fn set_artwork_rgba_bytes(bytes: usize) {
-    ARTWORK_RGBA_GAUGE.set(bytes);
+    ARTWORK_RGBA_BYTES.store(bytes as u64, Ordering::Relaxed);
+    notify_gauge(GAUGE_ARTWORK_RGBA, bytes);
 }
 
-/// Reads the current byte count reported by the `"artwork_rgba"` `procwatch::Gauge`.
+/// Reads the current byte count for the `"artwork_rgba"` gauge.
 pub fn artwork_rgba_bytes() -> u64 {
-    ARTWORK_RGBA_GAUGE.get().max(0) as u64
+    ARTWORK_RGBA_BYTES.load(Ordering::Relaxed)
 }
 
-/// Updates the process-wide `procwatch` gauge for the bounded QuickLook thumbnail LRU cache.
+/// Updates the process-wide gauge for the bounded QuickLook thumbnail LRU cache.
 pub fn set_shelf_thumbnail_bytes(bytes: usize) {
-    SHELF_THUMBNAILS_GAUGE.set(bytes);
+    SHELF_THUMBNAIL_BYTES.store(bytes as u64, Ordering::Relaxed);
+    notify_gauge(GAUGE_SHELF_THUMBNAILS, bytes);
 }
 
-/// Reads the current byte count reported by the `"shelf_thumbnails"` `procwatch::Gauge`.
+/// Reads the current byte count for the `"shelf_thumbnails"` gauge.
 pub fn shelf_thumbnail_bytes() -> u64 {
-    SHELF_THUMBNAILS_GAUGE.get().max(0) as u64
+    SHELF_THUMBNAIL_BYTES.load(Ordering::Relaxed)
 }
 
 /// Hard Glance v1.0.0 memory, idle CPU, leak, and subsystem cache ceilings on Apple Silicon.
@@ -134,7 +160,7 @@ pub const GATE_SETTLE_TOLERANCE_MB: f64 = 1.0;
 pub struct SettleSample {
     /// Milliseconds since the stage was entered (window open, compact reveal, ...).
     pub elapsed_ms: u64,
-    /// `procwatch` physical footprint in MiB.
+    /// Physical footprint in MiB.
     pub footprint_mb: f64,
     /// Cumulative frames the notch surface has presented at this reading
     /// (`SurfaceStats::totals.presents`). The settled contract compares this count between
@@ -243,7 +269,7 @@ pub const GATE_PEAK_ABOVE_SETTLED_MB: f64 = 10.0;
 pub struct PeakSample {
     /// Milliseconds since the stage transition began.
     pub elapsed_ms: u64,
-    /// `procwatch` physical footprint in MiB.
+    /// Physical footprint in MiB.
     pub footprint_mb: f64,
 }
 
@@ -416,7 +442,7 @@ pub enum BudgetHealth {
     OverBudget,
 }
 
-/// Point-in-time `procwatch` memory & CPU telemetry snapshot displayed in Settings.
+/// Point-in-time process memory & CPU telemetry snapshot displayed in Settings.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct MemoryTelemetry {
     pub footprint_bytes: u64,

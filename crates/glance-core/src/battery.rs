@@ -6,9 +6,9 @@
 
 use std::time::Duration;
 
-use rune_core::machine::{Attempt, Effects, Seq};
 use serde::{Deserialize, Serialize};
 
+use crate::effect::{Attempt, Effects, Seq};
 use crate::platform::{PlatformCommand, TimerKind};
 
 /// Battery percentage threshold at or below which an unplugged Mac triggers a low-battery alert.

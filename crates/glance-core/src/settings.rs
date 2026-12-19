@@ -1,7 +1,7 @@
 //! Pure, deterministic Settings window controller across General, Media & Calendar,
 //! and Memory & Performance tabs.
 //!
-//! Enforces the zero-timer invariant: on-demand `procwatch` sampling is permitted ONLY while
+//! Enforces the zero-timer invariant: on-demand memory sampling is permitted ONLY while
 //! `visible && active_tab == SettingsTab::MemoryAndPerformance`.
 
 use crate::calendar::CalendarAuthStatus;
@@ -368,7 +368,7 @@ pub const APP_VERSION_LABEL: &str = "1.3.5";
 
 /// Callback type for the host bridge that applies [`SettingsAction`]s.
 pub type SettingsActionSink = Arc<dyn Fn(SettingsAction) + Send + Sync>;
-/// Callback type for one full `procwatch` memory sample (heap, gauges and thread walk).
+/// Callback type for one full memory sample (heap, gauges and thread walk).
 pub type SettingsTelemetrySampler = Arc<dyn Fn(NotchPhase, u64) -> MemoryTelemetry + Send + Sync>;
 
 /// Cheap footprint/CPU/fd sample used by the once-per-second visible Memory refresh.
@@ -593,7 +593,7 @@ impl SettingsModel {
         self.revision
     }
 
-    /// Strict zero-timer invariant: live `procwatch` polling runs ONLY when the Settings
+    /// Strict zero-timer invariant: live memory polling runs ONLY when the Settings
     /// window is visibly open AND currently showing the Memory & Performance tab.
     pub const fn should_poll_telemetry(&self) -> bool {
         self.visible && matches!(self.active_tab, SettingsTab::MemoryAndPerformance)
@@ -1315,7 +1315,7 @@ impl SettingsSession {
     }
 
     /// Cheap 1 Hz refresh: keeps the last full sample's heap/gauges/unaccounted breakdown and
-    /// updates only the fields procwatch can read without walking threads or heaps.
+    /// updates only the fields the native sampler can read without walking threads or heaps.
     fn sample_light(&mut self) -> bool {
         let Some(sampler) = &self.light_sampler else {
             return self.sample_now();
@@ -1406,7 +1406,7 @@ impl SettingsSession {
         }
         self.sync_alloc_counting();
         if matches!(tab, SettingsTab::MemoryAndPerformance) {
-            // Entry uses the cheap gauges so the full procwatch walk does not contend with the
+            // Entry uses the cheap gauges so the full sampler walk does not contend with the
             // switch frame. The full sample stays on the settle deadline (2.5 s), off the
             // interaction critical path.
             self.settled_footprint_bytes = None;
