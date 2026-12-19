@@ -1,0 +1,151 @@
+#![forbid(unsafe_code)]
+
+//! Dev-only harness binary linking the shipped `glance-app` library (ADR 0009/0010).
+//!
+//! The shipped `glance-app` binary contains no scene fixtures, headless drivers, soak, probes
+//! or live-e2e code. This crate owns them and passes the product library a `HostHooks`
+//! implementation through `glance_app::run_with`. On non-macOS hosts only the pure CLI/scene
+//! surface is compiled and tested.
+
+mod scenes;
+
+#[cfg(target_os = "macos")]
+mod headless;
+#[cfg(target_os = "macos")]
+mod live_e2e;
+#[cfg(target_os = "macos")]
+mod probes;
+
+/// Parsed command-line shape shared by the macOS host and the portable CLI tests.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Invocation {
+    pub harness: Option<String>,
+    pub scene: Option<String>,
+    pub snap: Option<String>,
+    pub tree: Option<String>,
+    pub list_scenes: bool,
+    pub help: bool,
+}
+
+pub(crate) fn parse_invocation(args: &[String]) -> Invocation {
+    let mut invocation = Invocation::default();
+    let mut iter = args.iter().skip(1);
+    while let Some(arg) = iter.next() {
+        if let Some(name) = arg.strip_prefix("--glance-harness=") {
+            if !name.is_empty() {
+                invocation.harness = Some(name.to_owned());
+            }
+        } else {
+            match arg.as_str() {
+                "--scene" => invocation.scene = iter.next().cloned(),
+                "--snap" => invocation.snap = iter.next().cloned(),
+                "--tree" => invocation.tree = iter.next().cloned(),
+                "--list-scenes" => invocation.list_scenes = true,
+                "--help" | "-h" => invocation.help = true,
+                _ => {}
+            }
+        }
+    }
+    invocation
+}
+
+fn usage() -> &'static str {
+    "usage: glance-harness [--glance-harness=<mode>] [rune tooling flags]\n\
+     \n\
+     Harness modes (macOS): release-gate, soak, gate-settings, settings-qa, settings-soak,\n\
+     cold-open, close-memory, shell-probe, focus-ab, real-input, pacing, compact-live,\n\
+     compact-time, media-time, dormant, wake-autopilot, live-e2e, harness\n\
+     Headless scenes: --scene <name> --snap <png> --tree <json> (--list-scenes)\n"
+}
+
+#[cfg(not(target_os = "macos"))]
+fn dispatch(args: &[String]) -> i32 {
+    let _linked: fn() = glance_app::run;
+    let invocation = parse_invocation(args);
+    if invocation.help {
+        print!("{}", usage());
+        return 0;
+    }
+    if invocation.list_scenes {
+        for name in scenes::SCENE_NAMES {
+            println!("{name}");
+        }
+        return 0;
+    }
+    eprintln!(
+        "glance-harness: the product runtime and scene renderer are macOS-only; \
+         this Linux build carries the pure scene fixtures and CLI for tests"
+    );
+    1
+}
+
+#[cfg(target_os = "macos")]
+fn dispatch(args: &[String]) -> i32 {
+    let invocation = parse_invocation(args);
+    if invocation.help && std::env::args().len() <= 2 {
+        print!("{}", usage());
+        return 0;
+    }
+    headless::run();
+    0
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let code = dispatch(&args);
+    if code != 0 {
+        std::process::exit(code);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    #[test]
+    fn cli_parses_headless_scene_and_harness_modes() {
+        let parsed = parse_invocation(&args(&[
+            "glance-harness",
+            "--scene",
+            "expanded-music",
+            "--snap",
+            "/tmp/glance-scene.png",
+            "--tree",
+            "/tmp/glance-tree.json",
+        ]));
+        assert_eq!(parsed.scene.as_deref(), Some("expanded-music"));
+        assert_eq!(parsed.snap.as_deref(), Some("/tmp/glance-scene.png"));
+        assert_eq!(parsed.tree.as_deref(), Some("/tmp/glance-tree.json"));
+        assert!(parsed.harness.is_none());
+
+        let parsed = parse_invocation(&args(&[
+            "glance-harness",
+            "--glance-harness=live-e2e",
+            "--list-scenes",
+        ]));
+        assert_eq!(parsed.harness.as_deref(), Some("live-e2e"));
+        assert!(parsed.list_scenes);
+    }
+
+    #[test]
+    fn scene_fixtures_are_listed_for_headless_mode() {
+        assert_eq!(crate::scenes::SCENE_NAMES.len(), 40);
+        assert!(crate::scenes::SCENE_NAMES.contains(&"warm-dormant"));
+        assert!(crate::scenes::SCENE_NAMES.contains(&"expanded"));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn linux_entrypoint_lists_scenes_and_help_cleanly() {
+        assert_eq!(dispatch(&args(&["glance-harness", "--list-scenes"])), 0);
+        assert_eq!(dispatch(&args(&["glance-harness", "--help"])), 0);
+        assert_eq!(
+            dispatch(&args(&["glance-harness", "--scene", "expanded"])),
+            1
+        );
+    }
+}

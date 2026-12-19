@@ -1,0 +1,28 @@
+[package]
+name = "glance-harness"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Dev-only harness binary linking the Glance app library (ADR 0009/0010)."
+publish = false
+
+[features]
+default = []
+# Typed product↔harness snapshot steps in the Settings gate (ADR 0010). Dev/test builds only.
+harness = ["glance-app/harness", "glance-core/harness", "glance-macos/harness"]
+
+[dependencies]
+glance-app = { path = "../glance-app" }
+glance-core = { path = "../glance-core" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+glance-macos = { path = "../glance-macos" }
+glance-ui = { path = "../glance-ui" }
+procwatch = { workspace = true }
+rune = { workspace = true }
+
+[lints]
+workspace = true

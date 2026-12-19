@@ -573,10 +573,12 @@ fn observe(state: &NotchShellState, tx: &Tx) -> LiveObservation {
     });
     #[cfg(target_os = "macos")]
     let edge_monitor =
-        crate::edge_monitor_state().map(|(enabled, focus, pointer_inside)| LiveEdgeMonitor {
-            enabled,
-            focus,
-            pointer_inside,
+        glance_app::host::edge_monitor_state().map(|(enabled, focus, pointer_inside)| {
+            LiveEdgeMonitor {
+                enabled,
+                focus,
+                pointer_inside,
+            }
         });
     #[cfg(not(target_os = "macos"))]
     let edge_monitor = None;
@@ -949,7 +951,7 @@ fn execute(
             // passive monitor callback. A disabled monitor stays inert.
             #[cfg(target_os = "macos")]
             glance_macos::hover::schedule_injected_pointer(
-                crate::inject_edge_pointer_now,
+                glance_app::host::inject_edge_pointer_now,
                 x as f32,
                 y as f32,
             );
