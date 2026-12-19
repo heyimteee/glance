@@ -59,3 +59,25 @@ providers.
   update can break it; the app fails closed with a visible status instead of retrying.
 - The long-term successor is the v1.2 browser-extension + loopback bridge, which removes
   the helper process. This adapter is explicitly a v1.1 bridge, not an App Store path.
+
+## Amendment — 2026-12-19 (#134)
+
+- **Decision 16 keeps the lazy `MediaRemoteAdapter` helper as the primary system-wide and
+  browser media source.** The browser extension + loopback bridge is explicitly only a
+  fallback if a macOS update breaks MediaRemote, not the primary successor; it does not
+  replace the helper today.
+- **No probe per hover; probes are strictly event-driven.** The helper never starts and no
+  one-shot probe runs while Apple Music or Spotify reports playback covering the session.
+  Opening the notch probes at most once per audio/idle transition, and only a real audio
+  transition (or an explicit forced recovery probe) re-arms the latch.
+- **One `MediaSource` seam.** Native sources and the lazy helper implement the unified
+  `MediaSource` trait (`provider`, `is_native`, `health`, `probe_or_start`, `stop`) and
+  the pure `MediaSession` policy is driven through a stubbable `HelperDriver` with no
+  `/usr/bin/perl` in tests.
+- **Helper errors are observable.** Missing adapter files, health-check/probe failures,
+  spawn/reader failures, oversized lines, and unexpected helper exits emit structured
+  `lvl=warn code=media.helper` events with stage/kind fields and hashed private detail.
+
+**How enforced:** `crates/glance-core/tests/media_helper_policy.rs`,
+`crates/glance-core/tests/media_session.rs`, and the adapter supervisor tests
+(`crates/glance-macos/tests/media_supervisor_trigger.rs`).
