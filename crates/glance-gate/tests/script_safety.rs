@@ -307,6 +307,29 @@ fn notch_scenario_files_name_the_new_kinds() {
 }
 
 #[test]
+fn stage_status_menu_activates_before_pressing_the_status_extra() {
+    let scenarios = repo_file("tools/vsession/scenario/Sources/Scenarios.swift");
+    let start = scenarios
+        .find("func openSettingsViaStageStatusMenu() -> Bool {")
+        .expect("openSettingsViaStageStatusMenu exists");
+    let end = scenarios[start..]
+        .find("func openSettingsViaStatusMenu() -> Bool {")
+        .map(|offset| start + offset)
+        .expect("openSettingsViaStatusMenu follows the Stage path");
+    let body = &scenarios[start..end];
+    let activate = body
+        .find("_ = command(\"activate\")")
+        .expect("Stage status menu must activate the app first");
+    let press = body
+        .find("let press = command(\"status-press\")")
+        .expect("Stage status menu presses the status item");
+    assert!(
+        activate < press,
+        "Stage status menu must call command(\"activate\") before command(\"status-press\")"
+    );
+}
+
+#[test]
 fn soak_exit_test_simulates_the_slot_zero_pointer() {
     let text = repo_file("tools/vsession/tests/test_soak_exit.sh");
     assert!(

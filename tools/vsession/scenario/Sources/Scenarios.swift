@@ -685,6 +685,7 @@ final class VSRunner {
     /// menu, invokes no item; the in-process counterpart of the console's AX press), then the item
     /// is chosen with the driver's tagged keys: type-select "settings", Return. No direct action.
     func openSettingsViaStageStatusMenu() -> Bool {
+        _ = command("activate")
         let press = command("status-press")
         let pressed = ((press["result"] as? [String: Any])?["pressed"] as? Bool) ?? false
         record(.statusItemInProcessPress)
