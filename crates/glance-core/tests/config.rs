@@ -69,7 +69,6 @@ fn default_config_uses_safe_low_memory_defaults() {
     assert!(cfg.auto_switch_display);
     assert_eq!(cfg.fullscreen_auto_hide, FullscreenAutoHide::AnyApp);
     assert!(!cfg.calendar_enabled);
-    assert!(cfg.selected_calendar_ids.is_empty());
     assert!(
         cfg.universal_media_remote,
         "Browser & System Media is enabled by default for fresh installs"
@@ -116,7 +115,6 @@ fn toml_round_trips_every_v1_field_and_enum_variant() {
             auto_switch_display: false,
             fullscreen_auto_hide: mode,
             calendar_enabled: true,
-            selected_calendar_ids: vec!["cal-work".into(), "cal-personal".into()],
             universal_media_remote: true,
             motion_speed: MotionSpeed::new(1.5),
             compact_pill_layout: CompactPillLayout::Minimal,
@@ -150,7 +148,6 @@ fn partial_and_forward_compatible_toml_fills_missing_fields_with_defaults() {
         FullscreenAutoHide::NowPlayingOnly
     );
     assert!(!decoded.calendar_enabled);
-    assert!(decoded.selected_calendar_ids.is_empty());
     assert!(decoded.universal_media_remote);
     assert_eq!(decoded.motion_speed, MotionSpeed::default());
     assert_eq!(
@@ -275,7 +272,6 @@ fn store_saves_atomically_creates_parent_dirs_and_leaves_no_temp_files() {
         auto_switch_display: false,
         fullscreen_auto_hide: FullscreenAutoHide::Never,
         calendar_enabled: true,
-        selected_calendar_ids: vec!["work".into()],
         universal_media_remote: true,
         motion_speed: MotionSpeed::new(0.75),
         compact_pill_layout: CompactPillLayout::Full,
@@ -366,7 +362,6 @@ fn out_of_range_config_values_are_clamped_on_load_with_repairs_reported_and_logg
             deep_dormant_secs = 0
             motion_speed = 9.0
             preferred_display_uuid = "   "
-            selected_calendar_ids = ["", "work", "work", "  "]
         "#,
     )
     .expect("write out-of-range config");
@@ -379,10 +374,6 @@ fn out_of_range_config_values_are_clamped_on_load_with_repairs_reported_and_logg
     assert_eq!(detailed.value.deep_dormant_secs, DEEP_DORMANT_SECS_MIN);
     assert_eq!(detailed.value.motion_speed, MotionSpeed::new(2.0));
     assert_eq!(detailed.value.preferred_display_uuid, None);
-    assert_eq!(
-        detailed.value.selected_calendar_ids,
-        vec![String::from("work")]
-    );
 
     assert!(detailed.repairs.contains(&StoreRepair::new(
         "hover_delay_ms",
@@ -409,12 +400,6 @@ fn out_of_range_config_values_are_clamped_on_load_with_repairs_reported_and_logg
             .repairs
             .iter()
             .any(|repair| repair.field == "motion_speed")
-    );
-    assert!(
-        detailed
-            .repairs
-            .iter()
-            .any(|repair| repair.field == "selected_calendar_ids")
     );
 
     // Upper-bound deep_dormant_secs also clamps via strict `load()`.

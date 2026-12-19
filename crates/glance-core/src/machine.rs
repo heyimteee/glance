@@ -20,6 +20,7 @@ use crate::platform::{
     OverlayInputMode, PlatformBridge, PlatformCommand, PlatformEvent, SettingsTab,
     ShelfClipboardItem, TimerKind, TrayAction,
 };
+use crate::settings_registry::SettingId;
 use crate::share::{ShareAnchor, ShareFileSpec, ShareState, ShareTarget};
 use crate::shelf::ShelfState;
 use crate::wake::PowerLifecycle;
@@ -2413,25 +2414,23 @@ impl NotchMachine {
     }
 
     fn on_config_updated(&mut self, next: AppConfig) -> Effects<PlatformCommand> {
-        if next == self.app_config {
+        let changes = self.app_config.diff(&next);
+        if changes.is_empty() {
             return Effects::none();
         }
 
-        let exclude_changed = next.exclude_from_capture != self.app_config.exclude_from_capture;
-        let tray_visible_changed = next.show_menu_bar_icon != self.app_config.show_menu_bar_icon;
-        let calendar_changed = next.calendar_enabled != self.app_config.calendar_enabled;
-        let media_remote_changed =
-            next.universal_media_remote != self.app_config.universal_media_remote;
-        let hover_changed = next.hover_delay_ms != self.app_config.hover_delay_ms;
-        let leave_changed = next.leave_delay_ms != self.app_config.leave_delay_ms;
-        let deep_dormant_changed = next.deep_dormant_secs != self.app_config.deep_dormant_secs;
-        let display_pref_changed = next.preferred_display_uuid
-            != self.app_config.preferred_display_uuid
-            || next.auto_switch_display != self.app_config.auto_switch_display;
-        let fullscreen_policy_changed =
-            next.fullscreen_auto_hide != self.app_config.fullscreen_auto_hide;
-        let compact_layout_changed =
-            next.compact_pill_layout != self.app_config.compact_pill_layout;
+        let changed = |id: SettingId| changes.iter().any(|entry| entry.id == id);
+        let exclude_changed = changed(SettingId::ExcludeFromCapture);
+        let tray_visible_changed = changed(SettingId::ShowMenuBarIcon);
+        let calendar_changed = changed(SettingId::CalendarEnabled);
+        let media_remote_changed = changed(SettingId::UniversalMediaRemote);
+        let hover_changed = changed(SettingId::HoverDelayMs);
+        let leave_changed = changed(SettingId::LeaveDelayMs);
+        let deep_dormant_changed = changed(SettingId::DeepDormantSecs);
+        let display_pref_changed =
+            changed(SettingId::PreferredDisplayUuid) || changed(SettingId::AutoSwitchDisplay);
+        let fullscreen_policy_changed = changed(SettingId::FullscreenAutoHide);
+        let compact_layout_changed = changed(SettingId::CompactPillLayout);
         let prev_alert = self.battery.has_active_alert();
         let excluded = next.exclude_from_capture;
         let visible = next.show_menu_bar_icon;

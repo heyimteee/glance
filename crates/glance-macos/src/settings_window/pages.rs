@@ -9,13 +9,13 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSEdgeInsets, NSPoint, NSRect, NSSize, NSString};
 
-use glance_core::config::{CompactPillLayout, FullscreenAutoHide};
-use glance_core::motion::MotionSpeedTier;
+use glance_core::config::CompactPillLayout;
+use glance_core::motion::MotionSpeed;
 use glance_core::settings::{
-    BUDGET_LEDGER_LABELS, DEEP_DORMANT_PRESETS_SECS, HOVER_DELAY_MS_MAX, MotionPresentation,
-    calendar_presentation, display_selection, media_helper_presentation, memory_presentation,
-    motion_presentation, tab_header,
+    BUDGET_LEDGER_LABELS, MotionPresentation, calendar_presentation, display_selection,
+    media_helper_presentation, memory_presentation, motion_presentation, tab_header,
 };
+use glance_core::settings_registry::{self, SettingId, SettingValue};
 use glance_core::telemetry::V1MemoryCeilings;
 
 use glance_core::settings::StatusTone;
@@ -23,6 +23,25 @@ use glance_core::telemetry::BudgetHealth;
 
 use super::theme::RgbColor;
 use super::{SettingsSession, SettingsWindowController, theme, views};
+
+fn setting_text(id: SettingId) -> (&'static str, &'static str) {
+    let descriptor = settings_registry::descriptor(id);
+    (descriptor.label, descriptor.detail)
+}
+
+fn option_labels(id: SettingId) -> Vec<&'static str> {
+    settings_registry::descriptor(id)
+        .option_labels()
+        .unwrap_or_default()
+}
+
+fn option_index(id: SettingId, value: &SettingValue) -> isize {
+    let descriptor = settings_registry::descriptor(id);
+    descriptor
+        .index_of(value)
+        .or_else(|| descriptor.index_of(&descriptor.default))
+        .unwrap_or_default() as isize
+}
 
 pub struct GeneralPane {
     pub display_popup: Retained<NSPopUpButton>,
@@ -234,10 +253,11 @@ pub fn start_general(
         .widthAnchor()
         .constraintGreaterThanOrEqualToConstant(210.0)
         .setActive(true);
+    let (display_label, display_detail) = setting_text(SettingId::PreferredDisplayUuid);
     display_stack.addArrangedSubview(&views::setting_row(
         mtm,
-        "Preferred Display",
-        "Where Glance appears",
+        display_label,
+        display_detail,
         &display_popup,
     ));
     focus_chain.push(Retained::into_super(Retained::into_super(
@@ -245,19 +265,20 @@ pub fn start_general(
     )));
     display_stack.addArrangedSubview(&views::rule(mtm, 16.0));
 
+    let (auto_switch_label, auto_switch_detail) = setting_text(SettingId::AutoSwitchDisplay);
     let auto_switch = views::switch_control(
         mtm,
         cfg.auto_switch_display,
-        "Auto-Switch Display",
-        "Follow the active display on disconnect",
+        auto_switch_label,
+        auto_switch_detail,
         controller,
         objc2::sel!(autoSwitchChanged:),
     );
     views::set_identifier(&auto_switch, "auto-switch");
     display_stack.addArrangedSubview(&views::setting_row(
         mtm,
-        "Auto-Switch Display",
-        "Follow the active display on disconnect",
+        auto_switch_label,
+        auto_switch_detail,
         &auto_switch,
     ));
     focus_chain.push(Retained::into_super(Retained::into_super(
@@ -265,14 +286,15 @@ pub fn start_general(
     )));
     display_stack.addArrangedSubview(&views::rule(mtm, 16.0));
 
-    let fullscreen_index = match cfg.fullscreen_auto_hide {
-        FullscreenAutoHide::Never => 0,
-        FullscreenAutoHide::NowPlayingOnly => 1,
-        FullscreenAutoHide::AnyApp => 2,
-    };
+    let fullscreen_index = option_index(
+        SettingId::FullscreenAutoHide,
+        &SettingValue::FullscreenAutoHide(cfg.fullscreen_auto_hide),
+    );
+    let fullscreen_labels = option_labels(SettingId::FullscreenAutoHide);
+    let (fullscreen_label, fullscreen_detail) = setting_text(SettingId::FullscreenAutoHide);
     let fullscreen = views::segmented(
         mtm,
-        &["Never", "Now Playing", "Any App"],
+        &fullscreen_labels,
         fullscreen_index,
         controller,
         objc2::sel!(fullscreenChanged:),
@@ -280,8 +302,8 @@ pub fn start_general(
     views::set_identifier(&fullscreen, "fullscreen");
     display_stack.addArrangedSubview(&views::setting_row(
         mtm,
-        "Full-Screen Auto-Hide",
-        "Hide in full-screen apps",
+        fullscreen_label,
+        fullscreen_detail,
         &fullscreen,
     ));
     focus_chain.push(Retained::into_super(Retained::into_super(
@@ -334,9 +356,13 @@ pub fn finish_general(
     );
     views::set_identifier(&hover_dec, "hover-dec");
     hover_control.addArrangedSubview(&hover_dec);
+    let hover_descriptor = settings_registry::descriptor(SettingId::HoverDelayMs);
+    let (hover_min, hover_max) = hover_descriptor
+        .unsigned_bounds()
+        .expect("hover delay descriptor declares unsigned bounds");
     let slider = NSSlider::new(mtm);
-    slider.setMinValue(0.0);
-    slider.setMaxValue(HOVER_DELAY_MS_MAX as f64);
+    slider.setMinValue(hover_min as f64);
+    slider.setMaxValue(hover_max as f64);
     slider.setDoubleValue(cfg.hover_delay_ms as f64);
     slider.setContinuous(true);
     slider.setControlSize(objc2_app_kit::NSControlSize::Small);
@@ -399,37 +425,33 @@ pub fn finish_general(
     views::set_identifier(&hover_inc, "hover-inc");
     hover_control.addArrangedSubview(&hover_inc);
     hover_control.addArrangedSubview(&hover_value_host);
+    let (hover_label, hover_detail) = setting_text(SettingId::HoverDelayMs);
     timing_stack.addArrangedSubview(&views::setting_row(
         mtm,
-        "Hover Reveal Delay",
-        "Delay before reveal",
+        hover_label,
+        hover_detail,
         &hover_control,
     ));
     timing_stack.addArrangedSubview(&views::rule(mtm, 16.0));
 
-    let dormant_index = DEEP_DORMANT_PRESETS_SECS
-        .iter()
-        .position(|secs| *secs == cfg.deep_dormant_secs)
-        .unwrap_or(2);
-    let dormant_labels = [
-        "15 Seconds",
-        "30 Seconds",
-        "1 Minute",
-        "2 Minutes",
-        "5 Minutes",
-    ];
+    let dormant_index = option_index(
+        SettingId::DeepDormantSecs,
+        &SettingValue::Unsigned(cfg.deep_dormant_secs),
+    );
+    let dormant_labels = option_labels(SettingId::DeepDormantSecs);
+    let (dormant_label, dormant_detail) = setting_text(SettingId::DeepDormantSecs);
     let dormant = views::popup(
         mtm,
         &dormant_labels,
-        dormant_index as isize,
+        dormant_index,
         controller,
         objc2::sel!(dormantChanged:),
     );
     views::set_identifier(&dormant, "dormant-timeout");
     timing_stack.addArrangedSubview(&views::setting_row(
         mtm,
-        "Deep Dormant Timeout",
-        "Free graphics memory when idle",
+        dormant_label,
+        dormant_detail,
         &dormant,
     ));
     focus_chain.push(Retained::into_super(Retained::into_super(
@@ -437,14 +459,14 @@ pub fn finish_general(
     )));
     timing_stack.addArrangedSubview(&views::rule(mtm, 16.0));
 
-    let motion_index = match motion.tier {
-        MotionSpeedTier::Calm => 0,
-        MotionSpeedTier::Balanced => 1,
-        MotionSpeedTier::Snappy => 2,
-    };
+    let motion_index = option_index(
+        SettingId::MotionSpeed,
+        &SettingValue::MotionSpeed(MotionSpeed::from(motion.tier)),
+    );
+    let motion_labels = option_labels(SettingId::MotionSpeed);
     let motion_control = views::segmented(
         mtm,
-        &["Calm", "Balanced", "Snappy"],
+        &motion_labels,
         motion_index,
         controller,
         objc2::sel!(motionChanged:),
@@ -506,9 +528,10 @@ pub fn finish_general(
         theme::regular(),
         theme::Ink::Secondary,
     );
+    let (motion_label, _) = setting_text(SettingId::MotionSpeed);
     timing_stack.addArrangedSubview(&views::setting_row_custom(
         mtm,
-        "Animation Speed",
+        motion_label,
         &motion_caption,
         &motion_cluster,
     ));
@@ -524,38 +547,40 @@ pub fn finish_general(
 
     let (privacy_card, privacy_stack) = views::card(mtm);
     views::set_identifier(&privacy_card, CARD_PRIVACY);
+    let (capture_label, capture_detail) = setting_text(SettingId::ExcludeFromCapture);
     let capture = views::switch_control(
         mtm,
         cfg.exclude_from_capture,
-        "Exclude from Screen Capture",
-        "Omit Glance from screenshots and recordings",
+        capture_label,
+        capture_detail,
         controller,
         objc2::sel!(captureChanged:),
     );
     views::set_identifier(&capture, "exclude-capture");
     privacy_stack.addArrangedSubview(&views::setting_row(
         mtm,
-        "Exclude from Screen Capture",
-        "Omit Glance from screenshots and recordings",
+        capture_label,
+        capture_detail,
         &capture,
     ));
     focus_chain.push(Retained::into_super(Retained::into_super(
         Retained::into_super(capture.clone()),
     )));
     privacy_stack.addArrangedSubview(&views::rule(mtm, 16.0));
+    let (menubar_label, menubar_detail) = setting_text(SettingId::ShowMenuBarIcon);
     let menubar = views::switch_control(
         mtm,
         cfg.show_menu_bar_icon,
-        "Show Menu Bar Icon",
-        "Keep the template icon in the menu bar",
+        menubar_label,
+        menubar_detail,
         controller,
         objc2::sel!(menubarChanged:),
     );
     views::set_identifier(&menubar, "menu-bar-icon");
     privacy_stack.addArrangedSubview(&views::setting_row(
         mtm,
-        "Show Menu Bar Icon",
-        "Keep the template icon in the menu bar",
+        menubar_label,
+        menubar_detail,
         &menubar,
     ));
     focus_chain.push(Retained::into_super(Retained::into_super(
@@ -644,25 +669,28 @@ pub fn build_media(
     media_stack.addArrangedSubview(&hero_host);
     media_stack.addArrangedSubview(&views::rule(mtm, 16.0));
 
+    let (media_label, media_detail) = setting_text(SettingId::UniversalMediaRemote);
     let media_switch = views::switch_control(
         mtm,
         cfg.universal_media_remote,
-        "Browser & System Media",
-        "Show Now Playing from browsers and other players",
+        media_label,
+        media_detail,
         controller,
         objc2::sel!(mediaRemoteChanged:),
     );
     views::set_identifier(&media_switch, "media-remote");
     media_stack.addArrangedSubview(&views::setting_row(
         mtm,
-        "Browser & System Media",
-        "Show Now Playing from browsers and other players",
+        media_label,
+        media_detail,
         &media_switch,
     ));
     media_stack.addArrangedSubview(&views::rule(mtm, 16.0));
+    let compact_layout_labels = option_labels(SettingId::CompactPillLayout);
+    let (compact_layout_label, compact_layout_detail) = setting_text(SettingId::CompactPillLayout);
     let compact_layout = views::segmented(
         mtm,
-        &["Full", "Minimal", "None"],
+        &compact_layout_labels,
         compact_layout_index(cfg.compact_pill_layout),
         controller,
         objc2::sel!(compactPillLayoutChanged:),
@@ -670,8 +698,8 @@ pub fn build_media(
     views::set_identifier(&compact_layout, "compact-pill-layout");
     media_stack.addArrangedSubview(&views::setting_row(
         mtm,
-        "Compact Pill",
-        "Layout shown while audio plays",
+        compact_layout_label,
+        compact_layout_detail,
         &compact_layout,
     ));
     views::add_full(&page.left, &media_card);
@@ -695,19 +723,20 @@ pub fn build_media(
 
     let (calendar_card, calendar_stack) = views::card(mtm);
     views::set_identifier(&calendar_card, CARD_CALENDAR);
+    let (calendar_label, calendar_detail) = setting_text(SettingId::CalendarEnabled);
     let calendar_switch = views::switch_control(
         mtm,
         cfg.calendar_enabled,
-        "Today’s Schedule & Reminders",
-        "Show events and reminders in the notch",
+        calendar_label,
+        calendar_detail,
         controller,
         objc2::sel!(calendarChanged:),
     );
     views::set_identifier(&calendar_switch, "calendar-enabled");
     calendar_stack.addArrangedSubview(&views::setting_row(
         mtm,
-        "Today’s Schedule & Reminders",
-        "Show events in the notch",
+        calendar_label,
+        calendar_detail,
         &calendar_switch,
     ));
     calendar_stack.addArrangedSubview(&views::rule(mtm, 16.0));
@@ -793,11 +822,10 @@ pub fn build_media(
 }
 
 fn compact_layout_index(layout: CompactPillLayout) -> isize {
-    match layout {
-        CompactPillLayout::Full => 0,
-        CompactPillLayout::Minimal => 1,
-        CompactPillLayout::None => 2,
-    }
+    option_index(
+        SettingId::CompactPillLayout,
+        &SettingValue::CompactPillLayout(layout),
+    )
 }
 
 fn tone_ink(tone: StatusTone) -> theme::Ink {
@@ -1124,25 +1152,23 @@ pub fn update_general(
     let cfg = session.model().config();
     sync_popup_items(&pane.display_popup, display_labels, selected_display);
     pane.auto_switch.set_state_value(cfg.auto_switch_display);
-    let fullscreen_index = match cfg.fullscreen_auto_hide {
-        FullscreenAutoHide::Never => 0,
-        FullscreenAutoHide::NowPlayingOnly => 1,
-        FullscreenAutoHide::AnyApp => 2,
-    };
+    let fullscreen_index = option_index(
+        SettingId::FullscreenAutoHide,
+        &SettingValue::FullscreenAutoHide(cfg.fullscreen_auto_hide),
+    );
     pane.fullscreen.setSelectedSegment(fullscreen_index);
     pane.hover_slider.setDoubleValue(cfg.hover_delay_ms as f64);
     pane.hover_value
         .set_text(&format!("{} ms", cfg.hover_delay_ms));
-    let dormant_index = DEEP_DORMANT_PRESETS_SECS
-        .iter()
-        .position(|secs| *secs == cfg.deep_dormant_secs)
-        .unwrap_or(2);
-    pane.dormant_popup.selectItemAtIndex(dormant_index as isize);
-    let motion_index = match motion.tier {
-        MotionSpeedTier::Calm => 0,
-        MotionSpeedTier::Balanced => 1,
-        MotionSpeedTier::Snappy => 2,
-    };
+    let dormant_index = option_index(
+        SettingId::DeepDormantSecs,
+        &SettingValue::Unsigned(cfg.deep_dormant_secs),
+    );
+    pane.dormant_popup.selectItemAtIndex(dormant_index);
+    let motion_index = option_index(
+        SettingId::MotionSpeed,
+        &SettingValue::MotionSpeed(MotionSpeed::from(motion.tier)),
+    );
     pane.motion_control.setSelectedSegment(motion_index);
     pane.motion_control.setEnabled(!reduced);
     pane.motion_value.set_text(&motion.speed_label);

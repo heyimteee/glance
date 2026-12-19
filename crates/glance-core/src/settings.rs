@@ -11,25 +11,17 @@ use crate::machine::NotchPhase;
 use crate::media_adapter::{MediaHelperInfo, MediaHelperStatus};
 use crate::motion::{MotionSpec, MotionSpeed, MotionSpeedTier};
 use crate::platform::SettingsTab;
+use crate::settings_registry::{self, SettingId, SettingValue};
 use crate::telemetry::{
     BudgetHealth, MemoryTelemetry, V1MemoryCeilings, format_compact_bytes, format_mb, phase_label,
 };
 
 use std::sync::Arc;
 
-/// Minimum configurable hover-to-expand delay in milliseconds.
-pub const HOVER_DELAY_MS_MIN: u64 = 0;
-/// Maximum configurable hover-to-expand delay in milliseconds.
-pub const HOVER_DELAY_MS_MAX: u64 = 600;
-/// Stepped hover-to-expand increments (`50 ms`).
-pub const HOVER_DELAY_STEP_MS: u64 = 50;
-
-/// Minimum configurable Deep Dormant quiet window in seconds.
-pub const DEEP_DORMANT_SECS_MIN: u64 = 15;
-/// Maximum configurable Deep Dormant quiet window in seconds.
-pub const DEEP_DORMANT_SECS_MAX: u64 = 300;
-/// Preset Deep Dormant quiet-window stops exposed in Settings.
-pub const DEEP_DORMANT_PRESETS_SECS: &[u64] = &[15, 30, 60, 120, 300];
+pub use crate::settings_registry::{
+    DEEP_DORMANT_PRESETS_SECS, DEEP_DORMANT_SECS_MAX, DEEP_DORMANT_SECS_MIN, HOVER_DELAY_MS_MAX,
+    HOVER_DELAY_MS_MIN, HOVER_DELAY_STEP_MS,
+};
 
 /// How a user-initiated Settings open treats focus.
 ///
@@ -617,66 +609,56 @@ impl SettingsModel {
         true
     }
 
-    pub fn select_display(&mut self, uuid: Option<String>) -> Option<SettingsAction> {
-        let normalized = uuid.filter(|s| !s.is_empty());
-        if self.config.preferred_display_uuid == normalized {
+    /// Coerces and stores one setting through its registry descriptor.
+    fn update_setting(&mut self, id: SettingId, value: SettingValue) -> Option<SettingsAction> {
+        let descriptor = settings_registry::descriptor(id);
+        let coerced = descriptor.coerce(value);
+        if self.config.setting_value(id) == coerced {
             return None;
         }
-        self.config.preferred_display_uuid = normalized;
+        self.config.set_setting_value(id, coerced);
         self.bump_revision();
         Some(SettingsAction::ConfigChanged(Box::new(self.config.clone())))
     }
 
+    pub fn select_display(&mut self, uuid: Option<String>) -> Option<SettingsAction> {
+        let normalized = uuid.filter(|s| !s.is_empty());
+        self.update_setting(
+            SettingId::PreferredDisplayUuid,
+            SettingValue::OptionalText(normalized),
+        )
+    }
+
     pub fn set_auto_switch_display(&mut self, enabled: bool) -> Option<SettingsAction> {
-        if self.config.auto_switch_display == enabled {
-            return None;
-        }
-        self.config.auto_switch_display = enabled;
-        self.bump_revision();
-        Some(SettingsAction::ConfigChanged(Box::new(self.config.clone())))
+        self.update_setting(SettingId::AutoSwitchDisplay, SettingValue::Bool(enabled))
     }
 
     pub fn set_fullscreen_auto_hide(
         &mut self,
         policy: FullscreenAutoHide,
     ) -> Option<SettingsAction> {
-        if self.config.fullscreen_auto_hide == policy {
-            return None;
-        }
-        self.config.fullscreen_auto_hide = policy;
-        self.bump_revision();
-        Some(SettingsAction::ConfigChanged(Box::new(self.config.clone())))
+        self.update_setting(
+            SettingId::FullscreenAutoHide,
+            SettingValue::FullscreenAutoHide(policy),
+        )
     }
 
     /// Selects how the closed notch presents live music (`Full`, `Minimal`, or `None`).
     pub fn set_compact_pill_layout(&mut self, layout: CompactPillLayout) -> Option<SettingsAction> {
-        if self.config.compact_pill_layout == layout {
-            return None;
-        }
-        self.config.compact_pill_layout = layout;
-        self.bump_revision();
-        Some(SettingsAction::ConfigChanged(Box::new(self.config.clone())))
+        self.update_setting(
+            SettingId::CompactPillLayout,
+            SettingValue::CompactPillLayout(layout),
+        )
     }
 
     pub fn set_hover_delay_ms(&mut self, ms: u64) -> Option<SettingsAction> {
-        let clamped = ms.clamp(HOVER_DELAY_MS_MIN, HOVER_DELAY_MS_MAX);
-        if self.config.hover_delay_ms == clamped {
-            return None;
-        }
-        self.config.hover_delay_ms = clamped;
-        self.bump_revision();
-        Some(SettingsAction::ConfigChanged(Box::new(self.config.clone())))
+        self.update_setting(SettingId::HoverDelayMs, SettingValue::Unsigned(ms))
     }
 
     /// Sets the shared animation-speed multiplier, clamped to `0.5×`–`2.0×`.
     pub fn set_motion_speed(&mut self, speed: f32) -> Option<SettingsAction> {
         let speed = MotionSpeed::new(speed);
-        if self.config.motion_speed == speed {
-            return None;
-        }
-        self.config.motion_speed = speed;
-        self.bump_revision();
-        Some(SettingsAction::ConfigChanged(Box::new(self.config.clone())))
+        self.update_setting(SettingId::MotionSpeed, SettingValue::MotionSpeed(speed))
     }
 
     /// Selects one of the Calm / Balanced / Snappy detents.
@@ -690,59 +672,40 @@ impl SettingsModel {
     }
 
     pub fn set_deep_dormant_secs(&mut self, secs: u64) -> Option<SettingsAction> {
-        let clamped = secs.clamp(DEEP_DORMANT_SECS_MIN, DEEP_DORMANT_SECS_MAX);
-        if self.config.deep_dormant_secs == clamped {
-            return None;
-        }
-        self.config.deep_dormant_secs = clamped;
-        self.bump_revision();
-        Some(SettingsAction::ConfigChanged(Box::new(self.config.clone())))
+        self.update_setting(SettingId::DeepDormantSecs, SettingValue::Unsigned(secs))
     }
 
     pub fn set_exclude_from_capture(&mut self, excluded: bool) -> Option<SettingsAction> {
-        if self.config.exclude_from_capture == excluded {
-            return None;
-        }
-        self.config.exclude_from_capture = excluded;
-        self.bump_revision();
-        Some(SettingsAction::ConfigChanged(Box::new(self.config.clone())))
+        self.update_setting(SettingId::ExcludeFromCapture, SettingValue::Bool(excluded))
     }
 
     pub fn set_show_menu_bar_icon(&mut self, visible: bool) -> Option<SettingsAction> {
-        if self.config.show_menu_bar_icon == visible {
-            return None;
-        }
-        self.config.show_menu_bar_icon = visible;
-        self.bump_revision();
-        Some(SettingsAction::ConfigChanged(Box::new(self.config.clone())))
+        self.update_setting(SettingId::ShowMenuBarIcon, SettingValue::Bool(visible))
     }
 
     pub fn set_universal_media_remote(&mut self, enabled: bool) -> Option<SettingsAction> {
-        if self.config.universal_media_remote == enabled {
-            return None;
+        let action =
+            self.update_setting(SettingId::UniversalMediaRemote, SettingValue::Bool(enabled));
+        if action.is_some() {
+            self.media_helper = if enabled {
+                MediaHelperInfo::idle()
+            } else {
+                MediaHelperInfo::disabled()
+            };
         }
-        self.config.universal_media_remote = enabled;
-        self.media_helper = if enabled {
-            MediaHelperInfo::idle()
-        } else {
-            MediaHelperInfo::disabled()
-        };
-        self.bump_revision();
-        Some(SettingsAction::ConfigChanged(Box::new(self.config.clone())))
+        action
     }
 
     pub fn set_calendar_enabled(&mut self, enabled: bool) -> Option<SettingsAction> {
-        if self.config.calendar_enabled == enabled {
-            return None;
+        let action = self.update_setting(SettingId::CalendarEnabled, SettingValue::Bool(enabled));
+        if action.is_some() {
+            self.calendar_auth = if enabled {
+                CalendarAuthStatus::NotDetermined
+            } else {
+                CalendarAuthStatus::Disabled
+            };
         }
-        self.config.calendar_enabled = enabled;
-        self.calendar_auth = if enabled {
-            CalendarAuthStatus::NotDetermined
-        } else {
-            CalendarAuthStatus::Disabled
-        };
-        self.bump_revision();
-        Some(SettingsAction::ConfigChanged(Box::new(self.config.clone())))
+        action
     }
 
     pub fn request_calendar_access(&mut self) -> Option<SettingsAction> {
@@ -752,7 +715,8 @@ impl SettingsModel {
         ) {
             return None;
         }
-        self.config.calendar_enabled = true;
+        self.config
+            .set_setting_value(SettingId::CalendarEnabled, SettingValue::Bool(true));
         self.calendar_auth = CalendarAuthStatus::NotDetermined;
         self.bump_revision();
         Some(SettingsAction::RequestCalendarAccess)
@@ -1102,7 +1066,7 @@ pub fn motion_presentation(model: &SettingsModel, reduced: bool) -> MotionPresen
         caption: if reduced {
             "Reduce Motion is on"
         } else {
-            "Overlay animation speed"
+            settings_registry::descriptor(SettingId::MotionSpeed).detail
         },
         reduced,
     }
@@ -1697,6 +1661,13 @@ impl SettingsSession {
 
     pub fn set_compact_pill_layout(&mut self, layout: CompactPillLayout) -> bool {
         let action = self.model.set_compact_pill_layout(layout);
+        let changed = action.is_some();
+        self.emit(action);
+        changed
+    }
+
+    pub fn set_motion_speed(&mut self, speed: f32) -> bool {
+        let action = self.model.set_motion_speed(speed);
         let changed = action.is_some();
         self.emit(action);
         changed

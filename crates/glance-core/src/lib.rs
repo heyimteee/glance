@@ -35,6 +35,7 @@ pub mod scheduler;
 pub mod settings;
 pub mod settings_geometry;
 pub mod settings_page_build;
+pub mod settings_registry;
 pub mod share;
 pub mod share_helper;
 pub mod shelf;

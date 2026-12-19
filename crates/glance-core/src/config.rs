@@ -7,31 +7,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::data_root::{DataRoot, DataRootError};
 use crate::machine::NotchConfig;
-use crate::motion::{MOTION_SPEED_MAX, MOTION_SPEED_MIN, MotionSpec, MotionSpeed};
+use crate::motion::{MotionSpec, MotionSpeed};
+use crate::settings_registry::{SETTING_REGISTRY, SettingDiff, SettingId, SettingValue};
 use crate::store::{
     AsyncStoreWriter, AsyncWriterConfig, LoadedStore, RawDocument, SaveMetrics, Store, StoreError,
     StoreLoadError, StoreLoadStatus, StoreRepair,
 };
 
-/// Current persisted schema version for `config.toml`.
-///
-/// Legacy v1.3.x files without `schema_version` load cleanly and upgrade to this version on save.
-pub const CONFIG_SCHEMA_VERSION: u32 = 1;
-
-/// Minimum supported hover-to-expand delay in milliseconds.
-pub const HOVER_DELAY_MS_MIN: u64 = 0;
-/// Maximum supported hover-to-expand delay in milliseconds.
-pub const HOVER_DELAY_MS_MAX: u64 = 600;
-
-/// Minimum supported leave-to-collapse grace period in milliseconds.
-pub const LEAVE_DELAY_MS_MIN: u64 = 0;
-/// Maximum supported leave-to-collapse grace period in milliseconds.
-pub const LEAVE_DELAY_MS_MAX: u64 = 2_000;
-
-/// Minimum supported Deep Dormant quiet window in seconds.
-pub const DEEP_DORMANT_SECS_MIN: u64 = 15;
-/// Maximum supported Deep Dormant quiet window in seconds.
-pub const DEEP_DORMANT_SECS_MAX: u64 = 300;
+pub use crate::settings_registry::{
+    CONFIG_SCHEMA_VERSION, DEEP_DORMANT_SECS_MAX, DEEP_DORMANT_SECS_MIN, HOVER_DELAY_MS_MAX,
+    HOVER_DELAY_MS_MIN, LEAVE_DELAY_MS_MAX, LEAVE_DELAY_MS_MIN,
+};
 
 const fn default_config_schema_version() -> u32 {
     CONFIG_SCHEMA_VERSION
@@ -209,8 +195,6 @@ pub struct AppConfig {
     pub fullscreen_auto_hide: FullscreenAutoHide,
     /// Opt-in flag enabling lazy EventKit Calendar & Reminders loading.
     pub calendar_enabled: bool,
-    /// Optional allow-list of EventKit calendar identifiers (empty = all user calendars).
-    pub selected_calendar_ids: Vec<String>,
     /// Whether the lazy Browser & System Media helper is enabled.
     pub universal_media_remote: bool,
     /// Animation-speed multiplier shared by every Glance surface (`0.5×`–`2.0×`).
@@ -222,102 +206,138 @@ pub struct AppConfig {
 
 impl Default for AppConfig {
     fn default() -> Self {
-        Self {
-            schema_version: CONFIG_SCHEMA_VERSION,
-            hover_delay_ms: 100,
-            leave_delay_ms: 300,
-            deep_dormant_secs: 60,
-            show_menu_bar_icon: true,
-            exclude_from_capture: false,
-            preferred_display_uuid: None,
-            auto_switch_display: true,
-            fullscreen_auto_hide: FullscreenAutoHide::AnyApp,
-            calendar_enabled: false,
-            selected_calendar_ids: Vec::new(),
-            universal_media_remote: true,
-            motion_speed: MotionSpeed::DEFAULT,
-            compact_pill_layout: CompactPillLayout::Full,
+        let mut config = Self::blank();
+        for descriptor in SETTING_REGISTRY {
+            config.set_setting_value(descriptor.id, descriptor.default.clone());
         }
+        config
     }
 }
 
 impl AppConfig {
+    /// Placeholder field values overwritten from [`SETTING_REGISTRY`] by `Default`.
+    ///
+    /// Deliberately not the real defaults, so an omitted registry row cannot silently pass as
+    /// the default configuration.
+    fn blank() -> Self {
+        Self {
+            schema_version: 0,
+            hover_delay_ms: 0,
+            leave_delay_ms: 0,
+            deep_dormant_secs: 0,
+            show_menu_bar_icon: false,
+            exclude_from_capture: false,
+            preferred_display_uuid: None,
+            auto_switch_display: false,
+            fullscreen_auto_hide: FullscreenAutoHide::Never,
+            calendar_enabled: false,
+            universal_media_remote: false,
+            motion_speed: MotionSpeed::new(0.5),
+            compact_pill_layout: CompactPillLayout::None,
+        }
+    }
+
+    /// Reads one preference as its typed registry value.
+    pub fn setting_value(&self, id: SettingId) -> SettingValue {
+        match id {
+            SettingId::SchemaVersion => SettingValue::SchemaVersion(self.schema_version),
+            SettingId::HoverDelayMs => SettingValue::Unsigned(self.hover_delay_ms),
+            SettingId::LeaveDelayMs => SettingValue::Unsigned(self.leave_delay_ms),
+            SettingId::DeepDormantSecs => SettingValue::Unsigned(self.deep_dormant_secs),
+            SettingId::ShowMenuBarIcon => SettingValue::Bool(self.show_menu_bar_icon),
+            SettingId::ExcludeFromCapture => SettingValue::Bool(self.exclude_from_capture),
+            SettingId::PreferredDisplayUuid => {
+                SettingValue::OptionalText(self.preferred_display_uuid.clone())
+            }
+            SettingId::AutoSwitchDisplay => SettingValue::Bool(self.auto_switch_display),
+            SettingId::FullscreenAutoHide => {
+                SettingValue::FullscreenAutoHide(self.fullscreen_auto_hide)
+            }
+            SettingId::CalendarEnabled => SettingValue::Bool(self.calendar_enabled),
+            SettingId::UniversalMediaRemote => SettingValue::Bool(self.universal_media_remote),
+            SettingId::MotionSpeed => SettingValue::MotionSpeed(self.motion_speed),
+            SettingId::CompactPillLayout => {
+                SettingValue::CompactPillLayout(self.compact_pill_layout)
+            }
+            #[cfg(test)]
+            SettingId::TestOnly => panic!("test-only setting has no AppConfig field"),
+        }
+    }
+
+    /// Writes one preference from its typed registry value.
+    ///
+    /// # Panics
+    /// Panics when `value`'s variant does not match `id`.
+    pub fn set_setting_value(&mut self, id: SettingId, value: SettingValue) {
+        match (id, value) {
+            (SettingId::SchemaVersion, SettingValue::SchemaVersion(value)) => {
+                self.schema_version = value;
+            }
+            (SettingId::HoverDelayMs, SettingValue::Unsigned(value)) => {
+                self.hover_delay_ms = value;
+            }
+            (SettingId::LeaveDelayMs, SettingValue::Unsigned(value)) => {
+                self.leave_delay_ms = value;
+            }
+            (SettingId::DeepDormantSecs, SettingValue::Unsigned(value)) => {
+                self.deep_dormant_secs = value;
+            }
+            (SettingId::ShowMenuBarIcon, SettingValue::Bool(value)) => {
+                self.show_menu_bar_icon = value;
+            }
+            (SettingId::ExcludeFromCapture, SettingValue::Bool(value)) => {
+                self.exclude_from_capture = value;
+            }
+            (SettingId::PreferredDisplayUuid, SettingValue::OptionalText(value)) => {
+                self.preferred_display_uuid = value;
+            }
+            (SettingId::AutoSwitchDisplay, SettingValue::Bool(value)) => {
+                self.auto_switch_display = value;
+            }
+            (SettingId::FullscreenAutoHide, SettingValue::FullscreenAutoHide(value)) => {
+                self.fullscreen_auto_hide = value;
+            }
+            (SettingId::CalendarEnabled, SettingValue::Bool(value)) => {
+                self.calendar_enabled = value;
+            }
+            (SettingId::UniversalMediaRemote, SettingValue::Bool(value)) => {
+                self.universal_media_remote = value;
+            }
+            (SettingId::MotionSpeed, SettingValue::MotionSpeed(value)) => {
+                self.motion_speed = value;
+            }
+            (SettingId::CompactPillLayout, SettingValue::CompactPillLayout(value)) => {
+                self.compact_pill_layout = value;
+            }
+            (id, value) => panic!("setting {} cannot store {value:?}", id.key()),
+        }
+    }
+
+    /// Reports every setting that differs from `other`, in registry order.
+    pub fn diff(&self, other: &Self) -> Vec<SettingDiff> {
+        SETTING_REGISTRY
+            .iter()
+            .filter_map(|descriptor| {
+                let old = self.setting_value(descriptor.id);
+                let new = other.setting_value(descriptor.id);
+                descriptor.diff(&old, &new)
+            })
+            .collect()
+    }
+
     /// Clamps every bounded preference into its supported range and normalizes empty strings,
-    /// returning every repair performed.
+    /// returning every repair performed. Every default, bound and repair rule comes from
+    /// [`SETTING_REGISTRY`].
     pub fn validate_in_place(&mut self) -> Vec<StoreRepair> {
         let mut repairs = Vec::new();
-        if self.schema_version == 0 || self.schema_version > CONFIG_SCHEMA_VERSION {
-            let old = self.schema_version;
-            self.schema_version = CONFIG_SCHEMA_VERSION;
-            repairs.push(StoreRepair::new("schema_version", old, self.schema_version));
-        }
-
-        let clamped_hover = self
-            .hover_delay_ms
-            .clamp(HOVER_DELAY_MS_MIN, HOVER_DELAY_MS_MAX);
-        if clamped_hover != self.hover_delay_ms {
-            repairs.push(StoreRepair::new(
-                "hover_delay_ms",
-                self.hover_delay_ms,
-                clamped_hover,
-            ));
-            self.hover_delay_ms = clamped_hover;
-        }
-
-        let clamped_leave = self
-            .leave_delay_ms
-            .clamp(LEAVE_DELAY_MS_MIN, LEAVE_DELAY_MS_MAX);
-        if clamped_leave != self.leave_delay_ms {
-            repairs.push(StoreRepair::new(
-                "leave_delay_ms",
-                self.leave_delay_ms,
-                clamped_leave,
-            ));
-            self.leave_delay_ms = clamped_leave;
-        }
-
-        let clamped_deep = self
-            .deep_dormant_secs
-            .clamp(DEEP_DORMANT_SECS_MIN, DEEP_DORMANT_SECS_MAX);
-        if clamped_deep != self.deep_dormant_secs {
-            repairs.push(StoreRepair::new(
-                "deep_dormant_secs",
-                self.deep_dormant_secs,
-                clamped_deep,
-            ));
-            self.deep_dormant_secs = clamped_deep;
-        }
-
-        if let Some(ref uuid) = self.preferred_display_uuid
-            && uuid.trim().is_empty()
-        {
-            self.preferred_display_uuid = None;
-            repairs.push(StoreRepair::new("preferred_display_uuid", "empty", "none"));
-        }
-
-        if !self.selected_calendar_ids.is_empty() {
-            let original_len = self.selected_calendar_ids.len();
-            let mut normalized = Vec::with_capacity(original_len);
-            for id in self.selected_calendar_ids.drain(..) {
-                let trimmed = id.trim();
-                if !trimmed.is_empty()
-                    && !normalized
-                        .iter()
-                        .any(|existing: &String| existing == trimmed)
-                {
-                    normalized.push(trimmed.to_owned());
-                }
+        for descriptor in SETTING_REGISTRY {
+            let current = self.setting_value(descriptor.id);
+            let (validated, repair) = descriptor.validate_value(current);
+            if let Some(repair) = repair {
+                self.set_setting_value(descriptor.id, validated);
+                repairs.push(repair);
             }
-            if normalized.len() != original_len {
-                repairs.push(StoreRepair::new(
-                    "selected_calendar_ids",
-                    original_len,
-                    normalized.len(),
-                ));
-            }
-            self.selected_calendar_ids = normalized;
         }
-
         repairs
     }
 
@@ -380,20 +400,10 @@ impl AppConfig {
 
 fn validate_raw_config(config: &mut AppConfig, raw: &RawDocument) -> Vec<StoreRepair> {
     let mut repairs = config.validate_in_place();
-    if let Some(raw_speed) = raw.get_f64("motion_speed") {
-        let min = f64::from(MOTION_SPEED_MIN);
-        let max = f64::from(MOTION_SPEED_MAX);
-        if !raw_speed.is_finite() || raw_speed < min || raw_speed > max {
-            let from = if raw_speed.is_finite() {
-                format!("{raw_speed}")
-            } else {
-                String::from("non_finite")
-            };
-            repairs.push(StoreRepair::new(
-                "motion_speed",
-                from,
-                format!("{}", config.motion_speed.get()),
-            ));
+    for descriptor in SETTING_REGISTRY {
+        let validated = config.setting_value(descriptor.id);
+        if let Some(repair) = descriptor.validate_raw(raw, &validated) {
+            repairs.push(repair);
         }
     }
     repairs
