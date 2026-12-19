@@ -38,7 +38,7 @@ the same change as `Cargo.toml`.
 Glance uses the `heyimteee/rune` fork:
 
 - repository: <https://github.com/heyimteee/rune>
-- revision: `23164437aba36abf875508e2e021db0b7eaa6b69`
+- revision: `da8d46ef3a26fb425c725ff7c49c2ed28ec02193`
 - crates: `rune`, `rune-core`, `rune-motion`, `rune-text`, `procwatch`, plus the three
   `[patch.crates-io]` entries (`parley_engine`, `wgpu-hal`, `winit`).
 

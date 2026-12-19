@@ -16,11 +16,11 @@ rust-version = "1.100"
 license = "MIT"
 
 [workspace.dependencies]
-procwatch = { git = "https://github.com/heyimteee/rune", rev = "23164437aba36abf875508e2e021db0b7eaa6b69", features = ["release-gauges"] }
-rune = { git = "https://github.com/heyimteee/rune", rev = "23164437aba36abf875508e2e021db0b7eaa6b69", default-features = false, features = ["metal-backend"] }
-rune-core = { git = "https://github.com/heyimteee/rune", rev = "23164437aba36abf875508e2e021db0b7eaa6b69" }
-rune-motion = { git = "https://github.com/heyimteee/rune", rev = "23164437aba36abf875508e2e021db0b7eaa6b69", default-features = false }
-rune-text = { git = "https://github.com/heyimteee/rune", rev = "23164437aba36abf875508e2e021db0b7eaa6b69", default-features = false }
+procwatch = { git = "https://github.com/heyimteee/rune", rev = "da8d46ef3a26fb425c725ff7c49c2ed28ec02193", features = ["release-gauges"] }
+rune = { git = "https://github.com/heyimteee/rune", rev = "da8d46ef3a26fb425c725ff7c49c2ed28ec02193", default-features = false, features = ["metal-backend"] }
+rune-core = { git = "https://github.com/heyimteee/rune", rev = "da8d46ef3a26fb425c725ff7c49c2ed28ec02193" }
+rune-motion = { git = "https://github.com/heyimteee/rune", rev = "da8d46ef3a26fb425c725ff7c49c2ed28ec02193", default-features = false }
+rune-text = { git = "https://github.com/heyimteee/rune", rev = "da8d46ef3a26fb425c725ff7c49c2ed28ec02193", default-features = false }
 
 # Shared macOS FFI crates unified with Rune's objc2 0.6 / 0.3.x graph
 objc2 = "0.6"
@@ -41,9 +41,9 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 
 # Rune's upstream workspace patches (Cargo does not inherit [patch] from git dependencies).
 [patch.crates-io]
-parley_engine = { git = "https://github.com/heyimteee/rune", rev = "23164437aba36abf875508e2e021db0b7eaa6b69" }
-wgpu-hal = { git = "https://github.com/heyimteee/rune", rev = "23164437aba36abf875508e2e021db0b7eaa6b69" }
-winit = { git = "https://github.com/heyimteee/rune", rev = "23164437aba36abf875508e2e021db0b7eaa6b69" }
+parley_engine = { git = "https://github.com/heyimteee/rune", rev = "da8d46ef3a26fb425c725ff7c49c2ed28ec02193" }
+wgpu-hal = { git = "https://github.com/heyimteee/rune", rev = "da8d46ef3a26fb425c725ff7c49c2ed28ec02193" }
+winit = { git = "https://github.com/heyimteee/rune", rev = "da8d46ef3a26fb425c725ff7c49c2ed28ec02193" }
 
 [profile.dev]
 debug = "line-tables-only"
