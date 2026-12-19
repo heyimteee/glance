@@ -207,3 +207,17 @@ Parallel-lane evidence on the MacBook, hidden tier only:
   slot > 0 are unproven**: parallel lanes may start and preflight, but do not trust a
   slot > 0 pass/fail beyond preflight. Serial (slot 0) hidden proofs are unaffected.
   The Mac-side hidden watcher also tracks only the slot 0 pid (outside this repo).
+
+## Addendum (2026-12-20, Wave 13): below-wallpaper slot clamp and hidden-watch slot-1 band
+
+- `vp_route_hidden_slot_level` now clamps hidden slots to `0..=1` with `VP_MAX_HIDDEN_SLOT 1`
+  and `VP_HIDDEN_BAND 16`: slot 0 = `base + 0..7`, slot 1 = `base + 8..15`, both strictly
+  below the wallpaper layer `base + 17` (`base + 15 < base + 17`). Slots 2 and 3 previously
+  mapped to `base + 16..31` and risked touching the wallpaper stack; they and negative slots
+  clamp safely into `0..=1`. `VSCore.swift`, the ctl/scenario CLIs and the glance-gate
+  schedule reject slots >= 2 / `--session-slots` > 2 with an error noting wallpaper begins at
+  `base + 17` (two hidden session slots, two concurrent session lanes max).
+- Wave 12B source inspection finding: `~/dev/glance-v13/hidden-watch/main.swift:25`
+  hardcodes `bandTop = minimumWindow + 7` (slot 0 only) and needs
+  `min(desktopWindow - 1, minimumWindow + 15)` from the watcher owner to allow slot 1 without
+  killing it.

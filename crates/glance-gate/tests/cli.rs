@@ -359,7 +359,7 @@ fn plan_refuses_a_resume_request() {
 #[test]
 fn the_dry_run_shows_the_lane_schedule_estimate_and_limiter() {
     let output = command()
-        .args(["dry-run", "--lanes", "4", "--session-slots", "4", "--root"])
+        .args(["dry-run", "--lanes", "4", "--session-slots", "2", "--root"])
         .arg(root())
         .output()
         .expect("run glance-gate dry-run --lanes 4");
@@ -370,7 +370,7 @@ fn the_dry_run_shows_the_lane_schedule_estimate_and_limiter() {
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stdout.contains("schedule (lanes=4, session slots=4):"),
+        stdout.contains("schedule (lanes=4, session slots=2):"),
         "{stdout}"
     );
     assert!(stdout.contains("lane 0"), "{stdout}");
@@ -382,10 +382,19 @@ fn the_dry_run_shows_the_lane_schedule_estimate_and_limiter() {
 }
 
 #[test]
-fn a_lane_count_outside_one_to_four_is_refused() {
+fn a_lane_count_or_session_slot_count_outside_bounds_is_refused() {
     for (flag, value, message) in [
         ("--lanes", "5", "lanes must be 1 to 4"),
-        ("--session-slots", "0", "session slots must be 1 to 4"),
+        (
+            "--session-slots",
+            "0",
+            "session slots must be 1 to 2 (hidden slots 0..=1; wallpaper begins at base + 17)",
+        ),
+        (
+            "--session-slots",
+            "3",
+            "session slots must be 1 to 2 (hidden slots 0..=1; wallpaper begins at base + 17)",
+        ),
     ] {
         let output = command()
             .args(["dry-run", flag, value, "--root"])

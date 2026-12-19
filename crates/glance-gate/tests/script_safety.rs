@@ -146,6 +146,12 @@ fn session_slots_are_per_slot_and_ambiguous_loads_fail() {
         "saveSession must keep the shared current pointer for slot 0 only"
     );
     assert!(
+        core.contains("guard (0...1).contains(value)")
+            && core.contains("wallpaper begins at base + 17")
+            && core.contains("\"0\", \"1\""),
+        "VSCore must reject slots >= 2 noting wallpaper begins at base + 17 (ADR 0013 addendum)"
+    );
+    assert!(
         session.contains("slots")
             && session.contains("lock")
             && session.contains("slot-\\(slot)")
@@ -158,8 +164,8 @@ fn session_slots_are_per_slot_and_ambiguous_loads_fail() {
     ] {
         let text = repo_file(main);
         assert!(
-            text.contains("--slot") && text.contains("invalid slot"),
-            "{main} must parse and validate --slot 0...3"
+            text.contains("--slot") && text.contains("invalid slot") && text.contains("0...1"),
+            "{main} must parse and validate --slot 0...1"
         );
     }
 }
@@ -170,19 +176,25 @@ fn pasteboard_and_hidden_bands_are_per_slot_and_preflights_are_sibling_safe() {
     assert!(
         pasteboard.contains("VSESSION_SLOT")
             && pasteboard.contains("pasteboard.%")
+            && pasteboard.contains("slot > 1")
             && pasteboard.contains("com.heyimteee.glance.vsession.pasteboard"),
-        "slot 0 keeps the legacy pasteboard name, slots 1..3 get a suffix (ADR 0013)"
+        "slot 0 keeps the legacy pasteboard name, slot 1 gets a suffix (ADR 0013 addendum)"
     );
     let route_h = repo_file("tools/vsession/dylib/include/vp_route.h");
     let route_c = repo_file("tools/vsession/dylib/src/vp_route.c");
     assert!(
         route_h.contains("vp_route_hidden_slot_level")
-            && route_c.contains("hidden_base + slot * 8 + rank"),
-        "the hidden band must split into per-slot sub-bands"
+            && route_h.contains("#define VP_MAX_HIDDEN_SLOT 1")
+            && route_h.contains("#define VP_HIDDEN_BAND 16")
+            && route_c.contains("hidden_base + slot * 8 + rank")
+            && route_c.contains("slot > VP_MAX_HIDDEN_SLOT"),
+        "the hidden band must clamp slots to 0..=1 below wallpaper (base+15 < base+17)"
     );
     let hidden = repo_file("tools/vsession/dylib/src/vp_hidden.m");
     assert!(
-        hidden.contains("VSESSION_SLOT") && hidden.contains("vp_route_hidden_slot_level"),
+        hidden.contains("VSESSION_SLOT")
+            && hidden.contains("vp_route_hidden_slot_level")
+            && hidden.contains("VP_MAX_HIDDEN_SLOT"),
         "hidden windows must be placed in their slot's sub-band"
     );
     let preflight = repo_file("tools/vsession/dylib/src/vp_preflight.m");
@@ -197,7 +209,7 @@ fn pasteboard_and_hidden_bands_are_per_slot_and_preflights_are_sibling_safe() {
     assert!(
         scenarios.contains("route.pid == session.pid")
             && scenarios.contains("route.layer >= hiddenBase")
-            && scenarios.contains("route.layer < hiddenBase + 32")
+            && scenarios.contains("route.layer < hiddenBase + 16")
             && scenarios.contains("\"owner\": route.pid"),
         "unroutable() must fail on own-pid at any layer OR any hidden-band window and record its owner pid (#166)"
     );

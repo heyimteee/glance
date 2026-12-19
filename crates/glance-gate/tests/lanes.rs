@@ -106,34 +106,24 @@ fn one_session_slot_serialises_every_session_stage_whatever_the_lane_count() {
 }
 
 #[test]
-fn four_session_slots_overlap_four_session_stages() {
+fn two_session_slots_overlap_two_session_stages() {
     let plan = hidden_plan(vec![
         stage("one", Tier::Hidden, Phase::Normal, 5, 100),
         stage("two", Tier::Hidden, Phase::Normal, 4, 100),
-        stage("three", Tier::Hidden, Phase::Normal, 3, 100),
-        stage("four", Tier::Hidden, Phase::Normal, 2, 100),
     ]);
-    let schedule = schedule(&plan, opts(4, 4)).expect("schedule");
-    assert_eq!(schedule.max_concurrency(), 4);
+    let schedule = schedule(&plan, opts(4, 2)).expect("schedule");
+    assert_eq!(schedule.max_concurrency(), 2);
     assert_eq!(schedule.estimate_ms, 100);
-    assert_eq!(schedule.lanes_used(), 4);
+    assert_eq!(schedule.lanes_used(), 2);
     let started: Vec<u64> = schedule.stages.iter().map(|stage| stage.start_ms).collect();
-    assert_eq!(started, vec![0, 0, 0, 0]);
+    assert_eq!(started, vec![0, 0]);
     let slots: Vec<Held> = schedule
         .stages
         .iter()
         .flat_map(|stage| stage.held.clone())
         .filter(|held| matches!(held, Held::SessionSlot(_)))
         .collect();
-    assert_eq!(
-        slots,
-        vec![
-            Held::SessionSlot(0),
-            Held::SessionSlot(1),
-            Held::SessionSlot(2),
-            Held::SessionSlot(3),
-        ]
-    );
+    assert_eq!(slots, vec![Held::SessionSlot(0), Held::SessionSlot(1)]);
 }
 
 #[test]
@@ -144,7 +134,7 @@ fn a_declared_resource_never_overlaps_itself_but_other_stages_still_run() {
     second.resources = Resources::NONE.pasteboard();
     let plain = stage("plain", Tier::Hidden, Phase::Normal, 3, 100);
     let plan = hidden_plan(vec![first, second, plain]);
-    let schedule = schedule(&plan, opts(3, 3)).expect("schedule");
+    let schedule = schedule(&plan, opts(2, 2)).expect("schedule");
     let a = schedule.stage("paste-a").expect("a");
     let b = schedule.stage("paste-b").expect("b");
     let plain = schedule.stage("plain").expect("plain");
@@ -193,7 +183,7 @@ fn a_visible_or_memory_stage_runs_beside_nothing() {
         &host(HostOs::MacOs),
     )
     .expect("away plan");
-    let schedule = schedule(&plan, opts(4, 4)).expect("schedule");
+    let schedule = schedule(&plan, opts(4, 2)).expect("schedule");
     let solo = schedule.stage("visible").expect("visible");
     for other in &schedule.stages {
         if other.stage_id == solo.stage_id {
@@ -215,8 +205,8 @@ fn the_same_plan_and_options_give_the_same_schedule() {
         stage("c", Tier::Hidden, Phase::Normal, 3, 20),
         stage("d", Tier::Hidden, Phase::Normal, 2, 90),
     ]);
-    let first = schedule(&plan, opts(3, 3)).expect("schedule");
-    let second = schedule(&plan, opts(3, 3)).expect("schedule");
+    let first = schedule(&plan, opts(3, 2)).expect("schedule");
+    let second = schedule(&plan, opts(3, 2)).expect("schedule");
     assert_eq!(first, second);
 }
 
@@ -225,10 +215,17 @@ fn lanes_and_slots_are_checked() {
     for lanes in [0u8, 5] {
         assert!(ScheduleOptions::new(lanes, 1).is_err(), "lanes={lanes}");
     }
-    for slots in [0u8, 5] {
-        assert!(ScheduleOptions::new(1, slots).is_err(), "slots={slots}");
+    for slots in [0u8, 3, 4, 5] {
+        let error = ScheduleOptions::new(1, slots)
+            .expect_err("slots outside 1..=2")
+            .to_string();
+        assert!(
+            error.contains("session slots must be 1 to 2")
+                && error.contains("wallpaper begins at base + 17"),
+            "slots={slots}: {error}"
+        );
     }
-    assert!(ScheduleOptions::new(4, 4).is_ok());
+    assert!(ScheduleOptions::new(4, 2).is_ok());
 }
 
 #[test]
@@ -352,7 +349,7 @@ fn a_randomised_schedule_never_overlaps_two_stages_with_a_common_exclusive_resou
             stages.push(item);
         }
         let plan = hidden_plan(stages);
-        let options = opts(rng.range(1, 4) as u8, rng.range(1, 4) as u8);
+        let options = opts(rng.range(1, 4) as u8, rng.range(1, 2) as u8);
         let schedule = schedule(&plan, options).expect("schedule");
         assert_eq!(schedule.stages.len(), count, "round {round}");
 
@@ -430,7 +427,7 @@ fn the_reported_estimate_table_is_what_the_plan_costs() {
 
     println!("\n#166 estimates (ms); serial is today's one-lane cost\n");
     println!(
-        "| gate | stages | serial | 1 | 2 | 4 | 1 + slots | 2 + slots | 4 + slots | 1 + slots + pointers | 2 + pointers | 4 + pointers |"
+        "| gate | stages | serial | 1 | 2 | 4 | 1 + 2 slots | 2 + 2 slots | 4 + 2 slots | 1 + 2 slots + pointers | 2 + 2 slots + pointers | 4 + 2 slots + pointers |"
     );
     println!("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
     for (name, plan) in [
@@ -442,11 +439,12 @@ fn the_reported_estimate_table_is_what_the_plan_costs() {
         let one = schedule(plan, opts(1, 1)).expect("one lane");
         let two = schedule(plan, opts(2, 1)).expect("two lanes");
         let four = schedule(plan, opts(4, 1)).expect("four lanes");
-        let two_slots = schedule(plan, opts(2, 4)).expect("two slots");
-        let four_slots = schedule(plan, opts(4, 4)).expect("four slots");
-        let one_pointers = schedule(plan, opts(1, 4).with_session_pointers()).expect("pointers");
-        let two_pointers = schedule(plan, opts(2, 4).with_session_pointers()).expect("pointers");
-        let four_pointers = schedule(plan, opts(4, 4).with_session_pointers()).expect("pointers");
+        let one_slots = schedule(plan, opts(1, 2)).expect("one lane slots");
+        let two_slots = schedule(plan, opts(2, 2)).expect("two slots");
+        let four_slots = schedule(plan, opts(4, 2)).expect("four lanes two slots");
+        let one_pointers = schedule(plan, opts(1, 2).with_session_pointers()).expect("pointers");
+        let two_pointers = schedule(plan, opts(2, 2).with_session_pointers()).expect("pointers");
+        let four_pointers = schedule(plan, opts(4, 2).with_session_pointers()).expect("pointers");
         println!(
             "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
             name,
@@ -455,9 +453,9 @@ fn the_reported_estimate_table_is_what_the_plan_costs() {
             one.estimate_ms,
             two.estimate_ms,
             four.estimate_ms,
+            one_slots.estimate_ms,
             two_slots.estimate_ms,
             four_slots.estimate_ms,
-            four_pointers.estimate_ms,
             one_pointers.estimate_ms,
             two_pointers.estimate_ms,
             four_pointers.estimate_ms

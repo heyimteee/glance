@@ -130,11 +130,12 @@ static NSInteger vp_raised_level(NSWindow *window, NSArray *sorted) {
 }
 
 // ADR 0013: parallel hidden sessions each place their windows in their own 8-level sub-band
-// of the 32-level hidden band. A missing/invalid VSESSION_SLOT means the single-session slot 0.
+// of the 16-level hidden band (slots 0..=1 below wallpaper base+17). A missing/invalid
+// VSESSION_SLOT means the single-session slot 0.
 static int vp_hidden_slot(void) {
     const char *slotEnv = getenv("VSESSION_SLOT");
     int slot = slotEnv ? atoi(slotEnv) : 0;
-    if (slot < 0 || slot > 3) slot = 0;
+    if (slot < 0 || slot > VP_MAX_HIDDEN_SLOT) slot = 0;
     return slot;
 }
 
@@ -349,8 +350,8 @@ BOOL vp_hidden_band_fits(int *hiddenBase, int *lowestWallpaper) {
     if (lowestWallpaper) *lowestWallpaper = lowest;
     if (lowest == INT_MIN) return NO;
     // The app uses few distinct levels; require this slot's whole 8-rank sub-band to stay
-    // strictly below the wallpaper stack. On the measured stack (lowest = base+17) slots 2-3
-    // fail this check and preflight fails closed until the band is re-measured on the Mac.
+    // strictly below the wallpaper stack. Slots clamp to 0..=1, so the top is base + 15;
+    // on the measured stack (lowest = base+17) it sits strictly below the wallpaper.
     int top = vp_route_hidden_slot_level(base, vp_hidden_slot(), 7);
     return base < lowest && top < lowest;
 }

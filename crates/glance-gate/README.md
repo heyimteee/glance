@@ -259,7 +259,7 @@ is free. The scheduler is pure (`src/schedule.rs`), so the dry run and a real ru
 decisions:
 
 ```sh
-cargo run -p glance-gate -- dry-run --lanes 4 --session-slots 4
+cargo run -p glance-gate -- dry-run --lanes 4 --session-slots 2
 ```
 
 A stage declares what it needs alone in `Stage::resources`:
@@ -278,8 +278,9 @@ A stage declares what it needs alone in `Stage::resources`:
 
 The session slot is a pool, not a special case. The default pool is one slot (today's tools take
 one `lock` and publish one `current` file), so two session stages never overlap and more lanes
-gain nothing for them. `--session-slots N` says the tools support N slots; `--session-pointers`
-says the scripts take a session run directory instead of the shared pointer. Both default off.
+gain nothing for them. `--session-slots N` (1 to 2: hidden slots 0..=1 fit strictly below the
+wallpaper layer base+17) says the tools support N slots; `--session-pointers` says the scripts
+take a session run directory instead of the shared pointer. Both default off.
 The exact changes those two switches wait for are in [ADR 0013](../../docs/adr/0013-parallel-hidden-lanes.md).
 
 Lane 0 always takes the earliest stage in plan order, so the likeliest failure starts first.
@@ -304,12 +305,12 @@ table. "Slots" is the tools' pool; "pointers" also applies the script change. Th
 is today. The hidden plan now includes the hidden Settings and hidden memory stages before the
 user leaves; that is why the hidden gate's serial cost grew.
 
-| gate | stages | serial | 1 | 2 | 4 | 1 + slots | 2 + slots | 4 + slots | 1 + slots + pointers | 2 + pointers | 4 + pointers | limit |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| hidden gate | 40 | 1041100 | 1041100 | 1041000 | 1041000 | 966000 | 925000 | 485000 | 1041100 | 681000 | 485000 | the 288 s soak |
-| hidden gate without soak | 39 | 753100 | 753100 | 753000 | 753000 | 678000 | 637000 | 407000 | 753100 | 527000 | 407000 | cargo build: 210 s |
-| quick Settings edit | 16 | 267000 | 267000 | 267000 | 267000 | 237000 | 224000 | 211000 | 267000 | 211000 | 211000 | cargo build: 210 s |
-| quick Notch edit | 19 | 104000 | 104000 | 104000 | 104000 | 66000 | 66000 | 66000 | 104000 | 66000 | 66000 | pasteboard: 45 s |
+| gate | stages | serial | 1 | 2 | 4 | 1 + 2 slots | 2 + 2 slots | 4 + 2 slots | 1 + 2 slots + pointers | 2 + 2 slots + pointers | 4 + 2 slots + pointers | limit |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| hidden gate | 41 | 1047100 | 1047100 | 1047000 | 1047000 | 1047100 | 967000 | 967000 | 1047100 | 681000 | 681000 | the 288 s soak |
+| hidden gate without soak | 40 | 759100 | 759100 | 759000 | 759000 | 759100 | 679000 | 679000 | 759100 | 533000 | 533000 | cargo build: 210 s |
+| quick Settings edit | 17 | 273000 | 273000 | 273000 | 273000 | 273000 | 241000 | 241000 | 273000 | 211000 | 211000 | cargo build: 210 s |
+| quick Notch edit | 20 | 110000 | 110000 | 110000 | 110000 | 110000 | 66000 | 66000 | 110000 | 66000 | 66000 | pasteboard: 45 s |
 
 With one slot every lane count is the serial cost: the tools still take one session at a time.
 With slots but today's scripts, the four
