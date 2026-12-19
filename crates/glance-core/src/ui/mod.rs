@@ -6,6 +6,7 @@ pub mod hit;
 pub mod invariants;
 pub mod layout;
 pub mod live;
+pub mod notch_view;
 pub mod reconcile;
 pub mod settings_view;
 pub mod view;
@@ -14,6 +15,11 @@ pub use a11y::{A11yNode, A11yTree};
 pub use invariants::{InvariantViolation, check_invariants};
 pub use layout::{DefaultTestMeasurer, LaidOutNode, LayoutEngine, MeasureText, UiTree};
 pub use live::{LiveBindingKey, LiveValue};
+pub use notch_view::{
+    NOTCH_LIVE_COMPACT_SYNTH, NOTCH_LIVE_COMPACT_TIME, NOTCH_LIVE_MEDIA_ELAPSED,
+    NOTCH_LIVE_MEDIA_PROGRESS, NOTCH_LIVE_MEDIA_REMAINING, NotchViewInput, notch_action_to_event,
+    notch_view,
+};
 pub use reconcile::{Patch, PatchList, Reconciler};
 pub use settings_view::{
     MEDIA_SYNTH_BINDING, MEDIA_SYNTH_KEY, MEDIA_TIME_BINDING, MEDIA_TIME_KEY,
