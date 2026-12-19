@@ -66,6 +66,25 @@ class ScriptStructureTest(unittest.TestCase):
         self.assertIn("current-$SLOT", text)
 
 
+class SlotRangeSafetyTest(unittest.TestCase):
+    """ADR 0013 addendum: hidden slots clamp to 0..=1 below wallpaper base+17."""
+
+    def test_tools_reject_slots_above_one(self):
+        core = (REPO / "tools/vsession/ctl/Sources/VSCore.swift").read_text()
+        self.assertIn("guard (0...1).contains(value)", core)
+        self.assertIn("wallpaper begins at base + 17", core)
+        self.assertIn('["0", "1"]', core)
+        self.assertNotIn("0...3", core)
+        for relative in (
+            "tools/vsession/ctl/Sources/main.swift",
+            "tools/vsession/scenario/Sources/main.swift",
+        ):
+            text = (REPO / relative).read_text()
+            self.assertIn("0...1", text, relative)
+            self.assertIn("wallpaper begins at base + 17", text, relative)
+            self.assertNotIn("0...3", text, relative)
+
+
 class StartTimeoutCleanupTest(unittest.TestCase):
     """A timed-out start/scenario must fail closed: release the app,
     its slot lock and its pointers instead of leaking the session

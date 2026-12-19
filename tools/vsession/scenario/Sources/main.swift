@@ -91,7 +91,7 @@ func prepareDataLaunchEnv(_ env: [String: String]) throws
 func scenarioCLI() throws {
     var arguments = Array(CommandLine.arguments.dropFirst())
     guard let name = arguments.first else {
-        throw fail("usage: vsession-scenario <hidden-flow|reg027|reg076|menu-settings|settings-close-focus|settings-scroll|settings-size|reg-t155|shelf-hotkey|activation|preflight|gear-click-right-after-wake-negative|data> [--data-scenario path] [--app path] [--session dir] [--slot 0...3] [--activation-debug immediate] [--no-settings-qa] [--expect-fail=check[,check]]")
+        throw fail("usage: vsession-scenario <hidden-flow|reg027|reg076|menu-settings|settings-close-focus|settings-scroll|settings-size|reg-t155|shelf-hotkey|activation|preflight|gear-click-right-after-wake-negative|data> [--data-scenario path] [--app path] [--session dir] [--slot 0...1] [--activation-debug immediate] [--no-settings-qa] [--expect-fail=check[,check]]")
     }
     arguments.removeFirst()
     if name == "safety-self-test" {
@@ -137,7 +137,7 @@ func scenarioCLI() throws {
     if name == "data" {
         guard let path = option("--data-scenario"), !path.isEmpty,
               !path.hasPrefix("--") else {
-            throw fail("usage: vsession-scenario data --data-scenario <path> --app <app> [--session dir] [--slot 0...3] [--id <id>] [--expect-fail=check[,check]]")
+            throw fail("usage: vsession-scenario data --data-scenario <path> --app <app> [--session dir] [--slot 0...1] [--id <id>] [--expect-fail=check[,check]]")
         }
         dataScenarioPath = path
         let spec = try loadDataScenarioSpec(atPath: path)
@@ -165,7 +165,7 @@ func scenarioCLI() throws {
     var slot: Int?
     if arguments.contains("--slot") {
         guard let rawSlot = option("--slot") else {
-            throw fail("invalid slot: --slot needs a value 0...3")
+            throw fail("invalid slot: --slot needs a value 0...1 (wallpaper begins at base + 17)")
         }
         slot = try parseSlotValue(rawSlot)
     }

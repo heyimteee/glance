@@ -130,8 +130,9 @@ rehearse walks the whole path with a fake executor, checks scripts, variables, o
 versions, locks, approvals, disk and app paths, and writes a token when nothing is wrong.
 --lanes N (1 to 4, default 1) starts stages side by side only when their declared resources
 allow it; the dry run prints the schedule, its estimate and the limiting resource. The default
-is today's serial run. --session-slots N is the tools' session-slot capability (default 1, the
-current single slot); --session-pointers says the scripts take a run directory instead of the
+is today's serial run. --session-slots N is the tools' session-slot capability (default 1,
+1 to 2 hidden slots below wallpaper base+17); --session-pointers says the scripts take a run
+directory instead of the
 shared `current` pointer. Both default to today's behaviour.
 --real-cursor-rounds N defaults to strictly 10; 3 (the minimum) is an explicit switch that flows
 to the real-cursor stage and the calibration record, and below 3 is refused in every mode.
@@ -371,7 +372,7 @@ impl Options {
                 "--session-slots" => {
                     options.session_slots = next("--session-slots")?
                         .parse()
-                        .map_err(|_| "--session-slots needs an integer 1 to 4".to_owned())?;
+                        .map_err(|_| "--session-slots needs an integer 1 to 2".to_owned())?;
                     index += 2;
                 }
                 "--session-pointers" => {
