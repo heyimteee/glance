@@ -8,8 +8,8 @@ use crate::clock::CoreTime;
 use crate::config::{AppConfig, CompactPillLayout};
 use crate::diag::Level;
 use crate::display::{
-    DisplayFullscreenState, DisplayGeometry, DisplaySelection, NotchDimensions, NotchGeometry,
-    Rect, resolve_target_display, should_auto_hide_for_fullscreen,
+    DisplayFullscreenState, DisplayGeometry, DisplaySelection, DisplayWorld, NotchDimensions,
+    NotchGeometry, Rect, should_auto_hide_for_fullscreen,
 };
 use crate::drop::{DropLayout, DropState, DropTarget, DropZone};
 use crate::effect::Effects;
@@ -395,11 +395,10 @@ pub struct NotchMachine {
     /// Explicit GPU surface tier (released / prewarmed / live).
     surface_state: SurfaceState,
     media_active: bool,
-    connected_displays: Vec<DisplayGeometry>,
-    active_display: Option<DisplayGeometry>,
-    active_display_uuid_hint: Option<String>,
     display_suspended: bool,
-    fullscreen_states: Vec<DisplayFullscreenState>,
+    /// Single owner of connected displays, the active/target display, focused-display UUID
+    /// and per-display full-screen states.
+    display_world: DisplayWorld,
     geometry: NotchGeometry,
     /// All nine one-shot deadlines owned by the core, keyed by [`TimerKind`].
     deadlines: DeadlineTable,
@@ -458,11 +457,8 @@ impl NotchMachine {
             pending_airdrop_drop: None,
             surface_state: SurfaceState::Live,
             media_active: false,
-            connected_displays: Vec::new(),
-            active_display: None,
-            active_display_uuid_hint: None,
             display_suspended: false,
-            fullscreen_states: Vec::new(),
+            display_world: DisplayWorld::new(),
             geometry,
             deadlines: DeadlineTable::default(),
             now: CoreTime::ZERO,
@@ -746,11 +742,11 @@ impl NotchMachine {
     }
 
     pub fn active_display(&self) -> Option<&DisplayGeometry> {
-        self.active_display.as_ref()
+        self.display_world.active_display()
     }
 
     pub fn connected_displays(&self) -> &[DisplayGeometry] {
-        &self.connected_displays
+        self.display_world.displays()
     }
 
     pub const fn is_display_suspended(&self) -> bool {
@@ -758,23 +754,23 @@ impl NotchMachine {
     }
 
     pub fn fullscreen_states(&self) -> &[DisplayFullscreenState] {
-        &self.fullscreen_states
+        self.display_world.fullscreen_states()
+    }
+
+    /// The single display-state owner for snapshots and ownership inventory.
+    pub const fn display_world(&self) -> &DisplayWorld {
+        &self.display_world
     }
 
     pub fn is_active_display_fullscreen(&self) -> bool {
-        let Some(active) = self.active_display.as_ref() else {
-            return false;
-        };
-        self.fullscreen_states
-            .iter()
-            .any(|s| s.is_fullscreen && s.display_uuid.eq_ignore_ascii_case(&active.uuid))
+        self.display_world.is_target_fullscreen()
     }
 
     pub fn is_fullscreen_auto_hidden(&self) -> bool {
         should_auto_hide_for_fullscreen(
             self.app_config.fullscreen_auto_hide,
-            self.active_display.as_ref().map(|d| d.uuid.as_str()),
-            &self.fullscreen_states,
+            self.display_world.active_display().map(|d| d.uuid.as_str()),
+            self.display_world.fullscreen_states(),
             self.now_playing_bundle_id(),
         )
     }
@@ -884,7 +880,7 @@ impl NotchMachine {
         self.settings_open = false;
         self.share.set_for_scene(None, None);
         self.display_suspended = false;
-        self.fullscreen_states.clear();
+        self.display_world.apply_fullscreen_states(Vec::new());
         self.media_active = matches!(phase, NotchPhase::CompactPill);
         let _ = self.battery.dismiss_alert();
         self.deadlines.clear();
@@ -1354,23 +1350,44 @@ impl NotchMachine {
     }
 
     fn on_displays_changed(&mut self, displays: Vec<DisplayGeometry>) -> Effects<PlatformCommand> {
-        self.connected_displays = displays;
+        self.display_world.apply_displays(displays);
         // A screen-parameter notification reaches the native tracker even when the target
-        // display did not move. Re-publish the visible pill's exact shape so its wings can never
-        // be left on the notch band (07-F2). The tracker preserves the rect it already has; this
-        // is the belt to that fix's braces and covers a tracker that was reset for another reason.
-        self.reconcile_display_selection(true)
+        // display did not move. Reconcile selection first, then ALWAYS re-publish the visible
+        // pill's exact shape while it is still shown (07-F2): connecting/disconnecting a
+        // secondary monitor and moving the target geometry must never leave the wings on the
+        // narrow notch band.
+        let mut effects = self.reconcile_display_selection(true);
+        self.maintain_compact_pill_focus(&mut effects);
+        effects
+    }
+
+    /// Ensures the visible compact pill keeps its exact passive-edge focus shape after a
+    /// display change, without duplicating an identical command already queued by a
+    /// transition inside reconciliation.
+    fn maintain_compact_pill_focus(&self, effects: &mut Effects<PlatformCommand>) {
+        if !self.compact_pill_focus_should_be_live() {
+            return;
+        }
+        let focus = self.compact_pill_focus_rect();
+        if effects
+            .clone()
+            .into_iter()
+            .any(|command| matches!(command, PlatformCommand::SetPassiveEdgeFocus(current) if current == focus))
+        {
+            return;
+        }
+        effects.push(PlatformCommand::SetPassiveEdgeFocus(focus));
     }
 
     fn on_active_display_changed(
         &mut self,
         display_uuid: Option<String>,
     ) -> Effects<PlatformCommand> {
-        if self.active_display_uuid_hint == display_uuid {
+        if self.display_world.focused_display_uuid() == display_uuid.as_deref() {
             return Effects::none();
         }
-        self.active_display_uuid_hint = display_uuid;
-        if self.connected_displays.is_empty() {
+        self.display_world.apply_focused_display(display_uuid);
+        if self.display_world.displays().is_empty() {
             return Effects::none();
         }
         self.reconcile_display_selection(false)
@@ -1380,27 +1397,33 @@ impl NotchMachine {
         &mut self,
         states: Vec<DisplayFullscreenState>,
     ) -> Effects<PlatformCommand> {
-        if self.fullscreen_states == states {
+        if self.display_world.fullscreen_states() == states {
             return Effects::none();
         }
         let prev_alert = self.battery.has_active_alert();
-        self.fullscreen_states = states;
+        self.display_world.apply_fullscreen_states(states);
         self.reconcile_live_activity(prev_alert)
+    }
+
+    /// Whether the compact pill is shown and its passive edge shape should be maintained.
+    fn compact_pill_focus_should_be_live(&self) -> bool {
+        self.phase == NotchPhase::CompactPill
+            && !self.display_suspended
+            && !self.settings_open
+            && !self.is_fullscreen_auto_hidden()
     }
 
     fn reconcile_display_selection(&mut self, republish_focus: bool) -> Effects<PlatformCommand> {
         let was_suspended = self.display_suspended;
-        let prev_display = self.active_display.clone();
+        let prev_display = self.display_world.active_display().cloned();
         let prev_display_id = prev_display.as_ref().map(|d| d.display_id);
         let prev_geometry = self.geometry;
         let prev_auto_hidden = self.is_fullscreen_auto_hidden();
         let prev_alert = self.battery.has_active_alert();
 
-        let selection = resolve_target_display(
-            &self.connected_displays,
+        let selection = self.display_world.resolve_target(
             self.app_config.preferred_display_uuid.as_deref(),
             self.app_config.auto_switch_display,
-            self.active_display_uuid_hint.as_deref(),
         );
 
         match selection {
@@ -1418,7 +1441,6 @@ impl NotchMachine {
                 let switched_monitor =
                     prev_display_id.is_some_and(|prev_id| prev_id != selected.display_id);
                 let next_id = selected.display_id;
-                self.active_display = Some(selected);
 
                 let mut effects = Effects::none();
                 let mut cleared_hover = false;
@@ -1435,10 +1457,10 @@ impl NotchMachine {
                         display_id: Some(next_id),
                     });
                 }
-                if self.phase == NotchPhase::CompactPill && (target_changed || republish_focus) {
-                    // The pill's exact input shape belongs to the tracker, not to the machine's
-                    // selection: a display notification that did not move the target still has
-                    // to leave wing hover working (07-F2).
+                if target_changed && !republish_focus && self.compact_pill_focus_should_be_live() {
+                    // Target switches from Settings config or focused-display hints also move
+                    // the pill shape. `on_displays_changed` passes `republish_focus = true`
+                    // and publishes after reconciliation (including unchanged targets).
                     effects.push(PlatformCommand::SetPassiveEdgeFocus(
                         self.compact_pill_focus_rect(),
                     ));
@@ -1467,7 +1489,6 @@ impl NotchMachine {
             }
             DisplaySelection::Suspended => {
                 self.display_suspended = true;
-                self.active_display = None;
                 self.geometry = NotchGeometry::fallback();
                 if was_suspended && self.phase == NotchPhase::DeepDormant {
                     Effects::none()
@@ -2710,7 +2731,7 @@ impl NotchMachine {
         let media_probed = true;
 
         // 3. Display reconciliation: re-pin target display and re-read displays + fullscreen.
-        if let Some(active) = self.active_display.as_ref()
+        if let Some(active) = self.display_world.active_display()
             && !self.display_suspended
         {
             effects.push(PlatformCommand::SetOverlayDisplay {
@@ -2991,7 +3012,7 @@ impl NotchMachine {
         if deep_dormant_changed {
             effects.extend(self.reschedule_deep_dormant_if_needed(prev_deep_timeout));
         }
-        if display_pref_changed && !self.connected_displays.is_empty() {
+        if display_pref_changed && !self.display_world.displays().is_empty() {
             effects.extend(self.reconcile_display_selection(false));
         }
         if fullscreen_policy_changed {
@@ -3262,10 +3283,6 @@ impl NotchMachine {
 
     /// Exact screen rect of the visible compact pill for passive hover and click-through.
     fn compact_pill_focus_rect(&self) -> Option<Rect> {
-        let display = self
-            .active_display
-            .as_ref()
-            .or_else(|| self.connected_displays.first())?;
         // The battery alert keeps the full pill's hit shape; only the music pill follows the
         // user's compact-layout preference.
         let layout = if self.battery.has_active_alert() {
@@ -3273,7 +3290,7 @@ impl NotchMachine {
         } else {
             self.app_config.compact_pill_layout
         };
-        Some(display.compact_pill_rect_for_layout(self.geometry, layout))
+        self.display_world.compact_pill_focus_rect(layout)
     }
 
     fn enter_compact_pill(&mut self) -> Effects<PlatformCommand> {
