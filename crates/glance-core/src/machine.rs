@@ -2283,11 +2283,15 @@ impl NotchMachine {
     }
 
     fn on_media_playback_updated(&mut self, track: MediaTrack) -> Effects<PlatformCommand> {
+        let now_secs = track.position_timestamp_secs;
         let prev_alert = self.battery.has_active_alert();
         let transition = self.media.on_playback_updated(track, self.media_active);
         self.media_active = transition.active;
         let mut effects = transition.effects;
         self.apply_pause_grace(transition.pause_grace);
+        if now_secs.is_finite() && now_secs > 0.0 && self.media.evaluate_staleness(now_secs) {
+            self.media_active = self.media.is_playing();
+        }
         effects.extend(self.reconcile_live_activity(prev_alert));
         self.log_media_selection("updated");
         effects
@@ -2299,6 +2303,7 @@ impl NotchMachine {
         measured_age_secs: f64,
         receipt_latency_secs: f64,
     ) -> Effects<PlatformCommand> {
+        let now_secs = track.position_timestamp_secs;
         let prev_alert = self.battery.has_active_alert();
         let transition = self.media.on_playback_observed(
             track,
@@ -2309,6 +2314,9 @@ impl NotchMachine {
         self.media_active = transition.active;
         let mut effects = transition.effects;
         self.apply_pause_grace(transition.pause_grace);
+        if now_secs.is_finite() && now_secs > 0.0 && self.media.evaluate_staleness(now_secs) {
+            self.media_active = self.media.is_playing();
+        }
         effects.extend(self.reconcile_live_activity(prev_alert));
         self.log_media_selection("observed");
         effects
@@ -2333,6 +2341,24 @@ impl NotchMachine {
         self.apply_pause_grace(transition.pause_grace);
         effects.extend(self.reconcile_live_activity(prev_alert));
         self.log_media_selection("source-cleared");
+        effects
+    }
+
+    /// Evaluates media source staleness at `now_secs` and reconciles the automatic compact pill
+    /// and live activity when the selected playing source became stale or ended with no live
+    /// replacement (#133).
+    pub fn evaluate_media_staleness(&mut self, now_secs: f64) -> Effects<PlatformCommand> {
+        if !self.media.evaluate_staleness(now_secs) {
+            return Effects::none();
+        }
+        let prev_alert = self.battery.has_active_alert();
+        let live = self.media.is_playing();
+        let mut effects = Effects::none();
+        if self.media_active != live {
+            self.media_active = live;
+            effects.extend(self.reconcile_live_activity(prev_alert));
+        }
+        self.log_media_selection("stale");
         effects
     }
 

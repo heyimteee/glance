@@ -22,9 +22,10 @@ mod imp {
 
     use glance_core::worker::{WorkerConfig, WorkerHandle};
 
+    use glance_core::drop_payload::DropCacheLimits;
     use glance_core::platform::PlatformEvent;
     use glance_core::shelf::{
-        BookmarkValidation, ShelfEntry, ShelfFile, ShelfPathAvailability, ShelfStore,
+        BookmarkValidation, ShelfEntry, ShelfFile, ShelfPathAvailability, ShelfStorage, ShelfStore,
         THUMBNAIL_MAX_DIMENSION, ThumbnailImage, clamped_thumbnail_dimensions, classify_shelf_path,
         decode_base64, encode_base64, normalize_path, unpremultiply_rgba_in_place,
     };
@@ -431,15 +432,30 @@ mod imp {
     /// Spawns zero threads at launch while dormant and stops with a bounded grace
     /// on shutdown/drop (#116).
     pub struct ShelfAdapter {
-        store: Option<Arc<ShelfStore>>,
+        storage: Option<Arc<ShelfStorage>>,
         sink: EventSink,
         worker: Option<ShelfWorkerHandle>,
     }
 
     impl ShelfAdapter {
         pub fn new(store: Option<Arc<ShelfStore>>, sink: EventSink) -> Self {
+            // Route production persistence through the single-writer `ShelfStorage` owner
+            // while sharing the existing store's session/startup fence through `ShelfStore`
+            // clone semantics (#136).
+            let storage = store.map(|store| {
+                let cache_root = store
+                    .path()
+                    .parent()
+                    .map(|parent| parent.join("Drop Cache"))
+                    .unwrap_or_else(crate::drop::drop_cache_root);
+                Arc::new(ShelfStorage::from_store_with_limits(
+                    store.as_ref().clone(),
+                    cache_root,
+                    DropCacheLimits::default(),
+                ))
+            });
             Self {
-                store,
+                storage,
                 sink,
                 worker: None,
             }
@@ -492,7 +508,7 @@ mod imp {
         }
 
         pub fn save_items(&mut self, items: Vec<ShelfEntry>) {
-            if self.store.is_none() {
+            if self.storage.is_none() {
                 return;
             }
             self.ensure_worker_started();
@@ -520,12 +536,12 @@ mod imp {
                 return;
             }
             let (tx, rx) = mpsc::channel::<WorkerMsg>();
-            let store = self.store.clone();
+            let storage = self.storage.clone();
             let sink = Arc::clone(&self.sink);
 
             if let Ok(handle) = WorkerHandle::spawn(
                 WorkerConfig::new("glance-shelf").with_shutdown_grace(SHELF_WORKER_SHUTDOWN_GRACE),
-                move |_token| run_shelf_worker(rx, store, sink),
+                move |_token| run_shelf_worker(rx, storage, sink),
             ) {
                 self.worker = Some(ShelfWorkerHandle { tx, handle });
             }
@@ -540,7 +556,7 @@ mod imp {
 
     fn run_shelf_worker(
         rx: mpsc::Receiver<WorkerMsg>,
-        store: Option<Arc<ShelfStore>>,
+        storage: Option<Arc<ShelfStorage>>,
         sink: EventSink,
     ) {
         while let Ok(msg) = rx.recv() {
@@ -646,31 +662,12 @@ mod imp {
                     }
                 }
                 WorkerMsg::SaveShelf(items) => {
-                    // One writer owns both the save and the cache collection. Collection is
-                    // inside `save_then_collect`, so it only runs after this exact item set is
-                    // durable, and it is held after a corrupt recovery or before the startup
-                    // snapshot has merged.
-                    if let Some(store) = &store {
-                        // A failure is already logged as `shelf.save_failed` by the store; the
+                    // One single-writer storage owner persists the item set and collects
+                    // unreferenced cache payloads and exports after the save is durable.
+                    if let Some(storage) = &storage {
+                        // A failure is logged as `shelf.save_failed` by the inner store; the
                         // in-memory Shelf stays live and the next mutation retries.
-                        let _commit = store.save_then_collect(&items, |plan| {
-                            let retained_paths: Vec<PathBuf> = plan
-                                .items
-                                .iter()
-                                .filter_map(|item| item.path().map(Path::to_path_buf))
-                                .collect();
-                            let exported_paths: Vec<PathBuf> = plan
-                                .items
-                                .iter()
-                                .filter_map(|item| item.export_path().map(Path::to_path_buf))
-                                .collect();
-                            let removed =
-                                crate::drop::retain_cached_paths(&retained_paths, plan.protected);
-                            if plan.collect_exports {
-                                crate::drop::retain_exported_paths(&exported_paths);
-                            }
-                            removed
-                        });
+                        let _commit = storage.commit(&items, &crate::trash::MacPayloadTrash);
                     }
                 }
                 WorkerMsg::Shutdown => break,

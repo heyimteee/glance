@@ -1102,13 +1102,23 @@ impl ShelfStorage {
         cache_root: impl Into<PathBuf>,
         limits: DropCacheLimits,
     ) -> Self {
+        Self::from_store_with_limits(ShelfStore::new(shelf_path), cache_root, limits)
+    }
+
+    /// Creates one storage owner over an existing shared [`ShelfStore`] clone (clones share the
+    /// persistence session, startup fence and generation counter) and `cache_root`.
+    pub fn from_store_with_limits(
+        store: ShelfStore,
+        cache_root: impl Into<PathBuf>,
+        limits: DropCacheLimits,
+    ) -> Self {
         let cache_root = normalize_path(&cache_root.into());
         let exports_root = cache_root.join("Exports");
         let quarantine_root = cache_root.join("Quarantine");
         let quarantined = load_quarantine_records(&quarantine_root);
         let cache = DropCache::new(cache_root.clone(), limits);
         Self {
-            store: ShelfStore::new(shelf_path),
+            store,
             cache_root,
             exports_root,
             quarantine_root,

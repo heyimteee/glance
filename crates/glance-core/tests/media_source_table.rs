@@ -274,3 +274,57 @@ fn stale_native_source_never_suppresses_a_playing_system_source() {
     assert_eq!(selected.title, "System Song");
     assert!(state.is_playing());
 }
+
+#[test]
+fn machine_evaluate_media_staleness_demotes_expired_track_and_reconciles_compact_pill() {
+    use glance_core::clock::CoreTime;
+    use glance_core::machine::{NotchConfig, NotchMachine, NotchPhase};
+    use glance_core::media::{MediaProvider, MediaTrack, RepeatMode};
+    use glance_core::platform::PlatformEvent;
+
+    let mut machine = NotchMachine::new(NotchConfig::default());
+    let _ = machine.start_dormant(CoreTime::ZERO);
+    let track = MediaTrack {
+        provider: MediaProvider::AppleMusic,
+        source_bundle_id: MediaProvider::AppleMusic.bundle_id().map(str::to_string),
+        source_label: MediaProvider::AppleMusic.display_name().to_string(),
+        track_id: "stale-1".into(),
+        title: "Expired".into(),
+        artist: "Artist".into(),
+        album: "Album".into(),
+        duration_secs: 300.0,
+        position_secs: 10.0,
+        position_timestamp_secs: 1_000.0,
+        position_known: true,
+        playback_state: PlaybackState::Playing,
+        playback_rate: 1.0,
+        shuffle: Some(false),
+        repeat: Some(RepeatMode::Off),
+        artwork_key: None,
+    };
+    let _ = machine.step(
+        PlatformEvent::MediaPlaybackUpdated(track),
+        CoreTime::from_secs_f64(1_000.0),
+    );
+    assert_eq!(machine.phase(), NotchPhase::CompactPill);
+    assert!(machine.is_media_active());
+    assert!(machine.media().is_playing());
+
+    // Default source TTL is 60 seconds; at +120 s the silent source is stale and demoted.
+    let effects = machine.evaluate_media_staleness(1_120.0);
+    assert!(!machine.media().is_playing());
+    assert!(!machine.is_media_active());
+    assert_ne!(
+        machine.phase(),
+        NotchPhase::CompactPill,
+        "stale media must reconcile the compact pill away"
+    );
+    assert!(
+        !effects.is_empty() || machine.phase() != NotchPhase::CompactPill,
+        "staleness reconciliation leaves the compact pill cleanly"
+    );
+    assert_eq!(
+        machine.media().source_health(MediaProvider::AppleMusic),
+        SourceHealth::Stale
+    );
+}

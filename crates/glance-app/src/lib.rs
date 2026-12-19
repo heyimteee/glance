@@ -388,9 +388,7 @@ mod runtime {
 
     #[cfg(target_os = "macos")]
     thread_local! {
-        static DISPLAY_OBSERVER: RefCell<Option<glance_macos::display::DisplayObserver>> =
-            const { RefCell::new(None) };
-        static FULLSCREEN_MONITOR: RefCell<Option<glance_macos::fullscreen::FullscreenMonitor>> =
+        static DISPLAY_WORLD: RefCell<Option<glance_macos::display_world::DisplayWorldMonitor>> =
             const { RefCell::new(None) };
         static POWER_OBSERVER: RefCell<Option<glance_macos::power::PowerObserver>> =
             const { RefCell::new(None) };
@@ -1659,12 +1657,7 @@ mod runtime {
                     let _ = guard.take();
                 }
             });
-            DISPLAY_OBSERVER.with(|slot| {
-                if let Ok(mut guard) = slot.try_borrow_mut() {
-                    let _ = guard.take();
-                }
-            });
-            FULLSCREEN_MONITOR.with(|slot| {
+            DISPLAY_WORLD.with(|slot| {
                 if let Ok(mut guard) = slot.try_borrow_mut() {
                     let _ = guard.take();
                 }
@@ -2124,19 +2117,21 @@ mod runtime {
             }
 
             let observer_overlay = overlay.clone();
-            // Display observer startup outcome (#119): without it multi-display and hot-plug
-            // changes are dead, so a refused install is Failed, never silent.
-            let display_install = health::install_option(
-                SubsystemKind::DisplayObserver,
-                glance_macos::display::install_screen_change_observer(move |updated_displays| {
-                    let active_uuid = glance_macos::display::current_active_display_uuid();
+            // One DisplayWorldMonitor owns display geometry, focused display and fullscreen
+            // state (#139). Its single install outcome reports both the DisplayObserver and
+            // FullscreenMonitor subsystems (#119) so neither failure can go silent.
+            let display_world_install =
+                glance_macos::display_world::DisplayWorldMonitor::install(move |snapshot| {
                     EDGE_MONITOR.with(|slot| {
                         if let Ok(guard) = slot.try_borrow()
                             && let Some(monitor) = guard.as_ref()
                         {
-                            monitor.set_displays(updated_displays.clone());
+                            monitor.set_displays(snapshot.displays.clone());
                         }
                     });
+                    let displays = snapshot.displays;
+                    let active_uuid = snapshot.focused_display_uuid;
+                    let fullscreen_states = snapshot.fullscreen_states;
                     observer_overlay.update(move |state, tx| {
                         let _ = state.dispatch(
                             PlatformEvent::ActiveDisplayChanged {
@@ -2144,35 +2139,34 @@ mod runtime {
                             },
                             tx,
                         );
-                        let _ = state.set_displays(updated_displays, tx);
+                        let _ = state
+                            .dispatch(PlatformEvent::FullscreenStateChanged(fullscreen_states), tx);
+                        let _ = state.set_displays(displays, tx);
                     });
-                }),
-                "install_returned_none",
-            );
-            if let Some(observer) = display_install {
-                DISPLAY_OBSERVER.with(|slot| {
-                    *slot.borrow_mut() = Some(observer);
                 });
-            }
-
-            let fullscreen_overlay = overlay.clone();
-            // Fullscreen monitor startup outcome (#119): without it full-screen auto-hide is
-            // dead, so a refused install is Failed, never silent.
-            let fullscreen_install = health::install_option(
-                SubsystemKind::FullscreenMonitor,
-                glance_macos::fullscreen::install_fullscreen_monitor(move |event| {
-                    fullscreen_overlay.update(move |state, tx| {
-                        let _ = state.dispatch(event, tx);
-                    });
-                }),
+            let display_world_ok = display_world_install.is_some();
+            let display_world_install = health::install_option(
+                SubsystemKind::DisplayObserver,
+                display_world_install,
                 "install_returned_none",
             );
-            if let Some(monitor) = fullscreen_install {
-                initial_fullscreen_states = monitor.initial_fullscreen_states();
-                if let Some(active) = monitor.initial_active_display_uuid() {
+            if display_world_ok {
+                health::record(SubsystemKind::FullscreenMonitor, SubsystemStatus::Healthy);
+            } else {
+                health::record(
+                    SubsystemKind::FullscreenMonitor,
+                    SubsystemStatus::Failed {
+                        reason: "install_returned_none".to_owned(),
+                    },
+                );
+            }
+            if let Some(monitor) = display_world_install {
+                let snapshot = monitor.snapshot();
+                initial_fullscreen_states = snapshot.fullscreen_states;
+                if let Some(active) = snapshot.focused_display_uuid {
                     initial_active_display_uuid = Some(active);
                 }
-                FULLSCREEN_MONITOR.with(|slot| {
+                DISPLAY_WORLD.with(|slot| {
                     *slot.borrow_mut() = Some(monitor);
                 });
             }
