@@ -2,7 +2,9 @@
 
 use std::fmt;
 
-use glance_core::ui::{InvariantViolation, LiveBindingKey, LiveValue, NodeKey, PatchList, UiTree};
+use glance_core::ui::{
+    InvariantViolation, LiveBindingKey, LiveValue, NodeKey, PatchList, UiActionEvent, UiTree,
+};
 use glance_design::geometry::{Point, Rect};
 use glance_design::motion::CaSpringParams;
 use glance_design::shape::NotchShapeDims;
@@ -45,6 +47,10 @@ pub trait UiBackend {
     fn handle_count(&self) -> usize;
     fn live_handle_count(&self) -> usize;
     fn verify_handles(&self, tree: &UiTree) -> Vec<InvariantViolation>;
+    /// Drains typed user-action events emitted by native controls since the last call.
+    fn drain_actions(&mut self) -> Vec<UiActionEvent> {
+        Vec::new()
+    }
     fn teardown(&mut self);
 }
 

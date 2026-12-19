@@ -617,7 +617,11 @@ impl SettingsModel {
     }
 
     /// Coerces and stores one setting through its registry descriptor.
-    fn update_setting(&mut self, id: SettingId, value: SettingValue) -> Option<SettingsAction> {
+    pub(crate) fn update_setting(
+        &mut self,
+        id: SettingId,
+        value: SettingValue,
+    ) -> Option<SettingsAction> {
         let descriptor = settings_registry::descriptor(id);
         let coerced = descriptor.coerce(value);
         if self.config.setting_value(id) == coerced {
@@ -1114,6 +1118,107 @@ pub fn memory_presentation(session: &SettingsSession) -> MemoryPresentation {
             // string is both correct and the difference between a 1 Hz redraw and none.
             "Sampled just now"
         },
+    }
+}
+
+/// Formats the live Memory & Performance pane from the model alone (no session timers).
+///
+/// Used by the declarative view builder; session-backed windows keep [`memory_presentation`]
+/// because it also folds in the 2.5 s settle sample and session peak.
+pub fn memory_presentation_for_model(model: &SettingsModel) -> MemoryPresentation {
+    let telemetry = model.telemetry();
+    let total = telemetry.footprint_bytes.max(1);
+    let gpu = telemetry.gpu_driver_bytes.min(telemetry.footprint_bytes);
+    let os_runtime = telemetry.os_runtime_non_neg_bytes();
+    let health = telemetry.budget_health_for_ceiling(V1MemoryCeilings::SETTINGS_BUDGET_MB);
+    let phase = model.notch_phase();
+    let surface = model.surface_state();
+    let active_ledger = match surface {
+        SurfaceState::Released => 0,
+        SurfaceState::Prewarmed => 1,
+        SurfaceState::Live => match phase {
+            NotchPhase::DeepDormant => 0,
+            NotchPhase::WarmDormant => 1,
+            NotchPhase::CompactPill => 2,
+            NotchPhase::ExpandedNotch => 3,
+        },
+    };
+    let ledger = [
+        LedgerItem {
+            label: BUDGET_LEDGER_LABELS[0],
+            active: active_ledger == 0,
+        },
+        LedgerItem {
+            label: BUDGET_LEDGER_LABELS[1],
+            active: active_ledger == 1,
+        },
+        LedgerItem {
+            label: BUDGET_LEDGER_LABELS[2],
+            active: active_ledger == 2,
+        },
+        LedgerItem {
+            label: BUDGET_LEDGER_LABELS[3],
+            active: active_ledger == 3,
+        },
+    ];
+    let ratio = (telemetry
+        .ceiling_ratio_for(V1MemoryCeilings::SETTINGS_BUDGET_MB)
+        .clamp(0.0, 1.0)
+        * 1000.0)
+        .round()
+        / 1000.0;
+    MemoryPresentation {
+        footprint_label: format_mb(telemetry.footprint_bytes),
+        measuring: false,
+        settled_note: "Live sample from the surface · values update without a view rebuild",
+        ceiling_label: format!("Budget ≤ {:.0} MB", V1MemoryCeilings::SETTINGS_BUDGET_MB),
+        phase_label: match surface {
+            SurfaceState::Live => format!("Notch: {}", phase_label(phase)),
+            SurfaceState::Released => format!("Notch: {} · GPU released", phase_label(phase)),
+            SurfaceState::Prewarmed => {
+                format!("Notch: {} · surface prewarmed", phase_label(phase))
+            }
+        },
+        health,
+        ratio,
+        peak: format_mb(telemetry.footprint_peak_bytes),
+        peak_tooltip: format!(
+            "Lifetime high-water since launch: {} — includes one-time launch graphics",
+            format_mb(telemetry.footprint_peak_bytes)
+        ),
+        settled: format_mb(telemetry.footprint_bytes),
+        cpu: format!("{:.2}%", telemetry.cpu_pct),
+        open_files: telemetry.open_fds.to_string(),
+        subsystems: [
+            subsystem_row(
+                "Rust Heap",
+                telemetry.heap_live_bytes,
+                total,
+                SubsystemTone::Heap,
+            ),
+            subsystem_row(
+                "Album Artwork",
+                telemetry.artwork_bytes,
+                total,
+                SubsystemTone::Artwork,
+            ),
+            subsystem_row(
+                "Shelf Thumbnails",
+                telemetry.shelf_thumbnail_bytes,
+                total,
+                SubsystemTone::Shelf,
+            ),
+            subsystem_row(
+                "OS & Metal Runtime",
+                os_runtime,
+                total,
+                SubsystemTone::Runtime,
+            ),
+            subsystem_row("GPU Driver Pool", gpu, total, SubsystemTone::Gpu),
+        ],
+        ledger,
+        unaccounted_delta_kb: telemetry.unaccounted_non_neg_bytes() as i64 / 1024,
+        refresh_note: "Sampled just now",
     }
 }
 

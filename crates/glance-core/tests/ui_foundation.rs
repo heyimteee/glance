@@ -763,3 +763,323 @@ fn unlabeled_interactive_constructors_are_rejected() {
     assert!(!View::group("grp", "Group").is_interactive());
     assert_eq!(View::spacer("gap").key.as_str(), "gap");
 }
+
+#[test]
+fn all_three_declarative_settings_pages_pass_invariants_and_cover_registry_once() {
+    use std::collections::BTreeMap;
+
+    use glance_core::settings::calendar_presentation;
+    use glance_core::settings_registry::SETTING_REGISTRY;
+    use glance_core::telemetry::MemoryTelemetry;
+
+    let model = SettingsModel::default();
+    let normal = MotionContext::new(false);
+    let reduced = MotionContext::new(true);
+    let viewport = Size::new(720.0, 620.0);
+    let mut engine = LayoutEngine::new();
+    let mut counts: BTreeMap<SettingId, usize> = BTreeMap::new();
+
+    let pages = [
+        (
+            "General",
+            settings_general_view(&model, &normal),
+            SettingPage::General,
+            1,
+        ),
+        (
+            "Media & Calendar",
+            settings_media_calendar_view(&model, &normal),
+            SettingPage::MediaAndCalendar,
+            2,
+        ),
+        (
+            "Memory & Performance",
+            settings_memory_view(&model, &normal),
+            SettingPage::MemoryAndPerformance,
+            3,
+        ),
+    ];
+
+    let mut media_tree = None;
+    let mut memory_tree = None;
+    for (name, view, page, revision) in pages {
+        let tree = engine.layout(&view, viewport, revision);
+        let expected = page_setting_ids(page);
+        assert_eq!(
+            check_invariants(&tree, &normal, Some(&expected)),
+            Vec::new(),
+            "{name} normal invariants"
+        );
+        assert_eq!(
+            check_invariants(&tree, &reduced, Some(&expected)),
+            Vec::new(),
+            "{name} reduced-motion invariants"
+        );
+        for node in &tree.nodes {
+            if let Some(id) = node.setting {
+                *counts.entry(id).or_insert(0) += 1;
+            }
+        }
+        match page {
+            SettingPage::MediaAndCalendar => media_tree = Some(tree),
+            SettingPage::MemoryAndPerformance => memory_tree = Some(tree),
+            SettingPage::General => {}
+        }
+    }
+
+    let registry_ids: Vec<SettingId> = SETTING_REGISTRY.iter().map(|row| row.id).collect();
+    assert_eq!(
+        counts.len(),
+        registry_ids.len(),
+        "every SETTING_REGISTRY entry must be represented across pages: {counts:?}"
+    );
+    for id in &registry_ids {
+        assert_eq!(
+            counts.get(id),
+            Some(&1),
+            "setting {} must appear exactly once across the three pages",
+            id.key()
+        );
+    }
+    assert!(
+        all_settings_pages_registry_coverage(&model, &normal),
+        "registry coverage helper must report exact one-per-setting coverage"
+    );
+
+    let media_tree = media_tree.expect("media tree");
+    let calendar = calendar_presentation(model.calendar_auth());
+    let media_a11y = media_tree.a11y();
+    assert!(
+        media_a11y
+            .nodes
+            .iter()
+            .any(|node| node.key.as_str() == "calendar-status-label"
+                && node.label == calendar.status_label),
+        "media page must show the calendar auth status label"
+    );
+    assert!(
+        media_a11y
+            .nodes
+            .iter()
+            .any(|node| node.key.as_str() == "media-helper-status-label"),
+        "media page must show the media helper status readout"
+    );
+
+    let memory_tree = memory_tree.expect("memory tree");
+    for (key, binding) in [
+        (MEMORY_FOOTPRINT_KEY, MEMORY_FOOTPRINT_BINDING),
+        (MEMORY_GRAPHICS_KEY, MEMORY_GRAPHICS_BINDING),
+        (MEMORY_RSS_KEY, MEMORY_RSS_BINDING),
+    ] {
+        let node = memory_tree
+            .node_by_key(key)
+            .unwrap_or_else(|| panic!("memory page missing live leaf {key}"));
+        match &node.kind {
+            ViewKind::LiveLeaf {
+                binding: actual, ..
+            } => assert_eq!(actual.as_str(), binding, "binding for {key}"),
+            other => panic!("{key} must be a LiveLeaf, got {other:?}"),
+        }
+    }
+
+    let mut sampled = SettingsModel::default();
+    let telemetry = MemoryTelemetry {
+        footprint_bytes: 22 * 1024 * 1024,
+        gpu_driver_bytes: 4 * 1024 * 1024,
+        resident_bytes: 40 * 1024 * 1024,
+        ..MemoryTelemetry::default()
+    };
+    assert!(sampled.update_telemetry(telemetry));
+    let sampled_tree = layout(&settings_memory_view(&sampled, &normal), viewport, 4);
+    for (key, expected) in [
+        (MEMORY_FOOTPRINT_KEY, "22.0 MB"),
+        (MEMORY_GRAPHICS_KEY, "4.0 MB"),
+        (MEMORY_RSS_KEY, "40.0 MB"),
+    ] {
+        let node = sampled_tree.node_by_key(key).expect("live node");
+        match &node.kind {
+            ViewKind::LiveLeaf {
+                initial: LiveValue::Text(text),
+                ..
+            } => assert_eq!(text, expected, "initial live text for {key}"),
+            other => panic!("unexpected live leaf kind: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn settings_apply_action_round_trips_controls_into_model_state() {
+    use glance_core::config::{CompactPillLayout, FullscreenAutoHide};
+    use glance_core::display::DisplayGeometry;
+    use glance_core::machine::{NotchPhase, SurfaceState};
+    use glance_core::motion::MotionSpeedTier;
+    use glance_core::platform::SettingsTab;
+
+    fn event_for(tree: &UiTree, key: &str, value: ActionValue) -> UiActionEvent {
+        let node = tree
+            .node_by_key(key)
+            .unwrap_or_else(|| panic!("missing control {key}"));
+        let control = node.control().expect("control node");
+        let action = control.action().expect("control carries action").clone();
+        UiActionEvent {
+            key: node.key.clone(),
+            action,
+            value,
+        }
+    }
+
+    let motion = MotionContext::new(false);
+    let viewport = Size::new(720.0, 620.0);
+    let mut model = SettingsModel::default();
+    let mut engine = LayoutEngine::new();
+    let general_tree = engine.layout(&settings_general_view(&model, &motion), viewport, 1);
+
+    assert!(settings_apply_action(
+        &mut model,
+        &event_for(&general_tree, "auto-switch", ActionValue::Bool(false))
+    ));
+    assert!(!model.config().auto_switch_display);
+
+    assert!(settings_apply_action(
+        &mut model,
+        &event_for(&general_tree, "fullscreen", ActionValue::Index(0))
+    ));
+    assert_eq!(
+        model.config().fullscreen_auto_hide,
+        FullscreenAutoHide::Never
+    );
+
+    assert!(settings_apply_action(
+        &mut model,
+        &event_for(&general_tree, "hover-slider", ActionValue::Float(250.0))
+    ));
+    assert_eq!(model.config().hover_delay_ms, 250);
+
+    assert!(settings_apply_action(
+        &mut model,
+        &event_for(&general_tree, "leave-delay", ActionValue::Int(400))
+    ));
+    assert_eq!(model.config().leave_delay_ms, 400);
+
+    assert!(settings_apply_action(
+        &mut model,
+        &event_for(&general_tree, "dormant-timeout", ActionValue::Index(1))
+    ));
+    assert_eq!(model.config().deep_dormant_secs, 30);
+
+    assert!(settings_apply_action(
+        &mut model,
+        &event_for(&general_tree, "motion-speed", ActionValue::Index(2))
+    ));
+    assert_eq!(model.config().motion_speed.tier(), MotionSpeedTier::Snappy);
+
+    assert!(settings_apply_action(
+        &mut model,
+        &event_for(&general_tree, "exclude-capture", ActionValue::Bool(true))
+    ));
+    assert!(model.config().exclude_from_capture);
+
+    assert!(settings_apply_action(
+        &mut model,
+        &event_for(&general_tree, "menu-bar-icon", ActionValue::Bool(false))
+    ));
+    assert!(!model.config().show_menu_bar_icon);
+
+    assert!(settings_apply_action(
+        &mut model,
+        &event_for(&general_tree, "preview-button", ActionValue::Trigger)
+    ));
+
+    // Display picker resolves the selected popup option to the display UUID.
+    let display = DisplayGeometry {
+        uuid: "display-test-uuid".into(),
+        display_id: 7,
+        name: Some("Studio Display".into()),
+        frame: glance_core::display::Rect::new(0.0, 0.0, 2560.0, 1440.0),
+        visible_frame: glance_core::display::Rect::new(0.0, 0.0, 2560.0, 1410.0),
+        scale: 2.0,
+        safe_area_top: 0.0,
+        aux_top_left_width: 0.0,
+        aux_top_right_width: 0.0,
+        is_primary: true,
+    };
+    let config = model.config().clone();
+    assert!(model.sync_from_notch_with_surface(
+        config,
+        vec![display],
+        model.calendar_auth(),
+        NotchPhase::WarmDormant,
+        SurfaceState::Live
+    ));
+    let display_tree = engine.layout(&settings_general_view(&model, &motion), viewport, 2);
+    assert!(settings_apply_action(
+        &mut model,
+        &event_for(&display_tree, "display", ActionValue::Index(1))
+    ));
+    assert_eq!(
+        model.config().preferred_display_uuid.as_deref(),
+        Some("display-test-uuid")
+    );
+
+    let media_tree = engine.layout(&settings_media_calendar_view(&model, &motion), viewport, 3);
+    assert!(settings_apply_action(
+        &mut model,
+        &event_for(&media_tree, "media-remote", ActionValue::Bool(false))
+    ));
+    assert!(!model.config().universal_media_remote);
+
+    assert!(settings_apply_action(
+        &mut model,
+        &event_for(&media_tree, "compact-pill-layout", ActionValue::Index(1))
+    ));
+    assert_eq!(
+        model.config().compact_pill_layout,
+        CompactPillLayout::Minimal
+    );
+
+    assert!(settings_apply_action(
+        &mut model,
+        &event_for(&media_tree, "calendar-enabled", ActionValue::Bool(true))
+    ));
+    assert!(model.config().calendar_enabled);
+    assert_eq!(
+        model.calendar_auth(),
+        glance_core::calendar::CalendarAuthStatus::NotDetermined
+    );
+
+    // Sidebar tab selection action from the window view.
+    let window = settings_window_view(SettingsTab::MemoryAndPerformance, &model, &motion);
+    let window_tree = engine.layout(&window, viewport, 4);
+    let tab_node = window_tree
+        .node_by_key("tab-media")
+        .expect("sidebar media tab");
+    let tab_action = tab_node
+        .control()
+        .and_then(|control| control.action())
+        .expect("tab action")
+        .clone();
+    assert!(settings_apply_action(
+        &mut model,
+        &UiActionEvent {
+            key: tab_node.key.clone(),
+            action: tab_action,
+            value: ActionValue::Trigger,
+        }
+    ));
+    assert_eq!(model.active_tab(), SettingsTab::MediaAndCalendar);
+
+    let unknown = UiActionEvent {
+        key: NodeKey::new("not-a-settings-node"),
+        action: ActionId::new("not.a.settings.action"),
+        value: ActionValue::Trigger,
+    };
+    assert!(!settings_apply_action(&mut model, &unknown));
+    assert!(!settings_apply_action(
+        &mut model,
+        &UiActionEvent {
+            key: NodeKey::new("auto-switch"),
+            action: ActionId::new("setting.auto_switch_display"),
+            value: ActionValue::Trigger,
+        }
+    ));
+}

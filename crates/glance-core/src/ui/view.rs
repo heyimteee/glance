@@ -180,6 +180,40 @@ impl From<String> for ActionId {
     }
 }
 
+/// Typed value carried by one dispatched UI action event.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ActionValue {
+    /// A plain button press with no additional value.
+    Trigger,
+    /// A toggle's new checked state.
+    Bool(bool),
+    /// A segmented control, popup or preset selection index.
+    Index(usize),
+    /// A slider's floating-point value.
+    Float(f64),
+    /// A stepper or integral control's value.
+    Int(i64),
+}
+
+/// One typed user interaction drained from a native backend.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UiActionEvent {
+    pub key: NodeKey,
+    pub action: ActionId,
+    pub value: ActionValue,
+}
+
+impl UiActionEvent {
+    /// Creates a typed action event for the keyed control.
+    pub fn new(key: impl Into<NodeKey>, action: impl Into<ActionId>, value: ActionValue) -> Self {
+        Self {
+            key: key.into(),
+            action: action.into(),
+            value,
+        }
+    }
+}
+
 /// Control payload and current value for interactive nodes.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ControlKind {

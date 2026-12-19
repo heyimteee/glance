@@ -3,7 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use glance_core::ui::{
-    InvariantViolation, LiveBindingKey, LiveValue, NodeKey, Patch, PatchList, UiTree, ViewKind,
+    InvariantViolation, LiveBindingKey, LiveValue, NodeKey, Patch, PatchList, UiActionEvent,
+    UiTree, ViewKind,
 };
 use glance_design::motion::{CaSpringParams, MotionKind};
 
@@ -24,6 +25,7 @@ pub struct RecordingBackend {
     removed: Vec<NodeKey>,
     live_updates: Vec<(LiveBindingKey, LiveValue)>,
     animations: Vec<(NodeKey, MotionKind, CaSpringParams)>,
+    actions: Vec<UiActionEvent>,
     commits: usize,
 }
 
@@ -75,6 +77,11 @@ impl RecordingBackend {
             .filter(|node| !self.handles.contains_key(&node.key))
             .map(|node| node.key.clone())
             .collect()
+    }
+
+    /// Enqueues one simulated native action for deterministic Linux round-trip tests.
+    pub fn simulate_action(&mut self, event: UiActionEvent) {
+        self.actions.push(event);
     }
 }
 
@@ -205,9 +212,14 @@ impl UiBackend for RecordingBackend {
         violations
     }
 
+    fn drain_actions(&mut self) -> Vec<UiActionEvent> {
+        std::mem::take(&mut self.actions)
+    }
+
     fn teardown(&mut self) {
         self.removed.extend(self.handles.keys().cloned());
         self.handles.clear();
         self.live_bindings.clear();
+        self.actions.clear();
     }
 }

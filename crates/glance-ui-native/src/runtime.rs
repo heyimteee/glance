@@ -3,7 +3,7 @@
 use glance_core::settings_registry::SettingId;
 use glance_core::ui::{
     A11yTree, InvariantViolation, LayoutEngine, LiveBindingKey, LiveValue, NodeKey, PatchList,
-    Reconciler, UiTree, View, check_invariants,
+    Reconciler, UiActionEvent, UiTree, View, check_invariants,
 };
 use glance_design::geometry::{Point, Size};
 use glance_design::motion::MotionContext;
@@ -173,6 +173,11 @@ impl<B: UiBackend> SurfaceSession<B> {
 
     pub fn a11y(&self) -> Option<A11yTree> {
         self.last_tree.as_ref().map(UiTree::a11y)
+    }
+
+    /// Drains typed action events emitted by the backend since the previous drain.
+    pub fn drain_actions(&mut self) -> Vec<UiActionEvent> {
+        self.backend.drain_actions()
     }
 
     pub fn teardown(&mut self) {

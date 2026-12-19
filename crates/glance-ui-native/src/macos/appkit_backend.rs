@@ -3,20 +3,22 @@
 //! remove handles without recreating siblings.
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
-use objc2::MainThreadMarker;
 use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAccessibility, NSBezelStyle, NSButton, NSButtonType, NSColor, NSControlStateValueOff,
     NSControlStateValueOn, NSPopUpButton, NSScrollView, NSSegmentedControl, NSSlider, NSTextField,
     NSUserInterfaceItemIdentification, NSView,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_foundation::{NSArray, NSString};
+use objc2_foundation::{NSArray, NSObject, NSObjectProtocol, NSString};
 
 use glance_core::ui::{
-    ControlKind, InvariantViolation, LaidOutNode, LiveBindingKey, LiveValue, NodeKey, Patch,
-    PatchList, UiTree, ViewKind, VisualStyle,
+    ActionId, ActionValue, ControlKind, InvariantViolation, LaidOutNode, LiveBindingKey, LiveValue,
+    NodeKey, Patch, PatchList, UiActionEvent, UiTree, ViewKind, VisualStyle,
 };
 use glance_design::geometry::Rect;
 use glance_design::tokens::{ColorRole, ThemeMode};
@@ -51,6 +53,98 @@ impl Handle {
 struct HandleEntry {
     handle: Handle,
     binding: Option<LiveBindingKey>,
+    /// Retained for AppKit's weak target pointer until the handle is removed or torn down.
+    _action_target: Option<Retained<ActionTarget>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActionControlKind {
+    Button,
+    Toggle,
+    Segmented,
+    Popup,
+    Slider,
+}
+
+struct ActionTargetIvars {
+    key: NodeKey,
+    action: ActionId,
+    kind: ActionControlKind,
+    events: Arc<Mutex<Vec<UiActionEvent>>>,
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "GlanceUiActionTarget"]
+    #[ivars = ActionTargetIvars]
+    struct ActionTarget;
+
+    unsafe impl NSObjectProtocol for ActionTarget {}
+
+    impl ActionTarget {
+        #[unsafe(method(glanceAction:))]
+        fn glance_action(&self, sender: Option<&AnyObject>) {
+            crate::macos::objc_guard_void("glance-ui-native.appkit.action", || {
+                let ivars = self.ivars();
+                let value = match ivars.kind {
+                    ActionControlKind::Button => Some(ActionValue::Trigger),
+                    ActionControlKind::Toggle => sender
+                        .and_then(|sender| sender.downcast_ref::<NSButton>())
+                        .map(|button| {
+                            ActionValue::Bool(button.state() == NSControlStateValueOn)
+                        }),
+                    ActionControlKind::Segmented => sender
+                        .and_then(|sender| sender.downcast_ref::<NSSegmentedControl>())
+                        .map(|segmented| {
+                            ActionValue::Index(
+                                usize::try_from(segmented.selectedSegment()).unwrap_or(0),
+                            )
+                        }),
+                    ActionControlKind::Popup => sender
+                        .and_then(|sender| sender.downcast_ref::<NSPopUpButton>())
+                        .map(|popup| {
+                            ActionValue::Index(
+                                usize::try_from(popup.indexOfSelectedItem()).unwrap_or(0),
+                            )
+                        }),
+                    ActionControlKind::Slider => sender
+                        .and_then(|sender| sender.downcast_ref::<NSSlider>())
+                        .map(|slider| ActionValue::Float(slider.doubleValue())),
+                };
+                let Some(value) = value else {
+                    return;
+                };
+                if let Ok(mut events) = ivars.events.lock() {
+                    events.push(UiActionEvent {
+                        key: ivars.key.clone(),
+                        action: ivars.action.clone(),
+                        value,
+                    });
+                }
+            });
+        }
+    }
+);
+
+impl ActionTarget {
+    fn new(
+        mtm: MainThreadMarker,
+        key: NodeKey,
+        action: ActionId,
+        kind: ActionControlKind,
+        events: Arc<Mutex<Vec<UiActionEvent>>>,
+    ) -> Retained<Self> {
+        let this = mtm.alloc().set_ivars(ActionTargetIvars {
+            key,
+            action,
+            kind,
+            events,
+        });
+        // SAFETY: `GlanceUiActionTarget` inherits `NSObject`; its ivars were initialized by
+        // `set_ivars` on the main thread and `init` is the designated superclass initializer.
+        unsafe { msg_send![super(this), init] }
+    }
 }
 
 /// Real AppKit view/control table keyed by `NodeKey`.
@@ -59,6 +153,7 @@ pub struct AppKitBackend {
     theme: ThemeMode,
     handles: HashMap<NodeKey, HandleEntry>,
     live_bindings: HashMap<LiveBindingKey, NodeKey>,
+    action_events: Arc<Mutex<Vec<UiActionEvent>>>,
     root_key: Option<NodeKey>,
 }
 
@@ -73,6 +168,7 @@ impl AppKitBackend {
             theme,
             handles: HashMap::new(),
             live_bindings: HashMap::new(),
+            action_events: Arc::new(Mutex::new(Vec::new())),
             root_key: None,
         }
     }
@@ -93,6 +189,7 @@ impl AppKitBackend {
                     let handle = create_handle(self.mtm, node, self.theme);
                     configure_common(handle.view(), node);
                     style_handle(&handle, self.theme, node.visual);
+                    let action_target = self.attach_action_target(&handle, key, node);
                     let binding = match &node.kind {
                         ViewKind::LiveLeaf { binding, .. } => {
                             self.live_bindings.insert(binding.clone(), key.clone());
@@ -110,8 +207,14 @@ impl AppKitBackend {
                     } else {
                         self.root_key = Some(key.clone());
                     }
-                    self.handles
-                        .insert(key.clone(), HandleEntry { handle, binding });
+                    self.handles.insert(
+                        key.clone(),
+                        HandleEntry {
+                            handle,
+                            binding,
+                            _action_target: action_target,
+                        },
+                    );
                 }
                 Patch::UpdateFrame { key, rect } => {
                     let Some(entry) = self.handles.get(key) else {
@@ -185,6 +288,7 @@ impl AppKitBackend {
                     if let Some(binding) = entry.binding {
                         self.live_bindings.remove(&binding);
                     }
+                    detach_action_target(&entry.handle);
                     entry.handle.view().removeFromSuperview();
                     if self.root_key.as_ref() == Some(key) {
                         self.root_key = None;
@@ -220,6 +324,101 @@ impl AppKitBackend {
             }
             _ => Ok(false),
         }
+    }
+
+    fn attach_action_target(
+        &self,
+        handle: &Handle,
+        key: &NodeKey,
+        node: &LaidOutNode,
+    ) -> Option<Retained<ActionTarget>> {
+        let ViewKind::Control(control) = &node.kind else {
+            return None;
+        };
+        let kind = match control {
+            ControlKind::Button { .. } => ActionControlKind::Button,
+            ControlKind::Toggle { .. } => ActionControlKind::Toggle,
+            ControlKind::Segmented { .. } => ActionControlKind::Segmented,
+            ControlKind::Popup { .. } => ActionControlKind::Popup,
+            ControlKind::Slider { .. } => ActionControlKind::Slider,
+            ControlKind::Stepper { .. } | ControlKind::Custom { .. } => return None,
+        };
+        let action = control.action()?.clone();
+        let target = ActionTarget::new(
+            self.mtm,
+            key.clone(),
+            action,
+            kind,
+            Arc::clone(&self.action_events),
+        );
+        let selector = sel!(glanceAction:);
+        match handle {
+            Handle::Button(button) => {
+                // SAFETY: `target` is a live main-thread `GlanceUiActionTarget` retained in the
+                // handle entry, and `glanceAction:` is its declared Objective-C selector.
+                unsafe {
+                    button.setTarget(Some(&target));
+                    button.setAction(Some(selector));
+                }
+            }
+            Handle::Segmented(segmented) => {
+                // SAFETY: `target` is retained by the handle entry and the selector is declared.
+                unsafe {
+                    segmented.setTarget(Some(&target));
+                    segmented.setAction(Some(selector));
+                }
+            }
+            Handle::Popup(popup) => {
+                // SAFETY: `target` is retained by the handle entry and the selector is declared.
+                unsafe {
+                    popup.setTarget(Some(&target));
+                    popup.setAction(Some(selector));
+                }
+            }
+            Handle::Slider(slider) => {
+                // SAFETY: `target` is retained by the handle entry and the selector is declared.
+                unsafe {
+                    slider.setTarget(Some(&target));
+                    slider.setAction(Some(selector));
+                }
+            }
+            Handle::View(_) | Handle::Scroll(_) | Handle::Text(_) => return None,
+        }
+        Some(target)
+    }
+}
+
+fn detach_action_target(handle: &Handle) {
+    match handle {
+        Handle::Button(button) => {
+            // SAFETY: clearing a weak target and selector on a live control is valid.
+            unsafe {
+                button.setTarget(None);
+                button.setAction(None);
+            }
+        }
+        Handle::Segmented(segmented) => {
+            // SAFETY: clearing a weak target and selector on a live control is valid.
+            unsafe {
+                segmented.setTarget(None);
+                segmented.setAction(None);
+            }
+        }
+        Handle::Popup(popup) => {
+            // SAFETY: clearing a weak target and selector on a live control is valid.
+            unsafe {
+                popup.setTarget(None);
+                popup.setAction(None);
+            }
+        }
+        Handle::Slider(slider) => {
+            // SAFETY: clearing a weak target and selector on a live control is valid.
+            unsafe {
+                slider.setTarget(None);
+                slider.setAction(None);
+            }
+        }
+        Handle::View(_) | Handle::Scroll(_) | Handle::Text(_) => {}
     }
 }
 
@@ -271,14 +470,25 @@ impl UiBackend for AppKitBackend {
         violations
     }
 
+    fn drain_actions(&mut self) -> Vec<UiActionEvent> {
+        self.action_events
+            .lock()
+            .map(|mut events| std::mem::take(&mut *events))
+            .unwrap_or_default()
+    }
+
     fn teardown(&mut self) {
         objc_guard_void("glance-ui-native.appkit.teardown", || {
             for entry in self.handles.values() {
+                detach_action_target(&entry.handle);
                 entry.handle.view().removeFromSuperview();
             }
             self.handles.clear();
             self.live_bindings.clear();
             self.root_key = None;
+            if let Ok(mut events) = self.action_events.lock() {
+                events.clear();
+            }
         });
     }
 }

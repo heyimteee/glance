@@ -1,5 +1,6 @@
 //! Runtime + recording-backend tests for the shared native UI foundation (#131/#132).
 
+use glance_core::platform::SettingsTab;
 use glance_core::settings::SettingsModel;
 use glance_core::settings_registry::descriptor;
 use glance_core::ui::*;
@@ -439,4 +440,160 @@ fn pure_helpers_cover_notch_path_springs_and_token_colors() {
         a: 2.0,
     });
     assert_eq!(clamped, [1.0, 0.0, 0.0, 1.0]);
+}
+
+#[test]
+fn switching_general_media_memory_pages_via_session_leaves_zero_orphans_and_violations() {
+    let model = SettingsModel::default();
+    let motion = MotionContext::new(false);
+    let mut session = SurfaceSession::new(RecordingBackend::new());
+    let page_views: [(
+        SettingsTab,
+        View,
+        Vec<glance_core::settings_registry::SettingId>,
+    ); 3] = [
+        (
+            SettingsTab::General,
+            settings_general_view(&model, &motion),
+            general_setting_ids(),
+        ),
+        (
+            SettingsTab::MediaAndCalendar,
+            settings_media_calendar_view(&model, &motion),
+            media_setting_ids(),
+        ),
+        (
+            SettingsTab::MemoryAndPerformance,
+            settings_memory_view(&model, &motion),
+            page_setting_ids(glance_core::settings_registry::SettingPage::MemoryAndPerformance),
+        ),
+    ];
+    let mut revision = 1u64;
+    for _cycle in 0..2 {
+        for (tab, view, expected) in &page_views {
+            let report = session.render(revision, VIEWPORT, view.clone(), &motion, Some(expected));
+            revision += 1;
+            assert!(
+                report.is_clean(),
+                "{tab:?} violations: {:?}",
+                report.violations
+            );
+            let tree = session.last_tree().expect("laid-out tree");
+            assert_eq!(session.backend().verify_handles(tree), Vec::new());
+            assert_eq!(session.backend().orphan_keys(tree), Vec::new());
+            assert_eq!(session.backend().missing_handle_keys(tree), Vec::new());
+            assert_eq!(session.handle_count(), tree.nodes.len());
+        }
+    }
+    // Switch back to General through the window view (sidebar + active page).
+    for tab in [
+        SettingsTab::MemoryAndPerformance,
+        SettingsTab::General,
+        SettingsTab::MediaAndCalendar,
+        SettingsTab::General,
+    ] {
+        let expected = match tab {
+            SettingsTab::General => general_setting_ids(),
+            SettingsTab::MediaAndCalendar => media_setting_ids(),
+            SettingsTab::MemoryAndPerformance => {
+                page_setting_ids(glance_core::settings_registry::SettingPage::MemoryAndPerformance)
+            }
+        };
+        let report = session.render(
+            revision,
+            VIEWPORT,
+            settings_window_view(tab, &model, &motion),
+            &motion,
+            Some(&expected),
+        );
+        revision += 1;
+        assert!(
+            report.is_clean(),
+            "window {tab:?} violations: {:?}",
+            report.violations
+        );
+        let tree = session.last_tree().expect("window tree");
+        assert_eq!(session.backend().verify_handles(tree), Vec::new());
+        assert_eq!(session.backend().orphan_keys(tree), Vec::new());
+        assert_eq!(session.backend().missing_handle_keys(tree), Vec::new());
+        assert_eq!(session.handle_count(), tree.nodes.len());
+    }
+    session.teardown();
+    assert_eq!(session.handle_count(), 0);
+    assert_eq!(session.live_handle_count(), 0);
+    assert_eq!(session.backend().handle_count(), 0);
+}
+
+#[test]
+fn simulate_action_drains_typed_events_in_order() {
+    let first = UiActionEvent {
+        key: NodeKey::new("auto-switch"),
+        action: ActionId::new("setting.auto_switch_display"),
+        value: ActionValue::Bool(false),
+    };
+    let second = UiActionEvent {
+        key: NodeKey::new("preview-button"),
+        action: ActionId::new("preview-notch"),
+        value: ActionValue::Trigger,
+    };
+    let mut backend = RecordingBackend::new();
+    backend.simulate_action(first.clone());
+    backend.simulate_action(second.clone());
+    let mut session = SurfaceSession::new(backend);
+    assert_eq!(session.drain_actions(), vec![first.clone(), second.clone()]);
+    assert!(session.drain_actions().is_empty());
+    session.backend_mut().simulate_action(first.clone());
+    assert_eq!(session.drain_actions(), vec![first]);
+}
+
+#[test]
+fn hundred_memory_live_ticks_do_not_add_commits_or_patches() {
+    let model = SettingsModel::default();
+    let motion = MotionContext::new(false);
+    let expected =
+        page_setting_ids(glance_core::settings_registry::SettingPage::MemoryAndPerformance);
+    let mut session = SurfaceSession::new(RecordingBackend::new());
+    let report = session.render(
+        1,
+        VIEWPORT,
+        settings_memory_view(&model, &motion),
+        &motion,
+        Some(&expected),
+    );
+    assert!(
+        report.is_clean(),
+        "memory page violations: {:?}",
+        report.violations
+    );
+    assert_eq!(session.live_handle_count(), 3);
+    let tree_before = session.last_tree().expect("memory tree").clone();
+    let commits = session.commit_count();
+    let backend_commits = session.backend().total_commits();
+    let created = session.backend().created_handles().len();
+    let removed = session.backend().removed_handles().len();
+    let bindings = [
+        MEMORY_FOOTPRINT_BINDING,
+        MEMORY_GRAPHICS_BINDING,
+        MEMORY_RSS_BINDING,
+    ];
+    for tick in 0..100usize {
+        let binding = LiveBindingKey::new(bindings[tick % bindings.len()]);
+        let value = LiveValue::Text(format!("{:.1} MB", 18.0 + tick as f32 * 0.25));
+        assert!(session.push_live(&binding, value), "live tick {tick}");
+    }
+    assert_eq!(session.live_update_count(), 100);
+    assert_eq!(session.backend().live_updates().len(), 100);
+    assert_eq!(session.commit_count(), commits);
+    assert_eq!(session.backend().total_commits(), backend_commits);
+    assert_eq!(session.backend().created_handles().len(), created);
+    assert_eq!(session.backend().removed_handles().len(), removed);
+    assert!(session.backend().updated_handles().is_empty());
+    let tree_after = session.last_tree().expect("memory tree after live ticks");
+    assert_eq!(tree_after, &tree_before);
+    assert_eq!(
+        Reconciler::diff(Some(&tree_before), tree_after, &motion),
+        PatchList::new()
+    );
+    assert_eq!(session.backend().orphan_keys(tree_after), Vec::new());
+    assert_eq!(session.backend().verify_handles(tree_after), Vec::new());
 }

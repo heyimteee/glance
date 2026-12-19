@@ -15,12 +15,15 @@ harness = ["glance-app/harness", "glance-core/harness", "glance-macos/harness"]
 [dependencies]
 glance-app = { path = "../glance-app" }
 glance-core = { path = "../glance-core" }
+glance-design = { path = "../glance-design" }
+glance-ui-native = { path = "../glance-ui-native" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 glance-macos = { path = "../glance-macos" }
 glance-ui = { path = "../glance-ui" }
+objc2 = { workspace = true }
 procwatch = { workspace = true }
 rune = { workspace = true }
 

@@ -10,6 +10,7 @@
 mod clock_scenarios;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod scenes;
+mod ui_proto;
 
 #[cfg(target_os = "macos")]
 mod headless;
@@ -61,8 +62,36 @@ fn usage() -> &'static str {
      Harness modes (macOS): release-gate, soak, gate-settings, settings-qa, settings-soak,\n\
      cold-open, close-memory, shell-probe, focus-ab, real-input, pacing, compact-live,\n\
      compact-time, media-time, dormant, wake-autopilot, live-e2e, harness\n\
-     Portable harness mode: clock-scenarios (--clock-scenario <name>, --list-clock-scenarios)\n\
+     Portable harness modes: clock-scenarios (--clock-scenario <name>, --list-clock-scenarios),\n\
+     ui-foundation-proto (declarative Settings pages + action/live-binding measurement)\n\
      Headless scenes: --scene <name> --snap <png> --tree <json> (--list-scenes)\n"
+}
+
+/// Portable UI foundation prototype measurement mode (#131/#132).
+fn ui_proto_command(invocation: &Invocation) -> Option<i32> {
+    if invocation.harness.as_deref() != Some("ui-foundation-proto") {
+        return None;
+    }
+    match ui_proto::run_ui_foundation_proto("auto") {
+        Ok(report) => {
+            let json = match serde_json::to_string(&report) {
+                Ok(json) => json,
+                Err(error) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({"ok": false, "error": error.to_string()})
+                    );
+                    return Some(1);
+                }
+            };
+            println!("{json}");
+            Some(if report.ok { 0 } else { 1 })
+        }
+        Err(error) => {
+            println!("{}", serde_json::json!({"ok": false, "error": error}));
+            Some(1)
+        }
+    }
 }
 
 /// The portable ManualClock clock-scenario entry point, shared by every host.
@@ -91,6 +120,9 @@ fn dispatch(args: &[String]) -> i32 {
         print!("{}", usage());
         return 0;
     }
+    if let Some(code) = ui_proto_command(&invocation) {
+        return code;
+    }
     if let Some(code) = clock_scenarios_command(&invocation) {
         return code;
     }
@@ -113,6 +145,9 @@ fn dispatch(args: &[String]) -> i32 {
     if invocation.help && std::env::args().len() <= 2 {
         print!("{}", usage());
         return 0;
+    }
+    if let Some(code) = ui_proto_command(&invocation) {
+        return code;
     }
     if let Some(code) = clock_scenarios_command(&invocation) {
         return code;

@@ -16,7 +16,7 @@ use objc2_quartz_core::{
 
 use glance_core::ui::{
     ControlKind, InvariantViolation, LaidOutNode, LiveBindingKey, LiveValue, NodeKey, Patch,
-    PatchList, UiTree, ViewKind, VisualStyle,
+    PatchList, UiActionEvent, UiTree, ViewKind, VisualStyle,
 };
 use glance_design::geometry::Rect;
 use glance_design::motion::{CaSpringParams, MotionKind, MotionSpec};
@@ -339,6 +339,10 @@ impl UiBackend for LayerBackend {
             .collect();
         violations.extend(handle_violations(&expected_live, &actual_live));
         violations
+    }
+
+    fn drain_actions(&mut self) -> Vec<UiActionEvent> {
+        Vec::new()
     }
 
     fn teardown(&mut self) {
