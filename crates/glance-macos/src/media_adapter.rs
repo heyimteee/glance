@@ -26,13 +26,15 @@ use glance_core::worker::{WorkerConfig, WorkerHandle};
 
 use glance_core::media::{
     ArtworkDeliveryDedupe, DecodedArtwork, MediaIdentity, MediaProvider, PlaybackState,
+    SourceHealth,
 };
 use glance_core::media_adapter::{
-    ADAPTER_MAX_LINE_BYTES, AdapterEvent, AdapterNowPlaying, MediaHelperInfo, parse_adapter_line_at,
+    ADAPTER_MAX_LINE_BYTES, AdapterEvent, AdapterNowPlaying, MediaHelperInfo, MediaHelperStatus,
+    parse_adapter_line_at,
 };
 use glance_core::media_session::{
     MediaGraceKind, MediaSession, MediaSessionAction, MediaSessionEvent, MediaSessionPhase,
-    MediaSessionPlayback,
+    MediaSessionPlayback, MediaSource,
 };
 
 use crate::audio_activity::AudioActivityMonitor;
@@ -212,6 +214,15 @@ impl Default for HelperTimings {
     }
 }
 
+fn log_helper_error(stage: &'static str, kind: &'static str, detail: &str) {
+    // Safe structured warning: free-form detail (paths, OS error text) is private/hashed.
+    glance_core::diag::event(glance_core::diag::Level::Warn, "media.helper")
+        .field("stage", stage)
+        .field("kind", kind)
+        .private("detail", detail)
+        .emit();
+}
+
 /// One bounded adapter process result, stamped with its spawn instant.
 struct AdapterRun {
     status: ExitStatus,
@@ -223,16 +234,20 @@ struct AdapterRun {
 /// One-shot adapter health check (`test`). Runs off-main; callers own the thread.
 pub fn health_check(paths: &AdapterPaths) -> Result<(), String> {
     if !paths.is_complete() {
-        return Err("adapter files are missing from the app bundle".to_string());
+        let reason = "adapter files are missing from the app bundle";
+        log_helper_error("health", "missing_files", reason);
+        return Err(reason.to_string());
     }
     let mut command = perl_command(paths);
     command.arg(&paths.test_client);
     command.arg("test");
-    let output = run_with_timeout(command, ADAPTER_HEALTH_TIMEOUT)?;
+    let output = run_with_timeout(command, ADAPTER_HEALTH_TIMEOUT, "health")?;
     if output.status.success() {
         Ok(())
     } else {
-        Err(command_error("health check", &output.stderr))
+        let reason = command_error("health check", &output.stderr);
+        log_helper_error("health", "health_check_failed", &reason);
+        Err(reason)
     }
 }
 
@@ -255,18 +270,24 @@ pub fn probe_now_playing_outcome_with_timeout(
     timeout: Duration,
 ) -> Result<ProbeOutcome, String> {
     if !paths.is_complete() {
-        return Err("adapter files are missing from the app bundle".to_string());
+        let reason = "adapter files are missing from the app bundle";
+        log_helper_error("probe", "missing_files", reason);
+        return Err(reason.to_string());
     }
     let mut command = perl_command(paths);
     // Microsecond timestamps make the measurement-to-receipt advance precise; the parser
     // also accepts the plain seconds keys from older adapter output.
     command.arg("get").arg("--micros");
-    let output = run_with_timeout(command, timeout)?;
+    let output = run_with_timeout(command, timeout, "probe")?;
     if !output.status.success() {
-        return Err(command_error("get", &output.stderr));
+        let reason = command_error("get", &output.stderr);
+        log_helper_error("probe", "probe_failed", &reason);
+        return Err(reason);
     }
     if output.stdout.len() > ADAPTER_MAX_LINE_BYTES {
-        return Err("adapter get output exceeded the bounded line limit".to_string());
+        let reason = "adapter get output exceeded the bounded line limit";
+        log_helper_error("probe", "oversized_line", reason);
+        return Err(reason.to_string());
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
     // The local spawn instant is the capture anchor: process runtime is playback age,
@@ -275,7 +296,9 @@ pub fn probe_now_playing_outcome_with_timeout(
         AdapterEvent::Snapshot(snapshot) => Ok(ProbeOutcome::Snapshot(snapshot)),
         AdapterEvent::Cleared => Ok(ProbeOutcome::Cleared),
         AdapterEvent::Ignored => {
-            Err("adapter returned a malformed now-playing payload".to_string())
+            let reason = "adapter returned a malformed now-playing payload";
+            log_helper_error("probe", "probe_failed", reason);
+            Err(reason.to_string())
         }
     }
 }
@@ -305,29 +328,44 @@ fn perl_command(paths: &AdapterPaths) -> Command {
 /// A `get` payload can carry artwork and easily exceed the OS pipe buffer. Reading only
 /// after exit would deadlock the child and turn every artwork-bearing probe into a
 /// timeout, so both pipes get bounded drain readers for the lifetime of the process.
-fn run_with_timeout(mut command: Command, timeout: Duration) -> Result<AdapterRun, String> {
+fn run_with_timeout(
+    mut command: Command,
+    timeout: Duration,
+    stage: &'static str,
+) -> Result<AdapterRun, String> {
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let captured_at = Instant::now();
-    let mut child = command
-        .spawn()
-        .map_err(|err| format!("failed to launch adapter: {err}"))?;
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            let reason = format!("failed to launch adapter: {err}");
+            log_helper_error(stage, "spawn_failed", &reason);
+            return Err(reason);
+        }
+    };
     let Some(watchdog) = spawn_parent_death_watchdog(child.id()) else {
         drop(child.kill());
         drop(child.wait());
-        return Err("failed to start adapter parent-death watchdog".to_string());
+        let reason = "failed to start adapter parent-death watchdog";
+        log_helper_error(stage, "watchdog_failed", reason);
+        return Err(reason.to_string());
     };
     let mut watchdog = Some(watchdog);
     let Some(stdout) = child.stdout.take() else {
         drop(child.kill());
         drop(child.wait());
         stop_watchdog(&mut watchdog);
-        return Err("adapter process has no stdout pipe".to_string());
+        let reason = "adapter process has no stdout pipe";
+        log_helper_error(stage, "spawn_failed", reason);
+        return Err(reason.to_string());
     };
     let Some(stderr) = child.stderr.take() else {
         drop(child.kill());
         drop(child.wait());
         stop_watchdog(&mut watchdog);
-        return Err("adapter process has no stderr pipe".to_string());
+        let reason = "adapter process has no stderr pipe";
+        log_helper_error(stage, "spawn_failed", reason);
+        return Err(reason.to_string());
     };
     let mut readers = Vec::with_capacity(2);
     for (pipe, cap) in [
@@ -344,7 +382,9 @@ fn run_with_timeout(mut command: Command, timeout: Duration) -> Result<AdapterRu
                 drop(child.wait());
                 stop_watchdog(&mut watchdog);
                 join_drains(readers);
-                return Err(format!("failed to start adapter output drain: {err}"));
+                let reason = format!("failed to start adapter output drain: {err}");
+                log_helper_error(stage, "spawn_failed", &reason);
+                return Err(reason);
             }
         }
     }
@@ -367,7 +407,9 @@ fn run_with_timeout(mut command: Command, timeout: Duration) -> Result<AdapterRu
                 drop(child.wait());
                 stop_watchdog(&mut watchdog);
                 join_drains(readers);
-                return Err("adapter timed out".to_string());
+                let reason = "adapter timed out";
+                log_helper_error(stage, "timeout", reason);
+                return Err(reason.to_string());
             }
             Ok(None) => thread::sleep(Duration::from_millis(20)),
             Err(err) => {
@@ -375,7 +417,9 @@ fn run_with_timeout(mut command: Command, timeout: Duration) -> Result<AdapterRu
                 drop(child.wait());
                 stop_watchdog(&mut watchdog);
                 join_drains(readers);
-                return Err(format!("failed to wait for adapter: {err}"));
+                let reason = format!("failed to wait for adapter: {err}");
+                log_helper_error(stage, "wait_failed", &reason);
+                return Err(reason);
             }
         }
     }
@@ -485,6 +529,7 @@ enum Msg {
     Reader(ReaderEvent),
     ProbeNowPlaying,
     ForceProbeNowPlaying,
+    NativeSourceCovering(bool),
     SourceAppTerminated,
     Enable,
     Disable,
@@ -524,6 +569,7 @@ struct Shared {
     failed_os: Mutex<Option<String>>,
     last_probe: Mutex<Option<Instant>>,
     artwork: Mutex<ArtworkState>,
+    native_covering: AtomicBool,
 }
 
 impl Shared {
@@ -670,6 +716,7 @@ impl SystemMediaSupervisor {
             failed_os: Mutex::new(None),
             last_probe: Mutex::new(None),
             artwork: Mutex::new(ArtworkState::default()),
+            native_covering: AtomicBool::new(false),
         });
         let supervisor = Self {
             shared,
@@ -682,6 +729,11 @@ impl SystemMediaSupervisor {
             supervisor.ensure_thread();
             supervisor.install_audio_monitor();
             if supervisor.shared.paths.is_none() {
+                log_helper_error(
+                    "supervisor",
+                    "missing_files",
+                    "adapter not found in the app bundle",
+                );
                 supervisor
                     .shared
                     .fail("adapter not found in the app bundle");
@@ -720,6 +772,11 @@ impl SystemMediaSupervisor {
                 }
             }
             Err(_) => {
+                log_helper_error(
+                    "supervisor",
+                    "thread_failed",
+                    "failed to start media helper supervisor",
+                );
                 self.shared.fail("failed to start media helper supervisor");
             }
         }
@@ -743,6 +800,11 @@ impl SystemMediaSupervisor {
             self.shared.clear_failure();
             self.shared.set_status(MediaHelperInfo::idle());
             if self.shared.paths.is_none() {
+                log_helper_error(
+                    "supervisor",
+                    "missing_files",
+                    "adapter not found in the app bundle",
+                );
                 self.shared.fail("adapter not found in the app bundle");
             } else {
                 self.ensure_thread();
@@ -779,9 +841,15 @@ impl SystemMediaSupervisor {
                     *audio = Some(monitor);
                 }
             }
-            None => self
-                .shared
-                .fail("CoreAudio audio-activity listener is unavailable"),
+            None => {
+                log_helper_error(
+                    "supervisor",
+                    "audio_monitor_failed",
+                    "CoreAudio audio-activity listener is unavailable",
+                );
+                self.shared
+                    .fail("CoreAudio audio-activity listener is unavailable")
+            }
         }
     }
 
@@ -803,6 +871,17 @@ impl SystemMediaSupervisor {
     pub fn force_probe_now_playing(&self) {
         if self.shared.enabled.load(Ordering::Relaxed) {
             drop(self.shared.tx.send(Msg::ForceProbeNowPlaying));
+        }
+    }
+
+    /// Marks Apple Music/Spotify as covering playback. While covered, audio triggers and
+    /// notch probes cannot start the helper or issue a probe; it clears on native pause/stop.
+    pub fn set_native_covering(&self, covering: bool) {
+        self.shared
+            .native_covering
+            .store(covering, Ordering::SeqCst);
+        if self.shared.enabled.load(Ordering::Relaxed) {
+            drop(self.shared.tx.send(Msg::NativeSourceCovering(covering)));
         }
     }
 
@@ -839,6 +918,91 @@ impl Drop for SystemMediaSupervisor {
     }
 }
 
+impl MediaSource for SystemMediaSupervisor {
+    fn provider(&self) -> MediaProvider {
+        MediaProvider::MediaRemote
+    }
+
+    fn is_native(&self) -> bool {
+        false
+    }
+
+    fn health(&self) -> SourceHealth {
+        if !self.is_enabled() {
+            return SourceHealth::Ended;
+        }
+        match self.status().status {
+            MediaHelperStatus::Unavailable => SourceHealth::Ended,
+            _ => SourceHealth::Healthy,
+        }
+    }
+
+    fn probe_or_start(&mut self) -> Result<(), String> {
+        if !self.is_enabled() {
+            return Err("browser and system media helper is disabled".to_string());
+        }
+        let status = self.status();
+        if status.status == MediaHelperStatus::Unavailable {
+            return Err(status
+                .detail
+                .unwrap_or_else(|| "media helper is unavailable".to_string()));
+        }
+        self.probe_now_playing();
+        Ok(())
+    }
+
+    fn stop(&mut self) {
+        self.set_enabled(false);
+    }
+}
+
+/// Unified [`MediaSource`] view of a native provider (Apple Music or Spotify) whose
+/// distributed notifications push playback directly.
+pub struct NativeMediaSource {
+    provider: MediaProvider,
+    health: SourceHealth,
+}
+
+impl NativeMediaSource {
+    pub fn new(provider: MediaProvider) -> Self {
+        debug_assert!(matches!(
+            provider,
+            MediaProvider::AppleMusic | MediaProvider::Spotify
+        ));
+        Self {
+            provider,
+            health: SourceHealth::Healthy,
+        }
+    }
+
+    pub fn set_health(&mut self, health: SourceHealth) {
+        self.health = health;
+    }
+}
+
+impl MediaSource for NativeMediaSource {
+    fn provider(&self) -> MediaProvider {
+        self.provider
+    }
+
+    fn is_native(&self) -> bool {
+        true
+    }
+
+    fn health(&self) -> SourceHealth {
+        self.health
+    }
+
+    fn probe_or_start(&mut self) -> Result<(), String> {
+        // Native providers are push sources; there is no helper process to start.
+        Ok(())
+    }
+
+    fn stop(&mut self) {
+        self.health = SourceHealth::Ended;
+    }
+}
+
 enum SustainedOutcome {
     Start { probe: bool },
     Cancelled,
@@ -850,6 +1014,9 @@ fn run_supervisor(shared: Arc<Shared>, rx: Receiver<Msg>) {
         shared.enabled.load(Ordering::Relaxed),
         shared.timings.max_health_attempts,
     );
+    if shared.native_covering.load(Ordering::SeqCst) {
+        drop(session.handle(MediaSessionEvent::NativeSourceCovering(true)));
+    }
     loop {
         if shared.stopping.load(Ordering::Relaxed) {
             return;
@@ -863,6 +1030,9 @@ fn run_supervisor(shared: Arc<Shared>, rx: Receiver<Msg>) {
                 match msg {
                     Msg::Enable => {
                         session.handle(MediaSessionEvent::Enabled);
+                        session.handle(MediaSessionEvent::NativeSourceCovering(
+                            shared.native_covering.load(Ordering::SeqCst),
+                        ));
                         shared.set_status(idle_status(&shared));
                     }
                     Msg::Disable => {
@@ -877,6 +1047,7 @@ fn run_supervisor(shared: Arc<Shared>, rx: Receiver<Msg>) {
                     Msg::OutputActive(_)
                     | Msg::ProbeNowPlaying
                     | Msg::ForceProbeNowPlaying
+                    | Msg::NativeSourceCovering(_)
                     | Msg::SourceAppTerminated
                     | Msg::Reader(_) => {}
                 }
@@ -895,30 +1066,38 @@ fn run_supervisor(shared: Arc<Shared>, rx: Receiver<Msg>) {
                         session.handle(MediaSessionEvent::AudioOutput { active: true });
                         match wait_for_sustained(&shared, &rx, &mut session) {
                             SustainedOutcome::Start { probe } => {
-                                let found = probe && probe_session(&shared, &mut session);
+                                let found = probe && probe_session(&shared, &mut session, false);
                                 if found {
                                     begin_helper_session(&shared, &rx, &mut session, true);
                                 } else {
-                                    session.handle(MediaSessionEvent::AudioSustained);
-                                    begin_helper_session(&shared, &rx, &mut session, false);
+                                    let effects = session.handle(MediaSessionEvent::AudioSustained);
+                                    if actions_contain(&effects, MediaSessionAction::StartHelper) {
+                                        begin_helper_session(&shared, &rx, &mut session, false);
+                                    }
                                 }
                             }
                             SustainedOutcome::Cancelled | SustainedOutcome::Stopped => {}
                         }
                     }
                     Msg::ProbeNowPlaying => {
-                        if shared.can_probe_now() && probe_session(&shared, &mut session) {
+                        if probe_session(&shared, &mut session, false) {
                             begin_helper_session(&shared, &rx, &mut session, true);
                         }
                     }
                     Msg::ForceProbeNowPlaying => {
-                        if probe_session(&shared, &mut session) {
+                        if probe_session(&shared, &mut session, true) {
                             begin_helper_session(&shared, &rx, &mut session, true);
                         }
+                    }
+                    Msg::NativeSourceCovering(covering) => {
+                        drop(session.handle(MediaSessionEvent::NativeSourceCovering(covering)));
                     }
                     Msg::SourceAppTerminated => {}
                     Msg::Enable => {
                         session.handle(MediaSessionEvent::Enabled);
+                        session.handle(MediaSessionEvent::NativeSourceCovering(
+                            shared.native_covering.load(Ordering::SeqCst),
+                        ));
                         shared.set_status(idle_status(&shared));
                     }
                     Msg::Disable => {
@@ -959,9 +1138,15 @@ fn run_supervisor(shared: Arc<Shared>, rx: Receiver<Msg>) {
                     }
                     Ok(Msg::Enable) => {
                         session.handle(MediaSessionEvent::Enabled);
+                        session.handle(MediaSessionEvent::NativeSourceCovering(
+                            shared.native_covering.load(Ordering::SeqCst),
+                        ));
                     }
                     Ok(Msg::OutputActive(active)) => {
                         session.handle(MediaSessionEvent::AudioOutput { active });
+                    }
+                    Ok(Msg::NativeSourceCovering(covering)) => {
+                        session.handle(MediaSessionEvent::NativeSourceCovering(covering));
                     }
                     Ok(Msg::ProbeNowPlaying)
                     | Ok(Msg::ForceProbeNowPlaying)
@@ -1001,6 +1186,9 @@ fn wait_for_sustained(
                 }
             }
             Ok(Msg::ProbeNowPlaying) | Ok(Msg::ForceProbeNowPlaying) => probe = true,
+            Ok(Msg::NativeSourceCovering(covering)) => {
+                drop(session.handle(MediaSessionEvent::NativeSourceCovering(covering)));
+            }
             Ok(Msg::SourceAppTerminated) => {}
             Ok(Msg::Disable) => {
                 session.handle(MediaSessionEvent::Disabled);
@@ -1014,6 +1202,9 @@ fn wait_for_sustained(
             }
             Ok(Msg::Enable) => {
                 session.handle(MediaSessionEvent::Enabled);
+                session.handle(MediaSessionEvent::NativeSourceCovering(
+                    shared.native_covering.load(Ordering::SeqCst),
+                ));
             }
             Ok(Msg::Reader(_)) => {}
             Err(RecvTimeoutError::Timeout) => return SustainedOutcome::Start { probe },
@@ -1024,15 +1215,25 @@ fn wait_for_sustained(
 
 /// Runs one notch-open now-playing probe. Returns `true` when it found a track and the
 /// session moved to an active phase ready for the stream helper.
-fn probe_session(shared: &Arc<Shared>, session: &mut MediaSession) -> bool {
+fn probe_session(shared: &Arc<Shared>, session: &mut MediaSession, force: bool) -> bool {
     if !matches!(session.phase(), MediaSessionPhase::Idle) {
         return false;
     }
-    let effects = session.handle(MediaSessionEvent::NotchProbe);
+    let event = if force {
+        MediaSessionEvent::ForceProbe
+    } else {
+        MediaSessionEvent::NotchProbe
+    };
+    let effects = session.handle(event);
     if !actions_contain(&effects, MediaSessionAction::ProbeNowPlaying) {
         return false;
     }
     let Some(paths) = shared.paths.clone() else {
+        log_helper_error(
+            "probe",
+            "missing_files",
+            "adapter not found in the app bundle",
+        );
         session.handle(MediaSessionEvent::ProbeFinished { found: false });
         shared.set_status(shared.current_status());
         return false;
@@ -1042,8 +1243,14 @@ fn probe_session(shared: &Arc<Shared>, session: &mut MediaSession) -> bool {
         Ok(ProbeOutcome::Snapshot(snapshot)) => {
             let snapshot = *snapshot;
             let playing = snapshot.track.playback_state == PlaybackState::Playing;
+            let effects = session.handle(MediaSessionEvent::ProbeFinished { found: true });
+            if !actions_contain(&effects, MediaSessionAction::StartHelper) {
+                // Native coverage began while the probe was in flight: do not deliver
+                // browser metadata or start the helper underneath it.
+                shared.set_status(idle_status(shared));
+                return false;
+            }
             deliver_snapshot(shared, snapshot);
-            session.handle(MediaSessionEvent::ProbeFinished { found: true });
             session.handle(MediaSessionEvent::Snapshot { playing });
             if !playing && !session.audio_active() {
                 // A paused probe result gets the bounded pause grace immediately. A playing
@@ -1086,6 +1293,11 @@ fn refresh_active_now_playing(
         return;
     }
     let Some(paths) = shared.paths.clone() else {
+        log_helper_error(
+            "probe",
+            "missing_files",
+            "adapter not found in the app bundle",
+        );
         return;
     };
     match probe_now_playing_outcome_with_timeout(&paths, shared.timings.probe_timeout) {
@@ -1117,6 +1329,11 @@ fn begin_helper_session(
     skip_health_check: bool,
 ) {
     let Some(paths) = shared.paths.clone() else {
+        log_helper_error(
+            "start",
+            "missing_files",
+            "adapter not found in the app bundle",
+        );
         let effects = session.handle(MediaSessionEvent::HealthCheckFailed);
         finish_start_failure(
             shared,
@@ -1149,12 +1366,10 @@ fn begin_helper_session(
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(err) => {
+            let reason = format!("failed to launch adapter stream: {err}");
+            log_helper_error("spawn", "spawn_failed", &reason);
             let effects = session.handle(MediaSessionEvent::HelperExited);
-            finish_start_failure(
-                shared,
-                &effects,
-                format!("failed to launch adapter stream: {err}"),
-            );
+            finish_start_failure(shared, &effects, reason);
             return;
         }
     };
@@ -1162,12 +1377,10 @@ fn begin_helper_session(
     let Some(watchdog) = spawn_parent_death_watchdog(helper_pid) else {
         drop(child.kill());
         drop(child.wait());
+        let reason = "failed to start adapter parent-death watchdog";
+        log_helper_error("spawn", "watchdog_failed", reason);
         let effects = session.handle(MediaSessionEvent::HelperExited);
-        finish_start_failure(
-            shared,
-            &effects,
-            "failed to start adapter parent-death watchdog".to_string(),
-        );
+        finish_start_failure(shared, &effects, reason.to_string());
         return;
     };
     let mut watchdog = Some(watchdog);
@@ -1175,12 +1388,10 @@ fn begin_helper_session(
         drop(child.kill());
         drop(child.wait());
         stop_watchdog(&mut watchdog);
+        let reason = "adapter stream has no stdout pipe";
+        log_helper_error("spawn", "spawn_failed", reason);
         let effects = session.handle(MediaSessionEvent::HelperExited);
-        finish_start_failure(
-            shared,
-            &effects,
-            "adapter stream has no stdout pipe".to_string(),
-        );
+        finish_start_failure(shared, &effects, reason.to_string());
         return;
     };
     let reader_tx = shared.tx.clone();
@@ -1193,12 +1404,10 @@ fn begin_helper_session(
             drop(child.kill());
             drop(child.wait());
             stop_watchdog(&mut watchdog);
+            let reason = format!("failed to start adapter reader: {err}");
+            log_helper_error("spawn", "spawn_failed", &reason);
             let effects = session.handle(MediaSessionEvent::HelperExited);
-            finish_start_failure(
-                shared,
-                &effects,
-                format!("failed to start adapter reader: {err}"),
-            );
+            finish_start_failure(shared, &effects, reason);
             return;
         }
     };
@@ -1271,15 +1480,18 @@ fn run_helper_session_loop(
             Ok(Msg::ProbeNowPlaying) => {
                 // The notch opened/woke while the stream helper is already running. The
                 // stream can lag, so honour the probe with one bounded `get`; the session
-                // stays active and no second helper is started.
-                refresh_active_now_playing(
-                    shared,
-                    session,
-                    &mut grace_deadline,
-                    &mut stop_for_grace,
-                    &mut had_snapshot,
-                    false,
-                );
+                // stays active and no second helper is started. Native-covered playback
+                // suppresses the probe completely.
+                if !session.native_covering() {
+                    refresh_active_now_playing(
+                        shared,
+                        session,
+                        &mut grace_deadline,
+                        &mut stop_for_grace,
+                        &mut had_snapshot,
+                        false,
+                    );
+                }
             }
             Ok(Msg::ForceProbeNowPlaying) => {
                 refresh_active_now_playing(
@@ -1289,6 +1501,15 @@ fn run_helper_session_loop(
                     &mut stop_for_grace,
                     &mut had_snapshot,
                     true,
+                );
+            }
+            Ok(Msg::NativeSourceCovering(covering)) => {
+                let effects = session.handle(MediaSessionEvent::NativeSourceCovering(covering));
+                apply_session_effects(
+                    &effects,
+                    &shared.timings,
+                    &mut grace_deadline,
+                    &mut stop_for_grace,
                 );
             }
             Ok(Msg::SourceAppTerminated) => {
@@ -1354,7 +1575,9 @@ fn run_helper_session_loop(
                 break;
             }
             Ok(Msg::Reader(ReaderEvent::Ended)) => {
-                failure = Some("adapter stream ended unexpectedly".to_string());
+                let reason = "adapter stream ended unexpectedly";
+                log_helper_error("helper", "unexpected_exit", reason);
+                failure = Some(reason.to_string());
                 break;
             }
             Ok(Msg::Disable) => {
@@ -1424,8 +1647,11 @@ fn run_helper_session_loop(
         if stop_for_grace {
             // One final bounded probe before stopping the helper: an authoritative clear
             // erases the retained track, a still-playing snapshot cancels the stop, and a
-            // paused snapshot is delivered before the helper stops cleanly.
-            if let Some(paths) = shared.paths.clone() {
+            // paused snapshot is delivered before the helper stops cleanly. Native-covered
+            // playback needs no extra probe; stop the helper cleanly instead.
+            if !session.native_covering()
+                && let Some(paths) = shared.paths.clone()
+            {
                 match probe_now_playing_outcome_with_timeout(&paths, shared.timings.probe_timeout) {
                     Ok(ProbeOutcome::Cleared) => {
                         shared.reset_artwork();
@@ -1711,6 +1937,11 @@ fn read_adapter_stream(stdout: std::process::ChildStdout, tx: Sender<Msg>) {
                 }
             }
             Ok(LineRead::Oversized) => {
+                log_helper_error(
+                    "reader",
+                    "oversized_line",
+                    "adapter output line exceeded the bounded limit",
+                );
                 if tx
                     .send(Msg::Reader(ReaderEvent::Snapshot(AdapterEvent::Ignored)))
                     .is_err()
@@ -1720,9 +1951,9 @@ fn read_adapter_stream(stdout: std::process::ChildStdout, tx: Sender<Msg>) {
             }
             Ok(LineRead::Eof) => break,
             Err(err) => {
-                drop(tx.send(Msg::Reader(ReaderEvent::Failed(format!(
-                    "failed to read adapter output: {err}"
-                )))));
+                let reason = format!("failed to read adapter output: {err}");
+                log_helper_error("reader", "reader_failed", &reason);
+                drop(tx.send(Msg::Reader(ReaderEvent::Failed(reason))));
                 return;
             }
         }

@@ -302,6 +302,36 @@ mod imp {
         bundle_id: Option<String>,
     }
 
+    #[derive(Default)]
+    struct NativeCoveringState {
+        apple_music_playing: bool,
+        spotify_playing: bool,
+    }
+
+    impl NativeCoveringState {
+        fn set_playing(&mut self, provider: MediaProvider, playing: bool) -> bool {
+            match provider {
+                MediaProvider::AppleMusic => self.apple_music_playing = playing,
+                MediaProvider::Spotify => self.spotify_playing = playing,
+                MediaProvider::MediaRemote => {}
+            }
+            self.apple_music_playing || self.spotify_playing
+        }
+    }
+
+    fn update_native_covering(
+        native_covering: &Arc<Mutex<NativeCoveringState>>,
+        system: &Arc<SystemMediaSupervisor>,
+        provider: MediaProvider,
+        playing: bool,
+    ) {
+        let Ok(mut state) = native_covering.lock() else {
+            return;
+        };
+        let covering = state.set_playing(provider, playing);
+        system.set_native_covering(covering);
+    }
+
     /// Keeps the active source in sync on every playback and clear before forwarding.
     fn wrap_media_sink(
         downstream: UpdateSink,
@@ -351,6 +381,7 @@ mod imp {
         active_source: Arc<Mutex<ActiveMediaSource>>,
         sink: UpdateSink,
         system: Arc<SystemMediaSupervisor>,
+        native_covering: Arc<Mutex<NativeCoveringState>>,
     ) -> WorkspaceObserver {
         let center = NSWorkspace::sharedWorkspace().notificationCenter();
         let queue = NSOperationQueue::mainQueue();
@@ -389,6 +420,9 @@ mod imp {
                     active_bundle.as_deref(),
                 ) {
                     TerminatedAppAction::ClearProvider(provider) => {
+                        if matches!(provider, MediaProvider::AppleMusic | MediaProvider::Spotify) {
+                            update_native_covering(&native_covering, &system, provider, false);
+                        }
                         if let Ok(mut source) = active.lock()
                             && source.provider == Some(provider)
                         {
@@ -553,6 +587,7 @@ mod imp {
         worker: Arc<Mutex<WorkerSlot>>,
         media_remote: Arc<Mutex<Option<MediaRemoteHandle>>>,
         system: Arc<SystemMediaSupervisor>,
+        native_covering: Arc<Mutex<NativeCoveringState>>,
     }
 
     impl MediaMonitor {
@@ -566,6 +601,7 @@ mod imp {
                 None
             }));
             let active_source = Arc::new(Mutex::new(ActiveMediaSource::default()));
+            let native_covering = Arc::new(Mutex::new(NativeCoveringState::default()));
             let sink = wrap_media_sink(sink, Arc::clone(&active_source));
             let system = Arc::new(SystemMediaSupervisor::new(
                 universal_media_remote,
@@ -581,6 +617,7 @@ mod imp {
                 Arc::clone(&worker),
                 Arc::clone(&media_remote),
                 Arc::clone(&system),
+                Arc::clone(&native_covering),
             );
             let sp_obs = register_provider_observer(
                 SPOTIFY_NOTIFICATION,
@@ -589,9 +626,14 @@ mod imp {
                 Arc::clone(&worker),
                 Arc::clone(&media_remote),
                 Arc::clone(&system),
+                Arc::clone(&native_covering),
             );
-            let workspace_observer =
-                register_workspace_observer(active_source, Arc::clone(&sink), Arc::clone(&system));
+            let workspace_observer = register_workspace_observer(
+                active_source,
+                Arc::clone(&sink),
+                Arc::clone(&system),
+                Arc::clone(&native_covering),
+            );
 
             Self {
                 sink,
@@ -600,6 +642,7 @@ mod imp {
                 worker,
                 media_remote,
                 system,
+                native_covering,
             }
         }
 
@@ -641,6 +684,7 @@ mod imp {
                         &self.sink,
                         &self.media_remote,
                         &self.system,
+                        &self.native_covering,
                         WorkerMsg::RefreshProvider {
                             provider,
                             fetch_artwork: true,
@@ -662,6 +706,9 @@ mod imp {
             if let Some(bundle_id) = provider.bundle_id()
                 && !is_app_running(bundle_id)
             {
+                if matches!(provider, MediaProvider::AppleMusic | MediaProvider::Spotify) {
+                    update_native_covering(&self.native_covering, &self.system, provider, false);
+                }
                 (self.sink)(MediaUpdate::Cleared { provider });
                 return;
             }
@@ -670,6 +717,7 @@ mod imp {
                 &self.sink,
                 &self.media_remote,
                 &self.system,
+                &self.native_covering,
                 WorkerMsg::SendCommand { provider, command },
             );
         }
@@ -707,6 +755,7 @@ mod imp {
         sink: &UpdateSink,
         media_remote: &Arc<Mutex<Option<MediaRemoteHandle>>>,
         system: &Arc<SystemMediaSupervisor>,
+        native_covering: &Arc<Mutex<NativeCoveringState>>,
         msg: WorkerMsg,
     ) {
         let Ok(mut guard) = worker_slot.lock() else {
@@ -718,11 +767,19 @@ mod imp {
                 let worker_sink = Arc::clone(sink);
                 let worker_mr = Arc::clone(media_remote);
                 let worker_system = Arc::clone(system);
+                let worker_native = Arc::clone(native_covering);
                 let config = WorkerConfig::new("glance-media")
                     .with_shutdown_grace(MEDIA_WORKER_SHUTDOWN_GRACE);
                 if let Ok((tx, handle)) =
                     WorkerHandle::spawn_with_mailbox(config, move |rx, token| {
-                        run_media_worker(rx, token, worker_sink, worker_mr, worker_system);
+                        run_media_worker(
+                            rx,
+                            token,
+                            worker_sink,
+                            worker_mr,
+                            worker_system,
+                            worker_native,
+                        );
                     })
                 {
                     *guard = WorkerSlot::Running(MediaWorker { tx, handle });
@@ -742,6 +799,7 @@ mod imp {
         worker: Arc<Mutex<WorkerSlot>>,
         media_remote: Arc<Mutex<Option<MediaRemoteHandle>>>,
         system: Arc<SystemMediaSupervisor>,
+        native_covering: Arc<Mutex<NativeCoveringState>>,
     ) -> DistributedObserver {
         let center = NSDistributedNotificationCenter::defaultCenter();
         let ns_name = NSString::from_str(notif_name);
@@ -758,6 +816,8 @@ mod imp {
                     .unwrap_or_default();
 
                 if let Some(track) = parse_notification_fields(provider, &fields) {
+                    let playing = track.playback_state == PlaybackState::Playing;
+                    update_native_covering(&native_covering, &system, provider, playing);
                     sink(MediaUpdate::Playback {
                         track,
                         measured_age_secs: None,
@@ -768,6 +828,7 @@ mod imp {
                         &sink,
                         &media_remote,
                         &system,
+                        &native_covering,
                         WorkerMsg::RefreshProvider {
                             provider,
                             fetch_artwork: true,
@@ -778,6 +839,7 @@ mod imp {
                     .as_deref()
                     .is_some_and(|s| s.eq_ignore_ascii_case("stopped"))
                 {
+                    update_native_covering(&native_covering, &system, provider, false);
                     sink(MediaUpdate::Cleared { provider });
                 }
             },
@@ -931,6 +993,7 @@ mod imp {
         sink: UpdateSink,
         media_remote: Arc<Mutex<Option<MediaRemoteHandle>>>,
         system: Arc<SystemMediaSupervisor>,
+        native_covering: Arc<Mutex<NativeCoveringState>>,
     ) {
         let mut state = WorkerState::new();
         let current_identity = Arc::new(Mutex::new(None));
@@ -952,6 +1015,8 @@ mod imp {
                             &sink,
                             &current_identity,
                             &token,
+                            &system,
+                            &native_covering,
                         );
                     });
                 }
@@ -986,6 +1051,8 @@ mod imp {
                                 &sink,
                                 &current_identity,
                                 &token,
+                                &system,
+                                &native_covering,
                             );
                         });
                     }
@@ -1037,6 +1104,7 @@ mod imp {
             .unwrap_or(0)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn refresh_provider(
         provider: MediaProvider,
         fetch_artwork: bool,
@@ -1044,26 +1112,53 @@ mod imp {
         sink: &UpdateSink,
         current_identity: &Arc<Mutex<Option<MediaIdentity>>>,
         token: &ShutdownToken,
+        system: &Arc<SystemMediaSupervisor>,
+        native_covering: &Arc<Mutex<NativeCoveringState>>,
     ) {
         let Some(bundle_id) = provider.bundle_id() else {
             return;
         };
-        if token.is_cancelled() || !is_app_running(bundle_id) {
+        if token.is_cancelled() {
+            return;
+        }
+        if !is_app_running(bundle_id) {
+            if matches!(provider, MediaProvider::AppleMusic | MediaProvider::Spotify) {
+                update_native_covering(native_covering, system, provider, false);
+            }
             return;
         }
 
         let started = Instant::now();
         match provider {
             MediaProvider::AppleMusic => {
-                refresh_apple_music(fetch_artwork, started, state, sink, current_identity, token);
+                refresh_apple_music(
+                    fetch_artwork,
+                    started,
+                    state,
+                    sink,
+                    current_identity,
+                    token,
+                    system,
+                    native_covering,
+                );
             }
             MediaProvider::Spotify => {
-                refresh_spotify(fetch_artwork, started, state, sink, current_identity, token);
+                refresh_spotify(
+                    fetch_artwork,
+                    started,
+                    state,
+                    sink,
+                    current_identity,
+                    token,
+                    system,
+                    native_covering,
+                );
             }
             MediaProvider::MediaRemote => {}
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn refresh_apple_music(
         fetch_artwork: bool,
         started: Instant,
@@ -1071,6 +1166,8 @@ mod imp {
         sink: &UpdateSink,
         current_identity: &Arc<Mutex<Option<MediaIdentity>>>,
         token: &ShutdownToken,
+        system: &Arc<SystemMediaSupervisor>,
+        native_covering: &Arc<Mutex<NativeCoveringState>>,
     ) {
         let script = if fetch_artwork {
             r#"tell application "Music"
@@ -1164,6 +1261,12 @@ mod imp {
         }
 
         let is_playing = desc_bool(&desc, 1);
+        update_native_covering(
+            native_covering,
+            system,
+            MediaProvider::AppleMusic,
+            is_playing,
+        );
         let title = desc_string(&desc, 2);
         let artist = desc_string(&desc, 3);
         let album = desc_string(&desc, 4);
@@ -1241,6 +1344,7 @@ mod imp {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn refresh_spotify(
         fetch_artwork: bool,
         started: Instant,
@@ -1248,6 +1352,8 @@ mod imp {
         sink: &UpdateSink,
         current_identity: &Arc<Mutex<Option<MediaIdentity>>>,
         token: &ShutdownToken,
+        system: &Arc<SystemMediaSupervisor>,
+        native_covering: &Arc<Mutex<NativeCoveringState>>,
     ) {
         let script = r#"tell application "Spotify"
             if player state is stopped then return {false, "", "", "", 0, 0, false, false, false, ""}
@@ -1289,6 +1395,7 @@ mod imp {
         }
 
         let is_playing = desc_bool(&desc, 1);
+        update_native_covering(native_covering, system, MediaProvider::Spotify, is_playing);
         let title = desc_string(&desc, 2);
         let artist = desc_string(&desc, 3);
         let album = desc_string(&desc, 4);
