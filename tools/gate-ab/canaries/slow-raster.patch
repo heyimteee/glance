@@ -1,0 +1,18 @@
+diff --git a/crates/glance-macos/src/settings_window.rs b/crates/glance-macos/src/settings_window.rs
+index 53193e3..4f0cd71 100644
+--- a/crates/glance-macos/src/settings_window.rs
++++ b/crates/glance-macos/src/settings_window.rs
+@@ -3234,6 +3234,13 @@ impl SettingsWindowController {
+                 .cacheDisplayInRect_toBitmapImageRep(visible, &bitmap);
+         }
+         work.scroll.setHidden(true);
++        // CANARY slow-raster (tools/gate-ab/canaries/slow-raster.patch): +18% busy work on every
++        // page raster. Never in the product source; the A/B red proof builds it on purpose.
++        let spent = started.elapsed();
++        let until = std::time::Instant::now() + spent.mul_f64(0.18);
++        while std::time::Instant::now() < until {
++            std::hint::spin_loop();
++        }
+         gate::note_build_stage_clock(
+             "pane_raster",
+             started.elapsed().as_micros() as u64,

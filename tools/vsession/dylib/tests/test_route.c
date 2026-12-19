@@ -203,26 +203,31 @@ static void test_wallpaper_stack_fixture(void) {
           "rank 15 would collide with the wallpaper stack: the band must be re-measured");
 }
 
-// ADR 0013 item 6: each parallel slot gets a disjoint 8-level sub-band of the 32-level hidden
-// band (base + slot*8 + rank). Slot 0 must reproduce the pre-slot level exactly for compat.
+// ADR 0013 addendum: each parallel slot gets a disjoint 8-level sub-band of the 16-level hidden
+// band (base + slot*8 + rank, slots 0..=1, ranks 0..=7). Slot 0 reproduces the pre-slot level.
 // Measured wallpaper note: the fixture stack puts the lowest full-screen wallpaper at base+17,
-// so slots 0-1 (top base+15) sit strictly below it while slots 2-3 extend past it; the
-// session preflight (vp_hidden_band_fits) re-measures and fails closed for those slots.
+// so slot 0 (top base+7) and slot 1 (top base+15) sit strictly below it; slots >= 2 and negative
+// slots clamp to 0..=1 and can never reach base+16 or the wallpaper.
 static void test_hidden_slot_bands(void) {
     const int base = vp_route_hidden_base();
     const int lowest_fullscreen_wallpaper = -2147483626;
-    for (int slot = 0; slot < 4; slot++) {
+    CHECK(VP_MAX_HIDDEN_SLOT == 1, "only hidden slots 0 and 1 fit below wallpaper");
+    CHECK(VP_HIDDEN_BAND == 16, "two 8-level slot sub-bands occupy 16 levels");
+    for (int slot = 0; slot <= VP_MAX_HIDDEN_SLOT; slot++) {
         for (int rank = 0; rank < 8; rank++) {
             int level = vp_route_hidden_slot_level(base, slot, rank);
             CHECK(level == base + slot * 8 + rank,
                   "slot %d rank %d level %d != base + slot*8 + rank", slot, rank, level);
             CHECK(level >= base && level < base + VP_HIDDEN_BAND,
-                  "slot %d rank %d level %d outside [base, base+32)", slot, rank, level);
+                  "slot %d rank %d level %d outside [base, base+16)", slot, rank, level);
+            CHECK(level < lowest_fullscreen_wallpaper,
+                  "slot %d rank %d level %d reached wallpaper %d", slot, rank, level,
+                  lowest_fullscreen_wallpaper);
             CHECK(vp_route_in_hidden_band(level, base),
                   "slot %d rank %d level %d not recognised as hidden band", slot, rank, level);
         }
-        // Sub-bands are disjoint and ordered: slot N's top is below slot N+1's bottom.
-        if (slot < 3) {
+        // Sub-bands are disjoint and ordered: slot 0's top is below slot 1's bottom.
+        if (slot < VP_MAX_HIDDEN_SLOT) {
             CHECK(vp_route_hidden_slot_level(base, slot, 7) <
                       vp_route_hidden_slot_level(base, slot + 1, 0),
                   "slot %d sub-band overlaps slot %d", slot, slot + 1);
@@ -232,16 +237,22 @@ static void test_hidden_slot_bands(void) {
         CHECK(vp_route_hidden_level(base, rank) == vp_route_hidden_slot_level(base, 0, rank),
               "slot 0 rank %d must keep the pre-slot hidden level", rank);
     }
-    // Clamping: out-of-range slot/rank fold to the nearest valid sub-band edge, never outside.
-    CHECK(vp_route_hidden_slot_level(base, -1, 3) == base + 3, "slot clamps at 0");
-    CHECK(vp_route_hidden_slot_level(base, 99, 3) == base + 27, "slot clamps at 3");
+    // Clamping: out-of-range slot/rank fold into 0..=1 and 0..7, never outside the band.
+    CHECK(vp_route_hidden_slot_level(base, -1, 3) == base + 3, "slot -1 clamps to 0");
+    CHECK(vp_route_hidden_slot_level(base, 2, 0) == base + 8, "slot 2 clamps to 1");
+    CHECK(vp_route_hidden_slot_level(base, 3, 7) == base + 15, "slot 3 clamps to 1 top");
+    CHECK(vp_route_hidden_slot_level(base, 99, 3) == base + 11, "slot 99 clamps to 1");
     CHECK(vp_route_hidden_slot_level(base, 1, -5) == base + 8, "rank clamps at 0");
     CHECK(vp_route_hidden_slot_level(base, 1, 99) == base + 15, "rank clamps at 7");
-    // Slots 0 and 1 fit below the measured wallpaper stack; slot 2 rank 0 still does.
-    CHECK(vp_route_hidden_slot_level(base, 1, 7) < lowest_fullscreen_wallpaper,
-          "slot 1 top below wallpaper");
-    CHECK(vp_route_hidden_slot_level(base, 2, 0) < lowest_fullscreen_wallpaper,
-          "slot 2 rank 0 below wallpaper");
+    for (int slot = -3; slot <= 5; slot++) {
+        for (int rank = -2; rank <= 9; rank++) {
+            int level = vp_route_hidden_slot_level(base, slot, rank);
+            CHECK(level >= base && level < base + 16,
+                  "clamped slot %d rank %d level %d escaped base..base+16", slot, rank, level);
+            CHECK(level < lowest_fullscreen_wallpaper,
+                  "clamped slot %d rank %d level %d reached wallpaper", slot, rank, level);
+        }
+    }
 }
 
 int main(void) {

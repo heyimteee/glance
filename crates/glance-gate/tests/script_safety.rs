@@ -17,6 +17,8 @@ fn the_level_order_click_is_tagged_and_checks_the_window_owner_first() {
         text.contains("eventSourceUserData"),
         "the click is not tagged for the listen-only detector"
     );
+    // The owner lookup skips dock-or-above system chrome (30fb23a); it must still be the
+    // topmost window containing the click point.
     assert!(
         text.contains("onScreenWindows().first(where:")
             && text.contains("!isSystemChromeOverlay($0) && $0.bounds.contains(clickPoint)")
@@ -33,6 +35,24 @@ fn the_level_order_click_is_tagged_and_checks_the_window_owner_first() {
     assert!(
         text.contains("NSRunningApplication(processIdentifier: pid)?.terminate()"),
         "every exit path must end the exact peer/dev app"
+    );
+}
+
+#[test]
+fn the_display_popup_check_tries_both_down_and_up() {
+    let text = script("real_input_gate.swift");
+    assert!(
+        text.contains("var popupDirectionDown = true"),
+        "the popup direction must start as a tracked round state (#186)"
+    );
+    assert!(
+        text.contains("popupDirectionDown ? 125 : 126")
+            && text.contains("popupDirectionDown ? 126 : 125"),
+        "the display popup check must try the tracked direction and fall back to the opposite one (#186)"
+    );
+    assert!(
+        text.contains("key(primaryKey)") && text.contains("key(fallbackKey)"),
+        "both the primary and fallback popup keys must actually be posted (#186)"
     );
 }
 
@@ -126,6 +146,12 @@ fn session_slots_are_per_slot_and_ambiguous_loads_fail() {
         "saveSession must keep the shared current pointer for slot 0 only"
     );
     assert!(
+        core.contains("guard (0...1).contains(value)")
+            && core.contains("wallpaper begins at base + 17")
+            && core.contains("\"0\", \"1\""),
+        "VSCore must reject slots >= 2 noting wallpaper begins at base + 17 (ADR 0013 addendum)"
+    );
+    assert!(
         session.contains("slots")
             && session.contains("lock")
             && session.contains("slot-\\(slot)")
@@ -138,8 +164,8 @@ fn session_slots_are_per_slot_and_ambiguous_loads_fail() {
     ] {
         let text = repo_file(main);
         assert!(
-            text.contains("--slot") && text.contains("invalid slot"),
-            "{main} must parse and validate --slot 0...3"
+            text.contains("--slot") && text.contains("invalid slot") && text.contains("0...1"),
+            "{main} must parse and validate --slot 0...1"
         );
     }
 }
@@ -150,19 +176,25 @@ fn pasteboard_and_hidden_bands_are_per_slot_and_preflights_are_sibling_safe() {
     assert!(
         pasteboard.contains("VSESSION_SLOT")
             && pasteboard.contains("pasteboard.%")
+            && pasteboard.contains("slot > 1")
             && pasteboard.contains("com.heyimteee.glance.vsession.pasteboard"),
-        "slot 0 keeps the legacy pasteboard name, slots 1..3 get a suffix (ADR 0013)"
+        "slot 0 keeps the legacy pasteboard name, slot 1 gets a suffix (ADR 0013 addendum)"
     );
     let route_h = repo_file("tools/vsession/dylib/include/vp_route.h");
     let route_c = repo_file("tools/vsession/dylib/src/vp_route.c");
     assert!(
         route_h.contains("vp_route_hidden_slot_level")
-            && route_c.contains("hidden_base + slot * 8 + rank"),
-        "the hidden band must split into per-slot sub-bands"
+            && route_h.contains("#define VP_MAX_HIDDEN_SLOT 1")
+            && route_h.contains("#define VP_HIDDEN_BAND 16")
+            && route_c.contains("hidden_base + slot * 8 + rank")
+            && route_c.contains("slot > VP_MAX_HIDDEN_SLOT"),
+        "the hidden band must clamp slots to 0..=1 below wallpaper (base+15 < base+17)"
     );
     let hidden = repo_file("tools/vsession/dylib/src/vp_hidden.m");
     assert!(
-        hidden.contains("VSESSION_SLOT") && hidden.contains("vp_route_hidden_slot_level"),
+        hidden.contains("VSESSION_SLOT")
+            && hidden.contains("vp_route_hidden_slot_level")
+            && hidden.contains("VP_MAX_HIDDEN_SLOT"),
         "hidden windows must be placed in their slot's sub-band"
     );
     let preflight = repo_file("tools/vsession/dylib/src/vp_preflight.m");
@@ -177,7 +209,7 @@ fn pasteboard_and_hidden_bands_are_per_slot_and_preflights_are_sibling_safe() {
     assert!(
         scenarios.contains("route.pid == session.pid")
             && scenarios.contains("route.layer >= hiddenBase")
-            && scenarios.contains("route.layer < hiddenBase + 32")
+            && scenarios.contains("route.layer < hiddenBase + 16")
             && scenarios.contains("\"owner\": route.pid"),
         "unroutable() must fail on own-pid at any layer OR any hidden-band window and record its owner pid (#166)"
     );
@@ -271,6 +303,29 @@ fn notch_scenario_files_name_the_new_kinds() {
             && shelf.contains("\"hotkey-paste\"")
             && shelf.contains("\"shelf-text-staged\""),
         "shelf-hotkey.json must drive the private-paste shelf path"
+    );
+}
+
+#[test]
+fn stage_status_menu_activates_before_pressing_the_status_extra() {
+    let scenarios = repo_file("tools/vsession/scenario/Sources/Scenarios.swift");
+    let start = scenarios
+        .find("func openSettingsViaStageStatusMenu() -> Bool {")
+        .expect("openSettingsViaStageStatusMenu exists");
+    let end = scenarios[start..]
+        .find("func openSettingsViaStatusMenu() -> Bool {")
+        .map(|offset| start + offset)
+        .expect("openSettingsViaStatusMenu follows the Stage path");
+    let body = &scenarios[start..end];
+    let activate = body
+        .find("_ = command(\"activate\")")
+        .expect("Stage status menu must activate the app first");
+    let press = body
+        .find("let press = command(\"status-press\")")
+        .expect("Stage status menu presses the status item");
+    assert!(
+        activate < press,
+        "Stage status menu must call command(\"activate\") before command(\"status-press\")"
     );
 }
 

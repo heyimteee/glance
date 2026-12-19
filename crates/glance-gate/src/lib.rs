@@ -32,6 +32,7 @@ pub mod resume;
 pub mod run;
 pub mod scenario;
 pub mod schedule;
+pub mod shadow;
 pub mod signal;
 pub mod stage;
 pub mod stored;

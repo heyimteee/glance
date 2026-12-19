@@ -47,7 +47,7 @@ _APP_ENV = os.environ.get("VSESSION_FIXED", "")
 APP = Path(_APP_ENV) if _APP_ENV else None
 PEER = Path(os.environ.get("GLANCE_PEER_APP",
                            ROOT / "tools/vsession/peer/dist/GlancePeer.app"))
-OUT = Path("/tmp/opencode/glance-peer-tie.json")
+OUT = Path(os.environ.get("GLANCE_TMP_ROOT") or "/tmp/opencode") / "glance-peer-tie.json"
 
 
 class BatchError(RuntimeError):

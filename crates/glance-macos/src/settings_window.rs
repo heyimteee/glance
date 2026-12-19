@@ -1114,6 +1114,60 @@ define_class!(
             });
         }
 
+        #[unsafe(method(pageBuildTurn:))]
+        fn page_build_turn(&self, _sender: Option<&AnyObject>) {
+            crate::objc_guard::guarded_void("page_build_turn", || {
+                self.advance_page_build();
+            });
+        }
+
+        #[unsafe(method(prebuildNextPane:))]
+        fn prebuild_next_pane(&self, _sender: Option<&AnyObject>) {
+            crate::objc_guard::guarded_void("prebuild_next_pane", || {
+                if !self.ivars().status.is_open() {
+                    return;
+                }
+                // A page build owns the single build slot until its commit; it schedules the
+                // next prebuild itself. A second selector must never start a competing build.
+                if self.ivars().page_build.borrow().is_some() {
+                    return;
+                }
+                gate::trace_mark("prebuild_begin");
+                let initial = self.ivars().initial_pane.get();
+                let order = [initial, (initial + 1) % 3, (initial + 2) % 3];
+                let mut index = None;
+                for candidate in order {
+                    let exists = self
+                        .ivars()
+                        .ui
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|ui| ui.pages[candidate].is_some());
+                    if !exists {
+                        index = Some(candidate);
+                        break;
+                    }
+                }
+                if let Some(index) = index {
+                    let build_start = gate::StageClock::start();
+                    if self.start_page_build(index) {
+                        let us = build_start.elapsed().as_micros() as u64;
+                        gate::note_build_stage_clock("pane_build", us, &build_start);
+                        diag::event(Level::Debug, "settings.build")
+                            .field("stage", "pane")
+                            .field("index", index)
+                            .field("us", us)
+                            .emit();
+                    }
+                } else {
+                    diag::event(Level::Debug, "settings.build")
+                        .field("stage", "prebuild_done")
+                        .emit();
+                }
+                gate::trace_mark("prebuild_end");
+            });
+        }
+
         #[unsafe(method(advanceBuild:))]
         fn advance_build_timer(&self, _sender: Option<&AnyObject>) {
             // Runs from the main-thread scheduler: a panic here must never unwind across
@@ -1167,14 +1221,14 @@ define_class!(
                     .map(|ui| ui.window.clone())
                 {
                     gate::trace_mark("make_key_begin");
-                    let started = Instant::now();
+                    let started = gate::StageClock::start();
                     window.allow_key_request();
                     window.makeKeyWindow();
                     let us = started.elapsed().as_micros() as u64;
                     if !window.isKeyWindow() {
                         window.deny_key_request();
                     }
-                    gate::note_build_stage("make_key", us);
+                    gate::note_build_stage_clock("make_key", us, &started);
                     gate::trace_mark("make_key_done");
                     // Activation is a WindowServer round-trip after the window is already
                     // visible; it is a measured, accepted step (<=8 ms), not part of the
@@ -1561,7 +1615,7 @@ impl SettingsWindowController {
             *self.ivars().build.borrow_mut() = None;
             return;
         }
-        let started = Instant::now();
+        let started = gate::StageClock::start();
         gate::trace_mark("stage_start");
         let outcome = crate::objc_guard::guarded(
             "build_stage",
@@ -1574,7 +1628,7 @@ impl SettingsWindowController {
             .field("stage", stage.name())
             .field("us", us)
             .emit();
-        gate::note_build_stage(stage.name(), us);
+        gate::note_build_stage_clock(stage.name(), us, &started);
         match outcome {
             Some(Ok(next)) => {
                 if let Some(build) = self.ivars().build.borrow_mut().as_mut() {
@@ -2949,7 +3003,7 @@ impl SettingsWindowController {
                 }
             }
             PageBuildTurn::Work(phase) => {
-                let started = Instant::now();
+                let started = gate::StageClock::start();
                 let outcome = crate::objc_guard::guarded(
                     "page_build_phase",
                     Some(Err(String::from("page build phase panicked"))),
@@ -2961,7 +3015,7 @@ impl SettingsWindowController {
                         // `pane_raster` is recorded by `raster_page_work` itself; the other
                         // phases are recorded by their owning turn.
                         if phase == PageBuildPhase::Layout {
-                            gate::note_build_stage(phase.label(), us);
+                            gate::note_build_stage_clock(phase.label(), us, &started);
                         }
                         diag::event(Level::Debug, "settings.build")
                             .field("stage", phase.label())
@@ -3058,7 +3112,7 @@ impl SettingsWindowController {
         let mut turns = 0;
         while !job.build.is_done() {
             let phase = job.build.phase();
-            let started = Instant::now();
+            let started = gate::StageClock::start();
             match self.run_page_build_phase(phase, &mut job) {
                 Ok(PhaseOutcome::Done) => {
                     if !job.build.finished(phase) {
@@ -3067,13 +3121,13 @@ impl SettingsWindowController {
                     }
                     let us = started.elapsed().as_micros() as u64;
                     if phase == PageBuildPhase::Layout {
-                        gate::note_build_stage(phase.label(), us);
+                        gate::note_build_stage_clock(phase.label(), us, &started);
                     }
                 }
                 Ok(PhaseOutcome::More) => {
                     let us = started.elapsed().as_micros() as u64;
                     if phase == PageBuildPhase::Layout {
-                        gate::note_build_stage(phase.label(), us);
+                        gate::note_build_stage_clock(phase.label(), us, &started);
                     }
                 }
                 Err(_) => {
@@ -3246,7 +3300,7 @@ impl SettingsWindowController {
             apply_pane_frame(&work.scroll, ui);
             sync_page_frames(ui);
         }
-        let started = Instant::now();
+        let started = gate::StageClock::start();
         work.scroll.setHidden(false);
         // A resize between the layout and raster turns changes the document width; lay out
         // again only then, so the cached pixels match the live page without taxing every raster.
@@ -3266,7 +3320,11 @@ impl SettingsWindowController {
                 .cacheDisplayInRect_toBitmapImageRep(visible, &bitmap);
         }
         work.scroll.setHidden(true);
-        gate::note_build_stage("pane_raster", started.elapsed().as_micros() as u64);
+        gate::note_build_stage_clock(
+            "pane_raster",
+            started.elapsed().as_micros() as u64,
+            &started,
+        );
         true
     }
 
@@ -4773,6 +4831,11 @@ pub fn qa_display_titles() -> Vec<String> {
     (0..general.display_popup.numberOfItems())
         .map(|index| general.display_popup.itemTitleAtIndex(index).to_string())
         .collect()
+}
+
+/// QA-only: the interactive controls one pane declares (the geometry check's roster for it).
+pub fn qa_tab_controls(tab: SettingsTab) -> &'static [&'static str] {
+    pages::expected_controls(tab)
 }
 
 /// QA-only: every identifier the panes declare as an interactive control, de-duplicated across

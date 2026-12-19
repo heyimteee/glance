@@ -140,7 +140,7 @@ func runCommand(_ arguments: [String], sessionSource: VSSessionSource,
             // startSession already preflighted once; if this second
             // command times out, release the just-started session
             // instead of orphaning it (and its slot lock) on exit.
-            try? stopSession(session)
+            _ = try? stopSession(session)
             throw error
         }
         return VSCommandResult(["ok": true, "slot": session.slot,
@@ -383,7 +383,7 @@ func runCLI() throws {
     var explicitSlot: Int?
     if let index = arguments.firstIndex(of: "--slot") {
         guard arguments.count > index + 1 else {
-            throw fail("invalid slot: --slot needs a value 0...3")
+            throw fail("invalid slot: --slot needs a value 0...1 (wallpaper begins at base + 17)")
         }
         explicitSlot = try parseSlotValue(arguments[index + 1])
         arguments.removeSubrange(index...(index + 1))

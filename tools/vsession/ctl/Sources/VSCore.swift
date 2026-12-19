@@ -15,8 +15,9 @@ struct VSSession: Codable {
     let startedAt: String
     let startStamp: String
     let id: String
-    /// Parallel hidden lane (ADR 0013): 0...3. Session files written before slots existed
-    /// carry no `slot` key and decode as slot 0, so old single-session state keeps working.
+    /// Parallel hidden lane (ADR 0013): 0...1 (clamped below wallpaper base + 17). Session
+    /// files written before slots existed carry no `slot` key and decode as slot 0, so old
+    /// single-session state keeps working.
     let slot: Int
 
     enum CodingKeys: String, CodingKey {
@@ -116,15 +117,17 @@ func currentSlotFile(_ slot: Int) -> URL {
 }
 
 func validatedSlot(_ value: Int) throws -> Int {
-    guard (0...3).contains(value) else {
-        throw fail("invalid slot \(value); expected --slot 0...3")
+    guard (0...1).contains(value) else {
+        throw fail(
+            "invalid slot \(value); expected --slot 0...1 (wallpaper begins at base + 17)")
     }
     return value
 }
 
 func parseSlotValue(_ raw: String) throws -> Int {
     guard let value = Int(raw) else {
-        throw fail("invalid slot \(raw); expected --slot 0...3")
+        throw fail(
+            "invalid slot \(raw); expected --slot 0...1 (wallpaper begins at base + 17)")
     }
     return try validatedSlot(value)
 }
@@ -176,7 +179,7 @@ func loadSession(_ explicit: String? = nil, slot namedSlot: Int? = nil) throws -
             if let target = pointerTarget(pointer) { targets.insert(target) }
         }
         if targets.count > 1 {
-            throw fail("multiple active sessions; pass --session <run-dir> or --slot <0...3>")
+            throw fail("multiple active sessions; pass --session <run-dir> or --slot <0...1>")
         }
         guard let target = targets.first else { throw fail("no current session") }
         path = URL(fileURLWithPath: target)
@@ -192,9 +195,9 @@ func saveSession(_ session: VSSession) throws {
     let data = try JSONEncoder().encode(session)
     try data.write(to: dir.appendingPathComponent("session.json"))
     try session.runDir.write(to: currentSlotFile(session.slot), atomically: true, encoding: .utf8)
-    // A bare-digit id ("0"..."3") would collide with a slot pointer name; the slot pointer
+    // A bare-digit id ("0" or "1") would collide with a slot pointer name; the slot pointer
     // above already names this run, so only non-slot-like ids get their own pointer file.
-    let idIsSlotName = ["0", "1", "2", "3"].contains(session.id)
+    let idIsSlotName = ["0", "1"].contains(session.id)
     if !idIsSlotName {
         try session.runDir.write(to: currentFile(for: session.id), atomically: true, encoding: .utf8)
     }

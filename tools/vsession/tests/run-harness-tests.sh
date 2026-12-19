@@ -3,7 +3,7 @@
 # for the behavior checks. Every test is red on the review commit and green after the fix.
 set -u
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
-TMP=$(mktemp -d /tmp/opencode/vsession-review.XXXXXX)
+TMP=$(mktemp -d ${GLANCE_TMP_ROOT:-/tmp/opencode}/vsession-review.XXXXXX)
 trap 'rm -rf "$TMP"' EXIT INT TERM
 PASS=0; FAIL=0
 run() {

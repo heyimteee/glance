@@ -732,7 +732,7 @@ fn a_solo_stage_runs_beside_nothing_in_the_runner() {
         &mut ScriptedGuard::healthy(),
         &mut RecordingJournal::default(),
         RunOptions::default(),
-        options(4, 4),
+        options(4, 2),
     );
     assert_eq!(report.verdict, Verdict::pass());
     let intervals = executor.intervals();

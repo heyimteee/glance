@@ -6,7 +6,8 @@
 mod support;
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use glance_gate::away::{AwayFacts, AwayRun, run_away};
 use glance_gate::plan::{AwayApproval, HostOs, Mode, Plan, Request, StageTable, plan};
@@ -20,9 +21,12 @@ use support::{
 
 const RELEASE_LINE: &str = "RELEASE GATE PASSED: All Glance v1.3.5 Apple M4 ceilings verified; focus/cursor/key contract unchanged.";
 
+static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
 fn temp() -> PathBuf {
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
-        "glance-gate-certification-{}-{}",
+        "glance-gate-certification-{}-{}-{id}",
         std::process::id(),
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -62,16 +66,12 @@ impl World {
     }
 
     fn old_record(&self) {
-        // `touch -d @...` is GNU-only; BSD/macOS touch rejects it. Set the mtime directly.
-        let path = self.root.join("tools/vsession/calibration/record.json");
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .open(&path)
-            .expect("record");
-        file.set_times(
-            std::fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(1_000_000_000)),
-        )
-        .expect("set record mtime");
+        let status = std::process::Command::new("touch")
+            .args(["-t", "200109090146"])
+            .arg(self.root.join("tools/vsession/calibration/record.json"))
+            .status()
+            .expect("touch");
+        assert!(status.success());
     }
 
     fn no_final_line(&self) {

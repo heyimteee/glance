@@ -152,7 +152,7 @@ fn the_final_block_names_the_numbers_warnings_and_the_time_away() {
     .expect("settings log");
     std::fs::write(
         dir.join("real-current.txt"),
-        "REAL_SUMMARY runs=10 key=10 click=10 row2=10 row0=10 tab=10 esc=10 gear=10 menu=10\nfront=com.test.front\n",
+        "REAL_SUMMARY runs=10 key=10 click=10 row2=10 row0=10 popup=10 tab=10 esc=10 gear=10 menu=10\nfront=com.test.front\n",
     )
     .expect("real log");
     let report = AwayReport {
@@ -186,6 +186,7 @@ fn the_final_block_names_the_numbers_warnings_and_the_time_away() {
         away_ms: 9 * 60 * 1_000 + 12_000,
         certified: false,
         diagnostic: false,
+        stage_host: false,
         warnings: vec!["away.peer.tie: peer failed".to_owned()],
         not_run: vec![
             "away.record.calibration (not a certification: away.peer.tie warned)".to_owned(),
@@ -253,6 +254,7 @@ fn a_diagnostic_resume_is_named_in_the_final_block() {
         away_ms: 1_000,
         certified: false,
         diagnostic: true,
+        stage_host: false,
         warnings: Vec::new(),
         not_run: Vec::new(),
         not_judged: Vec::new(),
@@ -263,6 +265,83 @@ fn a_diagnostic_resume_is_named_in_the_final_block() {
     assert!(block.contains("diagnostic resume"), "{block}");
     assert!(block.contains("certification: no"), "{block}");
     drop(std::fs::remove_dir_all(&dir));
+}
+
+fn process_report(
+    stage_host: bool,
+    diagnostic: bool,
+    verdict: Verdict,
+    exit_code: i32,
+) -> AwayReport {
+    AwayReport {
+        report: glance_gate::run::Report {
+            schema: JOURNAL_SCHEMA_VERSION,
+            run_id: "process-exit".to_owned(),
+            verdict,
+            exit_code,
+            preflight: Vec::new(),
+            stages: Vec::new(),
+            deferred: Vec::new(),
+            ignored: Vec::new(),
+            dropped_env: Vec::new(),
+            lanes: 1,
+            session_slots: 1,
+            elapsed_ms: 0,
+            bundle_digest: None,
+        },
+        approval: AwayApproval::new_at("the user said away", 1_766_000_000_000).expect("approval"),
+        facts: AwayFacts::default(),
+        out_dir: std::env::temp_dir(),
+        estimate_ms: 0,
+        user_glance: Vec::new(),
+        restore_failure: None,
+        away_ms: 1_000,
+        certified: false,
+        diagnostic,
+        stage_host,
+        warnings: Vec::new(),
+        not_run: Vec::new(),
+        not_judged: Vec::new(),
+        certification_problems: Vec::new(),
+    }
+}
+
+#[test]
+fn stage_host_regression_passes_exit_zero_without_certifying() {
+    let reference = process_report(false, false, Verdict::pass(), 0);
+    assert_eq!(
+        reference.process_exit_code(),
+        glance_gate::verdict::EXIT_HARNESS
+    );
+    assert!(
+        render_final_block(&reference).contains("FINAL: DIAGNOSTIC ONLY (not certified)"),
+        "{}",
+        render_final_block(&reference)
+    );
+
+    let stage = process_report(true, false, Verdict::pass(), 0);
+    assert_eq!(stage.process_exit_code(), 0);
+    let block = render_final_block(&stage);
+    assert!(
+        block.contains("FINAL: STAGE REGRESSION PASS (not certified)"),
+        "{block}"
+    );
+
+    let diagnostic = process_report(true, true, Verdict::pass(), 0);
+    assert_eq!(
+        diagnostic.process_exit_code(),
+        glance_gate::verdict::EXIT_HARNESS
+    );
+    let block = render_final_block(&diagnostic);
+    assert!(
+        block.contains("FINAL: DIAGNOSTIC ONLY (not certified)"),
+        "{block}"
+    );
+
+    let failure = process_report(true, false, Verdict::product("a stage failed"), 1);
+    assert_eq!(failure.process_exit_code(), 1);
+    let block = render_final_block(&failure);
+    assert!(block.contains("FINAL: FAILED"), "{block}");
 }
 
 #[test]

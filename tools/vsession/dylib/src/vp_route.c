@@ -119,11 +119,12 @@ int vp_route_hidden_base(void) { return VP_MEASURED_MIN_WINDOW_LEVEL; }
 // ranks the top is base + 7, strictly below the lowest wallpaper layer (base + 17).
 int vp_route_hidden_level(int hidden_base, int rank) { return hidden_base + rank; }
 
-// Slot sub-bands partition the 32-level band into four disjoint 8-level ranges; slot 0 is
-// exactly the pre-slot mapping. Clamp (never wrap) so a bogus slot/rank cannot escape the band.
+// Slot sub-bands partition the 16-level band into two disjoint 8-level ranges; slot 0 is
+// exactly the pre-slot mapping. Clamp (never wrap) so slots >= 2 or negative slots cannot
+// escape [base, base + VP_HIDDEN_BAND), keeping the top base + 15 below wallpaper base + 17.
 int vp_route_hidden_slot_level(int hidden_base, int slot, int rank) {
     if (slot < 0) slot = 0;
-    if (slot > 3) slot = 3;
+    if (slot > VP_MAX_HIDDEN_SLOT) slot = VP_MAX_HIDDEN_SLOT;
     if (rank < 0) rank = 0;
     if (rank > 7) rank = 7;
     return hidden_base + slot * 8 + rank;

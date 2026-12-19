@@ -440,7 +440,9 @@ fn the_spawned_helper_runs_in_its_own_session() {
     script(
         &helper,
         &format!(
-            "printf '%s %s\\n' \"$$\" \"$(/bin/ps -o sess= -p $$ | tr -d ' ')\" > '{}'\n",
+            "python3 -c 'import os; print(os.getsid(0))' > '{}.tmp' && mv '{}.tmp' '{}'\n",
+            record.display(),
+            record.display(),
             record.display()
         ),
     );
@@ -450,14 +452,18 @@ fn the_spawned_helper_runs_in_its_own_session() {
         std::thread::sleep(Duration::from_millis(20));
     }
     let text = fs::read_to_string(&record).expect("session record");
-    let mut parts = text.split_whitespace();
-    let _pid = parts.next().expect("pid");
-    let helper_session = parts.next().expect("helper session");
-    let output = Command::new("/bin/ps")
-        .args(["-o", "sess=", "-p", &std::process::id().to_string()])
-        .output()
-        .expect("ps");
-    let own_session = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let helper_session: libc::pid_t = text.trim().parse().expect("helper session");
+    let own_session = {
+        // SAFETY: getsid with pid 0 queries this test process's session id.
+        #[allow(unsafe_code)]
+        unsafe {
+            libc::getsid(0)
+        }
+    };
+    assert!(
+        helper_session > 0,
+        "helper has no session: {helper_session}"
+    );
     assert_ne!(
         helper_session, own_session,
         "the helper stayed in the runner's session"

@@ -15,8 +15,9 @@ use crate::stage::{Resources, Stage};
 
 /// The most lanes this runner starts.
 pub const MAX_LANES: u8 = 4;
-/// The most session slots the tools may support.
-pub const MAX_SESSION_SLOTS: u8 = 4;
+/// The most session slots the tools may support: hidden slots 0..=1 fit strictly below the
+/// wallpaper band (slot 0 base+0..7, slot 1 base+8..15; wallpaper begins at base+17).
+pub const MAX_SESSION_SLOTS: u8 = 2;
 
 /// How a run is scheduled. The default is today's single serial lane and the tools' single
 /// session slot.
@@ -84,7 +85,8 @@ impl fmt::Display for ScheduleError {
             Self::SessionSlotsRange(slots) => {
                 write!(
                     f,
-                    "session slots must be 1 to {MAX_SESSION_SLOTS}, got {slots}"
+                    "session slots must be 1 to {MAX_SESSION_SLOTS} (hidden slots 0..=1; \
+                     wallpaper begins at base + 17), got {slots}"
                 )
             }
         }

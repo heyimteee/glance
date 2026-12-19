@@ -32,6 +32,7 @@ pub fn host(os: HostOs) -> Host {
 pub fn host_with(root: PathBuf, home: PathBuf, os: HostOs) -> Host {
     Host {
         os,
+        profile: glance_gate::plan::HostProfile::Console,
         macos_build: Some("15.2".to_owned()),
         display: Some("Built-in Retina".to_owned()),
         hardware: Some("Mac16,1".to_owned()),
