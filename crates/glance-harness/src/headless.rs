@@ -37,6 +37,36 @@ static SUPPRESSED_KEY_REQUESTS: AtomicU64 = AtomicU64::new(0);
 static FORWARDED_PASTE_SHORTCUTS: AtomicU64 = AtomicU64::new(0);
 static SUPPRESSED_PASTE_SHORTCUTS: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(target_os = "macos")]
+static SHADOW_WINDOW_LEVEL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+#[cfg(target_os = "macos")]
+static SHADOW_MODE_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Publishes the resolved shadow below-wallpaper level for window configuration hooks.
+#[cfg(target_os = "macos")]
+pub(crate) fn set_shadow_window_level(level: i32) {
+    SHADOW_WINDOW_LEVEL.store(level, Ordering::SeqCst);
+    SHADOW_MODE_ACTIVE.store(true, Ordering::SeqCst);
+}
+
+/// Applies the shadow window policy to the live overlay window (main queue), when active.
+#[cfg(target_os = "macos")]
+fn configure_shadow_overlay(ctx: &HostContext) {
+    if !SHADOW_MODE_ACTIVE.load(Ordering::SeqCst) {
+        return;
+    }
+    let Some(window_number) = ctx.overlay().window_number() else {
+        return;
+    };
+    let level = SHADOW_WINDOW_LEVEL.load(Ordering::SeqCst);
+    glance_macos::settings_window::qa_schedule_main(move || {
+        if !glance_macos::shadow_host::configure_shadow_window_by_number(Some(window_number), level)
+        {
+            eprintln!("shadow.window_unconfigured window_number={window_number}");
+        }
+    });
+}
+
 fn harness_active(name: &str) -> bool {
     std::env::args().any(|arg| arg == format!("--glance-harness={name}"))
 }
@@ -173,6 +203,8 @@ impl HostHooks for HarnessHooks {
     }
 
     fn on_overlay_attached(&self, ctx: HostContext) {
+        #[cfg(target_os = "macos")]
+        configure_shadow_overlay(&ctx);
         if std::env::args().any(|arg| arg == "--open-settings") {
             spawn_open_settings(ctx.clone());
         }
@@ -203,6 +235,8 @@ impl HostHooks for HarnessHooks {
     }
 
     fn on_started(&self, ctx: HostContext) {
+        #[cfg(target_os = "macos")]
+        configure_shadow_overlay(&ctx);
         crate::live_e2e::maybe_spawn(&ctx.overlay(), ctx.app_handle());
         if harness_active("release-gate") && std::env::var_os("GLANCE_RELEASE_GATE").is_some() {
             spawn_release_gate(ctx);

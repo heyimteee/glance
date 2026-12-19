@@ -7,6 +7,8 @@
 //! implementation through `glance_app::run_with`. On non-macOS hosts only the pure CLI/scene
 //! surface is compiled and tested.
 
+use glance_harness::shadow;
+
 mod clock_scenarios;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod scenes;
@@ -26,6 +28,7 @@ pub(crate) struct Invocation {
     pub snap: Option<String>,
     pub tree: Option<String>,
     pub clock_scenario: Option<String>,
+    pub shadow_check: bool,
     pub list_scenes: bool,
     pub list_clock_scenarios: bool,
     pub help: bool,
@@ -45,6 +48,7 @@ pub(crate) fn parse_invocation(args: &[String]) -> Invocation {
                 "--snap" => invocation.snap = iter.next().cloned(),
                 "--tree" => invocation.tree = iter.next().cloned(),
                 "--clock-scenario" => invocation.clock_scenario = iter.next().cloned(),
+                "--shadow-check" => invocation.shadow_check = true,
                 "--list-scenes" => invocation.list_scenes = true,
                 "--list-clock-scenarios" => invocation.list_clock_scenarios = true,
                 "--help" | "-h" => invocation.help = true,
@@ -61,7 +65,8 @@ fn usage() -> &'static str {
      Harness modes (macOS): release-gate, soak, gate-settings, settings-qa, settings-soak,\n\
      cold-open, close-memory, shell-probe, focus-ab, real-input, pacing, compact-live,\n\
      compact-time, media-time, dormant, wake-autopilot, live-e2e, harness\n\
-     Portable harness mode: clock-scenarios (--clock-scenario <name>, --list-clock-scenarios)\n\
+     Portable harness mode: clock-scenarios (--clock-scenario <name>, --list-clock-scenarios),\n\
+     shadow-check (--shadow-check or --glance-harness=shadow-check; STAGE_SHADOW=1 contract)\n\
      Headless scenes: --scene <name> --snap <png> --tree <json> (--list-scenes)\n"
 }
 
@@ -81,6 +86,100 @@ fn clock_scenarios_command(invocation: &Invocation) -> Option<i32> {
     let outcome = clock_scenarios::run(invocation.clock_scenario.as_deref());
     println!("{}", outcome.json);
     Some(if outcome.ok { 0 } else { 1 })
+}
+
+#[cfg(target_os = "macos")]
+fn shadow_band_levels() -> (i32, i32) {
+    glance_macos::shadow_host::shadow_band_levels()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn shadow_band_levels() -> (i32, i32) {
+    (
+        shadow::STANDARD_MACOS_DESKTOP_WINDOW_LEVEL,
+        shadow::STANDARD_MACOS_MINIMUM_WINDOW_LEVEL,
+    )
+}
+
+/// Portable `--shadow-check` self-check: fail-closed env matrix, window-level resolution,
+/// atomic heartbeat and prompt clean shutdown, printed as structured evidence JSON.
+fn shadow_check_command(active: Option<&shadow::ShadowConfig>) -> i32 {
+    #[cfg(target_os = "macos")]
+    if active.is_some()
+        && let Err(err) = glance_macos::shadow_host::verify_no_vsession_dylib()
+    {
+        eprintln!("shadow.config_rejected: {err}");
+        return 2;
+    }
+    let (desktop_level, minimum_level) = shadow_band_levels();
+    match shadow::self_check(active, desktop_level, minimum_level) {
+        Ok(report) => {
+            let ok = report.ok;
+            match serde_json::to_string(&report) {
+                Ok(json) => println!("{json}"),
+                Err(err) => {
+                    eprintln!("shadow.self_check_failed: {err}");
+                    return 1;
+                }
+            }
+            if ok { 0 } else { 1 }
+        }
+        Err(err) => {
+            eprintln!("shadow.self_check_failed: {err}");
+            1
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn enter_shadow_mode(config: shadow::ShadowConfig) -> Result<(), i32> {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    if let Err(err) = glance_macos::shadow_host::verify_no_vsession_dylib() {
+        eprintln!("shadow.config_rejected: {err}");
+        return Err(2);
+    }
+    let mut heartbeat = match shadow::ShadowHeartbeat::start(
+        config.heartbeat_path.clone(),
+        shadow::DEFAULT_HEARTBEAT_INTERVAL,
+    ) {
+        Ok(heartbeat) => heartbeat,
+        Err(err) => {
+            eprintln!("shadow.config_rejected: heartbeat unavailable: {err}");
+            return Err(2);
+        }
+    };
+    let termination = glance_macos::shadow_host::install_termination_flag();
+    glance_macos::shadow_host::configure_shadow_app_policy();
+    let (desktop_level, minimum_level) = glance_macos::shadow_host::shadow_band_levels();
+    let window_level =
+        shadow::resolve_shadow_window_level(desktop_level, minimum_level, config.band_top_override);
+    headless::set_shadow_window_level(window_level);
+    let spawned = std::thread::Builder::new()
+        .name(String::from("glance-shadow-termination"))
+        .spawn(move || {
+            while !termination.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            heartbeat.stop();
+            let (tx, rx) = std::sync::mpsc::channel();
+            glance_macos::settings_window::qa_schedule_main(move || {
+                glance_macos::shadow_host::close_shadow_windows();
+                if tx.send(()).is_err() {
+                    // Main queue is already gone; exit promptly anyway.
+                }
+            });
+            if rx.recv_timeout(Duration::from_millis(250)).is_err() {
+                // Main queue did not answer in time; process exit still removes windows.
+            }
+            std::process::exit(0);
+        });
+    if let Err(err) = spawned {
+        eprintln!("shadow.config_rejected: termination guard unavailable: {err}");
+        return Err(2);
+    }
+    Ok(())
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -121,9 +220,30 @@ fn dispatch(args: &[String]) -> i32 {
     0
 }
 
+fn run(args: &[String]) -> i32 {
+    let shadow_config = match shadow::ShadowConfig::from_process_env() {
+        Ok(config) => config,
+        Err(err) => {
+            eprintln!("shadow.config_rejected: {err}");
+            return 2;
+        }
+    };
+    let invocation = parse_invocation(args);
+    if invocation.shadow_check || invocation.harness.as_deref() == Some("shadow-check") {
+        return shadow_check_command(shadow_config.as_ref());
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(config) = shadow_config
+        && let Err(code) = enter_shadow_mode(config)
+    {
+        return code;
+    }
+    dispatch(args)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let code = dispatch(&args);
+    let code = run(&args);
     if code != 0 {
         std::process::exit(code);
     }
