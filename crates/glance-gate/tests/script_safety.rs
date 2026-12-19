@@ -39,6 +39,24 @@ fn the_level_order_click_is_tagged_and_checks_the_window_owner_first() {
 }
 
 #[test]
+fn the_display_popup_check_tries_both_down_and_up() {
+    let text = script("real_input_gate.swift");
+    assert!(
+        text.contains("var popupDirectionDown = true"),
+        "the popup direction must start as a tracked round state (#186)"
+    );
+    assert!(
+        text.contains("popupDirectionDown ? 125 : 126")
+            && text.contains("popupDirectionDown ? 126 : 125"),
+        "the display popup check must try the tracked direction and fall back to the opposite one (#186)"
+    );
+    assert!(
+        text.contains("key(primaryKey)") && text.contains("key(fallbackKey)"),
+        "both the primary and fallback popup keys must actually be posted (#186)"
+    );
+}
+
+#[test]
 fn the_real_input_keyboard_guard_and_user_return_are_present() {
     let text = script("real_input_gate.swift");
     assert!(

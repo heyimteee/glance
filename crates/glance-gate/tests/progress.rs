@@ -152,7 +152,7 @@ fn the_final_block_names_the_numbers_warnings_and_the_time_away() {
     .expect("settings log");
     std::fs::write(
         dir.join("real-current.txt"),
-        "REAL_SUMMARY runs=10 key=10 click=10 row2=10 row0=10 tab=10 esc=10 gear=10 menu=10\nfront=com.test.front\n",
+        "REAL_SUMMARY runs=10 key=10 click=10 row2=10 row0=10 popup=10 tab=10 esc=10 gear=10 menu=10\nfront=com.test.front\n",
     )
     .expect("real log");
     let report = AwayReport {

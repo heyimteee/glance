@@ -174,6 +174,11 @@ fn real_cursor(text: &str) -> Vec<CheckFinding> {
             format!("{restored_pair:?} -> {now_pair:?}"),
         ),
         finding(
+            "real_cursor_popup",
+            summary.runs().is_some_and(|runs| runs > 0) && summary.get("popup") == summary.runs(),
+            format!("popup={:?} runs={:?}", summary.get("popup"), summary.runs()),
+        ),
+        finding(
             "user_windows_unchanged",
             windows,
             if windows {
@@ -505,7 +510,7 @@ mod tests {
 
     #[test]
     fn a_summary_line_is_parsed_by_required_key() {
-        let text = "REAL_SUMMARY runs=10 key=10 click=10 row2=10 row0=10 tab=10 esc=10 gear=10 menu=10\n\
+        let text = "REAL_SUMMARY runs=10 key=10 click=10 row2=10 row0=10 popup=10 tab=10 esc=10 gear=10 menu=10\n\
                     REAL_SUMMARY runs=6 click=6 switch=6\n";
         let current = parse_real_summary(text, "row2");
         assert_eq!(current.runs(), Some(10));

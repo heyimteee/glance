@@ -96,7 +96,7 @@ fn the_old_document_aborts_have_a_typed_check_that_fails() {
             },
             documents(
                 "real.txt",
-                "REAL_SUMMARY runs=10 row2=10\nREAL restored cursor=1.0,2.0 cursor_now=9.0,9.0 user_windows_unchanged=true user_ok=true\nfront=x\n",
+                "REAL_SUMMARY runs=10 popup=10 row2=10\nREAL restored cursor=1.0,2.0 cursor_now=9.0,9.0 user_windows_unchanged=true user_ok=true\nfront=x\n",
             ),
             "real_cursor_unchanged",
         ),
@@ -108,7 +108,7 @@ fn the_old_document_aborts_have_a_typed_check_that_fails() {
             },
             documents(
                 "real.txt",
-                "REAL_SUMMARY runs=10 row2=10\nREAL restored cursor=1.0,2.0 cursor_now=1.0,2.0 user_windows_unchanged=false user_ok=false\nfront=x\n",
+                "REAL_SUMMARY runs=10 popup=10 row2=10\nREAL restored cursor=1.0,2.0 cursor_now=1.0,2.0 user_windows_unchanged=false user_ok=false\nfront=x\n",
             ),
             "user_windows_unchanged",
         ),

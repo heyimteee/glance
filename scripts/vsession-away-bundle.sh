@@ -263,10 +263,10 @@ for scenario in data.get("scenarios", []):
         checks[check.get("id")] = check.get("ok")
 real = (out / "real-current.txt").read_text(errors="ignore")
 m = re.search(r"REAL_SUMMARY runs=(\d+) keeps=(\d+) takes=(\d+) click=(\d+) row2=(\d+) row0=(\d+) "
-              r".*? tab=(\d+) esc=(\d+) gear=(\d+) menu=(\d+)", real)
+              r".*? popup=(\d+) .*? tab=(\d+) esc=(\d+) gear=(\d+) menu=(\d+)", real)
 if not m:
     print("COMPARE missing REAL_SUMMARY"); raise SystemExit(1)
-runs, keeps, takes, click, row2, row0, tab, esc, gear, menu = map(int, m.groups())
+runs, keeps, takes, click, row2, row0, popup, tab, esc, gear, menu = map(int, m.groups())
 rows = [
     ("hover→gear", checks.get("gear_opens_settings"), gear, runs),
     ("menu→Settings", checks.get("menu_opens_settings"), menu, runs),
@@ -282,7 +282,7 @@ for name, hidden, real_count, total in rows:
     print(f"{name:16} {str(bool(hidden)):>7} {real_count}/{total:>3} {'PASS' if ok else 'FAIL'}")
 # #155: the keyboard contract is per-run real evidence; the hidden chain has no peer key
 # sink, so these rows are deliberately real-only.
-for name, real_count in [("keeps", keeps), ("takes", takes)]:
+for name, real_count in [("keeps", keeps), ("takes", takes), ("popup", popup)]:
     ok = real_count == runs
     fail += 0 if ok else 1
     print(f"{name:16} {'-':>7} {real_count}/{runs:>3} {'PASS' if ok else 'FAIL'}")
