@@ -16,6 +16,8 @@ harness = []
 toml = { workspace = true }
 
 [dependencies]
+glance-design = { path = "../glance-design" }
+taffy = { workspace = true }
 base64 = { workspace = true }
 image = { workspace = true }
 serde = { workspace = true }

@@ -19,7 +19,7 @@ that contradicts an ADR must amend the ADR in the same change.
 | [0011](0011-diagnostic-log.md) | One structured, bounded, privacy-aware diagnostic log | Accepted | 2026-12-06 |
 | [0012](0012-documentation-authority.md) | Documentation is authoritative; one source per checkable fact | Accepted | 2026-12-06 |
 | [0013](0013-parallel-hidden-lanes.md) | Parallel hidden lanes: typed resources, session slots and one guard sampler | Proposed; runner side built, off by default | 2026-12-08 |
-| [0015](0015-native-ui-foundation.md) | Native UI foundation over Core Animation and AppKit | Proposed (awaiting prototype measurement and user approval per #131) | 2026-12-19 |
+| [0015](0015-native-ui-foundation.md) | Native UI foundation over Core Animation and AppKit | Accepted for prototype and Phase 4 foundation (2026-12-20; Design B chosen) | 2026-12-19 |
 
 The next free number is **0016**. `0014` is reserved for the Stage Host ADR
 (`0014-stage-host.md`) already merged on `main`; it is not present on this branch and must not

@@ -1,0 +1,12 @@
+[package]
+name = "glance-design"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Pure std-only design tokens, motion, geometry, shapes and icon mapping for Glance's native UI foundation."
+
+[dependencies]
+
+[lints]
+workspace = true

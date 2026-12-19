@@ -1,6 +1,6 @@
 # ADR 0015 — Native UI foundation over Core Animation and AppKit
 
-- Status: Proposed (awaiting prototype measurement and user approval per #131)
+- Status: Accepted for prototype and Phase 4 foundation (2026-12-20; Design B chosen)
 - Date: 2026-12-19
 - Ticket: #131 (parent spec #88)
 - Related: [ADR 0001](0001-browser-media-adapter.md), [ADR 0003](0003-focus-safety.md),

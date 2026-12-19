@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/glance-design",
     "crates/glance-core",
     "crates/glance-macos",
     "crates/glance-ui",
@@ -35,6 +36,7 @@ objc2-quick-look-thumbnailing = { version = "0.3", default-features = false }
 base64 = "0.22"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+taffy = "0.15"
 toml = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 

@@ -7,11 +7,12 @@ checkable ones in CI.
 
 ## Workspace
 
-Glance is a seven-crate Rust workspace (edition 2024, Rust 1.100). `Cargo.toml` at the repository
+Glance is an eight-crate Rust workspace (edition 2024, Rust 1.100). `Cargo.toml` at the repository
 root is the crate-list authority.
 
 | Crate | Responsibility |
 |---|---|
+| `glance-design` | Pure std-only design foundation: authoritative semantic color tokens, typography, spacing/radii, Core Animation motion parameters, geometry, exact shape containment (concave notch silhouette) and semantic icons. Zero external dependencies. |
 | `glance-core` | Domain state machines, notch and display geometry, media/playback truth, Shelf, calendar, settings model, data root, diagnostics and the `PlatformBridge` seam with its fake platform. It still borrows Rune's state-machine types and `procwatch` for gauges; #68 and the layering work remove those dependencies. |
 | `glance-macos` | macOS adapters through `objc2`: display, hover, media, calendar, battery, drop, Quick Look, AirDrop, data root and app identity. It also owns the native AppKit Settings window, the Core Animation media-time overlay and the status item. |
 | `glance-ui` | Declarative Rune views: the concave notch shell, compact pill, Home, Shelf and Calendar surfaces. Renderer-independent behaviour is tested through `glance-e2e`, not here. |
