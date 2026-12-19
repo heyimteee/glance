@@ -306,6 +306,7 @@ pub enum Mode {
     Hidden,
     Visible,
     Away,
+    Shadow,
 }
 
 impl Mode {
@@ -314,6 +315,7 @@ impl Mode {
             Self::Hidden => "hidden",
             Self::Visible => "visible",
             Self::Away => "away",
+            Self::Shadow => "shadow",
         }
     }
 
@@ -327,6 +329,9 @@ impl Mode {
                 tier,
                 Tier::Headless | Tier::Hidden | Tier::Visible | Tier::RealCursor
             ),
+            // The shadow table is a single headless stage that runs the dev harness on the real
+            // panel; it selects nothing from the hidden/away tables.
+            Self::Shadow => tier == Tier::Headless,
         }
     }
 }
