@@ -37,9 +37,7 @@ fn session() -> NotchSession<FakePlatform> {
 }
 
 fn fire(session: &mut NotchSession<FakePlatform>, kind: TimerKind) {
-    if let Some(event) = session.platform_mut().fire_timer(kind) {
-        session.dispatch(event);
-    }
+    let _ = session.fire_deadline(kind);
 }
 
 // REG-T149-1: see docs/regressions.md
@@ -85,10 +83,7 @@ fn closing_settings_during_preview_runs_the_normal_collapse_path() {
     session.dispatch(PlatformEvent::PreviewNotch { duration_ms: 1000 });
     assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
     assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::PreviewToggle)
-            .is_some(),
+        session.deadline(TimerKind::PreviewToggle).is_some(),
         "the preview must still own a collapse deadline"
     );
     session.platform_mut().clear_commands();
@@ -111,17 +106,11 @@ fn closing_settings_during_preview_runs_the_normal_collapse_path() {
         "the close must collapse through the ordinary effects, got {commands:?}"
     );
     assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::PreviewToggle)
-            .is_none(),
+        session.deadline(TimerKind::PreviewToggle).is_none(),
         "the cancelled preview deadline must not survive the close"
     );
     assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::DeepDormant)
-            .is_some(),
+        session.deadline(TimerKind::DeepDormant).is_some(),
         "the ordinary quiet schedule resumes after the collapse"
     );
 
@@ -152,12 +141,7 @@ fn closing_settings_during_preview_collapses_to_a_live_pill_instead_of_staying_e
         NotchPhase::CompactPill,
         "live activity owns the ordinary collapse destination"
     );
-    assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::PreviewToggle)
-            .is_none()
-    );
+    assert!(session.deadline(TimerKind::PreviewToggle).is_none());
 }
 
 // REG-193: see docs/regressions.md
@@ -179,17 +163,11 @@ fn hover_takes_over_a_running_preview_and_keeps_the_notch_open() {
         "a user hover takes the preview over instead of being collapsed by it"
     );
     assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::PreviewToggle)
-            .is_none(),
+        session.deadline(TimerKind::PreviewToggle).is_none(),
         "the hover must cancel the preview deadline"
     );
     assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::HoverLeave)
-            .is_none(),
+        session.deadline(TimerKind::HoverLeave).is_none(),
         "no collapse may be pending while the pointer is inside"
     );
 
@@ -197,10 +175,7 @@ fn hover_takes_over_a_running_preview_and_keeps_the_notch_open() {
     session.dispatch(PlatformEvent::PointerLeftNotch);
     assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
     assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::HoverLeave)
-            .is_some(),
+        session.deadline(TimerKind::HoverLeave).is_some(),
         "leaving the notch uses the ordinary collapse grace"
     );
     fire(&mut session, TimerKind::HoverLeave);

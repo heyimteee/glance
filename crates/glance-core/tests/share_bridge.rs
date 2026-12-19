@@ -51,11 +51,10 @@ fn startup_and_idle_emit_zero_sharing_commands() {
     session.dispatch(PlatformEvent::ToggleNotch);
     session.dispatch(PlatformEvent::SelectTab(NotchTab::Shelf));
     session.dispatch(PlatformEvent::EscapePressed);
-    let deep = session
-        .platform_mut()
-        .fire_timer(TimerKind::DeepDormant)
-        .expect("deep dormant timer armed");
-    session.dispatch(deep);
+    assert!(
+        session.fire_deadline(TimerKind::DeepDormant),
+        "deep dormant timer armed"
+    );
     assert_eq!(session.machine().phase(), NotchPhase::DeepDormant);
     assert!(
         !session.platform().commands().iter().any(|c| matches!(
@@ -187,10 +186,7 @@ fn airdrop_zone_highlight_is_zone_explicit_and_staged_share_fences_collapse_unti
     // Moving pointer outside the notch while AirDrop sheet is open must NOT collapse Glance!
     session.dispatch(PlatformEvent::PointerLeftNotch);
     assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::HoverLeave)
-            .is_none(),
+        session.deadline(TimerKind::HoverLeave).is_none(),
         "pointer leave during active AirDrop must NOT schedule HoverLeave"
     );
     assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
@@ -200,11 +196,10 @@ fn airdrop_zone_highlight_is_zone_explicit_and_staged_share_fences_collapse_unti
     assert!(!session.machine().share().is_active());
     assert!(!session.machine().is_close_fenced());
 
-    let leave_fire = session
-        .platform_mut()
-        .fire_timer(TimerKind::HoverLeave)
-        .expect("HoverLeave must arm once AirDrop completes while pointer is outside");
-    session.dispatch(leave_fire);
+    assert!(
+        session.fire_deadline(TimerKind::HoverLeave),
+        "HoverLeave must arm once AirDrop completes while pointer is outside"
+    );
     assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
     assert_eq!(
         session.machine().share().last_outcome(),
@@ -237,22 +232,16 @@ fn share_cancelled_and_share_failed_clear_fence_cleanly_and_resume_collapse() {
         .expect("session 1 active");
     session.dispatch(PlatformEvent::PointerLeftNotch);
     assert!(session.machine().is_close_fenced());
-    assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::HoverLeave)
-            .is_none()
-    );
+    assert!(session.deadline(TimerKind::HoverLeave).is_none());
 
     session.dispatch(PlatformEvent::ShareCancelled { session_id: s1 });
     assert!(!session.machine().share().is_active());
     assert!(!session.machine().is_close_fenced());
     assert_eq!(session.machine().share().last_outcome(), None);
-    let leave1 = session
-        .platform_mut()
-        .fire_timer(TimerKind::HoverLeave)
-        .expect("HoverLeave must arm after ShareCancelled");
-    session.dispatch(leave1);
+    assert!(
+        session.fire_deadline(TimerKind::HoverLeave),
+        "HoverLeave must arm after ShareCancelled"
+    );
     assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
 
     // 2. Failed share records error feedback, clears fence, and resumes collapse cleanly.
@@ -287,11 +276,10 @@ fn share_cancelled_and_share_failed_clear_fence_cleanly_and_resume_collapse() {
             reason: "AirDrop unavailable".into(),
         })
     );
-    let leave2 = session
-        .platform_mut()
-        .fire_timer(TimerKind::HoverLeave)
-        .expect("HoverLeave must arm after ShareFailed");
-    session.dispatch(leave2);
+    assert!(
+        session.fire_deadline(TimerKind::HoverLeave),
+        "HoverLeave must arm after ShareFailed"
+    );
     assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
 }
 
@@ -326,10 +314,7 @@ fn context_menu_airdrop_and_system_share_dispatch_bookmarks_and_survive_popup_fe
         "releasing popup fence must not drop close fence while AirDrop session is active"
     );
     assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::HoverLeave)
-            .is_none(),
+        session.deadline(TimerKind::HoverLeave).is_none(),
         "must not arm HoverLeave when transitioning seamlessly from PopupMenu into AirDrop"
     );
     let s1 = session

@@ -94,17 +94,15 @@ fn startup_enters_warm_dormant_with_passive_edge_monitor_and_deep_dormant_timer(
             .contains(&PlatformCommand::EnterWarmDormant)
     );
 
-    let (_, delay) = session
-        .platform()
-        .pending_timer(TimerKind::DeepDormant)
+    let delay = session
+        .deadline_delay(TimerKind::DeepDormant)
         .expect("deep-dormant one-shot timer must be scheduled on WarmDormant entry");
     assert_eq!(delay, Duration::from_secs(60));
-    let (_, release_delay) = session
-        .platform()
-        .pending_timer(TimerKind::GpuRelease)
+    let release_delay = session
+        .deadline_delay(TimerKind::GpuRelease)
         .expect("short GPU-release timer must accompany the warm surface");
     assert_eq!(release_delay, glance_core::machine::GPU_RELEASE_DELAY);
-    assert_eq!(session.platform().pending_timers().len(), 2);
+    assert_eq!(session.machine().deadlines().len(), 2);
 }
 
 #[test]
@@ -114,16 +112,12 @@ fn warm_dormant_arms_the_gpu_release_before_deep_dormant() {
         FakePlatform::new(vec![macbook_display()]),
     );
 
-    let (_, release_delay) = session
-        .platform()
-        .pending_timer(TimerKind::GpuRelease)
+    let release_delay = session
+        .deadline_delay(TimerKind::GpuRelease)
         .expect("WarmDormant must arm the short GPU release timer");
     assert_eq!(release_delay, glance_core::machine::GPU_RELEASE_DELAY);
     assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::DeepDormant)
-            .is_some(),
+        session.deadline(TimerKind::DeepDormant).is_some(),
         "the long DeepDormant timer still owns cache trimming"
     );
 }
@@ -134,21 +128,18 @@ fn the_gpu_release_releases_the_device_but_stays_warm_dormant() {
         NotchConfig::default(),
         FakePlatform::new(vec![macbook_display()]),
     );
-    let (deep_attempt, _) = session
-        .platform()
-        .pending_timer(TimerKind::DeepDormant)
-        .expect("deep-dormant timer");
-    let (stale_release_attempt, _) = session
-        .platform()
-        .pending_timer(TimerKind::GpuRelease)
-        .expect("gpu-release timer");
+    let deep_deadline = session
+        .deadline(TimerKind::DeepDormant)
+        .expect("deep-dormant deadline");
+    let stale_release_deadline = session
+        .deadline(TimerKind::GpuRelease)
+        .expect("gpu-release deadline");
     session.platform_mut().clear_commands();
 
-    let fired = session
-        .platform_mut()
-        .fire_timer(TimerKind::GpuRelease)
-        .expect("gpu-release timer fires");
-    session.dispatch(fired);
+    assert!(
+        session.fire_deadline(TimerKind::GpuRelease),
+        "gpu-release timer fires"
+    );
 
     assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
     assert!(session.platform().gpu_parked());
@@ -167,26 +158,16 @@ fn the_gpu_release_releases_the_device_but_stays_warm_dormant() {
         "the short release drops the device but keeps the caches a re-reveal can reuse"
     );
     assert_eq!(session.platform().cache_trim_count(), 0);
-    assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::DeepDormant)
-            .is_some_and(|(attempt, _)| attempt == deep_attempt),
+    assert_eq!(
+        session.deadline(TimerKind::DeepDormant),
+        Some(deep_deadline),
         "the long deep dormant trim remains armed"
     );
-    assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::GpuRelease)
-            .is_none()
-    );
+    assert!(session.deadline(TimerKind::GpuRelease).is_none());
 
-    // A stale completion cannot release a second time or move the phase.
+    // Polling again at the consumed release instant cannot release a second time.
     session.platform_mut().clear_commands();
-    session.dispatch(PlatformEvent::TimerFired {
-        kind: TimerKind::GpuRelease,
-        attempt: stale_release_attempt,
-    });
+    session.advance_to(stale_release_deadline);
     assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
     assert!(session.platform().commands().is_empty());
 }
@@ -201,18 +182,14 @@ fn a_pending_reveal_cancels_the_release_and_an_early_leave_rewarms_it() {
     session.dispatch(PlatformEvent::PointerEnteredNotch);
     assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
     assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::GpuRelease)
-            .is_none(),
+        session.deadline(TimerKind::GpuRelease).is_none(),
         "a hover that may expand must not race the release"
     );
 
-    let fired = session
-        .platform_mut()
-        .fire_timer(TimerKind::HoverEnter)
-        .expect("hover-enter timer fires");
-    session.dispatch(fired);
+    assert!(
+        session.fire_deadline(TimerKind::HoverEnter),
+        "hover-enter timer fires"
+    );
     assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
     assert!(!session.platform().gpu_parked());
 
@@ -223,30 +200,17 @@ fn a_pending_reveal_cancels_the_release_and_an_early_leave_rewarms_it() {
     assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
     assert!(session.platform().surface_warm());
     assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::GpuRelease)
-            .is_some(),
+        session.deadline(TimerKind::GpuRelease).is_some(),
         "collapsing back to WarmDormant re-arms the short release"
     );
 
     // A brief brush that never reaches the hover delay cancels the release while the pointer
     // is inside, then re-arms it once the pointer leaves.
     session.dispatch(PlatformEvent::PointerEnteredNotch);
-    assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::GpuRelease)
-            .is_none()
-    );
+    assert!(session.deadline(TimerKind::GpuRelease).is_none());
     session.dispatch(PlatformEvent::PointerLeftNotch);
     assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
-    assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::GpuRelease)
-            .is_some()
-    );
+    assert!(session.deadline(TimerKind::GpuRelease).is_some());
     assert!(!session.platform().gpu_parked());
 }
 
@@ -257,11 +221,10 @@ fn a_released_warm_reveal_primes_the_expanded_canvas_before_the_prewarm() {
         NotchConfig::default(),
         FakePlatform::new(vec![macbook_display()]),
     );
-    let released = session
-        .platform_mut()
-        .fire_timer(TimerKind::GpuRelease)
-        .expect("release fires");
-    session.dispatch(released);
+    assert!(
+        session.fire_deadline(TimerKind::GpuRelease),
+        "release fires"
+    );
     assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
     assert!(session.platform().gpu_parked());
     session.platform_mut().clear_commands();
@@ -294,11 +257,10 @@ fn a_brief_brush_after_the_release_keeps_the_three_second_grace_then_releases_ag
         NotchConfig::default(),
         FakePlatform::new(vec![macbook_display()]),
     );
-    let release = session
-        .platform_mut()
-        .fire_timer(TimerKind::GpuRelease)
-        .expect("first release");
-    session.dispatch(release);
+    assert!(
+        session.fire_deadline(TimerKind::GpuRelease),
+        "first release"
+    );
     assert!(session.platform().gpu_parked());
 
     // The brush prewarms a fresh surface, leaves before the hover delay, and re-arms the
@@ -308,20 +270,14 @@ fn a_brief_brush_after_the_release_keeps_the_three_second_grace_then_releases_ag
     assert!(session.platform().surface_warm());
     session.dispatch(PlatformEvent::PointerLeftNotch);
     assert!(!session.platform().gpu_parked());
-    let fired = session
-        .platform_mut()
-        .fire_timer(TimerKind::GpuRelease)
-        .expect("grace re-armed");
-    session.dispatch(fired);
+    assert!(
+        session.fire_deadline(TimerKind::GpuRelease),
+        "grace re-armed"
+    );
     assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
     assert!(session.platform().gpu_parked());
     assert!(!session.platform().surface_warm());
-    assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::GpuRelease)
-            .is_none()
-    );
+    assert!(session.deadline(TimerKind::GpuRelease).is_none());
 }
 
 #[test]
@@ -335,10 +291,7 @@ fn drag_in_and_compact_media_cancel_the_release() {
     session.dispatch(PlatformEvent::DragEnteredNotch);
     assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
     assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::GpuRelease)
-            .is_none(),
+        session.deadline(TimerKind::GpuRelease).is_none(),
         "a file drag opens the Shelf and must keep the surface"
     );
     assert!(!session.platform().gpu_parked());
@@ -352,22 +305,12 @@ fn drag_in_and_compact_media_cancel_the_release() {
     // surface, so the release is cancelled.
     session.dispatch(PlatformEvent::MediaPlaybackUpdated(sample_track()));
     assert_eq!(session.machine().phase(), NotchPhase::CompactPill);
-    assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::GpuRelease)
-            .is_none()
-    );
+    assert!(session.deadline(TimerKind::GpuRelease).is_none());
 
     // Playback stops, the pill becomes dormant again, and the release is armed afresh.
     session.dispatch(PlatformEvent::MediaPlaybackCleared);
     assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
-    assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::GpuRelease)
-            .is_some()
-    );
+    assert!(session.deadline(TimerKind::GpuRelease).is_some());
 }
 
 // REG-021, REG-022: see docs/regressions.md
@@ -417,12 +360,7 @@ fn force_deep_dormant_cancels_the_short_release() {
     );
     session.dispatch(PlatformEvent::ForceDeepDormant);
     assert_eq!(session.machine().phase(), NotchPhase::DeepDormant);
-    assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::GpuRelease)
-            .is_none()
-    );
+    assert!(session.deadline(TimerKind::GpuRelease).is_none());
     assert!(!session.machine().has_pending_timers());
 }
 
@@ -435,16 +373,15 @@ fn deep_dormant_timer_parks_gpu_and_trims_caches_with_zero_remaining_timers() {
     let mut session = NotchSession::start(config, FakePlatform::new(vec![macbook_display()]));
     session.platform_mut().clear_commands();
 
-    let fired = session
-        .platform_mut()
-        .fire_timer(TimerKind::DeepDormant)
-        .expect("pending deep-dormant timer fires");
-    session.dispatch(fired);
+    assert!(
+        session.fire_deadline(TimerKind::DeepDormant),
+        "pending deep-dormant timer fires"
+    );
 
     assert_eq!(session.machine().phase(), NotchPhase::DeepDormant);
     assert!(session.machine().is_dormant());
     assert!(!session.machine().has_pending_timers());
-    assert!(session.platform().pending_timers().is_empty());
+    assert!(session.machine().deadlines().is_empty());
     assert!(session.platform().gpu_parked());
     assert!(!session.platform().overlay_visible());
     assert!(session.platform().passive_edge_monitor_enabled());
@@ -474,64 +411,49 @@ fn hovering_from_warm_dormant_cancels_deep_dormant_fences_stale_attempts_and_rea
         hover_wake_in_fullscreen: true,
     };
     let mut session = NotchSession::start(config, FakePlatform::new(vec![macbook_display()]));
-    let (stale_deep_attempt, _) = session
-        .platform()
-        .pending_timer(TimerKind::DeepDormant)
-        .expect("initial deep-dormant timer");
+    let stale_deep_deadline = session
+        .deadline(TimerKind::DeepDormant)
+        .expect("initial deep-dormant deadline");
     session.platform_mut().clear_commands();
 
     // Pointer enters top-edge notch: cancels DeepDormant and schedules HoverEnter.
     session.dispatch(PlatformEvent::PointerEnteredNotch);
     assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
     assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::DeepDormant)
-            .is_none(),
+        session.deadline(TimerKind::DeepDormant).is_none(),
         "DeepDormant must be cancelled while hovering"
     );
-    let (stale_hover_attempt, hover_delay) = session
-        .platform()
-        .pending_timer(TimerKind::HoverEnter)
-        .expect("hover-enter timer scheduled");
-    assert_eq!(hover_delay, Duration::from_millis(220));
-
-    // Stale DeepDormant completion arriving late must be ignored.
-    session.dispatch(PlatformEvent::TimerFired {
-        kind: TimerKind::DeepDormant,
-        attempt: stale_deep_attempt,
-    });
-    assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
-    assert!(!session.platform().gpu_parked());
-
-    // Pointer leaves early -> cancels HoverEnter and re-arms a fresh DeepDormant attempt.
-    session.dispatch(PlatformEvent::PointerLeftNotch);
-    assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::HoverEnter)
-            .is_none()
+    let stale_hover_deadline = session
+        .deadline(TimerKind::HoverEnter)
+        .expect("hover-enter deadline scheduled");
+    assert_eq!(
+        session.deadline_delay(TimerKind::HoverEnter),
+        Some(Duration::from_millis(220))
     );
-    let (fresh_deep_attempt, _) = session
-        .platform()
-        .pending_timer(TimerKind::DeepDormant)
-        .expect("DeepDormant re-armed on early leave");
-    assert_ne!(stale_deep_attempt, fresh_deep_attempt);
 
-    // Late stale HoverEnter must be fenced.
-    session.dispatch(PlatformEvent::TimerFired {
-        kind: TimerKind::HoverEnter,
-        attempt: stale_hover_attempt,
-    });
+    // Advance partway through the hover delay, then leave: HoverEnter is cancelled and the
+    // fresh DeepDormant deadline moves later than the stale one.
+    session.advance(Duration::from_millis(50));
+    session.dispatch(PlatformEvent::PointerLeftNotch);
+    assert!(session.deadline(TimerKind::HoverEnter).is_none());
+    let fresh_deep_deadline = session
+        .deadline(TimerKind::DeepDormant)
+        .expect("DeepDormant re-armed on early leave");
+    assert_ne!(stale_deep_deadline, fresh_deep_deadline);
+
+    // Polling at the cancelled hover deadline and the replaced DeepDormant deadline must be
+    // inert: neither can reveal or park the notch early.
+    session.advance_to(stale_hover_deadline);
+    assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
+    session.advance_to(stale_deep_deadline);
     assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
 
     // Re-entering and letting the fresh HoverEnter timer fire reveals ExpandedNotch.
     session.dispatch(PlatformEvent::PointerEnteredNotch);
-    let fired = session
-        .platform_mut()
-        .fire_timer(TimerKind::HoverEnter)
-        .expect("hover-enter timer fires");
-    session.dispatch(fired);
+    assert!(
+        session.fire_deadline(TimerKind::HoverEnter),
+        "hover-enter timer fires"
+    );
 
     assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
     assert_eq!(session.machine().dimensions(), NotchDimensions::expanded());
@@ -549,7 +471,7 @@ fn hovering_from_warm_dormant_cancels_deep_dormant_fences_stale_attempts_and_rea
             .contains(&PlatformCommand::RequestOverlayKeys),
         "hovering the notch must never take the keyboard from the frontmost app"
     );
-    assert!(session.platform().pending_timers().is_empty());
+    assert!(session.machine().deadlines().is_empty());
 }
 
 #[test]
@@ -629,11 +551,10 @@ fn collapsing_the_notch_releases_the_keys() {
 
     // Deep Dormant/Park is also a release point.
     session.platform_mut().clear_commands();
-    let deep = session
-        .platform_mut()
-        .fire_timer(TimerKind::DeepDormant)
-        .expect("deep-dormant timer fires");
-    session.dispatch(deep);
+    assert!(
+        session.fire_deadline(TimerKind::DeepDormant),
+        "deep-dormant timer fires"
+    );
     assert_eq!(session.machine().phase(), NotchPhase::DeepDormant);
     assert!(
         session
@@ -680,11 +601,10 @@ fn hovering_from_deep_dormant_prewarms_then_parks_on_brief_brush_and_wakes_after
         hover_wake_in_fullscreen: true,
     };
     let mut session = NotchSession::start(config, FakePlatform::new(vec![macbook_display()]));
-    let deep = session
-        .platform_mut()
-        .fire_timer(TimerKind::DeepDormant)
-        .expect("enter deep dormant");
-    session.dispatch(deep);
+    assert!(
+        session.fire_deadline(TimerKind::DeepDormant),
+        "enter deep dormant"
+    );
     assert_eq!(session.machine().phase(), NotchPhase::DeepDormant);
     session.platform_mut().clear_commands();
 
@@ -705,15 +625,14 @@ fn hovering_from_deep_dormant_prewarms_then_parks_on_brief_brush_and_wakes_after
     assert_eq!(session.machine().phase(), NotchPhase::DeepDormant);
     assert!(!session.platform().surface_warm());
     assert!(session.platform().gpu_parked());
-    assert!(session.platform().pending_timers().is_empty());
+    assert!(session.machine().deadlines().is_empty());
 
     // Sustained hover wakes cleanly from DeepDormant to ExpandedNotch.
     session.dispatch(PlatformEvent::PointerEnteredNotch);
-    let hover = session
-        .platform_mut()
-        .fire_timer(TimerKind::HoverEnter)
-        .expect("hover timer fires");
-    session.dispatch(hover);
+    assert!(
+        session.fire_deadline(TimerKind::HoverEnter),
+        "hover timer fires"
+    );
 
     assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
     assert!(session.platform().overlay_visible());
@@ -735,11 +654,10 @@ fn file_drag_entry_wakes_immediately_onto_shelf_from_warm_or_deep_dormant_and_bl
         hover_wake_in_fullscreen: true,
     };
     let mut session = NotchSession::start(config, FakePlatform::new(vec![macbook_display()]));
-    let deep = session
-        .platform_mut()
-        .fire_timer(TimerKind::DeepDormant)
-        .expect("enter deep dormant");
-    session.dispatch(deep);
+    assert!(
+        session.fire_deadline(TimerKind::DeepDormant),
+        "enter deep dormant"
+    );
     session.platform_mut().clear_commands();
 
     // Dragging a file into the top edge wakes with zero hover delay straight onto Shelf.
@@ -748,29 +666,23 @@ fn file_drag_entry_wakes_immediately_onto_shelf_from_warm_or_deep_dormant_and_bl
     assert_eq!(session.machine().active_tab(), NotchTab::Shelf);
     assert!(session.platform().overlay_visible());
     assert!(!session.platform().gpu_parked());
-    assert!(session.platform().pending_timers().is_empty());
+    assert!(session.machine().deadlines().is_empty());
 
     // Pointer leaving while drag is still active does not start collapse timer.
     session.dispatch(PlatformEvent::PointerLeftNotch);
     assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
-    assert!(session.platform().pending_timers().is_empty());
+    assert!(session.machine().deadlines().is_empty());
 
     // Once drag ends/leaves (and pointer is outside), leave grace collapses back to WarmDormant.
     session.dispatch(PlatformEvent::DragLeftNotch);
-    let leave = session
-        .platform_mut()
-        .fire_timer(TimerKind::HoverLeave)
-        .expect("hover-leave timer scheduled after drag ends");
-    session.dispatch(leave);
+    assert!(
+        session.fire_deadline(TimerKind::HoverLeave),
+        "hover-leave timer scheduled after drag ends"
+    );
     assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
     assert!(!session.platform().overlay_visible());
     assert!(session.platform().passive_edge_monitor_enabled());
-    assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::DeepDormant)
-            .is_some()
-    );
+    assert!(session.deadline(TimerKind::DeepDormant).is_some());
 }
 
 #[test]
@@ -785,11 +697,10 @@ fn media_and_battery_live_activities_wake_to_compact_pill_and_return_to_warm_dor
         },
         FakePlatform::new(vec![macbook_display()]),
     );
-    let deep = session
-        .platform_mut()
-        .fire_timer(TimerKind::DeepDormant)
-        .expect("enter deep dormant");
-    session.dispatch(deep);
+    assert!(
+        session.fire_deadline(TimerKind::DeepDormant),
+        "enter deep dormant"
+    );
     assert_eq!(session.machine().phase(), NotchPhase::DeepDormant);
     session.platform_mut().clear_commands();
 
@@ -802,7 +713,7 @@ fn media_and_battery_live_activities_wake_to_compact_pill_and_return_to_warm_dor
         session.platform().overlay_size(),
         Some(NotchDimensions::compact_pill_canvas_size())
     );
-    assert!(session.platform().pending_timers().is_empty());
+    assert!(session.machine().deadlines().is_empty());
 
     // Hovering CompactPill expands to ExpandedNotch; leaving collapses back to CompactPill.
     session.dispatch(PlatformEvent::PointerEnteredNotch);
@@ -820,12 +731,7 @@ fn media_and_battery_live_activities_wake_to_compact_pill_and_return_to_warm_dor
     assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
     assert!(!session.platform().overlay_visible());
     assert!(session.platform().passive_edge_monitor_enabled());
-    assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::DeepDormant)
-            .is_some()
-    );
+    assert!(session.deadline(TimerKind::DeepDormant).is_some());
 }
 
 #[test]
@@ -848,32 +754,17 @@ fn close_fence_blocks_auto_collapse_until_released_and_escape_or_toggle_still_di
     session.dispatch(PlatformEvent::SetCloseFence { fenced: true });
     session.dispatch(PlatformEvent::PointerLeftNotch);
     assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
-    assert!(session.platform().pending_timers().is_empty());
+    assert!(session.machine().deadlines().is_empty());
 
     // Releasing the close fence while pointer is outside resumes leave grace delay.
     session.dispatch(PlatformEvent::SetCloseFence { fenced: false });
-    assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::HoverLeave)
-            .is_some()
-    );
+    assert!(session.deadline(TimerKind::HoverLeave).is_some());
 
     // Pressing Escape collapses immediately to WarmDormant and cancels HoverLeave.
     session.dispatch(PlatformEvent::EscapePressed);
     assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
-    assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::HoverLeave)
-            .is_none()
-    );
-    assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::DeepDormant)
-            .is_some()
-    );
+    assert!(session.deadline(TimerKind::HoverLeave).is_none());
+    assert!(session.deadline(TimerKind::DeepDormant).is_some());
 }
 
 #[test]
@@ -892,7 +783,7 @@ fn force_deep_dormant_immediately_parks_gpu_trims_caches_and_zero_timeout_skips_
     assert_eq!(session.machine().phase(), NotchPhase::DeepDormant);
     assert!(session.platform().gpu_parked());
     assert_eq!(session.platform().cache_trim_count(), 1);
-    assert!(session.platform().pending_timers().is_empty());
+    assert!(session.machine().deadlines().is_empty());
 
     // Wake via click, then invoke ForceDeepDormant -> immediately parks and trims again.
     session.dispatch(PlatformEvent::NotchClicked);
@@ -901,7 +792,7 @@ fn force_deep_dormant_immediately_parks_gpu_trims_caches_and_zero_timeout_skips_
     assert_eq!(session.machine().phase(), NotchPhase::DeepDormant);
     assert!(session.platform().gpu_parked());
     assert_eq!(session.platform().cache_trim_count(), 2);
-    assert!(session.platform().pending_timers().is_empty());
+    assert!(session.machine().deadlines().is_empty());
 
     // Duplicate ForceDeepDormant remains DeepDormant and still performs cache trim idempotently.
     session.dispatch(PlatformEvent::ForceDeepDormant);
@@ -939,28 +830,39 @@ fn updating_deep_dormant_timeout_reschedules_or_immediately_parks_when_warm_dorm
         },
         FakePlatform::new(vec![macbook_display()]),
     );
-    let (old_attempt, _) = session
-        .platform()
-        .pending_timer(TimerKind::DeepDormant)
-        .expect("initial 60s timer");
+    let old_deadline = session
+        .deadline(TimerKind::DeepDormant)
+        .expect("initial 60s deadline");
+
+    session.update_config(NotchConfig {
+        deep_dormant_timeout: Duration::from_secs(120),
+        ..NotchConfig::default()
+    });
+    let extended_deadline = session
+        .deadline(TimerKind::DeepDormant)
+        .expect("rescheduled 120s deadline");
+    assert_ne!(old_deadline, extended_deadline);
+    assert_eq!(
+        session.deadline_delay(TimerKind::DeepDormant),
+        Some(Duration::from_secs(120))
+    );
+
+    // Polling at the replaced 60s deadline must not park the warm shell.
+    session.advance_to(old_deadline);
+    assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
 
     session.update_config(NotchConfig {
         deep_dormant_timeout: Duration::from_secs(15),
         ..NotchConfig::default()
     });
-    let (new_attempt, delay) = session
-        .platform()
-        .pending_timer(TimerKind::DeepDormant)
-        .expect("rescheduled 15s timer");
-    assert_ne!(old_attempt, new_attempt);
-    assert_eq!(delay, Duration::from_secs(15));
-
-    // Stale 60s attempt must be fenced.
-    session.dispatch(PlatformEvent::TimerFired {
-        kind: TimerKind::DeepDormant,
-        attempt: old_attempt,
-    });
-    assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
+    let shortened_deadline = session
+        .deadline(TimerKind::DeepDormant)
+        .expect("rescheduled 15s deadline");
+    assert_ne!(extended_deadline, shortened_deadline);
+    assert_eq!(
+        session.deadline_delay(TimerKind::DeepDormant),
+        Some(Duration::from_secs(15))
+    );
 
     // Updating timeout to zero immediately parks GPU surface.
     session.update_config(NotchConfig {
@@ -969,7 +871,7 @@ fn updating_deep_dormant_timeout_reschedules_or_immediately_parks_when_warm_dorm
     });
     assert_eq!(session.machine().phase(), NotchPhase::DeepDormant);
     assert!(session.platform().gpu_parked());
-    assert!(session.platform().pending_timers().is_empty());
+    assert!(session.machine().deadlines().is_empty());
 }
 
 #[test]
@@ -998,63 +900,61 @@ fn walk_notch_machine(mut seed: u64) {
 
     for step in 0..2_000 {
         let choice = next_u32() % 15;
-        let event = match choice {
-            0 => PlatformEvent::PointerEnteredNotch,
-            1 => PlatformEvent::PointerLeftNotch,
-            2 => PlatformEvent::DragEnteredNotch,
-            3 => PlatformEvent::DragLeftNotch,
-            4 => PlatformEvent::NotchClicked,
-            5 => PlatformEvent::ToggleNotch,
-            6 => PlatformEvent::EscapePressed,
-            7 => PlatformEvent::MediaActivityChanged { active: true },
-            8 => PlatformEvent::MediaActivityChanged { active: false },
-            9 => PlatformEvent::BatteryAlertChanged { active: true },
-            10 => PlatformEvent::BatteryAlertChanged { active: false },
-            11 => PlatformEvent::SetCloseFence { fenced: true },
-            12 => PlatformEvent::SetCloseFence { fenced: false },
-            13 => PlatformEvent::ForceDeepDormant,
+        let event: Option<PlatformEvent> = match choice {
+            0 => Some(PlatformEvent::PointerEnteredNotch),
+            1 => Some(PlatformEvent::PointerLeftNotch),
+            2 => Some(PlatformEvent::DragEnteredNotch),
+            3 => Some(PlatformEvent::DragLeftNotch),
+            4 => Some(PlatformEvent::NotchClicked),
+            5 => Some(PlatformEvent::ToggleNotch),
+            6 => Some(PlatformEvent::EscapePressed),
+            7 => Some(PlatformEvent::MediaActivityChanged { active: true }),
+            8 => Some(PlatformEvent::MediaActivityChanged { active: false }),
+            9 => Some(PlatformEvent::BatteryAlertChanged { active: true }),
+            10 => Some(PlatformEvent::BatteryAlertChanged { active: false }),
+            11 => Some(PlatformEvent::SetCloseFence { fenced: true }),
+            12 => Some(PlatformEvent::SetCloseFence { fenced: false }),
+            13 => Some(PlatformEvent::ForceDeepDormant),
             _ => {
-                // Fire either an active timer or a stale/synthetic attempt. A synthetic attempt
-                // must never equal the one the platform is holding (see
-                // `common::stale_timer_event`).
+                // Fire one of the transition deadlines; when none is armed, poll at a random
+                // later instant to exercise stale-instant wakeups.
                 let kinds = [
                     TimerKind::HoverEnter,
                     TimerKind::HoverLeave,
                     TimerKind::DeepDormant,
                 ];
                 let kind = kinds[(next_u32() as usize) % kinds.len()];
-                if (next_u32() & 1) == 0 {
-                    if let Some(ev) = session.platform_mut().fire_timer(kind) {
-                        ev
-                    } else {
-                        common::stale_timer_event(session.platform(), kind, next_u32() % 5)
-                    }
-                } else {
-                    common::stale_timer_event(session.platform(), kind, next_u32() % 5)
+                if !session.fire_deadline(kind) {
+                    let extra = Duration::from_millis(u64::from(next_u32() % 500));
+                    session.advance(extra);
                 }
+                None
             }
         };
 
-        session.dispatch(event.clone());
+        let event_label = format!("{event:?}");
+        if let Some(event) = event {
+            session.dispatch(event);
+        }
 
         let m = session.machine();
         let p = session.platform();
         assert_eq!(
             p.overlay_visible(),
             m.is_visible(),
-            "step {step} ({event:?}): overlay_visible mismatch in {:?}",
+            "step {step} ({event_label}): overlay_visible mismatch in {:?}",
             m.phase()
         );
         assert_eq!(
             p.gpu_parked(),
             m.is_deep_dormant() && !p.surface_warm(),
-            "step {step} ({event:?}): parking must match DeepDormant or an in-flight prewarm in {:?}",
+            "step {step} ({event_label}): parking must match DeepDormant or an in-flight prewarm in {:?}",
             m.phase()
         );
         assert_eq!(
             p.passive_edge_monitor_enabled(),
             m.is_dormant() || m.is_compact_pill(),
-            "step {step} ({event:?}): passive monitor mismatch in {:?}",
+            "step {step} ({event_label}): passive monitor mismatch in {:?}",
             m.phase()
         );
         assert_eq!(
@@ -1070,27 +970,27 @@ fn walk_notch_machine(mut seed: u64) {
             } else {
                 OverlayInputMode::None
             },
-            "step {step} ({event:?}): overlay input mismatch in {:?}",
+            "step {step} ({event_label}): overlay input mismatch in {:?}",
             m.phase()
         );
 
         match m.phase() {
             NotchPhase::WarmDormant => {
-                assert!(p.pending_timer(TimerKind::HoverLeave).is_none());
+                assert!(m.deadline(TimerKind::HoverLeave).is_none());
                 assert!(!m.has_live_activity());
             }
             NotchPhase::DeepDormant => {
-                assert!(p.pending_timer(TimerKind::HoverLeave).is_none());
-                assert!(p.pending_timer(TimerKind::DeepDormant).is_none());
+                assert!(m.deadline(TimerKind::HoverLeave).is_none());
+                assert!(m.deadline(TimerKind::DeepDormant).is_none());
             }
             NotchPhase::CompactPill => {
                 assert!(m.has_live_activity());
-                assert!(p.pending_timer(TimerKind::HoverLeave).is_none());
-                assert!(p.pending_timer(TimerKind::DeepDormant).is_none());
+                assert!(m.deadline(TimerKind::HoverLeave).is_none());
+                assert!(m.deadline(TimerKind::DeepDormant).is_none());
             }
             NotchPhase::ExpandedNotch => {
-                assert!(p.pending_timer(TimerKind::HoverEnter).is_none());
-                assert!(p.pending_timer(TimerKind::DeepDormant).is_none());
+                assert!(m.deadline(TimerKind::HoverEnter).is_none());
+                assert!(m.deadline(TimerKind::DeepDormant).is_none());
             }
         }
     }
@@ -1116,17 +1016,13 @@ fn compact_pill_armed_with_pointer_inside_arms_hover_and_regions() {
         OverlayInputMode::Regions
     );
     assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::HoverEnter)
-            .is_some(),
+        session.deadline(TimerKind::HoverEnter).is_some(),
         "a stationary wing hover must arm the normal reveal delay"
     );
-    let fired = session
-        .platform_mut()
-        .fire_timer(TimerKind::HoverEnter)
-        .expect("hover delay fires");
-    session.dispatch(fired);
+    assert!(
+        session.fire_deadline(TimerKind::HoverEnter),
+        "hover delay fires"
+    );
     assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
 }
 
@@ -1153,10 +1049,7 @@ fn opening_settings_releases_the_idle_overlay_and_suspends_the_hover_wake() {
         "the idle notch must give its Rune device back while Settings is open"
     );
     assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::GpuRelease)
-            .is_none(),
+        session.deadline(TimerKind::GpuRelease).is_none(),
         "the device is already released; a later release timer would be stale"
     );
 }
@@ -1258,16 +1151,14 @@ fn preview_reveals_then_collapses_on_its_timer_and_every_user_action_cancels_it(
 
     session.dispatch(PlatformEvent::PreviewNotch { duration_ms: 1000 });
     assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
-    let (_, delay) = session
-        .platform()
-        .pending_timer(TimerKind::PreviewToggle)
+    let delay = session
+        .deadline_delay(TimerKind::PreviewToggle)
         .expect("preview must arm one auto-collapse timer");
     assert_eq!(delay, Duration::from_secs(1));
-    let fired = session
-        .platform_mut()
-        .fire_timer(TimerKind::PreviewToggle)
-        .expect("preview timer");
-    session.dispatch(fired);
+    assert!(
+        session.fire_deadline(TimerKind::PreviewToggle),
+        "preview timer"
+    );
     assert_eq!(
         session.machine().phase(),
         NotchPhase::WarmDormant,
@@ -1278,10 +1169,7 @@ fn preview_reveals_then_collapses_on_its_timer_and_every_user_action_cancels_it(
     session.dispatch(PlatformEvent::PreviewNotch { duration_ms: 1000 });
     session.dispatch(PlatformEvent::PointerEnteredNotch);
     assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::PreviewToggle)
-            .is_none(),
+        session.deadline(TimerKind::PreviewToggle).is_none(),
         "hover must cancel the preview auto-collapse"
     );
     assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
@@ -1291,11 +1179,8 @@ fn preview_reveals_then_collapses_on_its_timer_and_every_user_action_cancels_it(
     session.dispatch(PlatformEvent::ToggleNotch);
     assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
     assert!(
-        session
-            .platform_mut()
-            .fire_timer(TimerKind::PreviewToggle)
-            .is_none(),
-        "a cancelled preview timer must not survive a user toggle"
+        !session.fire_deadline(TimerKind::PreviewToggle),
+        "a cancelled preview deadline must not survive a user toggle"
     );
 
     // Closing Settings ends the preview through the ordinary collapse path, so the notch is
@@ -1305,10 +1190,7 @@ fn preview_reveals_then_collapses_on_its_timer_and_every_user_action_cancels_it(
     assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
     session.dispatch(PlatformEvent::SettingsClosed);
     assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::PreviewToggle)
-            .is_none(),
+        session.deadline(TimerKind::PreviewToggle).is_none(),
         "closing Settings must cancel the preview auto-collapse"
     );
     assert_eq!(
@@ -1432,11 +1314,8 @@ fn overlay_focus_loss_while_expanded_requests_pointer_resync_and_stays_open_when
     // Host sees cursor still over Now and re-delivers hover entry, canceling HoverLeave.
     session.dispatch(PlatformEvent::PointerEnteredNotch);
     assert!(
-        session
-            .platform_mut()
-            .fire_timer(TimerKind::HoverLeave)
-            .is_none(),
-        "re-synced pointer entry must cancel the pending HoverLeave timer"
+        !session.fire_deadline(TimerKind::HoverLeave),
+        "re-synced pointer entry must cancel the pending HoverLeave deadline"
     );
     assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
     assert_eq!(session.machine().active_tab(), NotchTab::Home);

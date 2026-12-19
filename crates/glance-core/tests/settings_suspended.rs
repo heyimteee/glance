@@ -64,7 +64,7 @@ fn settings_open_close_while_display_suspended_keeps_deep_released_and_quiet() {
     assert!(session.machine().is_gpu_released());
     assert!(session.platform().gpu_parked());
     assert!(!session.platform().passive_edge_monitor_enabled());
-    assert!(session.platform().pending_timers().is_empty());
+    assert!(session.machine().deadlines().is_empty());
 
     session.platform_mut().clear_commands();
     session.dispatch(PlatformEvent::SettingsOpened);
@@ -85,7 +85,7 @@ fn settings_open_close_while_display_suspended_keeps_deep_released_and_quiet() {
     );
     assert!(session.platform().gpu_parked());
     assert!(!session.platform().passive_edge_monitor_enabled());
-    assert!(session.platform().pending_timers().is_empty());
+    assert!(session.machine().deadlines().is_empty());
 
     session.dispatch(PlatformEvent::SettingsClosed);
 
@@ -106,7 +106,7 @@ fn settings_open_close_while_display_suspended_keeps_deep_released_and_quiet() {
         "closing Settings while suspended must not re-arm the passive edge monitor"
     );
     assert!(
-        session.platform().pending_timers().is_empty(),
+        session.machine().deadlines().is_empty(),
         "closing Settings while suspended must leave zero timers"
     );
 
@@ -151,28 +151,18 @@ fn settings_open_close_while_display_suspended_keeps_deep_released_and_quiet() {
         pointer_inside: true,
     });
     assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::SyntheticHoverEnter)
-            .is_some(),
+        session.deadline(TimerKind::SyntheticHoverEnter).is_some(),
         "the parked-cursor wake is live again after reconnect"
     );
-    let synthetic = session
-        .platform_mut()
-        .fire_timer(TimerKind::SyntheticHoverEnter)
-        .expect("synthetic entry fires");
-    session.dispatch(synthetic);
     assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::HoverEnter)
-            .is_some()
+        session.fire_deadline(TimerKind::SyntheticHoverEnter),
+        "synthetic entry fires"
     );
-    let hover = session
-        .platform_mut()
-        .fire_timer(TimerKind::HoverEnter)
-        .expect("hover delay fires");
-    session.dispatch(hover);
+    assert!(session.deadline(TimerKind::HoverEnter).is_some());
+    assert!(
+        session.fire_deadline(TimerKind::HoverEnter),
+        "hover delay fires"
+    );
     assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
     assert!(!session.machine().is_gpu_released());
 }

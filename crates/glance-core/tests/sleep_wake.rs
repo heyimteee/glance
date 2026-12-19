@@ -176,16 +176,10 @@ fn resync_wake_emits_calendar_refresh_media_probe_and_display_reconciliation() {
     });
     assert!(
         session
-            .platform()
-            .pending_timer(TimerKind::CalendarMidnightRollover)
+            .deadline(TimerKind::CalendarMidnightRollover)
             .is_some()
     );
-    assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::DeepDormant)
-            .is_some()
-    );
+    assert!(session.deadline(TimerKind::DeepDormant).is_some());
     session.platform_mut().clear_commands();
 
     session.resync(ResyncReason::Wake);
@@ -214,9 +208,9 @@ fn resync_wake_emits_calendar_refresh_media_probe_and_display_reconciliation() {
     assert_eq!(session.platform().display_reconcile_requests(), 1);
     assert_eq!(session.machine().phase(), NotchPhase::DeepDormant);
     assert!(
-        session.platform().pending_timers().is_empty(),
+        session.machine().deadlines().is_empty(),
         "zero overdue deadlines may remain after resync(Wake): {:?}",
-        session.platform().pending_timers()
+        session.machine().deadlines()
     );
     assert!(!session.machine().has_pending_timers());
     assert_surface_consistent(&session);
@@ -257,49 +251,33 @@ fn overdue_hover_collapse_preview_and_transient_notices_are_reconciled_on_wake()
     session.dispatch(PlatformEvent::NotchClicked);
     session.dispatch(PlatformEvent::PointerEnteredNotch);
     session.dispatch(PlatformEvent::PointerLeftNotch);
-    let stale_leave_attempt = session
-        .platform()
-        .pending_timer(TimerKind::HoverLeave)
-        .expect("HoverLeave timer armed")
-        .0;
+    let stale_leave_due = session
+        .deadline(TimerKind::HoverLeave)
+        .expect("HoverLeave timer armed");
     session.dispatch(PlatformEvent::BatteryUpdated(Some(BatterySnapshot::new(
         70, true, false, false, None,
     ))));
     session.dispatch(PlatformEvent::BatteryUpdated(Some(BatterySnapshot::new(
         70, false, false, false, None,
     ))));
-    assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::BatteryAlertDismiss)
-            .is_some()
-    );
+    assert!(session.deadline(TimerKind::BatteryAlertDismiss).is_some());
     session.platform_mut().clear_commands();
 
     session.resync(ResyncReason::Wake);
 
     assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
     assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::HoverLeave)
-            .is_none(),
+        session.deadline(TimerKind::HoverLeave).is_none(),
         "stale HoverLeave must be cleared"
     );
     assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::BatteryAlertDismiss)
-            .is_none(),
+        session.deadline(TimerKind::BatteryAlertDismiss).is_none(),
         "transient BatteryAlertDismiss must be cleared"
     );
     assert!(session.machine().battery().active_alert().is_none());
-    // Any late delivery of the pre-wake attempt token must be ignored by the attempt fence.
+    // A wake at the pre-wake deadline must not fire the cancelled deadline.
     session.platform_mut().clear_commands();
-    session.dispatch(PlatformEvent::TimerFired {
-        kind: TimerKind::HoverLeave,
-        attempt: stale_leave_attempt,
-    });
+    session.advance_to(stale_leave_due);
     assert!(session.platform().commands().is_empty());
     assert_surface_consistent(&session);
 
@@ -316,33 +294,21 @@ fn overdue_hover_collapse_preview_and_transient_notices_are_reconciled_on_wake()
     )));
     assert!(
         paused_session
-            .platform()
-            .pending_timer(TimerKind::MediaPauseIdleGrace)
+            .deadline(TimerKind::MediaPauseIdleGrace)
             .is_some()
     );
     paused_session.dispatch(PlatformEvent::PreviewNotch { duration_ms: 800 });
-    assert!(
-        paused_session
-            .platform()
-            .pending_timer(TimerKind::PreviewToggle)
-            .is_some()
-    );
+    assert!(paused_session.deadline(TimerKind::PreviewToggle).is_some());
     paused_session.platform_mut().clear_commands();
 
     paused_session.resync(ResyncReason::Wake);
 
     assert!(
         paused_session
-            .platform()
-            .pending_timer(TimerKind::MediaPauseIdleGrace)
+            .deadline(TimerKind::MediaPauseIdleGrace)
             .is_none()
     );
-    assert!(
-        paused_session
-            .platform()
-            .pending_timer(TimerKind::PreviewToggle)
-            .is_none()
-    );
+    assert!(paused_session.deadline(TimerKind::PreviewToggle).is_none());
     assert!(!paused_session.machine().is_media_active());
     assert_eq!(paused_session.machine().phase(), NotchPhase::WarmDormant);
     assert_surface_consistent(&paused_session);
@@ -364,16 +330,14 @@ fn overnight_midnight_and_week_boundary_across_sleep_refreshes_calendar_day_clea
     assert_eq!(session.machine().calendar().selected_day(), 6);
     assert!(
         session
-            .platform()
-            .pending_timer(TimerKind::CalendarMidnightRollover)
+            .deadline(TimerKind::CalendarMidnightRollover)
             .is_some()
     );
 
     session.dispatch(PlatformEvent::SystemWillSleep { now: 100.0 });
     assert!(
         session
-            .platform()
-            .pending_timer(TimerKind::CalendarMidnightRollover)
+            .deadline(TimerKind::CalendarMidnightRollover)
             .is_none(),
         "sleep must cancel stale midnight timer"
     );
@@ -394,7 +358,7 @@ fn overnight_midnight_and_week_boundary_across_sleep_refreshes_calendar_day_clea
         "wake across midnight must request Today's week"
     );
     assert_eq!(session.machine().phase(), NotchPhase::DeepDormant);
-    assert!(session.platform().pending_timers().is_empty());
+    assert!(session.machine().deadlines().is_empty());
 
     // Platform delivers the fresh week 2 snapshot; Calendar must accept it even though week 1
     // had been pinned before sleep, advance selected_day to Monday (0), and arm a fresh timer.
@@ -412,9 +376,8 @@ fn overnight_midnight_and_week_boundary_across_sleep_refreshes_calendar_day_clea
             .week_start_epoch_secs(),
         week2_start
     );
-    let (_, next_midnight_delay) = session
-        .platform()
-        .pending_timer(TimerKind::CalendarMidnightRollover)
+    let next_midnight_delay = session
+        .deadline_delay(TimerKind::CalendarMidnightRollover)
         .expect("fresh midnight rollover timer armed");
     assert!(next_midnight_delay > Duration::ZERO);
 }
@@ -428,7 +391,7 @@ fn sleep_and_wake_preserve_retained_surface_consistency_across_all_phases() {
     );
     short_sleep.dispatch(PlatformEvent::SystemWillSleep { now: 50.0 });
     assert!(short_sleep.machine().is_system_asleep());
-    assert!(short_sleep.platform().pending_timers().is_empty());
+    assert!(short_sleep.machine().deadlines().is_empty());
     assert!(!short_sleep.platform().passive_edge_monitor_enabled());
     assert_surface_consistent(&short_sleep);
 
@@ -440,9 +403,8 @@ fn sleep_and_wake_preserve_retained_surface_consistency_across_all_phases() {
     assert_eq!(short_sleep.machine().phase(), NotchPhase::WarmDormant);
     assert!(short_sleep.platform().passive_edge_monitor_enabled());
     assert_surface_consistent(&short_sleep);
-    let (_, remaining) = short_sleep
-        .platform()
-        .pending_timer(TimerKind::DeepDormant)
+    let remaining = short_sleep
+        .deadline_delay(TimerKind::DeepDormant)
         .expect("remaining DeepDormant timer re-armed for future");
     assert_eq!(remaining, Duration::from_secs(50));
 
@@ -457,7 +419,7 @@ fn sleep_and_wake_preserve_retained_surface_consistency_across_all_phases() {
         wall_epoch_secs: 1_763_950_150,
     });
     assert_eq!(long_sleep.machine().phase(), NotchPhase::DeepDormant);
-    assert!(long_sleep.platform().pending_timers().is_empty());
+    assert!(long_sleep.machine().deadlines().is_empty());
     assert!(long_sleep.platform().passive_edge_monitor_enabled());
     assert_surface_consistent(&long_sleep);
 

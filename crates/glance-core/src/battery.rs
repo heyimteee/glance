@@ -2,14 +2,25 @@
 //!
 //! Tracks live battery telemetry streamed from macOS IOKit (`IOPSNotificationCreateRunLoopSource`)
 //! and `NSProcessInfoPowerStateDidChangeNotification` with zero polling timers, edge-triggered
-//! transient alerts (`PluggedIn`, `Unplugged`, `LowBattery`), and attempt-fenced dismissal.
+//! transient alerts (`PluggedIn`, `Unplugged`, `LowBattery`), and core-owned dismissal.
 
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::effect::{Attempt, Effects, Seq};
-use crate::platform::{PlatformCommand, TimerKind};
+/// Deadline action requested by a battery transition.
+///
+/// The battery state itself keeps no timer table; the core notch machine owns the single
+/// `BatteryAlertDismiss` deadline slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AlertDeadline {
+    /// Leave any existing dismissal deadline untouched.
+    Keep,
+    /// Arm or replace the dismissal deadline with this duration.
+    Arm(Duration),
+    /// Cancel any pending dismissal deadline.
+    Cancel,
+}
 
 /// Battery percentage threshold at or below which an unplugged Mac triggers a low-battery alert.
 pub const LOW_BATTERY_THRESHOLD_PCT: u8 = 20;
@@ -153,7 +164,7 @@ impl BatterySnapshot {
     }
 }
 
-/// Event-driven battery state machine with edge-triggered alerts and attempt-fenced dismissal.
+/// Event-driven battery state machine with edge-triggered alerts and core-owned dismissal.
 #[derive(Clone, Debug)]
 pub struct BatteryState {
     snapshot: Option<BatterySnapshot>,
@@ -161,8 +172,6 @@ pub struct BatteryState {
     low_battery_notified: bool,
     last_low_power_override: Option<bool>,
     alert_duration: Duration,
-    alert_seq: Seq,
-    pending_dismiss: Option<Attempt>,
     revision: u64,
 }
 
@@ -180,8 +189,6 @@ impl BatteryState {
             low_battery_notified: false,
             last_low_power_override: None,
             alert_duration,
-            alert_seq: Seq::default(),
-            pending_dismiss: None,
             revision: 0,
         }
     }
@@ -196,10 +203,6 @@ impl BatteryState {
 
     pub const fn has_active_alert(&self) -> bool {
         self.active_alert.is_some()
-    }
-
-    pub const fn has_pending_timer(&self) -> bool {
-        self.pending_dismiss.is_some()
     }
 
     pub const fn revision(&self) -> u64 {
@@ -220,8 +223,6 @@ impl BatteryState {
         self.active_alert = alert;
         self.low_battery_notified = self.snapshot.is_some_and(BatterySnapshot::is_low_battery);
         self.last_low_power_override = None;
-        self.pending_dismiss = None;
-        let _ = self.alert_seq.next();
         self.revision = self.revision.wrapping_add(1);
     }
 
@@ -229,8 +230,8 @@ impl BatteryState {
     ///
     /// - The very first `Some(snapshot)` seeds state silently without firing a startup alert.
     /// - Subsequent updates edge-trigger `PluggedIn`, `Unplugged`, or one-shot `LowBattery`
-    ///   alerts and schedule an attempt-fenced [`TimerKind::BatteryAlertDismiss`] timer.
-    pub(crate) fn on_updated(&mut self, next: Option<BatterySnapshot>) -> Effects<PlatformCommand> {
+    ///   alerts and report the shared dismissal deadline change for the caller to arm.
+    pub(crate) fn on_updated(&mut self, next: Option<BatterySnapshot>) -> AlertDeadline {
         let Some(raw_next) = next else {
             return self.clear_battery_source();
         };
@@ -244,12 +245,12 @@ impl BatteryState {
             self.snapshot = Some(normalized);
             self.low_battery_notified = normalized.is_low_battery();
             self.revision = self.revision.wrapping_add(1);
-            return Effects::none();
+            return AlertDeadline::Keep;
         };
 
         self.last_low_power_override = None;
         if prev == normalized {
-            return Effects::none();
+            return AlertDeadline::Keep;
         }
 
         self.snapshot = Some(normalized);
@@ -276,7 +277,7 @@ impl BatteryState {
         if let Some(kind) = triggered {
             self.activate_timed_alert(kind)
         } else {
-            Effects::none()
+            AlertDeadline::Keep
         }
     }
 
@@ -284,7 +285,7 @@ impl BatteryState {
     ///
     /// Updates the live battery accent and bumps `revision` without waking Dormant into
     /// a spurious plug/unplug alert.
-    pub(crate) fn on_low_power_mode_changed(&mut self, enabled: bool) -> Effects<PlatformCommand> {
+    pub(crate) fn on_low_power_mode_changed(&mut self, enabled: bool) {
         if let Some(mut snap) = self.snapshot {
             if snap.is_low_power != enabled {
                 snap.is_low_power = enabled;
@@ -294,74 +295,53 @@ impl BatteryState {
         } else {
             self.last_low_power_override = Some(enabled);
         }
-        Effects::none()
     }
 
-    /// Manual override hook preserving [`PlatformEvent::BatteryAlertChanged`] compatibility.
-    pub(crate) fn on_manual_alert_changed(&mut self, active: bool) -> Effects<PlatformCommand> {
+    /// Manual override hook preserving `PlatformEvent::BatteryAlertChanged` compatibility.
+    pub(crate) fn on_manual_alert_changed(&mut self, active: bool) -> AlertDeadline {
         if active {
-            let effects = self.cancel_dismiss_timer();
             if self.active_alert.is_none() {
                 self.active_alert = Some(BatteryAlertKind::PluggedIn);
                 self.revision = self.revision.wrapping_add(1);
             }
-            effects
+            AlertDeadline::Cancel
         } else {
-            self.dismiss_alert()
+            self.dismiss_alert();
+            AlertDeadline::Cancel
         }
     }
 
-    /// Handles an attempt-fenced [`TimerKind::BatteryAlertDismiss`] firing.
+    /// Handles a core-owned `BatteryAlertDismiss` deadline firing.
     ///
     /// Returns `true` if the active alert was dismissed (caller should reconcile notch phase).
-    pub(crate) fn on_dismiss_timer_fired(&mut self, attempt: Attempt) -> bool {
-        if self.pending_dismiss == Some(attempt) {
-            self.pending_dismiss = None;
-            if self.active_alert.take().is_some() {
-                self.revision = self.revision.wrapping_add(1);
-                return true;
-            }
+    pub(crate) fn on_dismiss_timer_fired(&mut self) -> bool {
+        if self.active_alert.take().is_some() {
+            self.revision = self.revision.wrapping_add(1);
+            true
+        } else {
+            false
         }
-        false
     }
 
-    /// Clears any active transient battery alert and cancels its pending dismiss timer.
-    pub(crate) fn dismiss_alert(&mut self) -> Effects<PlatformCommand> {
+    /// Clears any active transient battery alert. The caller cancels the shared deadline slot.
+    pub(crate) fn dismiss_alert(&mut self) -> bool {
         let had_alert = self.active_alert.take().is_some();
         if had_alert {
             self.revision = self.revision.wrapping_add(1);
         }
-        self.cancel_dismiss_timer()
+        had_alert
     }
 
-    pub(crate) fn cancel_dismiss_timer(&mut self) -> Effects<PlatformCommand> {
-        if self.pending_dismiss.take().is_some() {
-            let _ = self.alert_seq.next();
-            Effects::one(PlatformCommand::CancelTimer {
-                kind: TimerKind::BatteryAlertDismiss,
-            })
-        } else {
-            Effects::none()
-        }
-    }
-
-    fn activate_timed_alert(&mut self, kind: BatteryAlertKind) -> Effects<PlatformCommand> {
+    fn activate_timed_alert(&mut self, kind: BatteryAlertKind) -> AlertDeadline {
         self.active_alert = Some(kind);
-        let attempt = self.alert_seq.next();
         if self.alert_duration.is_zero() {
-            self.pending_dismiss = None;
-            Effects::none()
+            AlertDeadline::Cancel
         } else {
-            self.pending_dismiss = Some(attempt);
-            Effects::one(PlatformCommand::ScheduleTimer {
-                kind: TimerKind::BatteryAlertDismiss,
-                attempt,
-                delay: self.alert_duration,
-            })
+            AlertDeadline::Arm(self.alert_duration)
         }
     }
 
-    fn clear_battery_source(&mut self) -> Effects<PlatformCommand> {
+    fn clear_battery_source(&mut self) -> AlertDeadline {
         let had_snapshot = self.snapshot.take().is_some();
         self.low_battery_notified = false;
         self.last_low_power_override = None;
@@ -369,6 +349,6 @@ impl BatteryState {
         if had_snapshot || had_alert {
             self.revision = self.revision.wrapping_add(1);
         }
-        self.cancel_dismiss_timer()
+        AlertDeadline::Cancel
     }
 }

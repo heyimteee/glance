@@ -37,11 +37,10 @@ fn fast_config() -> NotchConfig {
 #[test]
 fn drag_enter_from_deep_dormant_wakes_directly_to_shelf_without_highlighting_until_in_zone() {
     let mut session = NotchSession::start(fast_config(), FakePlatform::new(vec![mbp_display()]));
-    let deep_fire = session
-        .platform_mut()
-        .fire_timer(TimerKind::DeepDormant)
-        .expect("deep dormant timer armed");
-    session.dispatch(deep_fire);
+    assert!(
+        session.fire_deadline(TimerKind::DeepDormant),
+        "deep dormant timer armed"
+    );
     assert_eq!(session.machine().phase(), NotchPhase::DeepDormant);
 
     session.platform_mut().clear_commands();
@@ -74,12 +73,7 @@ fn drag_enter_from_deep_dormant_wakes_directly_to_shelf_without_highlighting_unt
     session.dispatch(PlatformEvent::DragLeftNotch);
     assert!(!session.machine().drop().is_shelf_highlighted());
     assert!(!session.machine().drop().is_active());
-    assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::HoverLeave)
-            .is_some()
-    );
+    assert!(session.deadline(TimerKind::HoverLeave).is_some());
 }
 
 #[test]
@@ -262,11 +256,10 @@ fn deep_dormant_flushes_thumbnail_cache_to_zero_fences_stale_completions_and_rel
     // Collapse to WarmDormant, then expire DeepDormant timer -> 100% flush!
     session.dispatch(PlatformEvent::EscapePressed);
     assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
-    let deep_fire = session
-        .platform_mut()
-        .fire_timer(TimerKind::DeepDormant)
-        .expect("deep dormant armed");
-    session.dispatch(deep_fire);
+    assert!(
+        session.fire_deadline(TimerKind::DeepDormant),
+        "deep dormant armed"
+    );
     assert_eq!(session.machine().phase(), NotchPhase::DeepDormant);
     assert_eq!(session.machine().shelf().thumbnail_cache_len(), 0);
     assert_eq!(session.machine().shelf().thumbnail_cache_bytes(), 0);
@@ -318,10 +311,7 @@ fn close_fence_prevents_auto_collapse_while_shelf_context_menu_is_open() {
     session.dispatch(PlatformEvent::PointerEnteredNotch);
     session.dispatch(PlatformEvent::PointerLeftNotch);
     assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::HoverLeave)
-            .is_none(),
+        session.deadline(TimerKind::HoverLeave).is_none(),
         "close fence must suppress HoverLeave auto-collapse while popup menu is open"
     );
     assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
@@ -329,11 +319,10 @@ fn close_fence_prevents_auto_collapse_while_shelf_context_menu_is_open() {
     // Closing the popup menu clears the fence and resumes collapse cleanly.
     session.dispatch(PlatformEvent::SetCloseFence { fenced: false });
     assert!(!session.machine().is_close_fenced());
-    let leave_fire = session
-        .platform_mut()
-        .fire_timer(TimerKind::HoverLeave)
-        .expect("HoverLeave should arm once fence releases while pointer is outside");
-    session.dispatch(leave_fire);
+    assert!(
+        session.fire_deadline(TimerKind::HoverLeave),
+        "HoverLeave should arm once fence releases while pointer is outside"
+    );
     assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
 }
 

@@ -7,10 +7,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use glance_core::battery::{BatteryAlertKind, BatterySnapshot};
 use glance_core::calendar::{CalendarAuthStatus, CalendarWeekSnapshot};
+use glance_core::clock::CoreTime;
 use glance_core::config::{AppConfig, CompactPillLayout};
 use glance_core::display::{DisplayGeometry, NotchDimensions, NotchGeometry, Rect};
 use glance_core::drop::{DropLayout, DropTarget, DropZone};
-use glance_core::effect::{Attempt, Effects};
+use glance_core::effect::Effects;
 use glance_core::machine::{NotchConfig, NotchMachine, NotchPhase, NotchTab};
 use glance_core::media::{DecodedArtwork, MediaCommand, MediaIdentity, MediaTrack};
 use glance_core::media_time::{
@@ -60,12 +61,6 @@ pub const KEY_TAB_ACTIVE_UNDERLINE: &str = "tab-active-underline";
 
 type CommandSink = Arc<dyn Fn(PlatformCommand) + Send + Sync>;
 
-#[derive(Clone, Copy, Debug)]
-struct PendingTimer {
-    attempt: Attempt,
-    due: f64,
-}
-
 fn current_unix_epoch_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -73,19 +68,27 @@ fn current_unix_epoch_secs() -> i64 {
         .unwrap_or(0)
 }
 
+/// Shell-visible revision snapshot used to derive whether a core step changed anything.
+struct ShellSnapshot {
+    phase: NotchPhase,
+    dims: glance_core::display::NotchDimensions,
+    geom: NotchGeometry,
+    tab: NotchTab,
+    cal_rev: u64,
+    media_rev: u64,
+    bat_rev: u64,
+    shelf_rev: u64,
+    share_rev: u64,
+    was_compact_music: bool,
+}
+
 /// UI-layer adapter binding [`NotchMachine`] to Rune's event loop (`Tx::wake_at` + `poll`)
 /// and forwarding overlay commands across the `PlatformBridge` seam.
+///
+/// The shell owns no timer table: it asks [`NotchMachine::next_deadline`] for the single next
+/// Rune wake and hands the current clock to [`NotchMachine::poll_deadlines`].
 pub struct NotchShellState {
     machine: NotchMachine,
-    hover_enter: Option<PendingTimer>,
-    synthetic_hover: Option<PendingTimer>,
-    hover_leave: Option<PendingTimer>,
-    deep_dormant: Option<PendingTimer>,
-    gpu_release: Option<PendingTimer>,
-    calendar_midnight: Option<PendingTimer>,
-    media_pause_grace: Option<PendingTimer>,
-    battery_alert_dismiss: Option<PendingTimer>,
-    preview_toggle: Option<PendingTimer>,
     calendar_now_epoch_secs: i64,
     /// Bounded GPU `Pixels` handles mirrored 1-to-1 with `machine.shelf().thumbnails`
     /// (`<= 16` entries, flushed 100% on `TrimEphemeralCaches` / `DeepDormant`).
@@ -125,8 +128,6 @@ pub struct NotchShellState {
     /// Closed shell held for one settled frame before an explicit park hides the overlay.
     park_settle_frames: u8,
     park_settle_dims: Option<glance_core::display::NotchDimensions>,
-    /// Number of one-shot deadlines that have fired (live parity/stress evidence).
-    timer_fires: u64,
     /// Bounded enter → prewarm → surface → first frame → content → settled evidence.
     wake_trace: WakeTrace,
     /// `GLANCE_WAKE_TRACE` opts into one diagnostics line per settled wake.
@@ -138,15 +139,6 @@ impl NotchShellState {
     pub fn new(config: NotchConfig, geometry: NotchGeometry) -> Self {
         let mut state = Self {
             machine: NotchMachine::with_geometry(config, geometry),
-            hover_enter: None,
-            synthetic_hover: None,
-            hover_leave: None,
-            deep_dormant: None,
-            gpu_release: None,
-            calendar_midnight: None,
-            media_pause_grace: None,
-            battery_alert_dismiss: None,
-            preview_toggle: None,
             calendar_now_epoch_secs: current_unix_epoch_secs(),
             shelf_pixels: HashMap::new(),
             shelf_pixel_pool: Vec::new(),
@@ -170,7 +162,6 @@ impl NotchShellState {
             deferred_collapse: Vec::new(),
             park_settle_frames: 0,
             park_settle_dims: None,
-            timer_fires: 0,
             wake_trace: WakeTrace::default(),
             wake_trace_logging: std::env::var_os("GLANCE_WAKE_TRACE").is_some(),
             command_sink: None,
@@ -182,15 +173,6 @@ impl NotchShellState {
     pub fn from_app_config(config: AppConfig, geometry: NotchGeometry) -> Self {
         let mut state = Self {
             machine: NotchMachine::from_app_config(config, geometry),
-            hover_enter: None,
-            synthetic_hover: None,
-            hover_leave: None,
-            deep_dormant: None,
-            gpu_release: None,
-            calendar_midnight: None,
-            media_pause_grace: None,
-            battery_alert_dismiss: None,
-            preview_toggle: None,
             calendar_now_epoch_secs: current_unix_epoch_secs(),
             shelf_pixels: HashMap::new(),
             shelf_pixel_pool: Vec::new(),
@@ -214,7 +196,6 @@ impl NotchShellState {
             deferred_collapse: Vec::new(),
             park_settle_frames: 0,
             park_settle_dims: None,
-            timer_fires: 0,
             wake_trace: WakeTrace::default(),
             wake_trace_logging: std::env::var_os("GLANCE_WAKE_TRACE").is_some(),
             command_sink: None,
@@ -792,10 +773,7 @@ impl NotchShellState {
         artwork: Option<DecodedArtwork>,
         now_secs: f64,
     ) {
-        self.media_pause_grace = None;
-        self.machine
-            .media_mut()
-            .set_for_scene(track, artwork, now_secs);
+        self.machine.set_media_for_scene(track, artwork, now_secs);
         self.next_spectrum_due = None;
         self.next_media_time_due = None;
         self.native_media_time_geometry = None;
@@ -872,12 +850,6 @@ impl NotchShellState {
 
     /// Forces phase cleanly for deterministic headless `--scene` snapshots.
     pub fn set_scene_phase(&mut self, phase: NotchPhase) {
-        self.hover_enter = None;
-        self.synthetic_hover = None;
-        self.hover_leave = None;
-        self.deep_dormant = None;
-        self.media_pause_grace = None;
-        self.battery_alert_dismiss = None;
         self.presentation.reset();
         self.deferred_collapse.clear();
         self.park_settle_frames = 0;
@@ -928,8 +900,7 @@ impl NotchShellState {
         snapshot: Option<BatterySnapshot>,
         alert: Option<BatteryAlertKind>,
     ) {
-        self.battery_alert_dismiss = None;
-        self.machine.battery_mut().set_for_scene(snapshot, alert);
+        self.machine.set_battery_for_scene(snapshot, alert);
     }
 
     /// Enters initial Tier 0 Dormant (or `CompactPill` if live activity is already present),
@@ -937,9 +908,12 @@ impl NotchShellState {
     pub fn start_dormant(&mut self, tx: &mut Tx) -> bool {
         let prev_phase = self.machine.phase();
         let prev_dims = self.machine.dimensions();
-        let effects = self.machine.start_dormant();
+        let effects = self
+            .machine
+            .start_dormant(CoreTime::from_secs_f64(tx.clock()));
         let defer_collapse = self.sync_shell_presentation(prev_phase, prev_dims, tx);
         self.apply_effects(effects, tx, defer_collapse);
+        self.schedule_next_deadline(tx);
         self.refresh_native_media_time(tx.clock(), true);
         self.machine.phase() != prev_phase
     }
@@ -951,11 +925,9 @@ impl NotchShellState {
         snapshot: Option<CalendarWeekSnapshot>,
         now_epoch_secs: i64,
     ) {
-        self.calendar_midnight = None;
         self.calendar_now_epoch_secs = now_epoch_secs;
         self.machine
-            .calendar_mut()
-            .set_for_scene(auth_status, snapshot, now_epoch_secs);
+            .set_calendar_for_scene(auth_status, snapshot, now_epoch_secs);
     }
 
     /// Directly selects a day for deterministic headless scenes (calendar snapshots/tests).
@@ -972,41 +944,120 @@ impl NotchShellState {
     pub fn update_config(&mut self, config: NotchConfig, tx: &mut Tx) -> bool {
         let prev_phase = self.machine.phase();
         let prev_dims = self.machine.dimensions();
-        let effects = self.machine.update_config(config);
+        let effects = self
+            .machine
+            .update_config(config, CoreTime::from_secs_f64(tx.clock()));
         let defer_collapse = self.sync_shell_presentation(prev_phase, prev_dims, tx);
         self.apply_effects(effects, tx, defer_collapse);
+        self.schedule_next_deadline(tx);
         self.machine.phase() != prev_phase
     }
 
-    /// Dispatches one [`PlatformEvent`] through [`NotchMachine`], scheduling one-shot
-    /// Rune clock wakes for timers and forwarding platform commands to the installed sink.
+    fn snapshot(&self) -> ShellSnapshot {
+        let phase = self.machine.phase();
+        ShellSnapshot {
+            phase,
+            dims: self.machine.dimensions(),
+            geom: self.machine.geometry(),
+            tab: self.machine.active_tab(),
+            cal_rev: self.machine.calendar().revision(),
+            media_rev: self.machine.media().revision(),
+            bat_rev: self.machine.battery().revision(),
+            shelf_rev: self.machine.shelf().revision(),
+            share_rev: self.machine.share().revision(),
+            was_compact_music: phase == NotchPhase::CompactPill
+                && !self.machine.battery().has_active_alert(),
+        }
+    }
+
+    /// Schedules one Rune wake for the earliest core-owned deadline, if any.
+    fn schedule_next_deadline(&self, tx: &mut Tx) {
+        if let Some(due) = self.machine.next_deadline() {
+            tx.wake_at(due.as_secs_f64());
+        }
+    }
+
+    fn finish_machine_transition(
+        &mut self,
+        effects: Effects<PlatformCommand>,
+        tx: &mut Tx,
+        prev: &ShellSnapshot,
+        thumb_upload_id: Option<String>,
+        is_power_transition: bool,
+        cancel_wake: bool,
+    ) -> bool {
+        let defer_collapse = if is_power_transition {
+            self.deferred_collapse.clear();
+            self.park_settle_frames = 0;
+            self.park_settle_dims = None;
+            self.presentation.reset();
+            false
+        } else {
+            self.sync_shell_presentation(prev.phase, prev.dims, tx)
+        };
+
+        if self.machine.shelf().revision() != prev.shelf_rev {
+            if let Some(id) = thumb_upload_id
+                && let Some(thumb) = self.machine.shelf().thumbnail(&id)
+            {
+                let (w, h, rgba) = (thumb.width, thumb.height, thumb.rgba.clone());
+                self.upload_shelf_pixel(id, w, h, rgba);
+            }
+            self.sync_shelf_pixels();
+        }
+
+        self.apply_effects(effects, tx, defer_collapse);
+
+        let now = tx.clock();
+        let is_compact_music =
+            self.machine.is_compact_pill() && !self.machine.battery().has_active_alert();
+        let entered_compact_music = is_compact_music && !prev.was_compact_music;
+
+        if self.machine.is_dormant() {
+            self.music_visuals.disarm_spectrum_burst();
+            self.next_spectrum_due = None;
+            self.next_media_time_due = None;
+        } else {
+            self.music_visuals.sync_from_track(
+                self.machine.media().track(),
+                now,
+                entered_compact_music,
+                Some(self.machine.media().clock()),
+                self.motion_spec_for(self.reduced_motion.get()),
+                self.native_compact_media_visible(),
+            );
+            self.schedule_music_live_tick_if_needed(now, tx);
+        }
+        self.refresh_native_media_time(now, true);
+        if let Some(due) = self.next_media_time_due {
+            tx.wake_at(due);
+        }
+        self.sync_artwork_pixels();
+
+        if cancel_wake {
+            self.wake_trace.cancel_if_pending(now);
+        }
+
+        self.machine.phase() != prev.phase
+            || self.machine.geometry() != prev.geom
+            || self.machine.active_tab() != prev.tab
+            || self.machine.calendar().revision() != prev.cal_rev
+            || self.machine.media().revision() != prev.media_rev
+            || self.machine.battery().revision() != prev.bat_rev
+            || self.machine.shelf().revision() != prev.shelf_rev
+            || self.machine.share().revision() != prev.share_rev
+    }
+
+    /// Dispatches one [`PlatformEvent`] through [`NotchMachine`], scheduling one Rune clock
+    /// wake for the earliest core-owned deadline and forwarding platform commands to the sink.
     pub fn dispatch(&mut self, event: PlatformEvent, tx: &mut Tx) -> bool {
         self.last_now.set(tx.clock());
-        let prev_phase = self.machine.phase();
-        let prev_dims = self.machine.dimensions();
-        let prev_geom = self.machine.geometry();
-        let prev_tab = self.machine.active_tab();
-        let prev_cal_rev = self.machine.calendar().revision();
-        let prev_media_rev = self.machine.media().revision();
-        let prev_bat_rev = self.machine.battery().revision();
-        let prev_shelf_rev = self.machine.shelf().revision();
-        let prev_share_rev = self.machine.share().revision();
-        let was_compact_music =
-            prev_phase == NotchPhase::CompactPill && !self.machine.battery().has_active_alert();
+        let prev = self.snapshot();
 
         // Wake evidence starts at the earliest pointer event that can lead to an expansion.
         // A prewarm command later reuses this sample rather than starting a second one.
-        if !prev_phase.is_expanded()
-            && matches!(
-                &event,
-                PlatformEvent::PointerEnteredNotch
-                    | PlatformEvent::TimerFired {
-                        kind: TimerKind::SyntheticHoverEnter,
-                        ..
-                    }
-            )
-        {
-            self.wake_trace.begin_if_idle(prev_phase, tx.clock());
+        if !prev.phase.is_expanded() && matches!(&event, PlatformEvent::PointerEnteredNotch) {
+            self.wake_trace.begin_if_idle(prev.phase, tx.clock());
         }
         let cancel_wake = matches!(
             &event,
@@ -1048,7 +1099,9 @@ impl NotchShellState {
             PlatformEvent::CalendarStoreChanged => Some(String::from("ui.store_changed")),
             _ => None,
         };
-        let effects = self.machine.handle(event);
+        let effects = self
+            .machine
+            .step(event, CoreTime::from_secs_f64(tx.clock()));
         if let Some(trace) = calendar_trace {
             let calendar = self.machine.calendar();
             let items = calendar
@@ -1071,66 +1124,16 @@ impl NotchShellState {
                 .field("items", items)
                 .emit();
         }
-        let defer_collapse = if is_power_transition {
-            self.deferred_collapse.clear();
-            self.park_settle_frames = 0;
-            self.park_settle_dims = None;
-            self.presentation.reset();
-            false
-        } else {
-            self.sync_shell_presentation(prev_phase, prev_dims, tx)
-        };
-
-        if self.machine.shelf().revision() != prev_shelf_rev {
-            if let Some(id) = thumb_upload_id
-                && let Some(thumb) = self.machine.shelf().thumbnail(&id)
-            {
-                let (w, h, rgba) = (thumb.width, thumb.height, thumb.rgba.clone());
-                self.upload_shelf_pixel(id, w, h, rgba);
-            }
-            self.sync_shelf_pixels();
-        }
-
-        self.apply_effects(effects, tx, defer_collapse);
-
-        let now = tx.clock();
-        let is_compact_music =
-            self.machine.is_compact_pill() && !self.machine.battery().has_active_alert();
-        let entered_compact_music = is_compact_music && !was_compact_music;
-
-        if self.machine.is_dormant() {
-            self.music_visuals.disarm_spectrum_burst();
-            self.next_spectrum_due = None;
-            self.next_media_time_due = None;
-        } else {
-            self.music_visuals.sync_from_track(
-                self.machine.media().track(),
-                now,
-                entered_compact_music,
-                Some(self.machine.media().clock()),
-                self.motion_spec_for(self.reduced_motion.get()),
-                self.native_compact_media_visible(),
-            );
-            self.schedule_music_live_tick_if_needed(now, tx);
-        }
-        self.refresh_native_media_time(now, true);
-        if let Some(due) = self.next_media_time_due {
-            tx.wake_at(due);
-        }
-        self.sync_artwork_pixels();
-
-        if cancel_wake {
-            self.wake_trace.cancel_if_pending(now);
-        }
-
-        self.machine.phase() != prev_phase
-            || self.machine.geometry() != prev_geom
-            || self.machine.active_tab() != prev_tab
-            || self.machine.calendar().revision() != prev_cal_rev
-            || self.machine.media().revision() != prev_media_rev
-            || self.machine.battery().revision() != prev_bat_rev
-            || self.machine.shelf().revision() != prev_shelf_rev
-            || self.machine.share().revision() != prev_share_rev
+        let changed = self.finish_machine_transition(
+            effects,
+            tx,
+            &prev,
+            thumb_upload_id,
+            is_power_transition,
+            cancel_wake,
+        );
+        self.schedule_next_deadline(tx);
+        changed
     }
 
     fn schedule_music_live_tick_if_needed(&mut self, now: f64, tx: &mut Tx) {
@@ -1267,18 +1270,6 @@ impl NotchShellState {
 
     fn apply_command(&mut self, cmd: PlatformCommand, tx: &mut Tx) {
         match cmd {
-            PlatformCommand::ScheduleTimer {
-                kind,
-                attempt,
-                delay,
-            } => {
-                let due = tx.clock() + delay.as_secs_f64();
-                *self.timer_slot_mut(kind) = Some(PendingTimer { attempt, due });
-                tx.wake_at(due);
-            }
-            PlatformCommand::CancelTimer { kind } => {
-                *self.timer_slot_mut(kind) = None;
-            }
             PlatformCommand::ReleaseOverlayKeys => {
                 // Drop element focus now and let the native sink resign the nonactivating
                 // panel's key window. The previous app was never activated, so its key window
@@ -1383,38 +1374,17 @@ impl NotchShellState {
         }
     }
 
-    /// Counts pending machine timers whose deadline is already at or before `now`.
+    /// Counts pending machine deadlines already at or before `now`.
     pub fn overdue_timer_count(&self, now: f64) -> usize {
         const EPS: f64 = 1e-6;
-        [
-            self.hover_enter,
-            self.synthetic_hover,
-            self.hover_leave,
-            self.deep_dormant,
-            self.gpu_release,
-            self.calendar_midnight,
-            self.media_pause_grace,
-            self.battery_alert_dismiss,
-            self.preview_toggle,
-        ]
-        .into_iter()
-        .flatten()
-        .filter(|timer| now + EPS >= timer.due)
-        .count()
-    }
-
-    fn timer_slot_mut(&mut self, kind: TimerKind) -> &mut Option<PendingTimer> {
-        match kind {
-            TimerKind::HoverEnter => &mut self.hover_enter,
-            TimerKind::SyntheticHoverEnter => &mut self.synthetic_hover,
-            TimerKind::HoverLeave => &mut self.hover_leave,
-            TimerKind::DeepDormant => &mut self.deep_dormant,
-            TimerKind::GpuRelease => &mut self.gpu_release,
-            TimerKind::CalendarMidnightRollover => &mut self.calendar_midnight,
-            TimerKind::MediaPauseIdleGrace => &mut self.media_pause_grace,
-            TimerKind::BatteryAlertDismiss => &mut self.battery_alert_dismiss,
-            TimerKind::PreviewToggle => &mut self.preview_toggle,
-        }
+        TimerKind::ALL
+            .into_iter()
+            .filter(|kind| {
+                self.machine
+                    .deadline(*kind)
+                    .is_some_and(|due| now + EPS >= due.as_secs_f64())
+            })
+            .count()
     }
 
     /// Checks one-shot timer deadlines against `now`, and updates `Live` music visuals ONLY
@@ -1492,34 +1462,25 @@ impl NotchShellState {
             changed = true;
         }
 
-        for kind in [
-            TimerKind::HoverEnter,
-            TimerKind::SyntheticHoverEnter,
-            TimerKind::HoverLeave,
-            TimerKind::DeepDormant,
-            TimerKind::GpuRelease,
-            TimerKind::CalendarMidnightRollover,
-            TimerKind::MediaPauseIdleGrace,
-            TimerKind::BatteryAlertDismiss,
-            TimerKind::PreviewToggle,
-        ] {
-            let slot = *self.timer_slot_mut(kind);
-            if let Some(timer) = slot {
-                if now + EPS >= timer.due {
-                    *self.timer_slot_mut(kind) = None;
-                    self.timer_fires = self.timer_fires.saturating_add(1);
-                    changed |= self.dispatch(
-                        PlatformEvent::TimerFired {
-                            kind,
-                            attempt: timer.attempt,
-                        },
-                        tx,
-                    );
-                } else {
-                    tx.wake_at(timer.due);
-                }
+        let core_now = CoreTime::from_secs_f64(now);
+        if self
+            .machine
+            .next_deadline()
+            .is_some_and(|due| due <= core_now)
+        {
+            let prev = self.snapshot();
+            if !prev.phase.is_expanded()
+                && self
+                    .machine
+                    .deadline(TimerKind::SyntheticHoverEnter)
+                    .is_some_and(|due| due <= core_now)
+            {
+                self.wake_trace.begin_if_idle(prev.phase, tx.clock());
             }
+            let effects = self.machine.poll_deadlines(core_now);
+            changed |= self.finish_machine_transition(effects, tx, &prev, None, false, false);
         }
+        self.schedule_next_deadline(tx);
 
         // Wake evidence for this frame, after any timer above started the expand. These marks
         // only read state the animation already advances; they never schedule an extra wake or
@@ -1600,43 +1561,19 @@ impl NotchShellState {
 
     /// Number of one-shot deadlines that have fired since launch (live evidence).
     pub const fn timer_fires(&self) -> u64 {
-        self.timer_fires
+        self.machine.deadline_fires()
     }
 
-    /// Armed one-shot timers as `(kind, remaining_ms)` at the Rune app clock `now`.
+    /// Armed one-shot deadlines as `(kind, remaining_ms)` at the Rune app clock `now`.
     pub fn pending_timers(&self, now: f64) -> Vec<(TimerKind, u64)> {
         let mut out = Vec::new();
-        for kind in [
-            TimerKind::HoverEnter,
-            TimerKind::SyntheticHoverEnter,
-            TimerKind::HoverLeave,
-            TimerKind::DeepDormant,
-            TimerKind::GpuRelease,
-            TimerKind::CalendarMidnightRollover,
-            TimerKind::MediaPauseIdleGrace,
-            TimerKind::BatteryAlertDismiss,
-            TimerKind::PreviewToggle,
-        ] {
-            if let Some(timer) = *self.timer_slot(kind) {
-                let remaining_ms = ((timer.due - now).max(0.0) * 1000.0).round() as u64;
+        for kind in TimerKind::ALL {
+            if let Some(due) = self.machine.deadline(kind) {
+                let remaining_ms = ((due.as_secs_f64() - now).max(0.0) * 1000.0).round() as u64;
                 out.push((kind, remaining_ms));
             }
         }
         out
-    }
-
-    const fn timer_slot(&self, kind: TimerKind) -> &Option<PendingTimer> {
-        match kind {
-            TimerKind::HoverEnter => &self.hover_enter,
-            TimerKind::SyntheticHoverEnter => &self.synthetic_hover,
-            TimerKind::HoverLeave => &self.hover_leave,
-            TimerKind::DeepDormant => &self.deep_dormant,
-            TimerKind::GpuRelease => &self.gpu_release,
-            TimerKind::CalendarMidnightRollover => &self.calendar_midnight,
-            TimerKind::MediaPauseIdleGrace => &self.media_pause_grace,
-            TimerKind::BatteryAlertDismiss => &self.battery_alert_dismiss,
-            TimerKind::PreviewToggle => &self.preview_toggle,
-        }
     }
 
     pub fn handle_key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {

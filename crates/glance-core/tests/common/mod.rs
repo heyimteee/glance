@@ -13,15 +13,10 @@
 //! walks look dead to the others.
 #![allow(dead_code)]
 
-use glance_core::effect::Attempt;
-use glance_core::platform::{FakePlatform, PlatformEvent, TimerKind};
-
 /// Seeds every walk runs in addition to the seed it was written with (see [`walk_seeds`]).
 ///
 /// The set is small on purpose: the walks are cheap, but CI is the backstop, not the explorer.
-/// Extend it here when a bug is found under a new seed. `0xf` is kept because it caught the
-/// synthetic timer injection leaving the platform holding a deadline the machine had consumed;
-/// it guards that rule.
+/// Extend it here when a bug is found under a new seed.
 pub const CI_WALK_SEEDS: &[u64] = &[
     0x0000_0000_0000_0001,
     0x0000_0000_0000_000F,
@@ -57,28 +52,6 @@ pub fn walk_seeds(original: u64) -> Vec<u64> {
         "GLANCE_WALK_SEEDS is set but contains no seeds"
     );
     seeds
-}
-
-/// A `TimerFired` for `kind` that cannot be the attempt the platform is holding.
-///
-/// A real firing removes the platform's timer before the event is delivered, so injecting the
-/// live attempt through this door would leave the platform holding a deadline the machine has
-/// already consumed — a state no production platform can produce. Stale attempts (an older,
-/// fenced window) are what the machine must ignore, and those are what this builds.
-#[must_use]
-pub fn stale_timer_event(
-    platform: &FakePlatform,
-    kind: TimerKind,
-    candidate: u32,
-) -> PlatformEvent {
-    let armed = platform.pending_timer(kind).map(|(attempt, _)| attempt);
-    let attempt = Attempt(candidate);
-    let attempt = if Some(attempt) == armed {
-        Attempt(attempt.0.wrapping_add(1))
-    } else {
-        attempt
-    };
-    PlatformEvent::TimerFired { kind, attempt }
 }
 
 /// Runs `walk` once per seed from [`walk_seeds`], naming the failing seed in the panic.

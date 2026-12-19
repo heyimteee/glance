@@ -220,21 +220,15 @@ mod machine {
         // A drop session fences auto-collapse even when the pointer leaves.
         session.dispatch(PlatformEvent::PointerEnteredNotch);
         session.dispatch(PlatformEvent::PointerLeftNotch);
-        assert!(
-            session
-                .platform()
-                .pending_timer(TimerKind::HoverLeave)
-                .is_none()
-        );
+        assert!(session.deadline(TimerKind::HoverLeave).is_none());
         assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
 
         session.dispatch(PlatformEvent::DragLeftNotch);
         assert!(!session.machine().drop().is_active());
-        let leave = session
-            .platform_mut()
-            .fire_timer(TimerKind::HoverLeave)
-            .expect("leaving the drag resumes normal collapse");
-        session.dispatch(leave);
+        assert!(
+            session.fire_deadline(TimerKind::HoverLeave),
+            "leaving the drag resumes normal collapse"
+        );
         assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
     }
 
@@ -381,22 +375,14 @@ mod machine {
         session.dispatch(PlatformEvent::ToggleNotch);
         session.dispatch(PlatformEvent::PointerEnteredNotch);
         session.dispatch(PlatformEvent::PointerLeftNotch);
-        assert!(
-            session
-                .platform()
-                .pending_timer(TimerKind::HoverLeave)
-                .is_some()
-        );
+        assert!(session.deadline(TimerKind::HoverLeave).is_some());
 
         session.dispatch(PlatformEvent::DropSessionChanged {
             active: true,
             zone: Some(DropZone::Shelf),
         });
         assert!(
-            session
-                .platform()
-                .pending_timer(TimerKind::HoverLeave)
-                .is_none(),
+            session.deadline(TimerKind::HoverLeave).is_none(),
             "drop hover must cancel a pending collapse"
         );
 
@@ -404,11 +390,10 @@ mod machine {
             active: false,
             zone: None,
         });
-        let leave = session
-            .platform_mut()
-            .fire_timer(TimerKind::HoverLeave)
-            .expect("leaving the drop resumes collapse");
-        session.dispatch(leave);
+        assert!(
+            session.fire_deadline(TimerKind::HoverLeave),
+            "leaving the drop resumes collapse"
+        );
         assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
     }
 

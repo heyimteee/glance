@@ -323,8 +323,7 @@ fn leaving_the_hovered_notch_releases_cmd_v_before_the_collapse_delay() {
     );
     assert!(
         session
-            .platform()
-            .pending_timer(glance_core::platform::TimerKind::HoverLeave)
+            .deadline(glance_core::platform::TimerKind::HoverLeave)
             .is_some(),
         "the collapse delay is scheduled, not elapsed"
     );
