@@ -1655,9 +1655,6 @@ impl NotchMachine {
         // that debounce overlaps surface creation rather than following it.
         effects.extend(self.cancel_gpu_release());
         effects.extend(self.prewarm_for_wake(false));
-        // Wake-band entry is the earliest moment a missed now-playing start can be
-        // recovered; the supervisor throttles/dedups the probe while the helper runs.
-        effects.push(PlatformCommand::ProbeMediaNowPlaying);
         effects.extend(self.arm_synthetic_hover());
         effects.extend(self.sync_shelf_paste_shortcut());
         effects
@@ -3224,7 +3221,15 @@ impl NotchMachine {
         }
         // A hover/automatic reveal is mouse-only: never take the keyboard from the app the
         // user is typing in. The Shelf tab (and Shelf item clicks) request keys explicitly.
-        effects.push(PlatformCommand::ProbeMediaNowPlaying);
+        // Probe only when no healthy native source is playing and MediaRemote is not already
+        // playing; event-driven helper policy (#134).
+        let media_remote_playing = self.media.track().is_some_and(|track| {
+            track.provider == MediaProvider::MediaRemote
+                && track.playback_state == PlaybackState::Playing
+        });
+        if !self.media.has_live_native_source() && !media_remote_playing {
+            effects.push(PlatformCommand::ProbeMediaNowPlaying);
+        }
         effects.extend(self.calendar.on_notch_expanded());
         if self.active_tab == NotchTab::Shelf {
             effects.extend(self.shelf.request_visible_thumbnails());

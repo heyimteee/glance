@@ -1034,6 +1034,22 @@ impl MediaState {
         self.track.as_ref()
     }
 
+    /// Whether a native source (Apple Music or Spotify) is playing and healthy.
+    ///
+    /// While this is true the system helper probe is suppressed (#134): native playback
+    /// already reports through the native provider and never needs a browser helper.
+    pub fn has_live_native_source(&self) -> bool {
+        [MediaProvider::AppleMusic, MediaProvider::Spotify]
+            .into_iter()
+            .any(|provider| {
+                self.sources.health(provider) == SourceHealth::Healthy
+                    && self
+                        .sources
+                        .track(provider)
+                        .is_some_and(|track| track.playback_state == PlaybackState::Playing)
+            })
+    }
+
     /// Per-provider source table carrying liveness, last-seen and TTL.
     pub fn sources(&self) -> &MediaSourceTable {
         &self.sources

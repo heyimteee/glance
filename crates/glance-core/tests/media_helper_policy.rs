@@ -388,3 +388,62 @@ fn controller_is_a_media_source_behind_one_interface() {
         }
     );
 }
+
+#[test]
+fn machine_with_native_music_playing_emits_zero_probes_across_hover_cycles() {
+    use glance_core::display::{DisplayGeometry, Rect};
+    use glance_core::machine::{NotchConfig, NotchPhase, NotchSession};
+    use glance_core::media::{MediaProvider, MediaTrack, PlaybackState, RepeatMode};
+    use glance_core::platform::{FakePlatform, PlatformCommand, PlatformEvent};
+
+    let display = DisplayGeometry {
+        uuid: "MACBOOK-UUID".into(),
+        display_id: 42,
+        name: Some("Built-in Retina Display".into()),
+        frame: Rect::new(0.0, 0.0, 1512.0, 982.0),
+        visible_frame: Rect::new(0.0, 38.0, 1512.0, 944.0),
+        scale: 2.0,
+        safe_area_top: 38.0,
+        aux_top_left_width: 657.0,
+        aux_top_right_width: 657.0,
+        is_primary: true,
+    };
+    let mut session = NotchSession::start(NotchConfig::default(), FakePlatform::new(vec![display]));
+    let track = MediaTrack {
+        provider: MediaProvider::AppleMusic,
+        source_bundle_id: MediaProvider::AppleMusic.bundle_id().map(str::to_string),
+        source_label: MediaProvider::AppleMusic.display_name().to_string(),
+        track_id: "apple-music-1".into(),
+        title: "Track".into(),
+        artist: "Artist".into(),
+        album: "Album".into(),
+        duration_secs: 200.0,
+        position_secs: 10.0,
+        position_timestamp_secs: 1_000.0,
+        position_known: true,
+        playback_state: PlaybackState::Playing,
+        playback_rate: 1.0,
+        shuffle: Some(false),
+        repeat: Some(RepeatMode::Off),
+        artwork_key: None,
+    };
+    session.dispatch(PlatformEvent::MediaPlaybackUpdated(track));
+    assert!(session.machine().media().has_live_native_source());
+    session.platform_mut().clear_commands();
+
+    for _ in 0..10 {
+        session.dispatch(PlatformEvent::PointerEnteredNotch);
+        session.advance(Duration::from_millis(150));
+        assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
+        session.dispatch(PlatformEvent::PointerLeftNotch);
+        session.advance(Duration::from_millis(400));
+        assert_ne!(session.machine().phase(), NotchPhase::ExpandedNotch);
+    }
+    let probes = session
+        .platform()
+        .commands()
+        .iter()
+        .filter(|command| matches!(command, PlatformCommand::ProbeMediaNowPlaying))
+        .count();
+    assert_eq!(probes, 0, "native playing must suppress every hover probe");
+}

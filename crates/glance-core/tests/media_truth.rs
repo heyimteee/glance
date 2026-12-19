@@ -586,8 +586,9 @@ fn app_config_enables_browser_media_by_default_for_the_new_truth_path() {
     assert!(config.universal_media_remote);
 }
 
+// #134: probes are event-driven; a passive wake-band arm never probes.
 #[test]
-fn notch_wake_and_open_emit_a_now_playing_probe_before_the_hover_delay() {
+fn notch_open_emits_a_now_playing_probe_and_wake_arm_does_not() {
     let mut session =
         NotchSession::start(NotchConfig::default(), FakePlatform::new(vec![display()]));
     session.platform_mut().clear_commands();
@@ -595,11 +596,11 @@ fn notch_wake_and_open_emit_a_now_playing_probe_before_the_hover_delay() {
         pointer_inside: true,
     });
     assert!(
-        session
+        !session
             .platform()
             .commands()
             .contains(&glance_core::platform::PlatformCommand::ProbeMediaNowPlaying),
-        "wake-band entry must probe now-playing so a missed audio start is recovered"
+        "wake-band entry is not an audio transition and must not probe now-playing (#134)"
     );
 
     session.platform_mut().clear_commands();
@@ -609,7 +610,7 @@ fn notch_wake_and_open_emit_a_now_playing_probe_before_the_hover_delay() {
             .platform()
             .commands()
             .contains(&glance_core::platform::PlatformCommand::ProbeMediaNowPlaying),
-        "opening the notch must probe now-playing before content settles"
+        "opening the notch with no native source playing must probe now-playing before content settles"
     );
 }
 
