@@ -36,6 +36,8 @@ objc2-app-kit = { workspace = true, features = [
     "NSCell",
     "NSColor",
     "NSControl",
+    "NSGraphics",
+    "NSPanel",
     "NSPopUpButton",
     "NSResponder",
     "NSScrollView",
@@ -44,6 +46,7 @@ objc2-app-kit = { workspace = true, features = [
     "NSTextField",
     "NSUserInterfaceItemIdentification",
     "NSView",
+    "NSWindow",
 ] }
 objc2-core-foundation = { workspace = true, features = [
     "std",

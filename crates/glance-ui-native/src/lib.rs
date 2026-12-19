@@ -8,6 +8,7 @@
 pub mod backend;
 pub mod recording;
 pub mod runtime;
+pub mod settings_host;
 
 #[cfg(target_os = "macos")]
 pub mod macos;
