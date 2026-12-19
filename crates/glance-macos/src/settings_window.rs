@@ -346,6 +346,10 @@ pub fn set_activation_mode(mode: ActivationMode) {
 /// Float only while the panel is key. A non-key open is a normal-level window ordered front; it
 /// must not keep floating over the app the user returns to.
 fn apply_panel_level(window: &NSWindow, key: bool) {
+    if let Some(shadow_level) = crate::shadow_host::active_shadow_level() {
+        crate::shadow_host::configure_shadow_window(window, shadow_level);
+        return;
+    }
     if activation_mode() != ActivationMode::NonactivatingPanel {
         return;
     }
@@ -1131,6 +1135,11 @@ define_class!(
         fn make_key_deferred(&self, _sender: Option<&AnyObject>) {
             crate::objc_guard::guarded_void("make_key_deferred", || {
                 gate::trace_mark("dk_enter");
+                if crate::shadow_host::active_shadow_level().is_some() {
+                    gate::trace_mark("dk_shadow_skip");
+                    gate::trace_mark("dk_exit");
+                    return;
+                }
                 if !self.ivars().status.is_open() {
                     gate::trace_mark("dk_closed");
                     return;
@@ -1438,6 +1447,9 @@ impl SettingsWindowController {
             && pointer.x <= frame.origin.x + frame.size.width
             && pointer.y >= frame.origin.y
             && pointer.y <= frame.origin.y + frame.size.height;
+        if crate::shadow_host::active_shadow_level().is_some() {
+            return;
+        }
         if window.isVisible()
             && !window.isKeyWindow()
             && over_panel
@@ -2336,6 +2348,18 @@ impl SettingsWindowController {
     /// Activates once, after the menu event loop has ended (or the fallback timer fires).
     fn activate_after_menu(&self) {
         if self.ivars().activation_done.replace(true) {
+            return;
+        }
+        if crate::shadow_host::active_shadow_level().is_some() {
+            if let Some(window) = self
+                .ivars()
+                .ui
+                .borrow()
+                .as_ref()
+                .map(|ui| ui.window.clone())
+            {
+                window.orderFrontRegardless();
+            }
             return;
         }
         let _ = focus::activate_settings_app();
@@ -3712,6 +3736,9 @@ impl SettingsWindowController {
             place_bottom_left(&window);
         }
         gate::trace_mark("show_place");
+        if let Some(shadow_level) = crate::shadow_host::active_shadow_level() {
+            crate::shadow_host::configure_shadow_window(&window, shadow_level);
+        }
         // First layout of the chrome/table must happen before the window is ordered front; it is
         // the remaining open-path block (~50-100 ms on the first build) and is tracked as the
         // target-3 open residual.
@@ -3728,54 +3755,58 @@ impl SettingsWindowController {
         }
         self.ivars().activation_done.set(false);
         if focused {
-            match activation_mode() {
-                ActivationMode::NonactivatingPanel => {
-                    // A non-activating panel may become key without activating the app. On a
-                    // user open we only allow that when Glance is already active; the deferred
-                    // `makeKeyDeferred:` turn re-checks the one focus rule, and when another app
-                    // is frontmost the panel is ordered front and stays non-key until a click.
-                    window.orderFrontRegardless();
-                    gate::trace_mark("show_ordered");
-                }
-                ActivationMode::AfterMenu => {
-                    // The status menu owns the event loop while it tracks; activating inside it
-                    // is best-effort and often declined. Activate when the menu ends, with a
-                    // short fallback for gear/⌘, opens that have no menu.
-                    let center = NSNotificationCenter::defaultCenter();
-                    // SAFETY: the observer is this live controller and the selector is its own.
-                    // SAFETY: the observer is this live controller and the selector is its own.
-                    unsafe {
-                        let observer: &AnyObject = &*(self as *const Self).cast();
-                        center.addObserver_selector_name_object(
-                            observer,
-                            sel!(menuTrackingEnded:),
-                            Some(objc2_app_kit::NSMenuDidEndTrackingNotification),
-                            None,
-                        );
+            if crate::shadow_host::active_shadow_level().is_some() {
+                window.orderFrontRegardless();
+            } else {
+                match activation_mode() {
+                    ActivationMode::NonactivatingPanel => {
+                        // A non-activating panel may become key without activating the app. On a
+                        // user open we only allow that when Glance is already active; the deferred
+                        // `makeKeyDeferred:` turn re-checks the one focus rule, and when another app
+                        // is frontmost the panel is ordered front and stays non-key until a click.
+                        window.orderFrontRegardless();
+                        gate::trace_mark("show_ordered");
                     }
-                    if let Some(controller) = self.retain_self() {
-                        scheduler::schedule_keyed_after(
-                            Duration::from_millis(300),
-                            self.schedule_scope(),
-                            KEY_ACTIVATE_AFTER_MENU,
-                            move || {
-                                controller.activate_after_menu();
-                            },
-                        );
+                    ActivationMode::AfterMenu => {
+                        // The status menu owns the event loop while it tracks; activating inside it
+                        // is best-effort and often declined. Activate when the menu ends, with a
+                        // short fallback for gear/⌘, opens that have no menu.
+                        let center = NSNotificationCenter::defaultCenter();
+                        // SAFETY: the observer is this live controller and the selector is its own.
+                        // SAFETY: the observer is this live controller and the selector is its own.
+                        unsafe {
+                            let observer: &AnyObject = &*(self as *const Self).cast();
+                            center.addObserver_selector_name_object(
+                                observer,
+                                sel!(menuTrackingEnded:),
+                                Some(objc2_app_kit::NSMenuDidEndTrackingNotification),
+                                None,
+                            );
+                        }
+                        if let Some(controller) = self.retain_self() {
+                            scheduler::schedule_keyed_after(
+                                Duration::from_millis(300),
+                                self.schedule_scope(),
+                                KEY_ACTIVATE_AFTER_MENU,
+                                move || {
+                                    controller.activate_after_menu();
+                                },
+                            );
+                        }
+                        window.orderFrontRegardless();
                     }
-                    window.orderFrontRegardless();
+                    ActivationMode::Immediate => {
+                        let _ = focus::activate_settings_app();
+                        window.orderFrontRegardless();
+                    }
                 }
-                ActivationMode::Immediate => {
-                    let _ = focus::activate_settings_app();
-                    window.orderFrontRegardless();
+                if qa {
+                    // QA-only: the capture harness explicitly activates this process and needs a
+                    // keyed window. This is never the shipped path, so it may skip the focus rule.
+                    window.allow_key_request();
+                    window.makeKeyWindow();
+                    qa_activate_app();
                 }
-            }
-            if qa {
-                // QA-only: the capture harness explicitly activates this process and needs a
-                // keyed window. This is never the shipped path, so it may skip the focus rule.
-                window.allow_key_request();
-                window.makeKeyWindow();
-                qa_activate_app();
             }
         } else {
             window.orderFrontRegardless();
@@ -3783,7 +3814,7 @@ impl SettingsWindowController {
         gate::trace_mark("show_ordered");
         window.displayIfNeeded();
         gate::trace_mark("show_displayed");
-        if focused && !qa {
+        if focused && !qa && crate::shadow_host::active_shadow_level().is_none() {
             // Making the panel key is a WindowServer round-trip (~5 ms measured). Order it
             // front and display first, then key it on the next run-loop turn so the visible
             // frame is not blocked by that round-trip. `make_key_deferred` asks the one focus
@@ -4657,6 +4688,9 @@ pub fn window_number() -> Option<u32> {
 /// keeps the accessory policy (no Dock tile) and never runs in normal Glance: Settings must not
 /// take activation by itself (#48).
 pub fn qa_activate_app() {
+    if crate::shadow_host::active_shadow_level().is_some() {
+        return;
+    }
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
@@ -5658,6 +5692,9 @@ pub fn qa_key_handover_phase() -> Option<SettingsKeyPhase> {
 /// test used before the #155 click gate existed. It is never reachable from product code and
 /// does not change `settings_may_take_keys`.
 pub fn qa_take_keyboard() -> bool {
+    if crate::shadow_host::active_shadow_level().is_some() {
+        return false;
+    }
     let window = WINDOW.with(|slot| {
         slot.borrow().as_ref().and_then(|open| {
             open.controller
@@ -5678,6 +5715,9 @@ pub fn qa_take_keyboard() -> bool {
 
 /// QA-only: exercise the key-window path without activating the application.
 pub fn qa_simulate_key_window() {
+    if crate::shadow_host::active_shadow_level().is_some() {
+        return;
+    }
     let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()));
     if let Some(controller) = controller {
         controller.ivars().qa_force_active.set(true);

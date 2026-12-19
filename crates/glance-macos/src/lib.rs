@@ -26,6 +26,8 @@ pub mod power;
 pub mod quicklook;
 pub mod scheduler;
 pub mod settings_window;
+#[cfg(target_os = "macos")]
+pub mod shadow_host;
 pub mod shelf;
 pub mod trash;
 pub mod tray;
