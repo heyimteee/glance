@@ -86,7 +86,68 @@ static BOOL vp_is_mouse(NSEventType type) {
     }
 }
 
+BOOL vp_inject_inproc(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *value = getenv("GLANCE_VINJECT");
+        cached = (value && strcmp(value, "inproc") == 0) ? 1 : 0;
+    }
+    return cached == 1;
+}
+
+static NSMutableDictionary<NSNumber *, NSNumber *> *gInjectedTags;
+// inject-cg runs on the command FIFO's reader thread (a modal menu tracking loop can hold the main
+// thread for as long as it waits for these very events); the dequeue hook reads on main.
+static NSLock *gInjectedLock;
+
+static NSLock *vp_injected_lock(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ gInjectedLock = [NSLock new]; });
+    return gInjectedLock;
+}
+
+BOOL vp_inject_event(CGEventRef event, int64_t tag) {
+    static uint64_t last = 0;
+    uint64_t stamp = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (stamp <= last) stamp = last + 1000;   // strictly increasing, 1 us apart at least
+    last = stamp;
+    CGEventRef copy = CGEventCreateCopy(event);
+    if (!copy) return NO;
+    CGEventSetTimestamp(copy, stamp);
+    NSEvent *ns = [NSEvent eventWithCGEvent:copy];
+    CFRelease(copy);
+    if (!ns) {
+        vp_log_event(@"inject_failed", @{ @"reason": @"eventWithCGEvent" });
+        return NO;
+    }
+    [vp_injected_lock() lock];
+    if (!gInjectedTags) gInjectedTags = [NSMutableDictionary dictionary];
+    if (gInjectedTags.count > 4096) [gInjectedTags removeAllObjects];   // never grows unbounded
+    gInjectedTags[@(ns.timestamp)] = @(tag);
+    [vp_injected_lock() unlock];
+    // Documented as safe from secondary threads.
+    [NSApp postEvent:ns atStart:NO];
+    return YES;
+}
+
+void vp_post_self(CGEventRef event) {
+    if (vp_inject_inproc() &&
+        vp_inject_event(event, CGEventGetIntegerValueField(event, kCGEventSourceUserData))) {
+        return;
+    }
+    CGEventPostToPid(getpid(), event);
+}
+
 static int64_t vp_event_tag(NSEvent *event) {
+    // An event this process injected itself carries its tag in the side table: AppKit's
+    // CGEvent -> NSEvent -> queue round trip does not preserve kCGEventSourceUserData.
+    // Entries are not removed on lookup: the same event can pass both dequeue hooks (the public
+    // call runs through the private twin), and both passes must see the same tag. Timestamps are
+    // unique per injected event; the table is cleared when it exceeds its bound.
+    [vp_injected_lock() lock];
+    NSNumber *injected = gInjectedTags.count ? gInjectedTags[@(event.timestamp)] : nil;
+    [vp_injected_lock() unlock];
+    if (injected) return injected.longLongValue;
     CGEventRef cg = event.CGEvent;
     return cg ? CGEventGetIntegerValueField(cg, kCGEventSourceUserData) : 0;
 }
@@ -150,7 +211,7 @@ static void vp_repost_mouse(NSEventType type, CGPoint topLeftPoint, NSWindow *wi
     CGEventSetLocation(out, topLeftPoint);
     vp_set_window_fields(out, window, topLeftPoint);
     CGEventSetIntegerValueField(out, kCGEventSourceUserData, VP_TAG_LOCAL);
-    CGEventPostToPid(getpid(), out);
+    vp_post_self(out);
     CFRelease(out);
 }
 
@@ -168,7 +229,7 @@ static void vp_repost_scroll(NSEvent *event, CGPoint topLeftPoint, NSWindow *win
     if (local) {
         [window sendEvent:local];
     } else {
-        CGEventPostToPid(getpid(), out);
+        vp_post_self(out);
     }
     CFRelease(out);
 }

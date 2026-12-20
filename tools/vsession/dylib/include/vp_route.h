@@ -107,13 +107,17 @@ vp_route_decision vp_route_decide(const vp_candidate *candidates, size_t count, 
 // Hidden mode moves a window's WindowServer level into a reserved band below every wallpaper
 // window while AppKit's own `level` property keeps the app's intended value. Any level read back
 // inside the band is the tool's artefact; the side table records the intended level at swap time.
-#define VP_HIDDEN_BAND 32
+//
+// ADR 0013 addendum: the band is 16 levels so two disjoint 8-level slot sub-bands fit strictly
+// below the wallpaper (slot 0 = base+0..7, slot 1 = base+8..15 < base+17).
+#define VP_MAX_HIDDEN_SLOT 1
+#define VP_HIDDEN_BAND 16
 int vp_route_in_hidden_band(int level, int hidden_base);
 int vp_route_hidden_base(void);
 int vp_route_hidden_level(int hidden_base, int rank);
-// ADR 0013: each parallel session slot owns an 8-level sub-band of the 32-level hidden band
-// (base + slot*8 + rank, slots 0..3, ranks 0..7). Out-of-range slot/rank values clamp to the
-// nearest valid edge so the result always stays inside [base, base + VP_HIDDEN_BAND).
+// ADR 0013: each parallel session slot owns an 8-level sub-band (base + slot*8 + rank, slots
+// 0..=VP_MAX_HIDDEN_SLOT, ranks 0..7). Slots >= 2 or negative slots clamp to 0..=1 so the
+// result always stays inside [base, base + VP_HIDDEN_BAND) and below wallpaper base + 17.
 int vp_route_hidden_slot_level(int hidden_base, int slot, int rank);
 int vp_route_intended_level(int appkit_level, int hidden_base, int has_recorded, int recorded);
 int vp_route_raised_level(int intended, int rank, int raised_base, int highest_user,

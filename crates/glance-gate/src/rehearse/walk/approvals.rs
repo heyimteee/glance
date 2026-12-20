@@ -24,6 +24,13 @@ pub(super) fn check_user_glance(
     findings: &mut Vec<Finding>,
     notes: &mut Vec<Note>,
 ) {
+    // SystemFacts::processes() spans all UIDs for lock.gate-running, but on a Stage Host
+    // (uid 502) the console user's /Applications/Glance.app (uid 501) is another GUI session's
+    // app and is never this Stage run's to quit or block on. SystemUserGlance::inspect()
+    // already enforces same-UID `ps -x -U <uid>` at away start.
+    if request.plan.host.profile == crate::plan::HostProfile::Stage {
+        return;
+    }
     // The user's Glance is any direct child of the configured bundle's Contents/MacOS
     // (Glance, GlanceProduction, ...): the command's first token must be that executable, so
     // a dev build, a subdirectory, or a mere argument mention never matches.

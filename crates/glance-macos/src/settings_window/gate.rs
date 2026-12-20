@@ -422,6 +422,66 @@ pub fn note_build_stage(name: &'static str, us: u64) {
     }
 }
 
+/// A stage's start on the wall clock and on this thread's CPU clock. It derefs to the wall
+/// `Instant`, so `elapsed()` is unchanged; the CPU side tells whether a slow stage computed more or
+/// waited more (on a Stage Host the visible tier is slower and the cause decides the remedy).
+pub struct StageClock {
+    wall: Instant,
+    cpu_ns: u64,
+}
+
+impl StageClock {
+    pub fn start() -> Self {
+        Self {
+            wall: Instant::now(),
+            cpu_ns: thread_cpu_ns(),
+        }
+    }
+
+    /// CPU time this thread spent since `start`, in microseconds.
+    pub fn cpu_us(&self) -> u64 {
+        thread_cpu_ns().saturating_sub(self.cpu_ns) / 1_000
+    }
+}
+
+impl std::ops::Deref for StageClock {
+    type Target = Instant;
+    fn deref(&self) -> &Instant {
+        &self.wall
+    }
+}
+
+#[allow(unsafe_code)]
+fn thread_cpu_ns() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid, writable timespec and the clock id is a constant.
+    if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) } != 0 {
+        return 0;
+    }
+    (ts.tv_sec as u64) * 1_000_000_000 + ts.tv_nsec as u64
+}
+
+static BUILD_STAGE_CPU: Mutex<Vec<(&'static str, u64)>> = Mutex::new(Vec::new());
+
+/// Records a build stage's wall time (as `note_build_stage`) and its main-thread CPU time.
+pub fn note_build_stage_clock(name: &'static str, us: u64, clock: &StageClock) {
+    note_build_stage(name, us);
+    if let Ok(mut cpu) = BUILD_STAGE_CPU.lock() {
+        cpu.push((name, clock.cpu_us()));
+    }
+}
+
+/// CPU microseconds per recorded stage, in the order `build_stages` reports wall time.
+pub fn build_stage_cpu() -> Vec<(&'static str, u64)> {
+    BUILD_STAGE_CPU
+        .lock()
+        .map(|cpu| cpu.clone())
+        .unwrap_or_default()
+}
+
 /// Starts a fresh main-thread trace (open or click attribution). Cheap when the gate is off.
 pub fn trace_reset() {
     if !armed() {
@@ -465,6 +525,9 @@ pub fn build_stages() -> Vec<(&'static str, u64)> {
 pub fn reset_build_stages() {
     if let Ok(mut stages) = BUILD_STAGES.lock() {
         stages.clear();
+    }
+    if let Ok(mut cpu) = BUILD_STAGE_CPU.lock() {
+        cpu.clear();
     }
 }
 

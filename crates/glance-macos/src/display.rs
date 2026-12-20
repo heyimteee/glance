@@ -95,7 +95,8 @@ mod imp {
             let uuid =
                 display_uuid(display_id).unwrap_or_else(|| format!("display-{display_id}-{index}"));
 
-            out.push(DisplayGeometry {
+            #[allow(unused_mut)]
+            let mut geometry = DisplayGeometry {
                 uuid,
                 display_id,
                 name,
@@ -106,10 +107,31 @@ mod imp {
                 aux_top_left_width,
                 aux_top_right_width,
                 is_primary: index == 0,
-            });
+            };
+            // Stage test sessions run on a notch-less virtual display; harness builds may inject
+            // the built-in panel's notch metrics there. Never compiled into production.
+            #[cfg(feature = "harness")]
+            if index == 0
+                && let Some(sim) = simulated_notch()
+            {
+                sim.apply(&mut geometry);
+            }
+            out.push(geometry);
         }
 
         out
+    }
+
+    /// `GLANCE_SIMULATED_NOTCH`, read once per process (harness builds only).
+    #[cfg(feature = "harness")]
+    fn simulated_notch() -> Option<glance_core::display::SimulatedNotch> {
+        use glance_core::display::SimulatedNotch;
+        static SIM: std::sync::OnceLock<Option<SimulatedNotch>> = std::sync::OnceLock::new();
+        *SIM.get_or_init(|| {
+            std::env::var(SimulatedNotch::ENV)
+                .ok()
+                .and_then(|v| SimulatedNotch::parse(&v))
+        })
     }
 
     /// Computes hardware notch geometry (or non-notched fallback) for the active primary screen.

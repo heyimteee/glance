@@ -24,6 +24,10 @@ enum ScenarioPath: String {
     case activationRequest = "activation-request"
     case settingsScroll = "settings-scroll"
     case shelfPasteHotkey = "shelf-paste-hotkey"
+    /// Stage host only: the status item's own button pressed in-process (opens the real menu).
+    case statusItemInProcessPress = "status-item-in-process-press"
+    /// Stage host only: type-select of the menu item, then Return, with the driver's tagged keys.
+    case menuKeyboardSelect = "menu-keyboard-select"
 }
 
 let scenarioSetupDirect: [String: [String]] = [:]
@@ -44,6 +48,18 @@ let scenarioPaths: [String: Set<ScenarioPath>] = [
     "activation": [.notchHover, .notchGearClick, .activationRequest],
     "preflight": [],
 ]
+
+/// A Stage host (`GLANCE_STAGE=1`): a hidden macOS test session with no Accessibility grant, so
+/// the system-hosted status menu cannot be pressed or read through AX there.
+let stageHost = ProcessInfo.processInfo.environment["GLANCE_STAGE"] == "1"
+
+/// The user paths a scenario must exercise on this host.
+func declaredPaths(_ scenario: String) -> Set<ScenarioPath> {
+    if stageHost && scenario == "menu-settings" {
+        return [.statusItemInProcessPress, .menuKeyboardSelect]
+    }
+    return scenarioPaths[scenario] ?? []
+}
 
 enum SafetyChange: String {
     case none, user, harness
@@ -434,7 +450,7 @@ final class VSRunner {
                     let point = CGPoint(x: x + w * fx, y: top + h * fy)
                     samples += 1
                     if let route = driver.route(point),
-                       route.pid == session.pid || (route.layer >= hiddenBase && route.layer < hiddenBase + 32) {
+                       route.pid == session.pid || (route.layer >= hiddenBase && route.layer < hiddenBase + 16) {
                         leaks.append(["window": windowNumber, "x": point.x, "y": point.y,
                                       "owner": route.pid, "layer": route.layer])
                     }
@@ -663,7 +679,34 @@ final class VSRunner {
         return (visible, f, right, visible ? "" : "outside right menu-bar area")
     }
 
+    /// Stage host: no Accessibility grant exists, and the hidden-tier dylib drops real input that
+    /// reaches this app (a real click on the status item lands on its in-app status-bar window).
+    /// So the status item's own button is pressed in-process (`status-press`: opens the real
+    /// menu, invokes no item; the in-process counterpart of the console's AX press), then the item
+    /// is chosen with the driver's tagged keys: type-select "settings", Return. No direct action.
+    func openSettingsViaStageStatusMenu() -> Bool {
+        _ = command("activate")
+        let press = command("status-press")
+        let pressed = ((press["result"] as? [String: Any])?["pressed"] as? Bool) ?? false
+        record(.statusItemInProcessPress)
+        Thread.sleep(forTimeInterval: 0.8)
+        // US virtual key codes for "settings" (type-select is case-insensitive), then Return.
+        let typeSelect: [UInt16] = [1, 14, 17, 17, 34, 45, 5, 1]
+        var keysOK = true
+        for code in typeSelect {
+            if (try? driver.key(code, flags: [])) == nil { keysOK = false }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        Thread.sleep(forTimeInterval: 0.3)
+        if (try? driver.key(36, flags: [])) == nil { keysOK = false }
+        record(.menuKeyboardSelect)
+        check("stage_status_menu_sequence_delivered", pressed && keysOK,
+              ["status_press": press["result"] ?? "?", "tagged_keys_ok": keysOK])
+        return waitFor(3.0) { self.settingsOpen() }
+    }
+
     func openSettingsViaStatusMenu() -> Bool {
+        if stageHost { return openSettingsViaStageStatusMenu() }
         // Real user path: activate the menu-bar app (setup), AX-press its own system-hosted
         // menu extra, then inject a routed click on the Settings… item. No direct menu action.
         // A user working in another menu bar can transiently dismiss the extra's menu; retry

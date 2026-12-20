@@ -76,7 +76,7 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
 
 fn usage() -> String {
     "usage:
-  glance-gate plan  [--mode hidden|visible|away] [--away-approval TOKEN]
+  glance-gate plan  [--mode hidden|visible|away|shadow] [--away-approval TOKEN]
                     [--away-words WORDS --away-at-ms EPOCH_MS]
                     [--allow-quit-user-glance]
                     [--quiet-seconds N] [--real-cursor-rounds N]
@@ -85,8 +85,11 @@ fn usage() -> String {
                     [--resume RUN_ID] [--lanes N] [--session-slots N]
                     [--session-pointers]
                     [--root DIR] [--app APP] [--run-id ID] [--json]
-  glance-gate run   [same options] [--journal PATH] [--detach]
+  glance-gate run   [same options] [--out DIR] [--journal PATH] [--detach]
                     [--stored-verdicts | --fresh] [--store DIR]
+      shadow mode: `run --mode shadow --out DIR [--app BUNDLE] [--root DIR]` launches the
+      dev-only glance-harness on the real panel with no vsession/dylib injection and no away
+      approval words; `plan --mode shadow` prints its stage table on any OS.
   glance-gate prepare --for away [same plan options] [--json]   (no approval words needed; the
       rehearsal's synthetic permission may cover a running user Glance, but prepare never quits
       or touches it; a real away run and rehearse still enforce approval.scope)
@@ -130,8 +133,9 @@ rehearse walks the whole path with a fake executor, checks scripts, variables, o
 versions, locks, approvals, disk and app paths, and writes a token when nothing is wrong.
 --lanes N (1 to 4, default 1) starts stages side by side only when their declared resources
 allow it; the dry run prints the schedule, its estimate and the limiting resource. The default
-is today's serial run. --session-slots N is the tools' session-slot capability (default 1, the
-current single slot); --session-pointers says the scripts take a run directory instead of the
+is today's serial run. --session-slots N is the tools' session-slot capability (default 1,
+1 to 2 hidden slots below wallpaper base+17); --session-pointers says the scripts take a run
+directory instead of the
 shared `current` pointer. Both default to today's behaviour.
 --real-cursor-rounds N defaults to strictly 10; 3 (the minimum) is an explicit switch that flows
 to the real-cursor stage and the calibration record, and below 3 is refused in every mode.
@@ -173,6 +177,7 @@ struct Options {
     quiet_seconds: u64,
     real_cursor_rounds: u32,
     away_out: Option<PathBuf>,
+    out: Option<PathBuf>,
     prepared_dir: Option<PathBuf>,
     detach: bool,
     app_commit: Option<String>,
@@ -208,6 +213,7 @@ impl Options {
             quiet_seconds: glance_gate::away::DEFAULT_QUIET_SECONDS,
             real_cursor_rounds: glance_gate::away::REAL_CURSOR_ROUNDS,
             away_out: None,
+            out: None,
             prepared_dir: std::env::var_os("GLANCE_GATE_PREPARED_DIR").map(PathBuf::from),
             detach: false,
             app_commit: std::env::var("GLANCE_APP_COMMIT").ok(),
@@ -246,6 +252,7 @@ impl Options {
                         "hidden" => Mode::Hidden,
                         "visible" => Mode::Visible,
                         "away" => Mode::Away,
+                        "shadow" => Mode::Shadow,
                         other => return Err(format!("unknown mode {other}")),
                     };
                     index += 2;
@@ -317,6 +324,10 @@ impl Options {
                     options.away_out = Some(PathBuf::from(next("--away-out")?));
                     index += 2;
                 }
+                "--out" => {
+                    options.out = Some(PathBuf::from(next("--out")?));
+                    index += 2;
+                }
                 "--app-commit" => {
                     options.app_commit = Some(next("--app-commit")?);
                     index += 2;
@@ -371,7 +382,7 @@ impl Options {
                 "--session-slots" => {
                     options.session_slots = next("--session-slots")?
                         .parse()
-                        .map_err(|_| "--session-slots needs an integer 1 to 4".to_owned())?;
+                        .map_err(|_| "--session-slots needs an integer 1 to 2".to_owned())?;
                     index += 2;
                 }
                 "--session-pointers" => {
@@ -396,7 +407,27 @@ impl Options {
     }
 
     fn host(&self) -> Host {
-        glance_gate::cli::host_for(self.root.clone(), self.app.as_ref().map(PathBuf::from))
+        let app = match &self.app {
+            Some(app) => Some(PathBuf::from(app)),
+            None if self.mode == Mode::Shadow => Some(self.root.join("dist/Glance Dev.app")),
+            None => None,
+        };
+        glance_gate::cli::host_for(self.root.clone(), app)
+    }
+
+    fn shadow_app(&self) -> PathBuf {
+        self.app
+            .as_ref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.root.join("dist/Glance Dev.app"))
+    }
+
+    fn shadow_out(&self) -> PathBuf {
+        self.out.clone().unwrap_or_else(|| {
+            self.root
+                .join("target/glance-gate/shadow")
+                .join(&self.run_id)
+        })
     }
 
     fn approval(&self) -> Result<AwayApproval, String> {
@@ -408,6 +439,18 @@ impl Options {
             } else {
                 approval
             });
+        }
+        // A Stage host is a hidden test account: its visible work happens in a session nobody
+        // watches, so "the user is away" holds by construction. The approval is synthesized at
+        // planning time (freshness checks still apply) and is never allowed to quit a user Glance.
+        if self.approval.is_none()
+            && glance_gate::plan::HostProfile::detect() == glance_gate::plan::HostProfile::Stage
+        {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_millis() as u64)
+                .unwrap_or(0);
+            return AwayApproval::new_at("stage-host", now_ms).map_err(|error| error.to_string());
         }
         let token = self
             .approval
@@ -504,7 +547,11 @@ impl Options {
 fn make_plan(options: &Options) -> Result<(Host, Plan), String> {
     let host = options.host();
     let request = options.request()?;
-    let table = hidden_gate(&host);
+    let table = if options.mode == Mode::Shadow {
+        glance_gate::shadow::shadow_table(&host)
+    } else {
+        hidden_gate(&host)
+    };
     let plan = plan(&table, &request, &host).map_err(|error| error.to_string())?;
     Ok((host, plan))
 }
@@ -575,6 +622,17 @@ fn plan_summary(plan: &Plan) {
     );
 }
 
+fn print_not_applicable(host: &glance_gate::plan::Host) {
+    let entries = glance_gate::catalog::not_applicable_stages(host);
+    if entries.is_empty() {
+        return;
+    }
+    println!("not applicable on this host (Stage):");
+    for (id, reason) in entries {
+        println!("  - {id}: {reason}");
+    }
+}
+
 fn print_plan(plan: &Plan) {
     plan_summary(plan);
     println!("preflight:");
@@ -582,6 +640,7 @@ fn print_plan(plan: &Plan) {
         println!("  - {}: {}", check.id, check.description);
     }
     print_deferred(&plan.deferred);
+    print_not_applicable(&plan.host);
     println!("stages:");
     for planned in &plan.stages {
         let stage = &planned.stage;
@@ -1892,6 +1951,9 @@ fn run_command(args: &[String]) -> Result<i32, String> {
                 .to_owned(),
         );
     }
+    if options.mode == Mode::Shadow {
+        return run_shadow_command(&options);
+    }
     let host = options.host();
     if host.os != HostOs::MacOs {
         eprintln!(
@@ -1958,6 +2020,73 @@ fn run_command(args: &[String]) -> Result<i32, String> {
         return Ok(glance_gate::verdict::EXIT_HARNESS);
     }
     Ok(report.exit_code)
+}
+
+fn run_shadow_command(options: &Options) -> Result<i32, String> {
+    if options.detach {
+        return Err("--detach is only available for --mode away".to_owned());
+    }
+    if options.journal.is_some()
+        || options.resume.is_some()
+        || options.stored
+        || options.fresh
+        || options.store.is_some()
+    {
+        return Err(
+            "--mode shadow writes its own shadow-verdict.json under --out; \
+             --journal/--resume/--stored-verdicts/--fresh/--store are not used"
+                .to_owned(),
+        );
+    }
+    let out_dir = options.shadow_out();
+    let app = options.shadow_app();
+    let mut config = glance_gate::shadow::ShadowConfig {
+        root: options.root.clone(),
+        app: app.clone(),
+        out_dir: out_dir.clone(),
+        run_id: options.run_id.clone(),
+        ..glance_gate::shadow::ShadowConfig::new(options.root.clone(), app.clone(), out_dir.clone())
+    };
+    if !options.run_id_explicit
+        && let Ok(value) = std::env::var("STAGE_SHADOW_RUN_ID")
+        && !value.trim().is_empty()
+    {
+        config.run_id = value;
+    }
+    if let Ok(value) = std::env::var("STAGE_SHADOW_HEARTBEAT")
+        && !value.trim().is_empty()
+    {
+        config.heartbeat_path = Some(PathBuf::from(value));
+    }
+    if let Ok(value) = std::env::var("STAGE_SHADOW_BADGE")
+        && !value.trim().is_empty()
+    {
+        config.badge = value;
+    }
+    if let Ok(value) = std::env::var("STAGE_SHADOW_BAND_TOP")
+        && !value.trim().is_empty()
+    {
+        config.band_top = Some(value);
+    }
+    match glance_gate::shadow::ShadowRunner::new(config) {
+        Ok(runner) => {
+            let mut ops = glance_gate::shadow::SystemShadowProcessOps;
+            let report = runner.run(&mut ops);
+            for line in &report.gate_lines {
+                println!("{line}");
+            }
+            Ok(report.exit_code)
+        }
+        Err(error) => {
+            eprintln!("glance-gate: shadow preflight failed: {error}");
+            let report =
+                glance_gate::shadow::preflight_failure_report(&out_dir, &app, &error.to_string());
+            for line in &report.gate_lines {
+                println!("{line}");
+            }
+            Ok(report.exit_code)
+        }
+    }
 }
 
 fn run_away_command(options: &Options, host: &Host) -> Result<i32, String> {
@@ -2163,11 +2292,9 @@ fn run_away_command(options: &Options, host: &Host) -> Result<i32, String> {
         )
     };
     print_away_report(&report, &journal_path);
-    // Exit 0 means certified, nothing else.
-    Ok(match report.report.exit_code {
-        0 if !report.certified => EXIT_HARNESS,
-        code => code,
-    })
+    // A Stage Host ADR 0014 regression pass exits 0 without certifying; everything else keeps
+    // the certified-or-harness rule.
+    Ok(report.process_exit_code())
 }
 
 /// Start the away run detached from this terminal. `nohup` ignores SIGHUP, so a dead SSH
@@ -2402,6 +2529,12 @@ fn print_report(report: &Report, journal_path: &std::path::Path) {
             "dropped environment: {} (not declared by any stage)",
             report.dropped_env.join(", ")
         );
+    }
+    if glance_gate::plan::HostProfile::detect() == glance_gate::plan::HostProfile::Stage {
+        println!("not applicable on this host (Stage):");
+        for (prefix, reason) in glance_gate::catalog::STAGE_HOST_NOT_APPLICABLE {
+            println!("  - {prefix}*: {reason}");
+        }
     }
     println!("preflight:");
     for outcome in &report.preflight {

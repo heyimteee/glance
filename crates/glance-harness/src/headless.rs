@@ -2080,8 +2080,8 @@ fn spawn_close_memory_harness(ctx: HostContext) {
     use std::time::Duration;
     let app = ctx.app_handle();
 
-    let path = std::env::var("GLANCE_GATE_OUT")
-        .unwrap_or_else(|_| String::from("/tmp/glance-close-memory.log"));
+    let path =
+        std::env::var("GLANCE_GATE_OUT").unwrap_or_else(|_| harness_tmp("glance-close-memory.log"));
     let log = move |line: String| {
         if let Ok(mut file) = std::fs::OpenOptions::new()
             .create(true)
@@ -2161,8 +2161,8 @@ fn spawn_shell_probe(ctx: HostContext) {
     use std::time::Duration;
     let app = ctx.app_handle();
 
-    let path = std::env::var("GLANCE_GATE_OUT")
-        .unwrap_or_else(|_| String::from("/tmp/glance-shell-probe.log"));
+    let path =
+        std::env::var("GLANCE_GATE_OUT").unwrap_or_else(|_| harness_tmp("glance-shell-probe.log"));
     let log = move |tag: &str| {
         let metrics = glance_macos::memory::current_process_metrics();
         let mb = metrics
@@ -2229,7 +2229,7 @@ fn spawn_gate_settings_harness(ctx: HostContext) {
         .position(|arg| arg == "--gate-out")
         .and_then(|index| args.get(index + 1))
         .cloned()
-        .unwrap_or_else(|| String::from("/tmp/glance-gate-settings.log"));
+        .unwrap_or_else(|| harness_tmp("glance-gate-settings.log"));
     if let Ok(mut file) = std::fs::File::create(&path) {
         let _ = writeln!(file, "GATE start pid={}", std::process::id());
     }
@@ -2316,6 +2316,8 @@ fn spawn_gate_settings_harness(ctx: HostContext) {
 
         std::thread::sleep(Duration::from_secs(6));
         let fast = std::env::var_os("GLANCE_GATE_FAST").is_some();
+        // Paired A/B quick mode (ADR 0014): primary metrics only, no ceilings.
+        let ab = std::env::var("GLANCE_GATE_AB").ok().as_deref() == Some("1");
         let wait_secs = |secs: u64| if fast { secs.min(2) } else { secs };
         let hidden = std::env::var("GLANCE_VHIDDEN").ok().as_deref() == Some("1")
             || std::env::var("GLANCE_GATE_HIDDEN").ok().as_deref() == Some("1");
@@ -2512,7 +2514,7 @@ fn spawn_gate_settings_harness(ctx: HostContext) {
             log(format!("GATE ca_open {}", ca_report("open")));
         }
         let vmmap = |tag: &str| {
-            let path = format!("/tmp/glance-vmmap-{tag}.txt");
+            let path = harness_tmp(&format!("glance-vmmap-{tag}.txt"));
             if let Ok(file) = std::fs::File::create(&path) {
                 let _ = std::process::Command::new("/usr/bin/vmmap")
                     .arg(std::process::id().to_string())
@@ -2522,8 +2524,10 @@ fn spawn_gate_settings_harness(ctx: HostContext) {
             }
             path
         };
-        let baseline_vmmap = vmmap("baseline");
-        log(format!("GATE vmmap tag=baseline path={baseline_vmmap}"));
+        if !ab {
+            let baseline_vmmap = vmmap("baseline");
+            log(format!("GATE vmmap tag=baseline path={baseline_vmmap}"));
+        }
         let graphics_mb = |path: &str| vmmap_graphics_mb(path).unwrap_or(0.0);
         let mut graphics_checks: Vec<(String, f64)> = Vec::new();
         let mut failures: Vec<String> = Vec::new();
@@ -2565,14 +2569,20 @@ fn spawn_gate_settings_harness(ctx: HostContext) {
         }
         // Live layout audit against the audited v1.3.2 titlebar band. Runs on the real panel
         // after it has been displayed; the capture is the window's own theme frame with the
-        // traffic lights, no other app's pixels.
+        // traffic lights, no other app's pixels. Captures go to this account's own temp dir:
+        // a fixed /tmp path is owned by whichever account wrote it first, and a Stage test
+        // account could not overwrite one left by a console run.
+        let layout_capture = |name: &str| -> String {
+            std::env::temp_dir().join(name).to_string_lossy().into_owned()
+        };
         let layout_audit = |tag: &'static str,
-                            capture: Option<&'static str>|
+                            capture: Option<String>|
          -> glance_macos::settings_window::GateLayoutAudit {
             let (layout_tx, layout_rx) = mpsc::channel();
             glance_macos::settings_window::qa_schedule_main(move || {
                 let _ = layout_tx.send(glance_macos::settings_window::gate_layout_audit(
-                    tag, capture,
+                    tag,
+                    capture.as_deref(),
                 ));
             });
             layout_rx
@@ -2582,13 +2592,15 @@ fn spawn_gate_settings_harness(ctx: HostContext) {
                     report: format!("tag={tag} audit_timeout"),
                 })
         };
-        let audit = layout_audit(
-            "open",
-            Some("/tmp/glance-settings-layout-open.png"),
-        );
-        log(format!("GATE layout {}", audit.report));
-        failures.extend(audit.failures);
-        harness_step!("open");
+        if !ab {
+            let audit = layout_audit(
+                "open",
+                Some(layout_capture("glance-settings-layout-open.png")),
+            );
+            log(format!("GATE layout {}", audit.report));
+            failures.extend(audit.failures);
+            harness_step!("open");
+        }
         // Staged chrome build: every stage must be a bounded unit (<= 4 ms), and the
         // 8 ms tick detector above covers the gap between stages.
         let (stages_tx, stages_rx) = mpsc::channel();
@@ -2597,6 +2609,14 @@ fn spawn_gate_settings_harness(ctx: HostContext) {
         });
         let stages = stages_rx.recv_timeout(Duration::from_secs(5)).unwrap_or_default();
         log(format!("GATE build_stages={stages:?}"));
+        // Main-thread CPU per stage (same order): wall >> CPU means the stage waited
+        // (presentation, WindowServer), CPU ~ wall means it computed.
+        let (cpu_tx, cpu_rx) = mpsc::channel();
+        glance_macos::settings_window::qa_schedule_main(move || {
+            let _ = cpu_tx.send(glance_macos::settings_window::gate::build_stage_cpu());
+        });
+        let stage_cpu = cpu_rx.recv_timeout(Duration::from_secs(5)).unwrap_or_default();
+        log(format!("GATE build_stages_cpu={stage_cpu:?}"));
         for (name, us) in &stages {
             // Chrome construction is a <=4 ms unit. Window/pane realization, first display
             // and layout phases run in their own turns and are held to the <=8 ms
@@ -2651,12 +2671,13 @@ fn spawn_gate_settings_harness(ctx: HostContext) {
         ));
         trace_dump("open");
         let _pane_sample = if std::env::var_os("GLANCE_GATE_PANE_SAMPLE").is_some() {
+            let pane_sample_path = harness_tmp("glance-pane-sample.txt");
             let child = std::process::Command::new("/usr/bin/sample")
                 .arg(std::process::id().to_string())
-                .args(["3", "1", "-file", "/tmp/glance-pane-sample.txt"])
+                .args(["3", "1", "-file", pane_sample_path.as_str()])
                 .spawn()
                 .ok();
-            log(String::from("GATE pane_sample=/tmp/glance-pane-sample.txt"));
+            log(format!("GATE pane_sample={pane_sample_path}"));
             child
         } else {
             None
@@ -2698,11 +2719,14 @@ fn spawn_gate_settings_harness(ctx: HostContext) {
         }
         // vmmap inspects the process and can briefly stall it, so take the first-frame
         // graphics sample after the after-open gap window has been read.
-        let open_first_vmmap = vmmap("open-first");
-        let open_first_graphics = graphics_mb(&open_first_vmmap);
-        log(format!(
-            "GATE open_first_graphics_mb={open_first_graphics:.2} vmmap={open_first_vmmap}"
-        ));
+        let mut open_first_graphics: f64 = 0.0;
+        if !ab {
+            let open_first_vmmap = vmmap("open-first");
+            open_first_graphics = graphics_mb(&open_first_vmmap);
+            log(format!(
+                "GATE open_first_graphics_mb={open_first_graphics:.2} vmmap={open_first_vmmap}"
+            ));
+        }
 
         // vmmap suspends the task; let the main queue drain before measuring a click,
         // otherwise the first switch inherits a 10 ms pre-handler stall that is not ours.
@@ -2732,6 +2756,9 @@ fn spawn_gate_settings_harness(ctx: HostContext) {
         notch_stats("idle_before_switch");
         let idle_notch_presents = overlay.surface_stats().totals.presents;
         let mut switches: Vec<(usize, u64, u64, u64, u64)> = Vec::new();
+        let mut ab_switch_visible: Option<u64> = None;
+        let mut ab_switch_commit: Option<u64> = None;
+        let mut ab_switch_changed: Option<u64> = None;
         if let Some(ms) = std::env::var("GLANCE_GATE_SWITCH_DELAY_MS")
             .ok()
             .and_then(|value| value.parse::<u64>().ok())
@@ -2739,20 +2766,18 @@ fn spawn_gate_settings_harness(ctx: HostContext) {
             std::thread::sleep(Duration::from_millis(ms));
         }
         for tab in [1usize, 2, 0] {
-            let switch_sample = if tab == 1
-                && std::env::var_os("GLANCE_GATE_SWITCH_SAMPLE").is_some()
-            {
-                let path = "/tmp/glance-switch-sample.txt";
+            let switch_sample_path = (tab == 1
+                && std::env::var_os("GLANCE_GATE_SWITCH_SAMPLE").is_some())
+            .then(|| harness_tmp("glance-switch-sample.txt"));
+            let switch_sample = switch_sample_path.as_ref().and_then(|path| {
                 let child = std::process::Command::new("/usr/bin/sample")
                     .arg(std::process::id().to_string())
-                    .args(["2", "1", "-file", path])
+                    .args(["2", "1", "-file", path.as_str()])
                     .spawn()
                     .ok();
                 std::thread::sleep(Duration::from_millis(60));
                 child
-            } else {
-                None
-            };
+            });
             let click_at = Instant::now();
             // Reset and click in the same main-queue block: a display-link frame between
             // them used to seed LAST_FRAME_AT_MS and make the first post-click interval
@@ -2807,6 +2832,11 @@ fn spawn_gate_settings_harness(ctx: HostContext) {
                 frame_at.saturating_sub(send_start)
             };
             let commit = frame_at.saturating_sub(send_end);
+            if tab == 1 {
+                ab_switch_visible = Some(visible);
+                ab_switch_commit = Some(commit);
+                ab_switch_changed = changed_at;
+            }
             // USER-ACCEPTED EXCEPTION (v1.3.3 review P2-6): the first Media switch is the
             // window's first non-General unhide (compositor + first-click dispatch), ~1-2
             // frames. The user accepted 17 ms / 1 dropped frame for tab 1 and that ceiling
@@ -2895,16 +2925,22 @@ fn spawn_gate_settings_harness(ctx: HostContext) {
             }
             if let Some(mut child) = switch_sample {
                 let _ = child.wait();
-                log(String::from("GATE switch_sample=/tmp/glance-switch-sample.txt"));
+                if let Some(path) = switch_sample_path {
+                    log(format!("GATE switch_sample={path}"));
+                }
             }
             let pane_mb = footprint_mb().unwrap_or(0.0);
-            let pane_vmmap = vmmap(&format!("open-tab{tab}"));
-            let pane_graphics = graphics_mb(&pane_vmmap);
-            graphics_checks.push((format!("open-tab{tab}"), pane_graphics));
-            log(format!(
-                "GATE pane_mb tab={tab} mb={pane_mb:.2} graphics_mb={pane_graphics:.2}"
-            ));
-            log(format!("GATE vmmap tag=open-tab{tab} path={pane_vmmap}"));
+            if ab {
+                log(format!("GATE pane_mb tab={tab} mb={pane_mb:.2}"));
+            } else {
+                let pane_vmmap = vmmap(&format!("open-tab{tab}"));
+                let pane_graphics = graphics_mb(&pane_vmmap);
+                graphics_checks.push((format!("open-tab{tab}"), pane_graphics));
+                log(format!(
+                    "GATE pane_mb tab={tab} mb={pane_mb:.2} graphics_mb={pane_graphics:.2}"
+                ));
+                log(format!("GATE vmmap tag=open-tab{tab} path={pane_vmmap}"));
+            }
             switches.push((
                 tab,
                 visible,
@@ -2914,6 +2950,9 @@ fn spawn_gate_settings_harness(ctx: HostContext) {
             ));
             harness_step!(format!("switch-{tab}"));
             std::thread::sleep(Duration::from_millis(120));
+            if ab {
+                break;
+            }
         }
 
         // Toggle: the motion preview on General is visible and does not persist config.
@@ -2935,20 +2974,26 @@ fn spawn_gate_settings_harness(ctx: HostContext) {
             glance_macos::settings_window::qa_scroll(true);
         }));
         std::thread::sleep(Duration::from_millis(120));
-        let audit = layout_audit("scrolled", None);
-        log(format!("GATE layout {}", audit.report));
-        failures.extend(audit.failures);
+        if !ab {
+            let audit = layout_audit("scrolled", None);
+            log(format!("GATE layout {}", audit.report));
+            failures.extend(audit.failures);
+        }
         main(Box::new(|| {
             let _ = glance_macos::settings_window::qa_scroll_control_into_view("motion-preview");
         }));
         std::thread::sleep(Duration::from_millis(1000));
-        main(Box::new(move || {
-            let _ = if hidden {
-                glance_macos::settings_window::qa_capture_own("/tmp/glance-toggle.png")
-            } else {
-                glance_macos::settings_window::qa_capture("/tmp/glance-toggle.png")
-            };
-        }));
+        if !ab {
+            main(Box::new(move || {
+                let _ = if hidden {
+                    glance_macos::settings_window::qa_capture_own(&harness_tmp(
+                        "glance-toggle.png",
+                    ))
+                } else {
+                    glance_macos::settings_window::qa_capture(&harness_tmp("glance-toggle.png"))
+                };
+            }));
+        }
         let (hit_tx, hit_rx) = mpsc::channel();
         glance_macos::settings_window::qa_schedule_main(move || {
             let _ = hit_tx.send(glance_macos::settings_window::qa_hit_test_control(
@@ -2995,8 +3040,179 @@ fn spawn_gate_settings_harness(ctx: HostContext) {
             toggle_frame.saturating_sub(toggle_sent_ms),
             toggle_stats.frame_gaps, toggle_stats.max_frame_gap_ms
         ));
-        // Let the preview animation finish before measuring idle CPU.
-        std::thread::sleep(Duration::from_millis(1200));
+        // Let the preview animation finish before measuring idle CPU. AB mode
+        // measures no idle CPU, so it does not pay this settle.
+        if !ab {
+            std::thread::sleep(Duration::from_millis(1200));
+        }
+
+        // Paired A/B quick finish (ADR 0014): the three primary measurements are
+        // done (open stages above, first switch, Preview toggle). Emit them as one
+        // machine-readable line, close Settings the normal way, and quit through
+        // the same `GATE done` marker the scripts wait for. No ceiling/GATE fail
+        // lines are emitted in this mode; a structurally broken run is reported
+        // as GATE_AB_INVALID so the driver discards the repetition.
+        if ab {
+            let mut invalid: Vec<&str> = Vec::new();
+            if !opened || first == 0 || shown == 0 || stages.is_empty() {
+                invalid.push("settings_did_not_open");
+            }
+            if ab_switch_visible.is_none()
+                || ab_switch_visible == Some(9999)
+                || ab_switch_changed.is_none()
+            {
+                invalid.push("switch_timeout");
+            }
+            if preview_enabled && (!preview || toggle_visible == 9999) {
+                invalid.push("preview_toggle_timeout");
+            }
+            if invalid.is_empty() {
+                let stage_max = |entries: &[(&'static str, u64)], name: &str| -> Option<u64> {
+                    entries
+                        .iter()
+                        .filter(|(entry_name, _)| *entry_name == name)
+                        .map(|(_, us)| *us)
+                        .max()
+                };
+                let mut object = serde_json::Map::new();
+                for (key, stage) in [
+                    ("pane_raster_us", "pane_raster"),
+                    ("pane_layout_us", "pane_layout"),
+                    ("pane_build_us", "pane_build"),
+                ] {
+                    if let Some(us) = stage_max(&stages, stage) {
+                        let _ = object.insert(String::from(key), serde_json::Value::from(us));
+                    }
+                }
+                for (key, stage) in [
+                    ("pane_raster_cpu_us", "pane_raster"),
+                    ("pane_layout_cpu_us", "pane_layout"),
+                    ("pane_build_cpu_us", "pane_build"),
+                ] {
+                    if let Some(us) = stage_max(&stage_cpu, stage) {
+                        let _ = object.insert(String::from(key), serde_json::Value::from(us));
+                    }
+                }
+                if let Some(visible) = ab_switch_visible {
+                    let _ = object.insert(
+                        String::from("switch_visible_ms"),
+                        serde_json::Value::from(visible),
+                    );
+                }
+                if let Some(commit) = ab_switch_commit {
+                    let _ = object.insert(
+                        String::from("switch_commit_ms"),
+                        serde_json::Value::from(commit),
+                    );
+                }
+                if preview_enabled && toggle_visible != 9999 {
+                    let _ = object.insert(
+                        String::from("preview_visible_ms"),
+                        serde_json::Value::from(toggle_visible),
+                    );
+                }
+                if open_first_mb > 0.0 {
+                    let _ = object.insert(
+                        String::from("open_first_mb"),
+                        serde_json::Value::from(open_first_mb),
+                    );
+                }
+                // Close-cycle growth (ADR 0014 amendment 1): close, then four reopen/close
+                // cycles through the full gate's own calls with the same short settle in both
+                // A/B arms. The leak signal is the live Rust heap (the counting allocator),
+                // measured from the close after cycle 1 (one-time warm caches excluded) to the
+                // close after cycle 4; the footprint, which lazy release and compression move by
+                // megabytes, is reported beside it. A cycle that does not open leaves both out.
+                let close_settled = || -> (f64, i64) {
+                    let close_at = Instant::now();
+                    main(Box::new(glance_macos::settings_window::close_active));
+                    while close_at.elapsed() < Duration::from_secs(5) {
+                        if !glance_macos::settings_window::is_open() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    glance_macos::memory::request_malloc_trim(0);
+                    std::thread::sleep(Duration::from_millis(2000));
+                    (
+                        footprint_mb().unwrap_or(0.0),
+                        procwatch::alloc::heap().map_or(-1, |heap| heap.live),
+                    )
+                };
+                let first_close = close_settled();
+                let mut closes = vec![first_close];
+                let mut cycles_ok = first_close.0 > 0.0;
+                for _cycle in 1..=4 {
+                    if !cycles_ok {
+                        break;
+                    }
+                    let cycle_peer = peer_bundle.clone();
+                    main(Box::new(move || {
+                        glance_macos::focus::activate_bundle(&cycle_peer);
+                    }));
+                    std::thread::sleep(Duration::from_millis(200));
+                    let opened = open_settings_menu_on_main(&ctx, Duration::from_secs(20));
+                    let wait_cycle = Instant::now();
+                    let mut ready =
+                        settings_status(&settings_slot).is_some_and(|s| s.is_ready());
+                    while !ready && wait_cycle.elapsed() < Duration::from_secs(6) {
+                        ready = settings_status(&settings_slot).is_some_and(|s| s.is_ready());
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    std::thread::sleep(Duration::from_millis(400));
+                    if !opened || !ready {
+                        cycles_ok = false;
+                        break;
+                    }
+                    let closed = close_settled();
+                    cycles_ok = closed.0 > 0.0 && closed.1 >= 0;
+                    closes.push(closed);
+                }
+                if first_close.0 > 0.0 {
+                    let _ = object.insert(
+                        String::from("close_first_mb"),
+                        serde_json::Value::from(first_close.0),
+                    );
+                }
+                if cycles_ok && closes.len() == 5 {
+                    let (warm, last) = (closes[1], closes[4]);
+                    let _ = object.insert(
+                        String::from("close_growth_mb"),
+                        serde_json::Value::from(last.0 - warm.0),
+                    );
+                    let _ = object.insert(
+                        String::from("close_heap_growth_kb"),
+                        serde_json::Value::from((last.1 - warm.1) as f64 / 1024.0),
+                    );
+                }
+                let _ = object.insert(
+                    String::from("controllers_after_close"),
+                    serde_json::Value::from(glance_macos::settings_window::live_controllers()),
+                );
+                let _ = object.insert(
+                    String::from("telemetry_workers_after_close"),
+                    serde_json::Value::from(
+                        glance_macos::settings_window::live_telemetry_workers(),
+                    ),
+                );
+                let json = serde_json::to_string(&serde_json::Value::Object(object))
+                    .unwrap_or_else(|_| String::from("{}"));
+                log(format!("GATE_AB {json}"));
+            } else {
+                log(format!("GATE_AB_INVALID reason={}", invalid.join(",")));
+                let close_at = Instant::now();
+                main(Box::new(glance_macos::settings_window::close_active));
+                while close_at.elapsed() < Duration::from_secs(5) {
+                    if !glance_macos::settings_window::is_open() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            log(String::from("GATE done"));
+            app.quit();
+            return;
+        }
 
         let (level_tx, level_rx) = mpsc::channel();
         glance_macos::settings_window::qa_schedule_main(move || {
@@ -3076,13 +3292,13 @@ fn spawn_gate_settings_harness(ctx: HostContext) {
             let _ = glance_macos::settings_window::gate::click_sidebar(0);
         }));
         std::thread::sleep(Duration::from_secs(wait_secs(10)));
-        let path = "/tmp/glance-general-idle.txt";
+        let path = harness_tmp("glance-general-idle.txt");
         let _ = std::process::Command::new("/usr/bin/sample")
             .arg(std::process::id().to_string())
             .arg("3")
             .arg("1")
             .arg("-file")
-            .arg(path)
+            .arg(&path)
             .status();
         log(format!("GATE idle_sample path={path}"));
         // Settled open: the layer-only build never acquires the accelerated-CG renderer, so
@@ -3108,7 +3324,7 @@ fn spawn_gate_settings_harness(ctx: HostContext) {
         std::thread::sleep(Duration::from_millis(400));
         let audit = layout_audit(
             "resized-860x620",
-            Some("/tmp/glance-settings-layout-resized.png"),
+            Some(layout_capture("glance-settings-layout-resized.png")),
         );
         log(format!("GATE layout {}", audit.report));
         failures.extend(audit.failures);
@@ -3141,8 +3357,8 @@ fn spawn_gate_settings_harness(ctx: HostContext) {
         log(format!(
             "GATE vmmap tag=close2s path={close2s_vmmap} graphics_mb={close2s_graphics:.2}"
         ));
-        let heap_path = "/tmp/glance-heap-close2s.txt";
-        if let Ok(file) = std::fs::File::create(heap_path) {
+        let heap_path = harness_tmp("glance-heap-close2s.txt");
+        if let Ok(file) = std::fs::File::create(&heap_path) {
             let _ = std::process::Command::new("/usr/bin/heap")
                 .arg(std::process::id().to_string())
                 .arg("-sortBySize")
@@ -3480,7 +3696,7 @@ fn spawn_focus_ab_harness(ctx: HostContext) {
     let runs: usize = arg("--ab-runs")
         .and_then(|value| value.parse().ok())
         .unwrap_or(20);
-    let path = arg("--ab-out").unwrap_or_else(|| String::from("/tmp/glance-focus-ab.log"));
+    let path = arg("--ab-out").unwrap_or_else(|| harness_tmp("glance-focus-ab.log"));
     if let Ok(mut file) = std::fs::File::create(&path) {
         let _ = writeln!(
             file,
@@ -4403,4 +4619,15 @@ pub(crate) fn spawn_settings_qa(ctx: HostContext) {
     eprintln!("glance: failed to spawn Settings QA thread: {err}");
 }
     }
+}
+
+/// Harness scratch files go to this account's own temp dir (`TMPDIR` is per user on macOS):
+/// a fixed `/tmp` path is owned by whichever account wrote it first, so a Stage test
+/// account could not overwrite one left by a console run.
+#[cfg(target_os = "macos")]
+fn harness_tmp(name: &str) -> String {
+    std::env::temp_dir()
+        .join(name)
+        .to_string_lossy()
+        .into_owned()
 }

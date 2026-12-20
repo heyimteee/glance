@@ -231,6 +231,16 @@ def hover_mark(run_dir):
     return max((stamp for stamp, _ in hover_events(run_dir)), default=0.0)
 
 
+# Rune's hidden source window (winit's NSWindow behind the overlay panel) is never on screen in
+# real use: 10/10 non-hidden launches in a Stage session showed it ordered out (onscreen=false)
+# at a fixed menu-bar-constrained origin, while the panel sat flush at the top. The hidden tier
+# keeps it ordered in, where AppKit's menu-bar constraint lands it at either origin depending on
+# timing (1 in 12 clean Stage runs; more with a foreground system prompt), so its frame says
+# nothing about the product and is left out of the geometry comparison. The panel and every other
+# window are still compared.
+OFFSCREEN_SOURCE_CLASSES = {"WinitWindow"}
+
+
 def parse_state_result(result):
     """Returns the settled overlay window from a `vsessionctl state` result."""
     windows = result.get("windows") or []
@@ -247,6 +257,8 @@ def parse_state_result(result):
     lines = []
     for window in windows:
         if int(window.get("window", 0)) >= 2**32:
+            continue
+        if window.get("class") in OFFSCREEN_SOURCE_CLASSES:
             continue
         lines.append(
             "{} {} visible={} alpha={}".format(

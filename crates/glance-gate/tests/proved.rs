@@ -4,6 +4,7 @@
 mod support;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use glance_gate::catalog::hidden_gate;
@@ -16,12 +17,18 @@ use glance_gate::stored::{ResolvedInput, VerdictStore};
 
 use support::{FakeExecution, FakeExecutor, ScriptedGuard, host_with};
 
+static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
 fn temp_root() -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
         .unwrap_or(0);
-    std::env::temp_dir().join(format!("glance-gate-proved-{}-{nanos}", std::process::id()))
+    let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "glance-gate-proved-{}-{nanos}-{id}",
+        std::process::id()
+    ))
 }
 
 fn fixture(root: &Path) -> (Host, FakeExecutor, VerdictStore) {

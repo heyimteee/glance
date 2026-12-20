@@ -24,12 +24,12 @@ void vp_pasteboard_install(void) {
 }
 
 // ADR 0013: one named pasteboard per session slot so parallel shelf stages cannot stomp each
-// other's item. Slot 0 keeps the legacy name; slots 1..3 append ".<slot>". A missing or
-// out-of-range VSESSION_SLOT falls back to slot 0 (single-session behaviour).
+// other's item. Slot 0 keeps the legacy name; slot 1 appends ".1". A missing or out-of-range
+// VSESSION_SLOT falls back to slot 0 (only hidden slots 0..=1 are below wallpaper).
 static NSString *vp_private_pasteboard_name(void) {
     const char *slotEnv = getenv("VSESSION_SLOT");
     int slot = slotEnv ? atoi(slotEnv) : 0;
-    if (slot < 0 || slot > 3) slot = 0;
+    if (slot < 0 || slot > 1) slot = 0;
     if (slot == 0) return @"com.heyimteee.glance.vsession.pasteboard";
     return [NSString stringWithFormat:@"com.heyimteee.glance.vsession.pasteboard.%d", slot];
 }

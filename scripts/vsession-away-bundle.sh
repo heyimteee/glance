@@ -156,7 +156,7 @@ env GLANCE_DATA_DIR="$DATA" GLANCE_REAL_INPUT_APP="$FIXED" \
     GLANCE_REAL_INPUT_PEER_APP="$PEER" \
     GLANCE_REAL_INPUT_BUNDLE_ID="$BID" GLANCE_REAL_INPUT_BUILD_ID="$BUILD_ID" \
     "$GATE" --user-approved-away "$APPROVAL" "$RUNS" > "$OUT/real-current.txt" 2>&1 || CURRENT_RC=$?
-cp /tmp/opencode/glance-real-input-report.txt "$OUT/real-current-report.txt" 2>/dev/null || true
+cp ${GLANCE_TMP_ROOT:-/tmp/opencode}/glance-real-input-report.txt "$OUT/real-current-report.txt" 2>/dev/null || true
 grep "REAL_SUMMARY" "$OUT/real-current.txt" | tee -a "$LOG" || true
 if [ "$CURRENT_RC" -ne 0 ]; then
     echo "ABORT: current real-cursor gate exited $CURRENT_RC" | tee -a "$LOG"
@@ -218,7 +218,7 @@ PY
         "$GATE" --user-approved-away "$APPROVAL" "$REG154_RUNS" > "$OUT/real-reg154.txt" 2>&1 || REG154_RC=$?
     printf 'REG154_APP path=%s bundle=%s sha256=%s commit=%s\n' \
         "$OLD_APP" "$OLD_BID" "$OLD_ID" "$OLD_COMMIT" >> "$OUT/real-reg154.txt"
-    cp /tmp/opencode/glance-real-input-report.txt "$OUT/real-reg154-report.txt" 2>/dev/null || true
+    cp ${GLANCE_TMP_ROOT:-/tmp/opencode}/glance-real-input-report.txt "$OUT/real-reg154-report.txt" 2>/dev/null || true
     grep "REAL_SUMMARY" "$OUT/real-reg154.txt" | tee -a "$LOG" || true
     python3 - "$OUT" <<'PY'
 import re, sys
@@ -263,10 +263,10 @@ for scenario in data.get("scenarios", []):
         checks[check.get("id")] = check.get("ok")
 real = (out / "real-current.txt").read_text(errors="ignore")
 m = re.search(r"REAL_SUMMARY runs=(\d+) keeps=(\d+) takes=(\d+) click=(\d+) row2=(\d+) row0=(\d+) "
-              r".*? tab=(\d+) esc=(\d+) gear=(\d+) menu=(\d+)", real)
+              r".*? popup=(\d+) .*? tab=(\d+) esc=(\d+) gear=(\d+) menu=(\d+)", real)
 if not m:
     print("COMPARE missing REAL_SUMMARY"); raise SystemExit(1)
-runs, keeps, takes, click, row2, row0, tab, esc, gear, menu = map(int, m.groups())
+runs, keeps, takes, click, row2, row0, popup, tab, esc, gear, menu = map(int, m.groups())
 rows = [
     ("hover→gear", checks.get("gear_opens_settings"), gear, runs),
     ("menu→Settings", checks.get("menu_opens_settings"), menu, runs),
@@ -282,7 +282,7 @@ for name, hidden, real_count, total in rows:
     print(f"{name:16} {str(bool(hidden)):>7} {real_count}/{total:>3} {'PASS' if ok else 'FAIL'}")
 # #155: the keyboard contract is per-run real evidence; the hidden chain has no peer key
 # sink, so these rows are deliberately real-only.
-for name, real_count in [("keeps", keeps), ("takes", takes)]:
+for name, real_count in [("keeps", keeps), ("takes", takes), ("popup", popup)]:
     ok = real_count == runs
     fail += 0 if ok else 1
     print(f"{name:16} {'-':>7} {real_count}/{runs:>3} {'PASS' if ok else 'FAIL'}")

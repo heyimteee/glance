@@ -147,6 +147,52 @@ pub struct NotchGeometry {
     pub menu_bar_height: f32,
 }
 
+/// Hardware-notch metrics injected into a notch-less primary display, so a test session on a
+/// virtual display (Stage) resolves the same `NotchGeometry` as the real built-in panel.
+/// Parsed from `GLANCE_SIMULATED_NOTCH="<safe_top>,<aux_left>,<aux_right>"` in logical points
+/// (the built-in 14" panel at 1800x1169 reports `38,790,790`). Only harness (dev/test) builds
+/// read it; the production bundle never compiles the reader.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SimulatedNotch {
+    pub safe_area_top: f32,
+    pub aux_top_left_width: f32,
+    pub aux_top_right_width: f32,
+}
+
+impl SimulatedNotch {
+    pub const ENV: &'static str = "GLANCE_SIMULATED_NOTCH";
+
+    /// Parses `"<safe_top>,<aux_left>,<aux_right>"`. Every value must be finite and positive and
+    /// the two auxiliary areas must leave a notch at least 120 pt wide on a 600 pt display.
+    pub fn parse(value: &str) -> Option<Self> {
+        let parts: Vec<f32> = value
+            .split(',')
+            .map(|p| p.trim().parse::<f32>().ok())
+            .collect::<Option<Vec<_>>>()?;
+        let [top, left, right] = parts.as_slice() else {
+            return None;
+        };
+        let ok = |v: f32| v.is_finite() && v > 0.0 && v < 10_000.0;
+        (ok(*top) && ok(*left) && ok(*right)).then_some(Self {
+            safe_area_top: *top,
+            aux_top_left_width: *left,
+            aux_top_right_width: *right,
+        })
+    }
+
+    /// Applies the simulation to a display that has no hardware notch. A display that already
+    /// reports a notch is left untouched: the simulation never overrides real hardware.
+    pub fn apply(&self, display: &mut DisplayGeometry) -> bool {
+        if display.safe_area_top > 0.0 {
+            return false;
+        }
+        display.safe_area_top = self.safe_area_top;
+        display.aux_top_left_width = self.aux_top_left_width;
+        display.aux_top_right_width = self.aux_top_right_width;
+        true
+    }
+}
+
 impl NotchGeometry {
     /// Default fallback core width on displays without a hardware notch.
     pub const DEFAULT_FALLBACK_WIDTH: f32 = 185.0;

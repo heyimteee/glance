@@ -105,6 +105,19 @@ final class VSDriver {
         }
     }
 
+    /// Delivers one event to the session app. `VSESSION_INJECT=inproc` (a Stage test session,
+    /// where macOS drops CGEventPostToPid for an off-console app) hands the exact serialised event
+    /// to the dylib's command FIFO, which posts it through the app's own queue.
+    private func deliver(_ event: CGEvent) {
+        guard ProcessInfo.processInfo.environment["VSESSION_INJECT"] == "inproc" else {
+            event.postToPid(session.pid)
+            return
+        }
+        guard let data = event.data else { return }
+        let tag = event.getIntegerValueField(.eventSourceUserData)
+        sendCommandNoWait(session, "inject-cg \(tag) \((data as Data).base64EncodedString())")
+    }
+
     private func currentRealCursor() -> CGPoint {
         CGEvent(source: nil)?.location ?? .zero
     }
@@ -141,7 +154,7 @@ final class VSDriver {
                                        value: Int64(route.wid))
             setWindowLocation?(event, route.local)
         }
-        event.postToPid(session.pid)
+        deliver(event)
     }
 
     private func mouseEvent(type: CGEventType, point: CGPoint, button: CGMouseButton,
@@ -232,7 +245,7 @@ final class VSDriver {
                                       virtualKey: code, keyDown: down) else { continue }
             event.flags = flags
             event.setIntegerValueField(.eventSourceUserData, value: VSEventTag.local)
-            event.postToPid(session.pid)
+            deliver(event)
             Thread.sleep(forTimeInterval: 0.03)
         }
         Thread.sleep(forTimeInterval: 0.15)
@@ -251,7 +264,7 @@ final class VSDriver {
                 var value = unit
                 event.keyboardSetUnicodeString(stringLength: 1, unicodeString: &value)
                 event.setIntegerValueField(.eventSourceUserData, value: VSEventTag.local)
-                event.postToPid(session.pid)
+                deliver(event)
                 Thread.sleep(forTimeInterval: 0.012)
             }
         }
@@ -270,17 +283,17 @@ final class VSDriver {
         writeState(target)
         if session.hidden || routeMode == .raw {
             event.setIntegerValueField(.eventSourceUserData, value: VSEventTag.raw)
-            event.postToPid(session.pid)
+            deliver(event)
         } else if let route = route(target), route.pid == session.pid {
             event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(route.wid))
             event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent,
                                        value: Int64(route.wid))
             setWindowLocation?(event, route.local)
             event.setIntegerValueField(.eventSourceUserData, value: VSEventTag.local)
-            event.postToPid(session.pid)
+            deliver(event)
         } else {
             event.setIntegerValueField(.eventSourceUserData, value: VSEventTag.global)
-            event.postToPid(session.pid)
+            deliver(event)
         }
         cursor = target
         saveCursor()

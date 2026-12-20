@@ -86,7 +86,7 @@ pub fn paths(check: &ArtifactCheck) -> Vec<&str> {
         ArtifactCheck::FrontRestored { start, end } => vec![start, end],
         ArtifactCheck::HiddenSettingsSummary { summary, gate_log } => vec![summary, gate_log],
         ArtifactCheck::VisibleSettingsOutcome { log, .. }
-        | ArtifactCheck::SettingsVerdict { log } => vec![log],
+        | ArtifactCheck::SettingsVerdict { log, .. } => vec![log],
         ArtifactCheck::SettingsCompareDeferred { path } => vec![path],
     }
 }
@@ -111,7 +111,10 @@ pub fn evaluate(check: &ArtifactCheck, documents: &BTreeMap<String, String>) -> 
             open_ceiling_mb,
             closed_ceiling_mb,
         } => visible_settings(read(documents, log), open_ceiling_mb, closed_ceiling_mb),
-        ArtifactCheck::SettingsVerdict { log } => settings_verdict(read(documents, log)),
+        ArtifactCheck::SettingsVerdict {
+            log,
+            relative_timing,
+        } => settings_verdict(read(documents, log), *relative_timing),
         ArtifactCheck::SettingsCompareDeferred { path } => {
             settings_compare_deferred(read(documents, path))
         }
@@ -169,6 +172,11 @@ fn real_cursor(text: &str) -> Vec<CheckFinding> {
             "real_cursor_unchanged",
             cursor_ok,
             format!("{restored_pair:?} -> {now_pair:?}"),
+        ),
+        finding(
+            "real_cursor_popup",
+            summary.runs().is_some_and(|runs| runs > 0) && summary.get("popup") == summary.runs(),
+            format!("popup={:?} runs={:?}", summary.get("popup"), summary.runs()),
         ),
         finding(
             "user_windows_unchanged",
@@ -306,7 +314,29 @@ pub fn is_known_settings_failure(text: &str) -> bool {
         .any(|known| text.starts_with(known))
 }
 
-fn settings_verdict(text: &str) -> Vec<CheckFinding> {
+/// A Settings failure a Stage Host judges relatively (ADR 0014 and its amendment): timings,
+/// main-thread blocks, the absolute open/after footprint, and close-cycle footprint growth (the
+/// paired A/B measures `close_growth_mb`). Retained controllers/workers, graphics memory,
+/// structural, count and invariant failures are not.
+pub fn is_stage_relative_failure(text: &str) -> bool {
+    let close_growth = text.starts_with("target7 ")
+        && (text.contains("three_cycle_growth=")
+            || (text.contains("cycle=") && text.contains("closed_mb=")));
+    if close_growth {
+        return true;
+    }
+    let timing = text.split_whitespace().any(|field| {
+        let key = field.split('=').next().unwrap_or_default();
+        key == "us" || key.ends_with("_ms") || key == "visible_ms" || key == "commit_ms"
+    });
+    let absolute_memory = text.starts_with("target7 ")
+        && text
+            .split_whitespace()
+            .any(|field| matches!(field.split('=').next(), Some("open_mb" | "after_mb")));
+    timing || absolute_memory
+}
+
+fn settings_verdict(text: &str, relative_timing: bool) -> Vec<CheckFinding> {
     let done = text
         .lines()
         .any(|line| line.trim_start().starts_with("GATE done"));
@@ -328,6 +358,15 @@ fn settings_verdict(text: &str) -> Vec<CheckFinding> {
                 &format!("settings_known_{}", fail.replace([' ', '='], "_")),
                 true,
                 format!("known from v1.3.4, not blocking: fail={fail}"),
+            ));
+        } else if relative_timing && is_stage_relative_failure(fail) {
+            findings.push(finding(
+                &format!("settings_relative_{}", fail.replace([' ', '='], "_")),
+                true,
+                format!(
+                    "Stage Host: timing/absolute memory is evidence; away.settings.ab judges it \
+                     against the baseline (ADR 0014): fail={fail}"
+                ),
             ));
         } else {
             findings.push(finding(
@@ -382,12 +421,51 @@ fn contains(text: &str, needles: &[String]) -> Vec<CheckFinding> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_stage_host_treats_timing_and_absolute_memory_as_evidence_but_not_structure() {
+        use super::is_stage_relative_failure as rel;
+        assert!(rel("target3 stage=pane_raster us=10480 ceiling=8000"));
+        assert!(rel("target2 tab=1 commit_ms=12 ceiling=10"));
+        assert!(rel("target2 preview visible_ms=21 gaps=1 ceilings=18/3"));
+        assert!(rel("target3 tab=0 main_block_ms=1 hard-ceiling=0"));
+        assert!(rel("target7 open_mb=34.00 ceiling=33.00"));
+        assert!(rel("target7 cycle=2 closed_mb=28.99 first_close=26.09"));
+        assert!(rel(
+            "target7 three_cycle_growth=2.78 first_close=26.09 last=28.88"
+        ));
+        assert!(!rel("target7 controllers_after_close=1"));
+        assert!(!rel("target7 telemetry_workers_after_close=1"));
+        assert!(!rel("target7 graphics tag=close2s mb=54.90 ceiling=0.00"));
+        assert!(!rel("target4 moves=1"));
+        assert!(!rel("target8 layout=open clipped_row"));
+        assert!(!rel("target3 order_front_stage_missing"));
+        let log = "GATE fail=target3 stage=pane_raster us=10480 ceiling=8000\nGATE fail=target4 moves=1\nGATE done\n";
+        let stage = super::settings_verdict(log, true);
+        assert!(
+            stage
+                .iter()
+                .any(|f| f.id.starts_with("settings_relative_") && f.ok)
+        );
+        assert!(
+            stage
+                .iter()
+                .any(|f| f.id.starts_with("settings_unknown_target4") && !f.ok)
+        );
+        let console = super::settings_verdict(log, false);
+        assert!(
+            console
+                .iter()
+                .any(|f| f.id.starts_with("settings_unknown_target3") && !f.ok)
+        );
+    }
+
     use super::*;
 
     #[test]
     fn known_settings_failures_are_printed_as_known_and_do_not_block() {
         let check = ArtifactCheck::SettingsVerdict {
             log: "settings.log".to_owned(),
+            relative_timing: false,
         };
         let mut documents = BTreeMap::new();
         documents.insert(
@@ -409,6 +487,7 @@ mod tests {
     fn an_unknown_settings_failure_or_a_missing_done_stops_the_run() {
         let check = ArtifactCheck::SettingsVerdict {
             log: "settings.log".to_owned(),
+            relative_timing: false,
         };
         let mut documents = BTreeMap::new();
         documents.insert(
@@ -431,7 +510,7 @@ mod tests {
 
     #[test]
     fn a_summary_line_is_parsed_by_required_key() {
-        let text = "REAL_SUMMARY runs=10 key=10 click=10 row2=10 row0=10 tab=10 esc=10 gear=10 menu=10\n\
+        let text = "REAL_SUMMARY runs=10 key=10 click=10 row2=10 row0=10 popup=10 tab=10 esc=10 gear=10 menu=10\n\
                     REAL_SUMMARY runs=6 click=6 switch=6\n";
         let current = parse_real_summary(text, "row2");
         assert_eq!(current.runs(), Some(10));

@@ -8,8 +8,8 @@ APP=${VSESSION_HARNESS_APP:-}
 FAULT=${VSESSION_HARNESS_FAULT:-}
 V=${VSESSION_CTL:-"$ROOT/tools/vsession/build/vsessionctl"}
 PY=${PYTHON:-python3}
-SOCK=${VSESSION_HARNESS_SOCKET:-"/tmp/opencode/glance-harness-$$.sock"}
-OUT=${VSESSION_HARNESS_OUT:-"/tmp/opencode/glance-harness-$$.log"}
+SOCK=${VSESSION_HARNESS_SOCKET:-"${GLANCE_TMP_ROOT:-/tmp/opencode}/glance-harness-$$.sock"}
+OUT=${VSESSION_HARNESS_OUT:-"${GLANCE_TMP_ROOT:-/tmp/opencode}/glance-harness-$$.log"}
 ID=${VSESSION_HARNESS_ID:-gate-settings-seam}
 
 if [ -z "$APP" ]; then

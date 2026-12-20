@@ -7,15 +7,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use glance_gate::digest::{bundle_shipping, bundle_whole};
 
+static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
 fn temp_bundle() -> PathBuf {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
         .unwrap_or(0);
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let root = std::env::temp_dir().join(format!(
-        "glance-gate-bundle-{}-{nanos}-{seq}",
+        "glance-gate-bundle-{}-{nanos}-{id}",
         std::process::id()
     ));
     std::fs::create_dir_all(root.join("Contents/MacOS")).expect("bundle");
