@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Documentation
+    url: https://github.com/heyimteee/glance/blob/main/docs/README.md
+    about: Installation, usage, architecture, testing and release documentation.
+  - name: Report a security vulnerability
+    url: https://github.com/heyimteee/glance/security/advisories/new
+    about: Please report security issues privately through GitHub Security Advisories.

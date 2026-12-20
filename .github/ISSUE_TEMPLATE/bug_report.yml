@@ -1,0 +1,71 @@
+name: Bug report
+description: Report a reproducible problem with Glance.
+title: "[Bug]: "
+labels: ["bug", "needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug. Please search existing issues first and remove personal data, credentials or unredacted logs before submitting.
+  - type: input
+    id: version
+    attributes:
+      label: Glance version
+      description: The release version or commit you are running.
+      placeholder: "v1.3.6"
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version
+      description: Exact macOS version from System Settings → General → About.
+      placeholder: "macOS 14.x / 15.x"
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: Mac model and chip
+      description: For example, MacBook Pro 14-inch (M4).
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: List the exact actions that trigger the problem.
+      placeholder: |
+        1.
+        2.
+        3.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or screenshots
+      description: Attach screenshots or redacted excerpts if useful. Diagnostics are stored locally under ~/Library/Application Support/Glance/Logs/. Never include secrets or personal data.
+    validations:
+      required: false
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checklist
+      options:
+        - label: I searched existing issues and this is not a duplicate.
+          required: true
+        - label: I have removed personal data, secrets and local paths from the report.
+          required: true
