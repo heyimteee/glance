@@ -10,7 +10,7 @@
     <img src="https://img.shields.io/badge/Rust-1.100%20%7C%20Edition%202024-0A0B0F?style=flat-square&logo=rust&logoColor=white" alt="Rust 1.100" />
     <img src="https://img.shields.io/badge/UI%20Engine-Rune%20%28Native%20Metal%29-0A0B0F?style=flat-square" alt="Rune Native Metal" />
     <img src="https://img.shields.io/badge/Measured%20Idle%20RAM-~12%20MB-0EA5E9?style=flat-square" alt="Measured Idle RAM ~12 MB" />
-    <img src="https://img.shields.io/badge/Status-Active%20Development%20%28v1.3.5%29-4F46E5?style=flat-square" alt="Status Active Development" />
+    <img src="https://img.shields.io/badge/Status-Stable%20%28v1.3.6%29-0EA5E9?style=flat-square" alt="Status Stable v1.3.6" />
   </p>
 
   <p>
@@ -79,13 +79,20 @@ release history below and in [CHANGELOG.md](./CHANGELOG.md).
 
 ## Features
 
+### v1.3.6 Scope
+- **User-facing fixes (#179–#185)** — Calendar fresh-grant refresh, Shelf drag-out to sandboxed apps, media shuffle/repeat truth, fullscreen false-positive pill hide, compact timer rollover and stale-source clearing, ephemeral AirDrop/QuickLook + AutoFill opt-out, and in-place compact-pill hover crossfade.
+- **Memory and GPU controls (#120, #176)** — floor/maximum memory ranges for Settings and notch phases, lazy GPU creation on dormant launch, allocation counting only while the Memory page is shown; first cold Preview keeps the approved temporary 28 ms exception until v1.5.0.
+- **Architecture renewal (Phases 3, 4, 5, 7)** — `glance-app` library + exhaustive executor, dev-only `glance-harness` and no behavioural env reads in the shipped binary, core-owned clocks/deadlines and explicit holds/surface state, declarative settings registry, single-owner media/Shelf/Calendar/input/display services, pure native UI foundation (`glance-design`, `glance-core::ui`, `glance-ui-native`, ADR 0015) with tested prototypes, and crate-layering checks.
+- **Release status** — approved by the owner after hands-on testing; shipped as `Glance-v1.3.6-arm64.dmg`; hidden native tests and DMG checksum/codesign verified; full away `--final` certification was not re-run (last away record is v1.3.5).
+- **Known** — Glance is ad-hoc signed; the native Phase 4 UI is a foundation/prototype and is not yet enabled in the visible product UI; remaining limits are in [Known Limits](#known-limits-v136).
+
 ### v1.3.5 Scope
 - **Keyboard-safe inactive Settings (#155)** — Opening Settings no longer takes keyboard focus from the front app; the first click acts and commits its frame before handing keys to Settings, and clicking outside lets Settings fall behind normal windows (`layer 0`).
 - **Compact pill alignment & layout modes (#154)** — Single-owner compact time row with 9 pt optical glyph rendering, contextual `0:0` colon height, and frame-drift self-heal across panel resizes, plus a **Compact Pill** layout setting (`Full` / `Minimal` / `None`) in Media Settings.
 - **Hover reliability & Calendar polish** — Commit-gated expand priming, preserved compact focus rect on display changes, pointer resync after key-window resignation (fixing `Now → Shelf → Now` stationary-cursor collapse), and 12 pt left padding in the authorized Calendar pane.
 - **Wide Settings two-column layout & bounded build turns** — Pages switch to a two-column layout when widened past `920 pt` detail width while keeping default sizes unchanged; Media layout, initial pane, and sidebar header are split into bounded turns.
 - **Unified `glance-gate` certification (#156, #176)** — `crates/glance-gate` runs hidden prep + away certification + proof checks with floor/maximum memory ranges (`release.toml`).
-- **Known** — Glance is ad-hoc signed; after updating, macOS may ask for Calendar access once more. Remaining timing and memory limits are disclosed in [Known Limits](#known-limits-v135).
+- **Known** — Glance is ad-hoc signed; after updating, macOS may ask for Calendar access once more. Remaining timing and memory limits are disclosed in [Known Limits](#known-limits-v136).
 
 ### v1.3.4 Scope
 - **Settings clipping fixed (#105, #106)** — Settings no longer opens with part of the page cropped or with a blank band. The page derives its size from the window on every install, attach and resize; the copied frame and the deferred layout chain that caused the bug are gone.
@@ -247,7 +254,7 @@ GLANCE_CANARY_ROOT=$HOME/dev/glance-v13 ./scripts/verify-release-gate.sh --final
 # approval.scope unless the user allowed quitting it.
 cargo run -p glance-gate -- prepare --for away
 
-# Build the signed app and Glance-v1.3.5-arm64.dmg installer
+# Build the signed app and Glance-v1.3.6-arm64.dmg installer
 ./scripts/package-dmg.sh
 ```
 
@@ -268,6 +275,15 @@ documented in [docs/evidence.md](docs/evidence.md). The December 2026 audit unde
 > [ADR 0006](./docs/adr/0006-ceilings-policy.md), the current Settings focus contract is
 > [ADR 0003](./docs/adr/0003-focus-safety.md), and the v1.3.5 notes are in
 > [CHANGELOG.md](./CHANGELOG.md).
+
+### v1.3.6 (Shipped)
+- [x] Calendar fresh grant, Shelf drag-out to sandboxed apps, media shuffle/repeat truth, fullscreen pill false-positive, compact timer rollover/stale media, ephemeral helpers/AutoFill opt-out, compact hover crossfade (#179–#185)
+- [x] Memory ranges by floor/maximum, lazy GPU launch, Memory-page-only allocator counting; Preview 28 ms temporary exception (#120, #176)
+- [x] Phase 3 library/executor/harness split, core clocks/deadlines, explicit holds/surface state, settings registry, core free of Rune/procwatch/gate (#122–#129)
+- [x] Phase 5 media/Shelf/Calendar/input-display single owners production-wired (#133–#139)
+- [x] Phase 4 native UI foundation: ADR 0015 Design B, `glance-design`, `glance-core::ui`, `glance-ui-native`, proto runners, Rune-free controllers (#131)
+- [x] Phase 7 evidence/docs/architecture layering (#142–#144); gate/Stage Host/Shadow Mode/fast-gate updates from `main` included
+- [x] Owner approved after hands-on test of the combined all-phases build; `Glance-v1.3.6-arm64.dmg` published on GitHub Releases (checksum, ad-hoc codesign, hidden native tests verified)
 
 ### v1.3.5 (Shipped)
 - [x] Compact pill time row (#154): one layout rule and one owner for elapsed, slash and duration, 9 pt optical glyph rendering, contextual colon height, cleared autoresizing mask + frame-drift self-heal, plus `Full` / `Minimal` / `None` Compact Pill layout setting
@@ -334,7 +350,19 @@ documented in [docs/evidence.md](docs/evidence.md). The December 2026 audit unde
 - [x] Quiet-host final gate — certified at `00cb027`: deep **12.05 MB**, warm **12.05 MB**, compact **18.99 MB**, expanded **30.63 MB**, Settings open **26.24 MB** / warm **24.78 MB**, post-churn **21.25 MB** (churn delta **-0.38 MB**, FD **0**), compact-playing **0 presents / 0 wakes / 0.0314% idle CPU**; ceilings unchanged (deep 18 / warm 22 / compact 30 / expanded 46 / Settings 55 MB, post-churn ≤30, churn <2, FD 0, idle CPU <0.05%)
 - [x] `Glance-v1.3.0-arm64.dmg` — 11 MB, SHA-256 `7273c8ef2530684aaa063b8fdd0610142abd56d575b50ca6ba61617685c84bc4`
 
-### Known Limits (v1.3.5)
+### Known Limits (v1.3.6)
+
+- **Full away `--final` certification was not re-run for v1.3.6:** release was approved after
+  owner hands-on testing of the combined build plus hidden native tests and DMG verification; the
+  last away certification record remains v1.3.5.
+- **Phase 4 native UI is a foundation/prototype:** `NativeSettingsController` and
+  `NativeNotchController` plus the AppKit/Core Animation foundation are compiled and tested, but
+  the shipped visible Settings/Notch surfaces still use the existing runtime until Phase 6/cutover.
+- **Cold first Preview** keeps the approved temporary `28 ms` ceiling exception until v1.5.0.
+- **Ad-hoc signing:** Glance is not notarised; after updating, macOS may ask for Calendar access
+  once more.
+
+### Known Limits (v1.3.5, historical)
 
 - **Post-frame Settings key-transition stall (`31–42 ms`, #155):** on the first click inside an
   inactive Settings window, the click acts and commits its frame first, and AppKit's subsequent

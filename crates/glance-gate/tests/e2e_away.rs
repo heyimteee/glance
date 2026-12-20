@@ -225,10 +225,14 @@ fi
 exit 0
 "#,
         );
+        let verify_release_gate = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--final\" ]; then printf 'RELEASE GATE PASSED: All Glance v{} Apple M4 ceilings verified; focus/cursor/key contract unchanged.\\n'; fi\nexit 0\n",
+            env!("CARGO_PKG_VERSION")
+        );
         write(
             &root,
             "scripts/verify-release-gate.sh",
-            "#!/bin/sh\nif [ \"$1\" = \"--final\" ]; then printf 'RELEASE GATE PASSED: All Glance v1.3.5 Apple M4 ceilings verified; focus/cursor/key contract unchanged.\\n'; fi\nexit 0\n",
+            &verify_release_gate,
         );
         write(
             &root,

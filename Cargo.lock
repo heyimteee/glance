@@ -684,7 +684,7 @@ dependencies = [
 
 [[package]]
 name = "glance-app"
-version = "1.3.5"
+version = "1.3.6"
 dependencies = [
  "glance-core",
  "glance-design",
@@ -705,7 +705,7 @@ dependencies = [
 
 [[package]]
 name = "glance-core"
-version = "1.3.5"
+version = "1.3.6"
 dependencies = [
  "base64",
  "glance-design",
@@ -718,11 +718,11 @@ dependencies = [
 
 [[package]]
 name = "glance-design"
-version = "1.3.5"
+version = "1.3.6"
 
 [[package]]
 name = "glance-e2e"
-version = "1.3.5"
+version = "1.3.6"
 dependencies = [
  "glance-core",
  "image",
@@ -733,7 +733,7 @@ dependencies = [
 
 [[package]]
 name = "glance-gate"
-version = "1.3.5"
+version = "1.3.6"
 dependencies = [
  "blake3",
  "libc",
@@ -743,7 +743,7 @@ dependencies = [
 
 [[package]]
 name = "glance-harness"
-version = "1.3.5"
+version = "1.3.6"
 dependencies = [
  "glance-app",
  "glance-core",
@@ -760,7 +760,7 @@ dependencies = [
 
 [[package]]
 name = "glance-macos"
-version = "1.3.5"
+version = "1.3.6"
 dependencies = [
  "block2 0.6.2",
  "glance-core",
@@ -780,7 +780,7 @@ dependencies = [
 
 [[package]]
 name = "glance-ui"
-version = "1.3.5"
+version = "1.3.6"
 dependencies = [
  "glance-core",
  "rune",
@@ -789,7 +789,7 @@ dependencies = [
 
 [[package]]
 name = "glance-ui-native"
-version = "1.3.5"
+version = "1.3.6"
 dependencies = [
  "block2 0.6.2",
  "glance-core",

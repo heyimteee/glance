@@ -5,6 +5,58 @@
 > [ADR 0006](./docs/adr/0006-ceilings-policy.md) and the current architecture is in
 > [docs/architecture.md](./docs/architecture.md).
 
+## v1.3.6 — 2026-12-20
+
+Stable reliability and architecture-renewal release on top of v1.3.5, approved by the owner
+after hands-on testing of the combined all-phases test build (`Glance-v1.3.6-allphases-arm64.dmg`,
+commit `d7c135f`). The shipped DMG is built from this release's final code commit and verified for
+checksum, mounted ad-hoc code signature and hidden native test suites; the full away `--final`
+certification was not re-run for this build (the last certified away record remains v1.3.5).
+
+### Notch, media, calendar and Shelf fixes
+
+- **Calendar grant works immediately (#179)** — freshly granted EventKit access populates the
+  calendar without requiring an app relaunch.
+- **Shelf drag-out to sandboxed apps (#180)** — drag-and-drop to WhatsApp and other sandboxed or
+  Catalyst apps works through the ephemeral share path.
+- **Shuffle and repeat truth (#181)** — controls appear only for sources that support them; the
+  advertised state follows the active player instead of hardcoded MediaRemote calls.
+- **Fullscreen auto-hide false positive (#182)** — Notification Center's layer-23 overlay no
+  longer hides the Compact Pill.
+- **Compact pill timer and stale media (#183)** — elapsed time stops at the track end and clears
+  stale songs; adapter clear and source-app quit clear stale media sessions.
+- **On-demand helpers / AutoFill (#184)** — AutoFill is opted out and AirDrop/QuickLook run in an
+  ephemeral helper that exits to zero idle XPC memory.
+- **Compact pill hover crossfade (#185 / REG-T185-1)** — compact wings stay pinned in place and
+  fade in place on expand instead of sliding expanded metadata across the pill.
+- **Memory ranges and lazy GPU (#176, #120)** — Settings and notch memory are enforced as
+  floor-to-maximum ranges; the dormant launch keeps lazy GPU creation and allocator counting only
+  runs while the Memory page is visible. First cold Preview retains the approved temporary
+  `preview_ms = 28` exception until v1.5.0.
+
+### Architecture renewal foundation (Phases 3, 4, 5, 7)
+
+- **Phase 3 (#122–#129)** — `glance-app` is a library with one exhaustive `ProductionExecutor`
+  and `PlatformBridge` conformance suite; dev-only `glance-harness` carries scenes, probes and
+  headless drivers while behavioural `GLANCE_*` env reads leave the shipped app; core owns
+  explicit `RevealHolds`, `SurfaceState`, injected `Clock`/deadlines and the declarative
+  `SETTING_REGISTRY`; `glance-core` no longer depends on Rune, procwatch or gate types.
+- **Phase 5 (#133–#139)** — single owners for media (source table, partial snapshots, helper
+  driver policy, one playback rate clamp and clock), Shelf (storage owner, command reducer,
+  outbound resolver, one drop destination), Calendar (`CalendarService` generation dedup), and
+  input/display (`InputHub`, `PresenceState`, `DisplayWorld`, `DisplayWorldMonitor`), wired into
+  the production app.
+- **Phase 4 (#131, ADR 0015)** — accepted Design B native UI foundation: pure `glance-design`
+  tokens/motion/geometry, `glance-core::ui` declarative view tree with Taffy layout, keyed
+  reconciler, tree hit-testing (including concave notch shoulders), accessibility, invariants and
+  zero-commit live leaves; `glance-ui-native` AppKit and Core Animation backends, deep Settings
+  and Notch hosts, non-activating panels, `ui-foundation-proto` and `notch-layer-proto`; Rune-free
+  `NativeSettingsController` and `NativeNotchController` in `glance-app`. This is a tested
+  foundation/prototype and is not yet wired into the shipped product runtime.
+- **Phase 7 (#142–#144)** — generated evidence moved out of the repo, docs checks made
+  authoritative, and architecture layering/public-facade tests added; the gate/Stage Host/Shadow
+  Mode/fast-gate updates from `main` (PRs #185, #187–#195) are included.
+
 ## v1.3.5 — 2026-12-09
 
 Focused reliability, polish, and focus-safety release on top of v1.3.4, certified through the new

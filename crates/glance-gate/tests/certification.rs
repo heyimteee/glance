@@ -19,7 +19,11 @@ use support::{
     stage,
 };
 
-const RELEASE_LINE: &str = "RELEASE GATE PASSED: All Glance v1.3.5 Apple M4 ceilings verified; focus/cursor/key contract unchanged.";
+const RELEASE_LINE: &str = concat!(
+    "RELEASE GATE PASSED: All Glance v",
+    env!("CARGO_PKG_VERSION"),
+    " Apple M4 ceilings verified; focus/cursor/key contract unchanged."
+);
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
