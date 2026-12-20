@@ -10,3 +10,7 @@
 .env
 .env.*
 __pycache__/
+
+# /brag launch-video output (renders, frames, audio stems, scratch)
+/brag-output/
+/brag-output-*/
