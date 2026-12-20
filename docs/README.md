@@ -12,6 +12,7 @@ This index maps the project's documentation. Start with the [README](../README.m
 | [Security Policy](../SECURITY.md) | Supported versions and private vulnerability reporting |
 | [Code of Conduct](../CODE_OF_CONDUCT.md) | Community standards and enforcement |
 | [Changelog](../CHANGELOG.md) | Release notes, certified release records and known limitations |
+| [Homebrew Installation](homebrew.md) | Installing, upgrading and removing Glance with Homebrew |
 | [Glossary](../GLOSSARY.md) | Shared vocabulary for issues, ADRs, code, tests and documentation |
 | [License](../LICENSE) | Project license (MIT) |
 | [Third-Party Licenses](../THIRD_PARTY_LICENSES.md) | Vendored and third-party component licenses |

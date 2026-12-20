@@ -51,7 +51,28 @@ Glance is a native macOS app written in Rust and built on [Rune](https://github.
 - Apple Silicon Mac (arm64)
 - Optional: Calendar and Reminders access for the Calendar feature
 
-### Install
+### Install with Homebrew (recommended)
+
+```sh
+brew tap heyimteee/tap
+brew install --cask glance
+```
+
+Or install directly:
+
+```sh
+brew install --cask heyimteee/tap/glance
+```
+
+Upgrade or remove:
+
+```sh
+brew upgrade --cask glance
+brew uninstall --cask glance
+brew uninstall --zap --cask glance   # also remove local config, Shelf, cache and logs
+```
+
+### Manual installation
 
 1. Download the latest **`Glance-v1.3.6-arm64.dmg`** from [GitHub Releases](https://github.com/heyimteee/glance/releases/latest).
 2. Verify the SHA-256 checksum published on the release page (optional):
@@ -64,6 +85,8 @@ Glance is a native macOS app written in Rust and built on [Rune](https://github.
 4. Launch Glance from Applications.
 
 > **Signing note:** Glance is ad-hoc signed and not notarized (see [ADR 0007](./docs/adr/0007-ad-hoc-signing.md)). On first launch, macOS may ask you to confirm opening the app in **System Settings → Privacy & Security**. After updating, macOS may ask for Calendar access once more.
+
+See [docs/homebrew.md](./docs/homebrew.md) for the Homebrew tap details.
 
 ## Usage
 
@@ -142,6 +165,7 @@ See [CONTRIBUTING.md](./CONTRIBUTING.md) for development workflow, testing requi
 | [Architecture](./docs/architecture.md) | Crate responsibilities, dependency direction and Rune pin |
 | [Architecture Decision Records](./docs/adr/README.md) | Decisions that constrain the code, release process and repository contracts |
 | [Changelog](./CHANGELOG.md) | Release notes, certified records and known limitations |
+| [Homebrew](./docs/homebrew.md) | Homebrew tap installation, upgrade and removal |
 | [Contributing](./CONTRIBUTING.md) | Development setup, testing, pull request workflow and review rules |
 | [Support](./SUPPORT.md) | Where to get help and how to report problems |
 | [Security policy](./SECURITY.md) | Private vulnerability reporting and supported versions |
