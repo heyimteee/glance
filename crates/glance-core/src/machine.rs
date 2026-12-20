@@ -933,12 +933,12 @@ impl NotchMachine {
         self.now = now;
         #[cfg(debug_assertions)]
         let event_debug = format!("{event:?}");
-        #[cfg(not(debug_assertions))]
-        let event_debug = ();
         let effects = self.dispatch_event(event);
         // `PointerPresence::Fenced` only exists while the pointer is inside, so the old
         // `dismissed && !pointer_inside` impossibility is now structural; this still checks the
-        // hold/surface invariants after every transition (03-F1, 03-F4).
+        // hold/surface invariants after every transition (03-F1, 03-F4). The check and the
+        // formatted event are debug-only, so release builds never touch `event` after dispatch.
+        #[cfg(debug_assertions)]
         debug_assert!(
             self.check_state_invariants().is_ok(),
             "state invariant violated after {event_debug}: {:?}",
