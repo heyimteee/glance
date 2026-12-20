@@ -149,6 +149,7 @@ See [CONTRIBUTING.md](./CONTRIBUTING.md) for development workflow, testing requi
 | [Glossary](./GLOSSARY.md) | Shared vocabulary for issues, code, tests and docs |
 | [CI](./docs/ci.md) | What CI checks and what requires macOS |
 | [Regression ledger](./docs/regressions.md) | Known bugs mapped to guards and evidence |
+| [Repository governance](./docs/repository-governance.md) | Rulesets, required checks, code owner policy and contribution guardrails |
 
 ## Contributing
 
