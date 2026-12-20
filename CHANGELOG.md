@@ -57,6 +57,17 @@ certification was not re-run for this build (the last certified away record rema
   authoritative, and architecture layering/public-facade tests added; the gate/Stage Host/Shadow
   Mode/fast-gate updates from `main` (PRs #185, #187–#195) are included.
 
+### Release artifact
+
+- **`Glance-v1.3.6-arm64.dmg`** — 12,614,748 bytes, SHA-256
+  `cdb6caedd37585186965721090656ca1d9aa052c604d098fe3669ae9cf68364f`; built from app commit
+  `356fea789ab699baf55c11277fa612b3799eb768` (bundle version `1.3.6`, `GlanceCommit=356fea7`).
+  `hdiutil verify` checksum VALID; mounted `codesign --verify --deep --strict` valid; hidden Mac
+  native suites passed (`glance-design/core/ui-native/e2e/harness` 1021 passed / 0 failed / 2
+  ignored, `glance-app` 13/0, `glance-macos --lib` 49/0, `glance-ui` 135/0); Linux workspace
+  checks (`glance-gate` 762/0, core family 1017/0/2, app 13/0, aarch64 cross-clippy `-D warnings`,
+  check-docs) passed.
+
 ## v1.3.5 — 2026-12-09
 
 Focused reliability, polish, and focus-safety release on top of v1.3.4, certified through the new

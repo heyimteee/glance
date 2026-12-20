@@ -21,7 +21,8 @@
     <a href="#roadmap">Roadmap</a> &bull;
     <a href="./docs/architecture.md">Architecture</a> &bull;
     <a href="./CHANGELOG.md">Changelog</a> &bull;
-    <a href="./docs/history/v1-plan.md">v1 history</a>
+    <a href="./docs/history/v1-plan.md">v1 history</a> &bull;
+    <a href="https://github.com/heyimteee/glance/releases/latest">Download latest release</a>
   </p>
 </div>
 
@@ -283,7 +284,7 @@ documented in [docs/evidence.md](docs/evidence.md). The December 2026 audit unde
 - [x] Phase 5 media/Shelf/Calendar/input-display single owners production-wired (#133–#139)
 - [x] Phase 4 native UI foundation: ADR 0015 Design B, `glance-design`, `glance-core::ui`, `glance-ui-native`, proto runners, Rune-free controllers (#131)
 - [x] Phase 7 evidence/docs/architecture layering (#142–#144); gate/Stage Host/Shadow Mode/fast-gate updates from `main` included
-- [x] Owner approved after hands-on test of the combined all-phases build; `Glance-v1.3.6-arm64.dmg` published on GitHub Releases (checksum, ad-hoc codesign, hidden native tests verified)
+- [x] Owner approved after hands-on test of the combined all-phases build; `Glance-v1.3.6-arm64.dmg` (12,614,748 bytes, SHA-256 `cdb6caedd37585186965721090656ca1d9aa052c604d098fe3669ae9cf68364f`, app commit `356fea7`) published on GitHub Releases; checksum, ad-hoc codesign and hidden native tests verified (core family 1021/0/2, app 13/0, macOS lib 49/0, UI 135/0)
 
 ### v1.3.5 (Shipped)
 - [x] Compact pill time row (#154): one layout rule and one owner for elapsed, slash and duration, 9 pt optical glyph rendering, contextual colon height, cleared autoresizing mask + frame-drift self-heal, plus `Full` / `Minimal` / `None` Compact Pill layout setting
