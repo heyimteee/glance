@@ -12,6 +12,8 @@
 //! runtime can share the same [`ProductionExecutor`] seam.
 
 pub mod executor;
+pub mod native_notch;
+pub mod native_settings;
 pub use executor::{AppPorts, ProductionExecutor};
 
 #[cfg(target_os = "macos")]

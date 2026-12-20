@@ -53,7 +53,11 @@ fn notch_layer_proto_runner_reports_clean_native_notch_layer() {
     );
     let json: Value = serde_json::from_slice(&output.stdout).expect("valid JSON report");
     assert_eq!(json["ok"], true, "{json}");
-    assert_eq!(json["backend"], "recording", "{json}");
+    #[cfg(target_os = "macos")]
+    let expected_backend = "layer";
+    #[cfg(not(target_os = "macos"))]
+    let expected_backend = "recording";
+    assert_eq!(json["backend"], expected_backend, "{json}");
     assert_eq!(json["cycles"], 10, "{json}");
     assert_eq!(json["invariant_violations"], 0, "{json}");
     assert_eq!(json["handle_violations"], 0, "{json}");

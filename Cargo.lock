@@ -687,10 +687,13 @@ name = "glance-app"
 version = "1.3.5"
 dependencies = [
  "glance-core",
+ "glance-design",
  "glance-e2e",
  "glance-macos",
  "glance-ui",
+ "glance-ui-native",
  "image",
+ "objc2 0.6.5",
  "objc2-core-foundation",
  "objc2-core-graphics",
  "procwatch",

@@ -1,0 +1,174 @@
+//! Rune-free product controller for the native Settings surface.
+//!
+//! One [`NativeSettingsController`] wraps the deep [`NativeSettingsHost`] over any
+//! [`UiBackend`], so the product drives the shared pure kernel either through the headless
+//! recording backend on Linux or through the native AppKit surface on macOS.
+
+use glance_core::config::AppConfig;
+use glance_core::platform::SettingsTab;
+use glance_core::settings::{MemoryPresentation, SettingsModel};
+use glance_core::ui::{InvariantViolation, NodeKey, UiTree};
+use glance_design::geometry::Size;
+use glance_design::motion::MotionContext;
+use glance_ui_native::backend::UiBackend;
+use glance_ui_native::recording::RecordingBackend;
+use glance_ui_native::runtime::CommitReport;
+use glance_ui_native::settings_host::NativeSettingsHost;
+
+/// Outcome of draining and applying native Settings actions to a [`SettingsModel`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct NativeSettingsSyncResult {
+    /// Whether applying the drained actions changed the model revision.
+    pub changed: bool,
+    /// The updated configuration after applying the drained actions.
+    pub config: AppConfig,
+    /// Number of recognized Settings actions applied to the model.
+    pub applied_count: usize,
+}
+
+/// Product controller for the native Settings surface over any [`UiBackend`].
+pub struct NativeSettingsController<B: UiBackend> {
+    host: NativeSettingsHost<B>,
+}
+
+impl<B: UiBackend> NativeSettingsController<B> {
+    /// Mounts the model's active tab into `backend` at `viewport` and verifies invariants/handles.
+    pub fn open(backend: B, viewport: Size, model: &SettingsModel, motion: &MotionContext) -> Self {
+        Self {
+            host: NativeSettingsHost::build(backend, viewport, model, motion),
+        }
+    }
+
+    /// Applies a model revision to the active tab with diffed updates.
+    pub fn sync(
+        &mut self,
+        revision: u64,
+        model: &SettingsModel,
+        motion: &MotionContext,
+    ) -> CommitReport {
+        self.host.apply(revision, model, motion)
+    }
+
+    /// Switches the mounted tab cleanly and returns the commit report.
+    pub fn select_tab(
+        &mut self,
+        tab: SettingsTab,
+        model: &SettingsModel,
+        motion: &MotionContext,
+    ) -> CommitReport {
+        self.host.select(tab, model, motion)
+    }
+
+    /// Pushes live memory readouts through live binding leaves only.
+    pub fn push_live_memory(&mut self, presentation: &MemoryPresentation) -> usize {
+        self.host.push_live_memory(presentation)
+    }
+
+    /// Drains native backend actions, applies them to `model`, and reports the change.
+    pub fn poll_and_apply(&mut self, model: &mut SettingsModel) -> NativeSettingsSyncResult {
+        let revision_before = model.revision();
+        let applied = self.host.drain_and_apply_actions(model);
+        NativeSettingsSyncResult {
+            changed: model.revision() != revision_before,
+            config: model.config().clone(),
+            applied_count: applied.len(),
+        }
+    }
+
+    /// Focus order derived purely from the latest tree's accessibility projection.
+    pub fn focus_order(&self) -> Vec<NodeKey> {
+        self.host.focus_order()
+    }
+
+    /// Structural and handle invariants observed on the latest commit/select.
+    pub fn invariants(&self) -> &[InvariantViolation] {
+        self.host.invariants()
+    }
+
+    /// Tears down every backend handle and live leaf, returning both post-teardown counts.
+    pub fn teardown(self) -> (usize, usize) {
+        self.host.teardown()
+    }
+
+    /// The currently mounted Settings tab.
+    pub const fn active_tab(&self) -> SettingsTab {
+        self.host.active_tab()
+    }
+
+    /// Read-only backend access for handle inspection and action injection.
+    pub fn backend(&self) -> &B {
+        self.host.backend()
+    }
+
+    /// Mutable backend access so callers/tests can inject native action events.
+    pub fn backend_mut(&mut self) -> &mut B {
+        self.host.backend_mut()
+    }
+
+    /// Number of patches that reached the backend so far.
+    pub fn commit_count(&self) -> u64 {
+        self.host.commit_count()
+    }
+
+    /// Number of clean tab switches performed so far.
+    pub const fn switch_count(&self) -> u64 {
+        self.host.switch_count()
+    }
+
+    /// Number of live leaf values successfully applied.
+    pub fn live_update_count(&self) -> u64 {
+        self.host.live_update_count()
+    }
+
+    /// Backend handle count for the currently mounted tree.
+    pub fn handle_count(&self) -> usize {
+        self.host.handle_count()
+    }
+
+    /// Backend live-leaf handle count for the currently mounted tree.
+    pub fn live_handle_count(&self) -> usize {
+        self.host.live_handle_count()
+    }
+
+    /// The latest laid-out tree, if mounted.
+    pub fn last_tree(&self) -> Option<&UiTree> {
+        self.host.last_tree()
+    }
+}
+
+impl NativeSettingsController<RecordingBackend> {
+    /// Builds a headless recording-backed controller for Linux tests and deterministic loops.
+    pub fn new_recording(viewport: Size, model: &SettingsModel, motion: &MotionContext) -> Self {
+        Self::open(RecordingBackend::new(), viewport, model, motion)
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl NativeSettingsController<glance_ui_native::macos::AppKitBackend> {
+    /// Builds a main-thread controller over the real AppKit Settings backend.
+    pub fn new_native(
+        mtm: objc2::MainThreadMarker,
+        viewport: Size,
+        model: &SettingsModel,
+        motion: &MotionContext,
+    ) -> Self {
+        Self::open(
+            glance_ui_native::macos::AppKitBackend::new(mtm),
+            viewport,
+            model,
+            motion,
+        )
+    }
+}
+
+/// Opens the native non-activating Settings panel, if the main thread and viewport are valid.
+#[cfg(target_os = "macos")]
+pub fn open_native_settings_panel(
+    mtm: objc2::MainThreadMarker,
+    viewport: Size,
+    model: &SettingsModel,
+    motion: &MotionContext,
+    shadow_level: Option<i32>,
+) -> Option<glance_ui_native::macos::NativeSettingsPanel> {
+    glance_ui_native::macos::NativeSettingsPanel::new(mtm, viewport, model, motion, shadow_level)
+}

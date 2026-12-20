@@ -412,6 +412,25 @@ fn validate_dependency_graph_rejects_injected_violating_edges() {
 }
 
 #[test]
+fn native_controllers_stay_rune_free_and_env_free() {
+    let root = workspace_root();
+    for relative in [
+        "crates/glance-app/src/native_settings.rs",
+        "crates/glance-app/src/native_notch.rs",
+    ] {
+        let path = root.join(relative);
+        let source = fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
+        for forbidden in ["use rune", "rune::", "glance_ui::", "std::env::var"] {
+            assert!(
+                !source.contains(forbidden),
+                "{relative} must not contain `{forbidden}` (ADR 0009 / ADR 0015 native controller purity)"
+            );
+        }
+    }
+}
+
+#[test]
 fn curated_public_module_facades_stay_within_budget() {
     let root = workspace_root();
 
