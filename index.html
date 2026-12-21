@@ -3,8 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Glance – Lightweight Notch App for Mac, 15.9 MB at Idle</title>
-<meta name="description" content="Glance is a free, open-source notch utility for macOS. Now playing, calendar, a file Shelf and AirDrop in your MacBook notch, using just 15.9 MB of memory at idle.">
+<title>Glance – Lightweight Notch App &amp; Dynamic Island for Mac</title>
+<meta name="description" content="Glance is a free, open-source notch app for Mac: a Dynamic Island-style home for now playing, calendar, a file Shelf and AirDrop. Just 15.9 MB of memory at idle.">
+<meta name="keywords" content="notch app, Mac notch app, MacBook notch, Dynamic Island for Mac, macOS notch utility, Boring Notch alternative, lightweight notch app, now playing, Spotify, Apple Music, AirDrop, file shelf, menu bar app, open source, Rust">
 <link rel="canonical" href="https://heyimteee.github.io/glance/">
 <meta name="robots" content="index, follow, max-image-preview:large">
 <meta name="author" content="heyimteee">
@@ -13,7 +14,7 @@
 
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Glance">
-<meta property="og:title" content="Glance – the lightweight notch app for Mac">
+<meta property="og:title" content="Glance – the lightweight notch app and Dynamic Island for Mac">
 <meta property="og:description" content="A free, open-source notch utility for macOS with an ultra-low memory footprint: 15.9 MB at idle, 4× to 11× less than other notch apps on the same Mac.">
 <meta property="og:url" content="https://heyimteee.github.io/glance/">
 <meta property="og:image" content="https://heyimteee.github.io/glance/assets/img/og.jpg">
@@ -39,7 +40,8 @@
       "@type": "SoftwareApplication",
       "@id": "https://heyimteee.github.io/glance/#app",
       "name": "Glance",
-      "alternateName": "Glance notch app for macOS",
+      "alternateName": ["Glance notch app", "Glance for Mac"],
+      "keywords": "notch app, MacBook notch, Dynamic Island for Mac, macOS notch utility, Boring Notch alternative, lightweight, low memory, now playing, Spotify, Apple Music, calendar, file shelf, AirDrop, menu bar, open source, Rust",
       "description": "A free, open-source notch utility for macOS with an ultra-low memory footprint. Glance puts now playing, calendar and reminders, battery status, a file Shelf and AirDrop in the MacBook notch, using 15.9 MB of memory at idle.",
       "applicationCategory": "UtilitiesApplication",
       "operatingSystem": "macOS 14 Sonoma or later (Apple Silicon)",
@@ -85,11 +87,12 @@
       "@type": "FAQPage",
       "mainEntity": [
         { "@type": "Question", "name": "What is Glance?", "acceptedAnswer": { "@type": "Answer", "text": "Glance is a free, open-source notch utility for macOS. It turns the MacBook notch into a small panel for now playing, your calendar and reminders, battery status, a file Shelf and AirDrop. It is a native app written in Rust and uses 15.9 MB of memory at idle." } },
+        { "@type": "Question", "name": "Is Glance a Dynamic Island for Mac?", "acceptedAnswer": { "@type": "Answer", "text": "Glance brings a Dynamic Island-style panel to the MacBook notch. Hover the notch to see what is playing, your next events, battery status and your file Shelf; move away and it shrinks back into the notch. A compact pill shows what is playing while media is active." } },
         { "@type": "Question", "name": "How much memory does Glance use?", "acceptedAnswer": { "@type": "Answer", "text": "15.9 MB at idle, with no helper processes. This is the physical footprint reported by footprint -f bytes, the median of three samples, measured on a MacBook with macOS 27.2.1 on 20 December 2026. With the notch expanded and its media helper running, Glance measured 33.9 MB." } },
         { "@type": "Question", "name": "Which notch app uses the least memory on Mac?", "acceptedAnswer": { "@type": "Answer", "text": "In a same-method test on one MacBook (macOS 27.2.1, 20 December 2026), idle memory including helper processes was: Glance 1.3.6 15.9 MB, Boring Notch 2.7.3 66.6 MB, Alcove 1.7.11 79.0 MB and Atoll 3.1.0 175.4 MB. Glance used 4.2× to 11× less memory than the others." } },
         { "@type": "Question", "name": "Is Glance free?", "acceptedAnswer": { "@type": "Answer", "text": "Yes. Glance is free and open source under the MIT License. The source code is on GitHub at github.com/heyimteee/glance." } },
         { "@type": "Question", "name": "Which music apps work with Glance?", "acceptedAnswer": { "@type": "Answer", "text": "Apple Music and Spotify are built in. Browser and system media are optional: Safari, Google Chrome, Arc, Firefox, Brave, Microsoft Edge, Podcasts, QuickTime Player and other apps that report to macOS Now Playing." } },
-        { "@type": "Question", "name": "Is Glance a Boring Notch alternative?", "acceptedAnswer": { "@type": "Answer", "text": "Yes. Glance covers the same everyday notch features (music controls, calendar, a file shelf and AirDrop) as a native Rust app, and used about 4× less memory than Boring Notch at idle in the same test." } },
+        { "@type": "Question", "name": "Is Glance an alternative to Boring Notch, Alcove or Atoll?", "acceptedAnswer": { "@type": "Answer", "text": "Yes. Glance covers the same everyday notch features (music controls, calendar, a file shelf and AirDrop) as a free, native Rust app. At idle it used 4.2× less memory than Boring Notch, 5.0× less than Alcove and 11.0× less than Atoll in the same test." } },
         { "@type": "Question", "name": "What do I need to run Glance?", "acceptedAnswer": { "@type": "Answer", "text": "An Apple Silicon Mac with macOS 14 Sonoma or later. Calendar and Reminders access is optional and only needed for the calendar." } },
         { "@type": "Question", "name": "Does Glance collect any data?", "acceptedAnswer": { "@type": "Answer", "text": "No. Glance does not collect analytics or send usage telemetry, and it does not need Accessibility or Camera permission. Diagnostics stay in a local, redacted log on your Mac." } },
         { "@type": "Question", "name": "How do I install Glance?", "acceptedAnswer": { "@type": "Answer", "text": "With Homebrew, run brew install --cask heyimteee/tap/glance. Or download the DMG from GitHub Releases and drag Glance into Applications. Glance is ad-hoc signed and not notarized, so on first launch macOS may ask you to confirm opening it in System Settings, Privacy & Security." } }
@@ -242,7 +245,7 @@ footer a { color: var(--ink2); }
     <div class="wrap">
       <div class="pill"><i></i>Glance 1.3.6 · released 20 December 2026</div>
       <h1>The lightweight <span class="grad">notch app</span> for Mac.</h1>
-      <p class="sub">Glance is a free, open-source notch utility for macOS. It puts now playing, your calendar, a file Shelf and AirDrop in the MacBook notch, and uses just <strong>15.9 MB of memory at idle</strong>.</p>
+      <p class="sub">Glance is a free, open-source notch app for macOS. Like a Dynamic Island for your Mac, it puts now playing, your calendar, a file Shelf and AirDrop in the MacBook notch, and uses just <strong>15.9 MB of memory at idle</strong>.</p>
       <div class="cta">
         <a class="btn primary" href="https://github.com/heyimteee/glance/releases/latest">
           <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0-5-5m5 5 5-5M4 20h16" stroke="#050505" stroke-width="2.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
@@ -269,7 +272,7 @@ footer a { color: var(--ink2); }
     <div class="wrap">
       <p class="eyebrow">Features</p>
       <h2>Everything you check, in the MacBook notch.</h2>
-      <p class="lede">Hover the notch and Glance opens into a calm panel for the things you look at all day. Move away and it gets out of the way, without stealing keyboard focus.</p>
+      <p class="lede">Hover the MacBook notch and Glance opens into a calm, Dynamic Island-style panel for the things you look at all day. Move away and it tucks back into the notch, without stealing keyboard focus.</p>
       <div class="grid">
         <article class="card">
           <div class="ico"><svg viewBox="0 0 24 24"><path d="M9 18V5l11-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="17" cy="16" r="3"/></svg></div>
@@ -326,7 +329,7 @@ footer a { color: var(--ink2); }
     <div class="wrap">
       <p class="eyebrow">Memory benchmark</p>
       <h2>How much memory does a notch app use?</h2>
-      <p class="lede">We measured Glance and three popular macOS notch apps on the same MacBook, the same way, one app at a time. At idle, Glance used <strong>15.9 MB</strong>: <strong>4.2× to 11× less</strong> than the others.</p>
+      <p class="lede">Looking for a lighter alternative to Boring Notch, Alcove or Atoll? We measured Glance and these three popular Mac notch apps on the same MacBook, the same way, one app at a time. At idle, Glance used <strong>15.9 MB</strong>: <strong>4.2× to 11× less</strong> than the others.</p>
 
       <div class="tablewrap" id="compare">
         <table>
@@ -394,11 +397,12 @@ footer a { color: var(--ink2); }
       <h2>Questions about Glance.</h2>
       <div class="faq">
         <details open><summary>What is Glance?</summary><p>Glance is a free, open-source notch utility for macOS. It turns the MacBook notch into a small panel for now playing, your calendar and reminders, battery status, a file Shelf and AirDrop. It is a native app written in Rust and uses 15.9 MB of memory at idle.</p></details>
+        <details><summary>Is Glance a Dynamic Island for Mac?</summary><p>Glance brings a Dynamic Island-style panel to the MacBook notch. Hover the notch to see what is playing, your next events, battery status and your file Shelf; move away and it shrinks back into the notch. A compact pill shows what is playing while media is active.</p></details>
         <details><summary>How much memory does Glance use?</summary><p>15.9 MB at idle, with no helper processes. This is the physical footprint reported by <code>footprint -f bytes</code>, the median of three samples, measured on a MacBook with macOS 27.2.1 on 20 December 2026. With the notch expanded and its media helper running, Glance measured 33.9 MB.</p></details>
         <details><summary>Which notch app uses the least memory on Mac?</summary><p>In a same-method test on one MacBook (macOS 27.2.1, 20 December 2026), idle memory including helper processes was: Glance 1.3.6 15.9 MB, Boring Notch 2.7.3 66.6 MB, Alcove 1.7.11 79.0 MB and Atoll 3.1.0 175.4 MB. Glance used 4.2× to 11× less memory than the others.</p></details>
         <details><summary>Is Glance free?</summary><p>Yes. Glance is free and open source under the MIT License. The source code is on GitHub at <a href="https://github.com/heyimteee/glance">github.com/heyimteee/glance</a>.</p></details>
         <details><summary>Which music apps work with Glance?</summary><p>Apple Music and Spotify are built in. Browser and system media are optional: Safari, Google Chrome, Arc, Firefox, Brave, Microsoft Edge, Podcasts, QuickTime Player and other apps that report to macOS Now Playing.</p></details>
-        <details><summary>Is Glance a Boring Notch alternative?</summary><p>Yes. Glance covers the same everyday notch features (music controls, calendar, a file shelf and AirDrop) as a native Rust app, and used about 4× less memory than Boring Notch at idle in the same test.</p></details>
+        <details><summary>Is Glance an alternative to Boring Notch, Alcove or Atoll?</summary><p>Yes. Glance covers the same everyday notch features (music controls, calendar, a file shelf and AirDrop) as a free, native Rust app. At idle it used 4.2× less memory than Boring Notch, 5.0× less than Alcove and 11.0× less than Atoll in the same test.</p></details>
         <details><summary>What do I need to run Glance?</summary><p>An Apple Silicon Mac with macOS 14 Sonoma or later. Calendar and Reminders access is optional and only needed for the calendar.</p></details>
         <details><summary>Does Glance collect any data?</summary><p>No. Glance does not collect analytics or send usage telemetry, and it does not need Accessibility or Camera permission. Diagnostics stay in a local, redacted log on your Mac.</p></details>
         <details><summary>How do I install Glance?</summary><p>With Homebrew, run <code>brew install --cask heyimteee/tap/glance</code>. Or download the DMG from GitHub Releases and drag Glance into Applications. Glance is ad-hoc signed and not notarized, so on first launch macOS may ask you to confirm opening it in System Settings → Privacy &amp; Security.</p></details>

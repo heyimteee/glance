@@ -1,6 +1,6 @@
 # Glance
 
-> Glance is a free, open-source notch utility for macOS with an ultra-low memory footprint. It puts now playing, calendar and reminders, battery status, a file Shelf and AirDrop in the MacBook notch, and uses 15.9 MB of memory at idle. It is a native app written in Rust (AppKit, Core Animation, Metal), MIT licensed, for Apple Silicon Macs on macOS 14 Sonoma or later. Not to be confused with glanceformac/glance, a different project.
+> Glance is a free, open-source notch app for macOS with an ultra-low memory footprint: a lightweight, Dynamic Island-style notch utility and an alternative to Boring Notch, Alcove and Atoll. It puts now playing, calendar and reminders, battery status, a file Shelf and AirDrop in the MacBook notch, and uses 15.9 MB of memory at idle. It is a native app written in Rust (AppKit, Core Animation, Metal), MIT licensed, for Apple Silicon Macs on macOS 14 Sonoma or later. Not to be confused with glanceformac/glance, a different project.
 
 Key facts:
 
