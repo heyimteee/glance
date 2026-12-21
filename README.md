@@ -1,7 +1,7 @@
 <div align="center">
   <img src="./assets/logo.png" alt="Glance" width="136" height="136" />
   <h1>Glance</h1>
-  <p><strong>A free, open-source notch utility for macOS with an ultra-low memory footprint — now playing, calendar, Shelf and AirDrop in the MacBook notch, at 15.9&nbsp;MB idle.</strong></p>
+  <p><strong>A free, open-source notch app for macOS with an ultra-low memory footprint — a lightweight, Dynamic Island-style home for now playing, calendar, Shelf and AirDrop in the MacBook notch, at 15.9&nbsp;MB idle.</strong></p>
   <p><a href="https://heyimteee.github.io/glance/"><strong>Website</strong></a> &bull; <a href="https://github.com/heyimteee/glance/releases/latest"><strong>Download</strong></a> &bull; <code>brew install --cask heyimteee/tap/glance</code></p>
 
   <p>
@@ -28,7 +28,7 @@
 
 ## Overview
 
-**Glance** turns the macOS hardware notch into a calm, always-available surface for the things you check throughout the day: what is playing, what is next on your calendar, what is on your battery, and what you want to drop onto the Shelf or share over AirDrop.
+**Glance** is a lightweight notch app for Mac. It turns the MacBook notch into a calm, always-available, Dynamic Island-style surface for the things you check throughout the day: what is playing, what is next on your calendar, what is on your battery, and what you want to drop onto the Shelf or share over AirDrop.
 
 Glance is a native macOS app written in Rust and built on [Rune](https://github.com/heyimteee/rune), AppKit, Core Animation and Metal. It is designed to be useful at a glance and invisible when you are not looking — no browser runtime, no background analytics, no focus-stealing windows, and a memory footprint measured against a published release contract on every release.
 
