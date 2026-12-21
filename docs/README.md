@@ -13,6 +13,7 @@ This index maps the project's documentation. Start with the [README](../README.m
 | [Code of Conduct](../CODE_OF_CONDUCT.md) | Community standards and enforcement |
 | [Changelog](../CHANGELOG.md) | Release notes, certified release records and known limitations |
 | [Homebrew Installation](homebrew.md) | Installing, upgrading and removing Glance with Homebrew |
+| [Notch App Idle Memory](benchmarks/notch-app-idle-memory.md) | Same-method idle memory comparison of Glance, Boring Notch, Alcove and Atoll |
 | [Glossary](../GLOSSARY.md) | Shared vocabulary for issues, ADRs, code, tests and documentation |
 | [License](../LICENSE) | Project license (MIT) |
 | [Third-Party Licenses](../THIRD_PARTY_LICENSES.md) | Vendored and third-party component licenses |
