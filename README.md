@@ -1,7 +1,8 @@
 <div align="center">
   <img src="./assets/logo.png" alt="Glance" width="136" height="136" />
   <h1>Glance</h1>
-  <p><strong>A quiet, native dynamic notch for macOS — live activities, media, calendar, Shelf and AirDrop in one lightweight surface.</strong></p>
+  <p><strong>A free, open-source notch app for macOS with an ultra-low memory footprint — a lightweight, Dynamic Island-style home for now playing, calendar, Shelf and AirDrop in the MacBook notch, at 15.9&nbsp;MB idle.</strong></p>
+  <p><a href="https://heyimteee.github.io/glance/"><strong>Website</strong></a> &bull; <a href="https://github.com/heyimteee/glance/releases/latest"><strong>Download</strong></a> &bull; <code>brew install --cask heyimteee/tap/glance</code></p>
 
   <p>
     <a href="https://github.com/heyimteee/glance/releases/latest"><img src="https://img.shields.io/badge/release-v1.3.6-0EA5E9?style=flat-square" alt="Latest release" /></a>
@@ -14,6 +15,7 @@
   <p>
     <a href="#overview">Overview</a> &bull;
     <a href="#highlights">Highlights</a> &bull;
+    <a href="#memory-at-idle">Memory</a> &bull;
     <a href="#installation">Installation</a> &bull;
     <a href="#usage">Usage</a> &bull;
     <a href="#building-from-source">Building</a> &bull;
@@ -26,11 +28,18 @@
 
 ## Overview
 
-**Glance** turns the macOS hardware notch into a calm, always-available surface for the things you check throughout the day: what is playing, what is next on your calendar, what is on your battery, and what you want to drop onto the Shelf or share over AirDrop.
+**Glance** is a lightweight notch app for Mac. It turns the MacBook notch into a calm, always-available, Dynamic Island-style surface for the things you check throughout the day: what is playing, what is next on your calendar, what is on your battery, and what you want to drop onto the Shelf or share over AirDrop.
 
 Glance is a native macOS app written in Rust and built on [Rune](https://github.com/heyimteee/rune), AppKit, Core Animation and Metal. It is designed to be useful at a glance and invisible when you are not looking — no browser runtime, no background analytics, no focus-stealing windows, and a memory footprint measured against a published release contract on every release.
 
 **Current stable release:** [v1.3.6](https://github.com/heyimteee/glance/releases/tag/v1.3.6) — see the [changelog](./CHANGELOG.md) for release notes and known limitations.
+
+<p align="center">
+  <img src="./assets/screenshots/now-playing.jpg" alt="Glance expanded from the MacBook notch: now playing from Apple Music next to a week calendar" width="100%" />
+</p>
+<p align="center">
+  <img src="./assets/screenshots/shelf.jpg" alt="Glance Shelf in the notch holding three files, with an AirDrop button" width="100%" />
+</p>
 
 ## Highlights
 
@@ -42,6 +51,23 @@ Glance is a native macOS app written in Rust and built on [Rune](https://github.
 - **Quiet by design** — opening Settings or hovering the notch never steals keyboard focus; Glance requires no Accessibility or Camera permission.
 - **Privacy first** — local-first data, no analytics or telemetry collection, redacted structured diagnostic logs, and optional media/Calendar access requested only when needed.
 - **Measured releases** — every release is checked against the approved memory and timing contract in [release.toml](./release.toml) and [ADR 0006](./docs/adr/0006-ceilings-policy.md).
+
+## Memory at idle
+
+Glance is built to stay out of the way, including in memory. On the same MacBook, measured the same way, Glance used **15.9 MB at idle — 4.2× to 11× less** than other popular notch apps:
+
+| Notch app | Version | Main app | Helpers | **Total at idle** | vs Glance |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| **Glance** | 1.3.6 | 15.9 MB | none | **15.9 MB** | 1× |
+| Boring Notch | 2.7.3 | 52.3 MB | 14.4 MB | **66.6 MB** | 4.2× |
+| Alcove | 1.7.11 | 75.3 MB | 3.8 MB | **79.0 MB** | 5.0× |
+| Atoll | 3.1.0 | 163.0 MB | 12.4 MB | **175.4 MB** | 11.0× |
+
+Physical footprint from `footprint -f bytes`, app plus helper processes, median of 3 samples after 90 seconds idle, one app at a time on one MacBook (macOS 27.2.1, 20 December 2026). With the notch expanded and its optional media helper running, Glance measured 33.9 MB. Full method and limits: [docs/benchmarks/notch-app-idle-memory.md](./docs/benchmarks/notch-app-idle-memory.md).
+
+<p align="center">
+  <img src="./assets/screenshots/memory-benchmark.jpg" alt="Bar chart: idle memory of Atoll 175.4 MB, Alcove 79.0 MB, Boring Notch 66.6 MB and Glance 15.9 MB" width="100%" />
+</p>
 
 ## Installation
 
