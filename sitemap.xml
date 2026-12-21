@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:image="http://www.google.com/schemas/sitemap-image/1.1">
+  <url>
+    <loc>https://heyimteee.github.io/glance/</loc>
+    <lastmod>2026-12-21</lastmod>
+    <image:image><image:loc>https://heyimteee.github.io/glance/assets/img/now-playing.jpg</image:loc></image:image>
+    <image:image><image:loc>https://heyimteee.github.io/glance/assets/img/shelf.jpg</image:loc></image:image>
+    <image:image><image:loc>https://heyimteee.github.io/glance/assets/img/memory-settings.jpg</image:loc></image:image>
+    <image:image><image:loc>https://heyimteee.github.io/glance/assets/img/memory-benchmark.jpg</image:loc></image:image>
+  </url>
+</urlset>

@@ -1,0 +1,429 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Glance – Lightweight Notch App for Mac, 15.9 MB at Idle</title>
+<meta name="description" content="Glance is a free, open-source notch utility for macOS. Now playing, calendar, a file Shelf and AirDrop in your MacBook notch, using just 15.9 MB of memory at idle.">
+<link rel="canonical" href="https://heyimteee.github.io/glance/">
+<meta name="robots" content="index, follow, max-image-preview:large">
+<meta name="author" content="heyimteee">
+<meta name="theme-color" content="#050505">
+<meta name="color-scheme" content="dark">
+
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Glance">
+<meta property="og:title" content="Glance – the lightweight notch app for Mac">
+<meta property="og:description" content="A free, open-source notch utility for macOS with an ultra-low memory footprint: 15.9 MB at idle, 4× to 11× less than other notch apps on the same Mac.">
+<meta property="og:url" content="https://heyimteee.github.io/glance/">
+<meta property="og:image" content="https://heyimteee.github.io/glance/assets/img/og.jpg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Glance logo with the line: the ultra-low-memory notch for your Mac, 15.9 MB at idle">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Glance – the lightweight notch app for Mac">
+<meta name="twitter:description" content="Free, open-source notch utility for macOS. 15.9 MB at idle.">
+<meta name="twitter:image" content="https://heyimteee.github.io/glance/assets/img/og.jpg">
+
+<link rel="icon" type="image/png" sizes="32x32" href="assets/img/favicon-32.png">
+<link rel="apple-touch-icon" href="assets/img/apple-touch-icon.png">
+<link rel="alternate" type="text/plain" title="LLM summary" href="llms.txt">
+<link rel="preload" href="assets/fonts/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="assets/fonts/InterDisplay-Bold.woff2" as="font" type="font/woff2" crossorigin>
+
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "SoftwareApplication",
+      "@id": "https://heyimteee.github.io/glance/#app",
+      "name": "Glance",
+      "alternateName": "Glance notch app for macOS",
+      "description": "A free, open-source notch utility for macOS with an ultra-low memory footprint. Glance puts now playing, calendar and reminders, battery status, a file Shelf and AirDrop in the MacBook notch, using 15.9 MB of memory at idle.",
+      "applicationCategory": "UtilitiesApplication",
+      "operatingSystem": "macOS 14 Sonoma or later (Apple Silicon)",
+      "softwareVersion": "1.3.6",
+      "datePublished": "2026-12-20",
+      "url": "https://heyimteee.github.io/glance/",
+      "downloadUrl": "https://github.com/heyimteee/glance/releases/latest",
+      "installUrl": "https://github.com/heyimteee/glance#installation",
+      "releaseNotes": "https://github.com/heyimteee/glance/blob/main/CHANGELOG.md",
+      "license": "https://opensource.org/licenses/MIT",
+      "isAccessibleForFree": true,
+      "memoryRequirements": "15.9 MB physical footprint at idle",
+      "image": "https://heyimteee.github.io/glance/assets/img/icon-512.png",
+      "screenshot": [
+        "https://heyimteee.github.io/glance/assets/img/now-playing.jpg",
+        "https://heyimteee.github.io/glance/assets/img/shelf.jpg",
+        "https://heyimteee.github.io/glance/assets/img/memory-settings.jpg",
+        "https://heyimteee.github.io/glance/assets/img/memory-benchmark.jpg"
+      ],
+      "featureList": [
+        "Now playing controls for Apple Music and Spotify",
+        "Optional browser and system media: Safari, Google Chrome, Arc, Firefox, Brave, Microsoft Edge, Podcasts, QuickTime Player",
+        "Calendar and reminders week strip powered by EventKit",
+        "File Shelf with drag and drop, paste and Quick Look",
+        "AirDrop and macOS sharing from the notch",
+        "Battery status",
+        "15.9 MB memory footprint at idle",
+        "No analytics or telemetry"
+      ],
+      "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
+      "author": { "@type": "Person", "name": "heyimteee", "url": "https://github.com/heyimteee" },
+      "sameAs": ["https://github.com/heyimteee/glance"]
+    },
+    {
+      "@type": "SoftwareSourceCode",
+      "name": "Glance",
+      "codeRepository": "https://github.com/heyimteee/glance",
+      "programmingLanguage": "Rust",
+      "license": "https://opensource.org/licenses/MIT",
+      "targetProduct": { "@id": "https://heyimteee.github.io/glance/#app" }
+    },
+    {
+      "@type": "FAQPage",
+      "mainEntity": [
+        { "@type": "Question", "name": "What is Glance?", "acceptedAnswer": { "@type": "Answer", "text": "Glance is a free, open-source notch utility for macOS. It turns the MacBook notch into a small panel for now playing, your calendar and reminders, battery status, a file Shelf and AirDrop. It is a native app written in Rust and uses 15.9 MB of memory at idle." } },
+        { "@type": "Question", "name": "How much memory does Glance use?", "acceptedAnswer": { "@type": "Answer", "text": "15.9 MB at idle, with no helper processes. This is the physical footprint reported by footprint -f bytes, the median of three samples, measured on a MacBook with macOS 27.2.1 on 20 December 2026. With the notch expanded and its media helper running, Glance measured 33.9 MB." } },
+        { "@type": "Question", "name": "Which notch app uses the least memory on Mac?", "acceptedAnswer": { "@type": "Answer", "text": "In a same-method test on one MacBook (macOS 27.2.1, 20 December 2026), idle memory including helper processes was: Glance 1.3.6 15.9 MB, Boring Notch 2.7.3 66.6 MB, Alcove 1.7.11 79.0 MB and Atoll 3.1.0 175.4 MB. Glance used 4.2× to 11× less memory than the others." } },
+        { "@type": "Question", "name": "Is Glance free?", "acceptedAnswer": { "@type": "Answer", "text": "Yes. Glance is free and open source under the MIT License. The source code is on GitHub at github.com/heyimteee/glance." } },
+        { "@type": "Question", "name": "Which music apps work with Glance?", "acceptedAnswer": { "@type": "Answer", "text": "Apple Music and Spotify are built in. Browser and system media are optional: Safari, Google Chrome, Arc, Firefox, Brave, Microsoft Edge, Podcasts, QuickTime Player and other apps that report to macOS Now Playing." } },
+        { "@type": "Question", "name": "Is Glance a Boring Notch alternative?", "acceptedAnswer": { "@type": "Answer", "text": "Yes. Glance covers the same everyday notch features (music controls, calendar, a file shelf and AirDrop) as a native Rust app, and used about 4× less memory than Boring Notch at idle in the same test." } },
+        { "@type": "Question", "name": "What do I need to run Glance?", "acceptedAnswer": { "@type": "Answer", "text": "An Apple Silicon Mac with macOS 14 Sonoma or later. Calendar and Reminders access is optional and only needed for the calendar." } },
+        { "@type": "Question", "name": "Does Glance collect any data?", "acceptedAnswer": { "@type": "Answer", "text": "No. Glance does not collect analytics or send usage telemetry, and it does not need Accessibility or Camera permission. Diagnostics stay in a local, redacted log on your Mac." } },
+        { "@type": "Question", "name": "How do I install Glance?", "acceptedAnswer": { "@type": "Answer", "text": "With Homebrew, run brew install --cask heyimteee/tap/glance. Or download the DMG from GitHub Releases and drag Glance into Applications. Glance is ad-hoc signed and not notarized, so on first launch macOS may ask you to confirm opening it in System Settings, Privacy & Security." } }
+      ]
+    }
+  ]
+}
+</script>
+
+<style>
+@font-face { font-family: "Inter"; src: url(assets/fonts/InterVariable.woff2) format("woff2"); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: "InterDisplay"; src: url(assets/fonts/InterDisplay-Bold.woff2) format("woff2"); font-weight: 700; font-display: swap; }
+:root {
+  --bg: #050505; --panel: #0d0e10; --panel2: #121316; --line: rgba(245,245,245,0.09);
+  --ink: #f5f5f5; --ink2: #b4b4b4; --ink3: #8a8a8a;
+  --accent: #a9c7dc; --sage: #8fd19e; --clay: #e09b93;
+  --wrap: 1120px;
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html { scroll-behavior: smooth; }
+body { background: var(--bg); color: var(--ink); font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-feature-settings: "cv11" 1, "ss01" 1; line-height: 1.6; -webkit-font-smoothing: antialiased; }
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+img { max-width: 100%; height: auto; display: block; }
+code, pre { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+.wrap { max-width: var(--wrap); margin: 0 auto; padding: 0 24px; }
+.grad { background: linear-gradient(120deg, #d7e8f3 0%, #a9c7dc 40%, #8fd19e 100%); -webkit-background-clip: text; background-clip: text; color: transparent; }
+h1, h2, h3 { font-family: "InterDisplay", "Inter", sans-serif; font-weight: 700; letter-spacing: -0.03em; line-height: 1.08; }
+h2 { font-size: clamp(30px, 4.2vw, 46px); margin-bottom: 14px; }
+h3 { font-size: 21px; letter-spacing: -0.015em; margin-bottom: 6px; }
+section { padding: 88px 0; border-top: 1px solid var(--line); }
+.lede { color: var(--ink2); font-size: 19px; max-width: 760px; }
+.eyebrow { color: var(--accent); font-size: 14px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; margin-bottom: 12px; }
+
+/* nav */
+header.nav { position: sticky; top: 0; z-index: 10; background: rgba(5,5,5,0.78); backdrop-filter: saturate(160%) blur(14px); -webkit-backdrop-filter: saturate(160%) blur(14px); border-bottom: 1px solid var(--line); }
+header.nav .wrap { display: flex; align-items: center; gap: 28px; height: 62px; }
+.brand { display: flex; align-items: center; gap: 10px; color: var(--ink); font-weight: 700; font-size: 18px; }
+.brand img { width: 30px; height: 30px; }
+header.nav nav { display: flex; gap: 22px; margin-left: auto; font-size: 15px; }
+header.nav nav a { color: var(--ink2); }
+header.nav nav a:hover { color: var(--ink); text-decoration: none; }
+.btn { display: inline-flex; align-items: center; gap: 10px; padding: 12px 22px; border-radius: 999px; font-weight: 650; font-size: 16px; white-space: nowrap; }
+.btn.primary { background: var(--accent); color: #050505; }
+.btn.primary:hover { background: #c3dbeb; text-decoration: none; }
+.btn.ghost { color: var(--ink); box-shadow: inset 0 0 0 1.5px rgba(245,245,245,0.18); }
+.btn.ghost:hover { box-shadow: inset 0 0 0 1.5px rgba(245,245,245,0.35); text-decoration: none; }
+.btn.small { padding: 8px 16px; font-size: 14px; }
+
+/* hero */
+.hero { position: relative; padding: 96px 0 40px; overflow: hidden; }
+.hero::before { content: ""; position: absolute; inset: -200px -10% auto; height: 760px; pointer-events: none;
+  background: radial-gradient(600px 420px at 30% 30%, rgba(169,199,220,0.16), transparent 70%), radial-gradient(520px 400px at 75% 40%, rgba(143,209,158,0.10), transparent 70%); }
+.hero .wrap { position: relative; }
+.pill { display: inline-flex; align-items: center; gap: 10px; padding: 7px 16px; border-radius: 999px; font-size: 14px; font-weight: 600; color: var(--accent); background: rgba(169,199,220,0.08); box-shadow: inset 0 0 0 1.5px rgba(169,199,220,0.28); margin-bottom: 26px; }
+.pill i { width: 8px; height: 8px; border-radius: 4px; background: var(--sage); box-shadow: 0 0 10px rgba(143,209,158,0.9); }
+.hero h1 { font-size: clamp(44px, 7.4vw, 88px); letter-spacing: -0.045em; max-width: 960px; }
+.hero p.sub { margin-top: 24px; font-size: clamp(18px, 2.1vw, 22px); color: var(--ink2); max-width: 780px; }
+.cta { display: flex; flex-wrap: wrap; gap: 14px; margin-top: 34px; align-items: center; }
+.brew { display: inline-flex; align-items: center; gap: 12px; padding: 10px 12px 10px 18px; border-radius: 14px; background: var(--panel2); box-shadow: inset 0 0 0 1px var(--line); font-size: 14.5px; color: var(--ink); }
+.brew code { overflow-wrap: anywhere; }
+.brew button { font: inherit; font-size: 13px; color: var(--ink2); background: rgba(245,245,245,0.06); border: 0; border-radius: 8px; padding: 5px 10px; cursor: pointer; }
+.brew button:hover { color: var(--ink); }
+.facts { display: flex; flex-wrap: wrap; gap: 10px 26px; margin-top: 26px; color: var(--ink3); font-size: 15px; }
+.facts b { color: var(--ink); font-weight: 600; }
+.shot { margin-top: 64px; border-radius: 22px; overflow: hidden; box-shadow: 0 0 0 1px var(--line), 0 40px 120px rgba(0,0,0,0.6), 0 0 120px rgba(169,199,220,0.08); }
+
+/* features */
+.grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; margin-top: 44px; }
+.card { background: linear-gradient(180deg, rgba(255,255,255,0.035), rgba(255,255,255,0.012)); box-shadow: inset 0 0 0 1px var(--line); border-radius: 20px; padding: 26px; }
+.card .ico { width: 40px; height: 40px; border-radius: 12px; display: grid; place-items: center; background: rgba(169,199,220,0.10); margin-bottom: 18px; }
+.card .ico svg { width: 22px; height: 22px; stroke: var(--accent); fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.card p { color: var(--ink2); font-size: 15.5px; }
+.split { display: grid; grid-template-columns: 1fr 1fr; gap: 40px; align-items: center; margin-top: 56px; }
+.split .shot { margin-top: 0; }
+.split ul { list-style: none; margin-top: 18px; }
+.split li { position: relative; padding-left: 22px; color: var(--ink2); margin: 8px 0; }
+.split li::before { content: ""; position: absolute; left: 2px; top: 11px; width: 7px; height: 7px; border-radius: 4px; background: var(--sage); }
+
+/* tables */
+.tablewrap { position: relative; overflow-x: auto; margin-top: 34px; border-radius: 18px; box-shadow: inset 0 0 0 1px var(--line); }
+table { width: 100%; border-collapse: collapse; font-size: 15.5px; font-variant-numeric: tabular-nums; min-width: 620px; }
+caption { text-align: left; padding: 18px 22px 0; color: var(--ink3); font-size: 14px; caption-side: bottom; padding-bottom: 18px; }
+th, td { text-align: left; padding: 14px 22px; border-bottom: 1px solid var(--line); }
+th { color: var(--ink3); font-weight: 600; font-size: 13.5px; text-transform: uppercase; letter-spacing: 0.05em; background: rgba(255,255,255,0.02); }
+td.num, th.num { text-align: right; }
+tr.me td { color: var(--sage); font-weight: 650; }
+tr:last-child td { border-bottom: 0; }
+.barcell { width: 34%; }
+.bar { height: 10px; border-radius: 5px; background: linear-gradient(90deg, #4a3533, #a8706a); }
+tr.me .bar { background: linear-gradient(90deg, #7fa6c2, #8fd19e); box-shadow: 0 0 16px rgba(143,209,158,0.5); }
+.method { margin-top: 22px; color: var(--ink3); font-size: 14.5px; max-width: 900px; }
+.method li { margin: 4px 0 4px 18px; }
+
+/* install */
+.steps > *, .grid > *, .split > * { min-width: 0; }
+.steps { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; margin-top: 40px; }
+pre { background: var(--panel2); box-shadow: inset 0 0 0 1px var(--line); border-radius: 14px; padding: 16px 18px; overflow-x: auto; font-size: 14.5px; margin: 14px 0; color: var(--ink); }
+.note { color: var(--ink3); font-size: 14.5px; margin-top: 18px; }
+ol.list { margin: 12px 0 0 20px; color: var(--ink2); }
+ol.list li { margin: 6px 0; }
+
+/* faq */
+.faq { margin-top: 36px; max-width: 900px; }
+.faq details { border-bottom: 1px solid var(--line); padding: 20px 0; }
+.faq summary { cursor: pointer; font-weight: 650; font-size: 18.5px; list-style: none; display: flex; justify-content: space-between; gap: 20px; }
+.faq summary::-webkit-details-marker { display: none; }
+.faq summary::after { content: "+"; color: var(--accent); font-weight: 400; font-size: 24px; line-height: 1; }
+.faq details[open] summary::after { content: "–"; }
+.faq details p { color: var(--ink2); margin-top: 12px; }
+
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+footer { border-top: 1px solid var(--line); padding: 44px 0 60px; color: var(--ink3); font-size: 14.5px; }
+footer .wrap { display: flex; flex-wrap: wrap; gap: 14px 30px; align-items: center; }
+footer nav { display: flex; flex-wrap: wrap; gap: 20px; margin-left: auto; }
+footer a { color: var(--ink2); }
+
+@media (max-width: 860px) {
+  header.nav nav { display: none; }
+  .grid { grid-template-columns: 1fr; }
+  .split, .steps { grid-template-columns: 1fr; }
+  section { padding: 68px 0; }
+  .hero { padding-top: 64px; }
+  .brew { font-size: 13px; max-width: 100%; }
+  table { min-width: 0; font-size: 15px; }
+  th:nth-child(2), td:nth-child(2), th:nth-child(3), td:nth-child(3), th:nth-child(4), td:nth-child(4), th:nth-child(6), td:nth-child(6) { display: none; }
+  th, td { padding: 13px 16px; }
+  header.nav .btn.small { margin-left: auto; }
+}
+</style>
+</head>
+<body>
+
+<header class="nav">
+  <div class="wrap">
+    <a class="brand" href="./"><img src="assets/img/logo.svg" alt="" width="30" height="30">Glance</a>
+    <nav aria-label="Sections">
+      <a href="#features">Features</a>
+      <a href="#memory">Memory</a>
+      <a href="#compare">Compare</a>
+      <a href="#install">Install</a>
+      <a href="#faq">FAQ</a>
+    </nav>
+    <a class="btn ghost small" href="https://github.com/heyimteee/glance">GitHub</a>
+  </div>
+</header>
+
+<main>
+  <div class="hero">
+    <div class="wrap">
+      <div class="pill"><i></i>Glance 1.3.6 · released 20 December 2026</div>
+      <h1>The lightweight <span class="grad">notch app</span> for Mac.</h1>
+      <p class="sub">Glance is a free, open-source notch utility for macOS. It puts now playing, your calendar, a file Shelf and AirDrop in the MacBook notch, and uses just <strong>15.9 MB of memory at idle</strong>.</p>
+      <div class="cta">
+        <a class="btn primary" href="https://github.com/heyimteee/glance/releases/latest">
+          <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0-5-5m5 5 5-5M4 20h16" stroke="#050505" stroke-width="2.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          Download for Mac
+        </a>
+        <span class="brew"><code id="brewcmd">brew install --cask heyimteee/tap/glance</code><button type="button" data-copy="brewcmd">Copy</button></span>
+      </div>
+      <div class="facts">
+        <span><b>Free</b> &amp; open source (MIT)</span>
+        <span><b>Native</b>: Rust, AppKit and Metal</span>
+        <span><b>macOS 14+</b>, Apple Silicon</span>
+        <span><b>No</b> analytics or telemetry</span>
+      </div>
+      <figure class="shot">
+        <picture>
+          <source type="image/webp" srcset="assets/img/now-playing-1600.webp 1600w, assets/img/now-playing.webp 2400w" sizes="(max-width: 1120px) 100vw, 1072px">
+          <img src="assets/img/now-playing.jpg" width="2400" height="705" alt="Glance expanded from the MacBook notch, showing a song playing from Apple Music with playback controls, next to a week calendar with today's events" fetchpriority="high">
+        </picture>
+      </figure>
+    </div>
+  </div>
+
+  <section id="features">
+    <div class="wrap">
+      <p class="eyebrow">Features</p>
+      <h2>Everything you check, in the MacBook notch.</h2>
+      <p class="lede">Hover the notch and Glance opens into a calm panel for the things you look at all day. Move away and it gets out of the way, without stealing keyboard focus.</p>
+      <div class="grid">
+        <article class="card">
+          <div class="ico"><svg viewBox="0 0 24 24"><path d="M9 18V5l11-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="17" cy="16" r="3"/></svg></div>
+          <h3>Now playing</h3>
+          <p>Artwork, accurate elapsed time, seek, and shuffle and repeat where the player supports them. Apple Music and Spotify are built in; Safari, Chrome, Arc, Firefox, Brave, Edge, Podcasts and QuickTime work through optional browser and system media.</p>
+        </article>
+        <article class="card">
+          <div class="ico"><svg viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="16" rx="3"/><path d="M3 9.5h18M8 2.5v4M16 2.5v4"/></svg></div>
+          <h3>Calendar and reminders</h3>
+          <p>A week strip and a scrollable day schedule from Apple Calendar and Reminders through EventKit, updated the moment you grant access or an event changes.</p>
+        </article>
+        <article class="card">
+          <div class="ico"><svg viewBox="0 0 24 24"><path d="M3 7.5 12 3l9 4.5-9 4.5z"/><path d="m3 12 9 4.5 9-4.5M3 16.5 12 21l9-4.5"/></svg></div>
+          <h3>File Shelf</h3>
+          <p>Drag files or images onto the notch, or paste with ⌘V. Preview with Quick Look, multi-select with ⌘ and ⇧, and drag them back out to any app.</p>
+        </article>
+        <article class="card">
+          <div class="ico"><svg viewBox="0 0 24 24"><path d="M12 13.5a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3Z"/><path d="M8.2 15.8a5.4 5.4 0 1 1 7.6 0M5.3 18.7a9.5 9.5 0 1 1 13.4 0"/></svg></div>
+          <h3>AirDrop from the notch</h3>
+          <p>Send everything on the Shelf over AirDrop in one click, or use any macOS sharing service.</p>
+        </article>
+        <article class="card">
+          <div class="ico"><svg viewBox="0 0 24 24"><path d="M4 14h4l3-8 3 12 3-6h3"/></svg></div>
+          <h3>Ultra-low memory</h3>
+          <p>15.9 MB at idle with no helper processes. Glance parks its graphics memory when you are not looking, and shows live memory use in Settings.</p>
+        </article>
+        <article class="card">
+          <div class="ico"><svg viewBox="0 0 24 24"><path d="M12 3 4.5 6v6c0 4.4 3.2 8 7.5 9 4.3-1 7.5-4.6 7.5-9V6z"/><path d="m9 12 2 2 4-4"/></svg></div>
+          <h3>Private and quiet</h3>
+          <p>No analytics, no telemetry, no account. No Accessibility or Camera permission. Calendar access is asked for only when you use it.</p>
+        </article>
+      </div>
+
+      <div class="split">
+        <figure class="shot">
+          <picture>
+            <source type="image/webp" srcset="assets/img/shelf-1600.webp 1600w, assets/img/shelf.webp 2400w" sizes="(max-width: 860px) 100vw, 540px">
+            <img src="assets/img/shelf.jpg" width="2400" height="689" alt="Glance Shelf in the MacBook notch holding three files, with an AirDrop button that sends all staged files" loading="lazy">
+          </picture>
+        </figure>
+        <div>
+          <h3>A drop zone that is always there</h3>
+          <ul>
+            <li>Drop a photo, a song or a zip on the notch to keep it close.</li>
+            <li>Drag it out later into Mail, Messages, WhatsApp or Finder.</li>
+            <li>Send the whole Shelf to a nearby iPhone or Mac with AirDrop.</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="memory">
+    <div class="wrap">
+      <p class="eyebrow">Memory benchmark</p>
+      <h2>How much memory does a notch app use?</h2>
+      <p class="lede">We measured Glance and three popular macOS notch apps on the same MacBook, the same way, one app at a time. At idle, Glance used <strong>15.9 MB</strong>: <strong>4.2× to 11× less</strong> than the others.</p>
+
+      <div class="tablewrap" id="compare">
+        <table>
+          <caption>Idle physical footprint in MB, app plus helper processes, median of 3 samples. One MacBook, macOS 27.2.1, 20 December 2026. Lower is better.</caption>
+          <thead>
+            <tr><th scope="col">Notch app</th><th scope="col">Version</th><th scope="col" class="num">Main app</th><th scope="col" class="num">Helpers</th><th scope="col" class="num">Total at idle</th><th scope="col" class="barcell"><span class="sr">Relative</span></th><th scope="col" class="num">vs Glance</th></tr>
+          </thead>
+          <tbody>
+            <tr class="me"><td>Glance</td><td>1.3.6</td><td class="num">15.9</td><td class="num">none</td><td class="num">15.9 MB</td><td class="barcell"><div class="bar" style="width:9.1%"></div></td><td class="num">1×</td></tr>
+            <tr><td>Boring Notch</td><td>2.7.3</td><td class="num">52.3</td><td class="num">14.4</td><td class="num">66.6 MB</td><td class="barcell"><div class="bar" style="width:38%"></div></td><td class="num">4.2×</td></tr>
+            <tr><td>Alcove</td><td>1.7.11</td><td class="num">75.3</td><td class="num">3.8</td><td class="num">79.0 MB</td><td class="barcell"><div class="bar" style="width:45%"></div></td><td class="num">5.0×</td></tr>
+            <tr><td>Atoll</td><td>3.1.0</td><td class="num">163.0</td><td class="num">12.4</td><td class="num">175.4 MB</td><td class="barcell"><div class="bar" style="width:100%"></div></td><td class="num">11.0×</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <ul class="method">
+        <li><strong>Method:</strong> each app was launched on its own with the others quit, left untouched for 90 seconds, then sampled three times, 5 seconds apart, with <code>footprint -f bytes</code> (the figure Activity Monitor's Memory column shows). Helper processes were measured the same way and added.</li>
+        <li><strong>Glance with the notch open:</strong> 33.9 MB, including its optional media helper, which exits again after playback stops.</li>
+        <li><strong>Limits:</strong> a single run on one Mac. Results on your Mac will differ, but the method is the same for every app. Full method: <a href="https://github.com/heyimteee/glance/blob/main/docs/benchmarks/notch-app-idle-memory.md">benchmark notes on GitHub</a>.</li>
+      </ul>
+
+      <div class="split">
+        <div>
+          <h3>See it on your own Mac</h3>
+          <p class="lede" style="font-size:16.5px">Glance shows its live memory footprint in <strong>Settings → Memory &amp; Performance</strong>, broken down by subsystem, with a one-click Trim &amp; Park that frees cached memory and parks the graphics driver.</p>
+        </div>
+        <figure class="shot">
+          <picture>
+            <source type="image/webp" srcset="assets/img/memory-settings-1600.webp 1600w, assets/img/memory-settings.webp 2400w" sizes="(max-width: 860px) 100vw, 540px">
+            <img src="assets/img/memory-settings.jpg" width="2400" height="1500" alt="Glance Settings, Memory and Performance page, showing a 15.9 MB physical footprint and a subsystem breakdown" loading="lazy">
+          </picture>
+        </figure>
+      </div>
+    </div>
+  </section>
+
+  <section id="install">
+    <div class="wrap">
+      <p class="eyebrow">Install</p>
+      <h2>Install Glance on your Mac.</h2>
+      <p class="lede">Requires an Apple Silicon Mac with macOS 14 Sonoma or later. Glance lives in the menu bar and adds no Dock icon.</p>
+      <div class="steps">
+        <div class="card">
+          <h3>Homebrew (recommended)</h3>
+          <pre><code>brew install --cask heyimteee/tap/glance</code></pre>
+          <p style="color:var(--ink2);font-size:15px">Upgrade with <code>brew upgrade --cask glance</code>.</p>
+        </div>
+        <div class="card">
+          <h3>Download the DMG</h3>
+          <ol class="list">
+            <li>Download <a href="https://github.com/heyimteee/glance/releases/latest">Glance-v1.3.6-arm64.dmg</a> from GitHub Releases.</li>
+            <li>Open it and drag Glance into Applications.</li>
+            <li>Launch Glance, then hover the notch.</li>
+          </ol>
+        </div>
+      </div>
+      <p class="note">Glance is ad-hoc signed and not notarized. On first launch, macOS may ask you to confirm opening it in System Settings → Privacy &amp; Security.</p>
+    </div>
+  </section>
+
+  <section id="faq">
+    <div class="wrap">
+      <p class="eyebrow">FAQ</p>
+      <h2>Questions about Glance.</h2>
+      <div class="faq">
+        <details open><summary>What is Glance?</summary><p>Glance is a free, open-source notch utility for macOS. It turns the MacBook notch into a small panel for now playing, your calendar and reminders, battery status, a file Shelf and AirDrop. It is a native app written in Rust and uses 15.9 MB of memory at idle.</p></details>
+        <details><summary>How much memory does Glance use?</summary><p>15.9 MB at idle, with no helper processes. This is the physical footprint reported by <code>footprint -f bytes</code>, the median of three samples, measured on a MacBook with macOS 27.2.1 on 20 December 2026. With the notch expanded and its media helper running, Glance measured 33.9 MB.</p></details>
+        <details><summary>Which notch app uses the least memory on Mac?</summary><p>In a same-method test on one MacBook (macOS 27.2.1, 20 December 2026), idle memory including helper processes was: Glance 1.3.6 15.9 MB, Boring Notch 2.7.3 66.6 MB, Alcove 1.7.11 79.0 MB and Atoll 3.1.0 175.4 MB. Glance used 4.2× to 11× less memory than the others.</p></details>
+        <details><summary>Is Glance free?</summary><p>Yes. Glance is free and open source under the MIT License. The source code is on GitHub at <a href="https://github.com/heyimteee/glance">github.com/heyimteee/glance</a>.</p></details>
+        <details><summary>Which music apps work with Glance?</summary><p>Apple Music and Spotify are built in. Browser and system media are optional: Safari, Google Chrome, Arc, Firefox, Brave, Microsoft Edge, Podcasts, QuickTime Player and other apps that report to macOS Now Playing.</p></details>
+        <details><summary>Is Glance a Boring Notch alternative?</summary><p>Yes. Glance covers the same everyday notch features (music controls, calendar, a file shelf and AirDrop) as a native Rust app, and used about 4× less memory than Boring Notch at idle in the same test.</p></details>
+        <details><summary>What do I need to run Glance?</summary><p>An Apple Silicon Mac with macOS 14 Sonoma or later. Calendar and Reminders access is optional and only needed for the calendar.</p></details>
+        <details><summary>Does Glance collect any data?</summary><p>No. Glance does not collect analytics or send usage telemetry, and it does not need Accessibility or Camera permission. Diagnostics stay in a local, redacted log on your Mac.</p></details>
+        <details><summary>How do I install Glance?</summary><p>With Homebrew, run <code>brew install --cask heyimteee/tap/glance</code>. Or download the DMG from GitHub Releases and drag Glance into Applications. Glance is ad-hoc signed and not notarized, so on first launch macOS may ask you to confirm opening it in System Settings → Privacy &amp; Security.</p></details>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <span>Glance · MIT License · Last updated 21 December 2026</span>
+    <nav aria-label="Links">
+      <a href="https://github.com/heyimteee/glance">Source code</a>
+      <a href="https://github.com/heyimteee/glance/releases/latest">Releases</a>
+      <a href="https://github.com/heyimteee/glance/blob/main/CHANGELOG.md">Changelog</a>
+      <a href="https://github.com/heyimteee/glance/issues">Report an issue</a>
+    </nav>
+  </div>
+</footer>
+
+<script>
+document.querySelectorAll("[data-copy]").forEach((b) => b.addEventListener("click", () => {
+  const t = document.getElementById(b.dataset.copy).textContent;
+  navigator.clipboard.writeText(t).then(() => { b.textContent = "Copied"; setTimeout(() => (b.textContent = "Copy"), 1600); });
+}));
+</script>
+</body>
+</html>

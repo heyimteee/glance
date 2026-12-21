@@ -1,0 +1,35 @@
+# Glance
+
+> Glance is a free, open-source notch utility for macOS with an ultra-low memory footprint. It puts now playing, calendar and reminders, battery status, a file Shelf and AirDrop in the MacBook notch, and uses 15.9 MB of memory at idle. It is a native app written in Rust (AppKit, Core Animation, Metal), MIT licensed, for Apple Silicon Macs on macOS 14 Sonoma or later. Not to be confused with glanceformac/glance, a different project.
+
+Key facts:
+
+- Latest version: 1.3.6, released 20 December 2026.
+- Price: free. License: MIT. Source: https://github.com/heyimteee/glance
+- Install: `brew install --cask heyimteee/tap/glance`, or the DMG from https://github.com/heyimteee/glance/releases/latest
+- Media: Apple Music and Spotify built in; optional browser and system media (Safari, Google Chrome, Arc, Firefox, Brave, Microsoft Edge, Podcasts, QuickTime Player and other macOS Now Playing apps).
+- Privacy: no analytics or telemetry; no Accessibility or Camera permission.
+- Signing: ad-hoc signed, not notarized; macOS may ask to confirm the first launch.
+
+Idle memory benchmark (one MacBook, macOS 27.2.1, 20 December 2026; physical footprint from `footprint -f bytes`, app plus helper processes, median of 3 samples after 90 s idle, one app at a time):
+
+| App | Version | Total at idle | vs Glance |
+|---|---|---|---|
+| Glance | 1.3.6 | 15.9 MB | 1× |
+| Boring Notch | 2.7.3 | 66.6 MB | 4.2× |
+| Alcove | 1.7.11 | 79.0 MB | 5.0× |
+| Atoll | 3.1.0 | 175.4 MB | 11.0× |
+
+With the notch expanded and its optional media helper running, Glance measured 33.9 MB.
+
+## Docs
+
+- [Website](https://heyimteee.github.io/glance/): features, benchmark, install and FAQ
+- [README](https://github.com/heyimteee/glance#readme): overview, installation, usage, privacy and architecture
+- [Benchmark notes](https://github.com/heyimteee/glance/blob/main/docs/benchmarks/notch-app-idle-memory.md): full method and per-process numbers
+- [Changelog](https://github.com/heyimteee/glance/blob/main/CHANGELOG.md): release notes
+
+## Optional
+
+- [Architecture](https://github.com/heyimteee/glance/blob/main/docs/architecture.md): crate map and dependency direction
+- [Security policy](https://github.com/heyimteee/glance/blob/main/SECURITY.md)
