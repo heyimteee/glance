@@ -21,8 +21,9 @@ use glance_core::telemetry::V1MemoryCeilings;
 use glance_core::settings::StatusTone;
 use glance_core::telemetry::BudgetHealth;
 
-use super::theme::RgbColor;
-use super::{SettingsSession, SettingsWindowController, theme, views};
+use glance_design::tokens::{ColorRole, TypeRole};
+
+use super::{SettingsSession, SettingsWindowController, is_dark, views};
 
 fn setting_text(id: SettingId) -> (&'static str, &'static str) {
     let descriptor = settings_registry::descriptor(id);
@@ -366,7 +367,7 @@ pub fn finish_general(
     slider.setDoubleValue(cfg.hover_delay_ms as f64);
     slider.setContinuous(true);
     slider.setControlSize(objc2_app_kit::NSControlSize::Small);
-    slider.setTrackFillColor(Some(&theme::palette().accent_ink.color()));
+    slider.setTrackFillColor(Some(&views::token_color(ColorRole::Accent)));
     views::set_identifier(&slider, "hover-slider");
     slider
         .heightAnchor()
@@ -386,9 +387,8 @@ pub fn finish_general(
     let hover_value = views::monospaced(
         mtm,
         &format!("{} ms", cfg.hover_delay_ms),
-        11.0,
-        theme::medium(),
-        theme::Ink::Primary,
+        TypeRole::Value,
+        ColorRole::Ink,
     );
     hover_value.setAlignment(objc2_app_kit::NSTextAlignment::Right);
     let hover_value_host = NSView::new(mtm);
@@ -481,9 +481,8 @@ pub fn finish_general(
     let motion_value = views::text(
         mtm,
         &motion.speed_label,
-        10.5,
-        theme::semibold(),
-        theme::Ink::Primary,
+        TypeRole::MotionValue,
+        ColorRole::Ink,
     );
     motion_value.setAlignment(objc2_app_kit::NSTextAlignment::Right);
     let motion_value_host = NSView::new(mtm);
@@ -524,9 +523,8 @@ pub fn finish_general(
     let motion_caption = views::text(
         mtm,
         motion.caption,
-        11.5,
-        theme::regular(),
-        theme::Ink::Secondary,
+        TypeRole::RowCaption,
+        ColorRole::InkMuted,
     );
     let (motion_label, _) = setting_text(SettingId::MotionSpeed);
     timing_stack.addArrangedSubview(&views::setting_row_custom(
@@ -643,16 +641,14 @@ pub fn build_media(
     let media_title = views::text(
         mtm,
         "Apple Music & Spotify",
-        13.0,
-        theme::semibold(),
-        theme::Ink::Primary,
+        TypeRole::Subheading,
+        ColorRole::Ink,
     );
     let media_caption = views::text(
         mtm,
         "Now Playing · 126 KB artwork cap",
-        11.0,
-        theme::regular(),
-        theme::Ink::Secondary,
+        TypeRole::Caption,
+        ColorRole::InkMuted,
     );
     media_text.addArrangedSubview(&media_title);
     media_text.addArrangedSubview(&media_caption);
@@ -708,9 +704,8 @@ pub fn build_media(
     let helper_note = views::text(
         mtm,
         "Uses the system Now Playing API; starts only while audio plays.",
-        10.5,
-        theme::regular(),
-        theme::Ink::Tertiary,
+        TypeRole::Note,
+        ColorRole::InkSubtle,
     );
     views::set_identifier(&helper_note, NOTE_MEDIA);
     page.left.addArrangedSubview(&helper_note);
@@ -741,13 +736,7 @@ pub fn build_media(
     ));
     calendar_stack.addArrangedSubview(&views::rule(mtm, 16.0));
     let auth_row = views::hstack(mtm, 8.0);
-    let auth_label = views::text(
-        mtm,
-        "Calendar Access",
-        13.0,
-        theme::regular(),
-        theme::Ink::Primary,
-    );
+    let auth_label = views::text(mtm, "Calendar Access", TypeRole::Body, ColorRole::Ink);
     let auth_chip = views::chip(mtm, calendar.status_label, tone_ink(calendar.tone));
     let manage = views::push_button(
         mtm,
@@ -780,9 +769,8 @@ pub fn build_media(
     let calendar_note = views::text(
         mtm,
         calendar.note,
-        11.5,
-        theme::regular(),
-        theme::Ink::Secondary,
+        TypeRole::RowCaption,
+        ColorRole::InkMuted,
     );
     views::set_identifier(&calendar_note, NOTE_CALENDAR);
     page.right.addArrangedSubview(&calendar_note);
@@ -828,13 +816,13 @@ fn compact_layout_index(layout: CompactPillLayout) -> isize {
     )
 }
 
-fn tone_ink(tone: StatusTone) -> theme::Ink {
+fn tone_ink(tone: StatusTone) -> ColorRole {
     match tone {
-        StatusTone::Neutral => theme::Ink::Secondary,
-        StatusTone::Sage => theme::Ink::Sage,
-        StatusTone::Sand => theme::Ink::Sand,
-        StatusTone::Clay => theme::Ink::Clay,
-        StatusTone::Accent => theme::Ink::Primary,
+        StatusTone::Neutral => ColorRole::InkMuted,
+        StatusTone::Sage => ColorRole::Success,
+        StatusTone::Sand => ColorRole::Warning,
+        StatusTone::Clay => ColorRole::Danger,
+        StatusTone::Accent => ColorRole::Ink,
     }
 }
 
@@ -863,31 +851,28 @@ pub fn build_memory(
     let footprint = views::monospaced(
         mtm,
         &memory.footprint_label,
-        32.0,
-        theme::semibold(),
-        theme::Ink::Primary,
+        TypeRole::Metric,
+        ColorRole::Ink,
     );
     left.addArrangedSubview(&kicker);
     left.addArrangedSubview(&footprint);
     let settled_note = views::text(
         mtm,
         memory.settled_note,
-        9.5,
-        theme::regular(),
-        theme::Ink::Secondary,
+        TypeRole::Footnote,
+        ColorRole::InkMuted,
     );
     left.addArrangedSubview(&settled_note);
 
     let right = views::vstack(mtm, 5.0);
     let phase_row = views::hstack(mtm, 6.0);
-    let phase_chip = views::chip(mtm, &memory.phase_label, theme::Ink::Accent);
+    let phase_chip = views::chip(mtm, &memory.phase_label, ColorRole::Accent);
     phase_row.addArrangedSubview(&phase_chip.panel);
     let ceiling = views::text(
         mtm,
         &memory.ceiling_label,
-        10.0,
-        theme::regular(),
-        theme::Ink::Tertiary,
+        TypeRole::Micro,
+        ColorRole::InkSubtle,
     );
     right.setAlignment(NSLayoutAttribute::Trailing);
     right.addArrangedSubview(&phase_row);
@@ -947,8 +932,8 @@ pub fn build_memory(
                 .constraintEqualToConstant(30.0)
                 .setActive(true);
         }
-        let label = views::text(mtm, label, 9.5, theme::medium(), theme::Ink::Tertiary);
-        let value = views::monospaced(mtm, value, 13.0, theme::semibold(), theme::Ink::Primary);
+        let label = views::text(mtm, label, TypeRole::MetricLabel, ColorRole::InkSubtle);
+        let value = views::monospaced(mtm, value, TypeRole::StatValue, ColorRole::Ink);
         column.addArrangedSubview(&label);
         column.addArrangedSubview(&value);
         stats.addArrangedSubview(&column);
@@ -967,9 +952,8 @@ pub fn build_memory(
     let updated = views::text(
         mtm,
         memory.refresh_note,
-        10.0,
-        theme::regular(),
-        theme::Ink::Tertiary,
+        TypeRole::Micro,
+        ColorRole::InkSubtle,
     );
     let refresh = views::push_button(mtm, "Refresh", controller, objc2::sel!(refreshMemory:));
     views::set_identifier(&refresh, "refresh-memory");
@@ -990,7 +974,7 @@ pub fn build_memory(
             breakdown_stack.addArrangedSubview(&views::rule(mtm, 16.0));
         }
         let row_host = views::hstack(mtm, 12.0);
-        let name_label = views::text(mtm, row.label, 12.0, theme::regular(), theme::Ink::Primary);
+        let name_label = views::text(mtm, row.label, TypeRole::BodySmall, ColorRole::Ink);
         name_label
             .widthAnchor()
             .constraintEqualToConstant(128.0)
@@ -1004,11 +988,11 @@ pub fn build_memory(
         };
         let bar = views::Bar::new(mtm, f64::from(row.fraction_milli) / 1000.0, role);
         let value_ink = if row.primary_value {
-            theme::Ink::Primary
+            ColorRole::Ink
         } else {
-            theme::Ink::Secondary
+            ColorRole::InkMuted
         };
-        let value_label = views::monospaced(mtm, &row.value, 11.0, theme::medium(), value_ink);
+        let value_label = views::monospaced(mtm, &row.value, TypeRole::Value, value_ink);
         value_label
             .widthAnchor()
             .constraintEqualToConstant(64.0)
@@ -1041,16 +1025,14 @@ pub fn build_memory(
     let park_caption = views::text(
         mtm,
         "Frees cached memory and parks the driver.",
-        9.5,
-        theme::regular(),
-        theme::Ink::Secondary,
+        TypeRole::Footnote,
+        ColorRole::InkMuted,
     );
     let park_caption_detail = views::text(
         mtm,
         "Glance reopens instantly.",
-        9.5,
-        theme::regular(),
-        theme::Ink::Secondary,
+        TypeRole::Footnote,
+        ColorRole::InkMuted,
     );
     let delta = views::text(
         mtm,
@@ -1058,9 +1040,8 @@ pub fn build_memory(
             "Unaccounted Δ {:+} KB since open · growth is the leak signal.",
             memory.unaccounted_delta_kb
         ),
-        9.0,
-        theme::regular(),
-        theme::Ink::Tertiary,
+        TypeRole::Tiny,
+        ColorRole::InkSubtle,
     );
     footer_left.addArrangedSubview(&park_caption);
     footer_left.addArrangedSubview(&park_caption_detail);
@@ -1117,7 +1098,7 @@ pub fn build_memory(
             ledger_dots: ledger.dots,
             ledger_labels: ledger.labels,
             ledger_active: Cell::new(active_ledger),
-            ledger_dark: Cell::new(theme::is_dark()),
+            ledger_dark: Cell::new(is_dark()),
             stack,
             layout,
             focus_chain,
@@ -1173,9 +1154,9 @@ pub fn update_general(
     pane.motion_control.setEnabled(!reduced);
     pane.motion_value.set_text(&motion.speed_label);
     pane.motion_value.set_ink(if reduced {
-        theme::Ink::Tertiary
+        ColorRole::InkSubtle
     } else {
-        theme::Ink::Primary
+        ColorRole::Ink
     });
     pane.preview.setEnabled(!reduced);
     pane.motion_caption.set_text(motion.caption);
@@ -1211,9 +1192,9 @@ pub fn update_memory(pane: &MemoryPane, session: &SettingsSession, narrow: bool)
     let over_budget = memory.health == BudgetHealth::OverBudget;
     pane.footprint.set_text(&memory.footprint_label);
     pane.footprint.set_ink(if memory.measuring {
-        theme::Ink::Secondary
+        ColorRole::InkMuted
     } else {
-        theme::Ink::Primary
+        ColorRole::Ink
     });
     pane.settled_note.set_text(memory.settled_note);
     pane.ceiling.set_text(if over_budget {
@@ -1222,9 +1203,9 @@ pub fn update_memory(pane: &MemoryPane, session: &SettingsSession, narrow: bool)
         &memory.ceiling_label
     });
     pane.ceiling.set_ink(if over_budget {
-        theme::Ink::Clay
+        ColorRole::Danger
     } else {
-        theme::Ink::Tertiary
+        ColorRole::InkSubtle
     });
     pane.peak.set_text(&memory.peak);
     pane.settled.set_text(&memory.settled);
@@ -1260,7 +1241,7 @@ pub fn update_memory(pane: &MemoryPane, session: &SettingsSession, narrow: bool)
         .iter()
         .position(|item| item.active)
         .unwrap_or(1);
-    let dark = theme::is_dark();
+    let dark = is_dark();
     if pane.ledger_active.replace(active) != active || pane.ledger_dark.replace(dark) != dark {
         views::set_ledger_active(&pane.ledger_dots, &pane.ledger_labels, active);
     }

@@ -12,7 +12,6 @@ mod geometry;
 pub mod harness;
 mod pages;
 mod telemetry;
-mod theme;
 mod views;
 
 use std::cell::{Cell, RefCell};
@@ -57,10 +56,45 @@ use glance_core::settings::{
 use glance_core::settings_page_build::{PageBuild, PageBuildPhase, PageBuildTurn};
 use glance_core::settings_registry::{self, SettingId, SettingValue};
 use glance_core::telemetry::phase_label;
+use glance_design::tokens::{ColorRole, TypeRole};
 
 use crate::focus;
 use crate::scheduler::{self, ScheduleKey, ScheduleScope};
-use theme::RgbColor;
+
+thread_local! {
+    static QA_DARK: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// QA-only appearance override so a light capture changes the Settings window, not the whole
+/// accessory process (and does not pay a full app-level appearance transition).
+pub fn set_qa_dark(dark: Option<bool>) {
+    QA_DARK.with(|slot| slot.set(dark));
+}
+
+pub fn qa_dark_override() -> Option<bool> {
+    QA_DARK.with(Cell::get)
+}
+
+/// System appearance as seen by the Settings window (QA override first).
+#[cfg(target_os = "macos")]
+pub fn is_dark() -> bool {
+    if let Some(dark) = qa_dark_override() {
+        return dark;
+    }
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+    NSApplication::sharedApplication(mtm)
+        .effectiveAppearance()
+        .name()
+        .to_string()
+        .contains("Dark")
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn is_dark() -> bool {
+    false
+}
 
 const KEY_TELEMETRY: ScheduleKey = ScheduleKey::new("settings.telemetry");
 const KEY_PREVIEW_FINISHED: ScheduleKey = ScheduleKey::new("settings.preview_finished");
@@ -1661,8 +1695,8 @@ impl SettingsWindowController {
         };
         // The palette can change between launch and open; everything else was applied by
         // `make_settings_window` (including for a pre-created shell).
-        window.setBackgroundColor(Some(&theme::palette().canvas.color()));
-        if let Some(dark) = theme::qa_dark_override() {
+        window.setBackgroundColor(Some(&views::token_color(ColorRole::Background)));
+        if let Some(dark) = qa_dark_override() {
             views::set_window_for_appearance(&window, dark);
         }
         if let Some(build) = self.ivars().build.borrow_mut().as_mut() {
@@ -1791,13 +1825,12 @@ impl SettingsWindowController {
         let mark_super: Retained<NSView> =
             Retained::into_super(Retained::into_super(Retained::into_super(mark.clone())));
         let brand_text = views::vstack(mtm, 1.0);
-        let brand = views::text(mtm, "Glance", 14.0, theme::semibold(), theme::Ink::Primary);
+        let brand = views::text(mtm, "Glance", TypeRole::Brand, ColorRole::Ink);
         let version = views::text(
             mtm,
             &format!("Version {APP_VERSION_LABEL}"),
-            10.0,
-            theme::regular(),
-            theme::Ink::Tertiary,
+            TypeRole::Micro,
+            ColorRole::InkSubtle,
         );
         gate::trace_mark("header_text");
         brand_text.addArrangedSubview(&brand);
@@ -1960,16 +1993,13 @@ impl SettingsWindowController {
     fn build_sidebar_footer(&self) -> Result<BuildStage, String> {
         gate::trace_mark("footer_begin");
         let mtm = MainThreadMarker::new().ok_or_else(|| String::from("not main thread"))?;
-        let (sidebar_stack, palette) = {
+        let sidebar_stack = {
             let build = self.ivars().build.borrow();
             let build = build.as_ref().ok_or_else(|| String::from("no build"))?;
-            (
-                build
-                    .sidebar_stack
-                    .clone()
-                    .ok_or_else(|| String::from("no sidebar stack"))?,
-                theme::palette(),
-            )
+            build
+                .sidebar_stack
+                .clone()
+                .ok_or_else(|| String::from("no sidebar stack"))?
         };
         let footer_rule = views::rule(mtm, 0.0);
         let footer = views::vstack(mtm, 5.0);
@@ -1978,25 +2008,25 @@ impl SettingsWindowController {
         footer_dot.setBoxType(objc2_app_kit::NSBoxType::Custom);
         footer_dot.setTitlePosition(objc2_app_kit::NSTitlePosition::NoTitle);
         footer_dot.setBorderWidth(0.0);
-        footer_dot.setCornerRadius(3.0);
-        footer_dot.setFillColor(
-            &phase_dot_color(palette, self.ivars().session.borrow().model().notch_phase()).color(),
-        );
+        let footer_dot_size = 6.0;
+        footer_dot.setCornerRadius(footer_dot_size / 2.0);
+        footer_dot.setFillColor(&views::token_color(phase_dot_role(
+            self.ivars().session.borrow().model().notch_phase(),
+        )));
         footer_dot.setTransparent(false);
         footer_dot
             .widthAnchor()
-            .constraintEqualToConstant(6.0)
+            .constraintEqualToConstant(footer_dot_size)
             .setActive(true);
         footer_dot
             .heightAnchor()
-            .constraintEqualToConstant(6.0)
+            .constraintEqualToConstant(footer_dot_size)
             .setActive(true);
         let footer_phase = views::text(
             mtm,
             phase_label(self.ivars().session.borrow().model().notch_phase()),
-            11.0,
-            theme::medium(),
-            theme::Ink::Secondary,
+            TypeRole::CaptionMedium,
+            ColorRole::InkMuted,
         );
         footer_status.addArrangedSubview(&footer_dot);
         footer_status.addArrangedSubview(&footer_phase);
@@ -2671,7 +2701,6 @@ impl SettingsWindowController {
             .map(|option| option.label.clone())
             .collect();
         let phase = session.model().notch_phase();
-        let palette = theme::palette();
         if let Some(ui) = self.ivars().ui.borrow().as_ref() {
             if let Some(general) = ui.general.as_ref() {
                 pages::update_general(
@@ -2693,7 +2722,7 @@ impl SettingsWindowController {
             }
             ui.sidebar_phase.set_text(phase_label(phase));
             ui.sidebar_phase_dot
-                .setFillColor(&phase_dot_color(palette, phase).color());
+                .setFillColor(&views::token_color(phase_dot_role(phase)));
         }
         drop(session);
         self.maybe_show_park_feedback();
@@ -2712,7 +2741,6 @@ impl SettingsWindowController {
             .map(|option| option.label.clone())
             .collect();
         let phase = session.model().notch_phase();
-        let palette = theme::palette();
         if let Some(ui) = self.ivars().ui.borrow().as_ref() {
             match index {
                 0 => {
@@ -2747,15 +2775,15 @@ impl SettingsWindowController {
             }
             ui.sidebar_phase.set_text(phase_label(phase));
             ui.sidebar_phase_dot
-                .setFillColor(&phase_dot_color(palette, phase).color());
+                .setFillColor(&views::token_color(phase_dot_role(phase)));
         }
         drop(session);
     }
 
     fn appearance_restyle(&self) {
-        let palette = theme::palette();
         if let Some(ui) = self.ivars().ui.borrow().as_ref() {
-            ui.window.setBackgroundColor(Some(&palette.canvas.color()));
+            ui.window
+                .setBackgroundColor(Some(&views::token_color(ColorRole::Background)));
         }
         views::restyle_registered();
         self.apply_snapshot();
@@ -4313,11 +4341,11 @@ impl SettingsWindowController {
     }
 }
 
-fn phase_dot_color(palette: theme::Palette, phase: NotchPhase) -> theme::Rgb {
+fn phase_dot_role(phase: NotchPhase) -> ColorRole {
     match phase {
-        NotchPhase::DeepDormant => palette.sage,
-        NotchPhase::WarmDormant => palette.ink3,
-        NotchPhase::CompactPill | NotchPhase::ExpandedNotch => palette.accent,
+        NotchPhase::DeepDormant => ColorRole::Success,
+        NotchPhase::WarmDormant => ColorRole::InkSubtle,
+        NotchPhase::CompactPill | NotchPhase::ExpandedNotch => ColorRole::Accent,
     }
 }
 
@@ -4411,7 +4439,6 @@ fn content_layout_anchors(
 /// Builds the Settings panel shell with every static property applied but no content. Shared by
 /// the real open path and the measurement-only pre-created shell.
 fn make_settings_window(mtm: MainThreadMarker) -> Retained<views::SettingsWindow> {
-    let palette = theme::palette();
     let nonactivating = activation_mode() == ActivationMode::NonactivatingPanel;
     let mut style = NSWindowStyleMask::Titled
         | NSWindowStyleMask::Closable
@@ -4448,8 +4475,8 @@ fn make_settings_window(mtm: MainThreadMarker) -> Retained<views::SettingsWindow
     window.setTitleVisibility(objc2_app_kit::NSWindowTitleVisibility::Hidden);
     window.setTitlebarAppearsTransparent(true);
     window.setTitlebarSeparatorStyle(objc2_app_kit::NSTitlebarSeparatorStyle::None);
-    window.setBackgroundColor(Some(&palette.canvas.color()));
-    if let Some(dark) = theme::qa_dark_override() {
+    window.setBackgroundColor(Some(&views::token_color(ColorRole::Background)));
+    if let Some(dark) = qa_dark_override() {
         views::set_window_for_appearance(&window, dark);
     }
     window.setOpaque(true);
@@ -4895,13 +4922,13 @@ pub fn qa_inject_memory_mb(mb: f64) {
 }
 
 pub fn qa_set_appearance(dark: bool) {
-    theme::set_qa_dark(Some(dark));
+    set_qa_dark(Some(dark));
     if let Some(mtm) = MainThreadMarker::new() {
         views::set_window_appearance(mtm, dark);
     }
     let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()));
     if let Some(controller) = controller {
-        controller.apply_snapshot();
+        controller.appearance_restyle();
     }
 }
 
@@ -4911,7 +4938,7 @@ pub fn qa_prepare_appearance(dark: bool) {
     // Window-local: `configure` applies this to the Settings window only. Never repaint the
     // whole accessory app for a light capture (that allocates a second appearance pass and
     // makes the process look like it leaked ~20 MB).
-    theme::set_qa_dark(Some(dark));
+    set_qa_dark(Some(dark));
 }
 
 pub fn qa_redraw() {
@@ -5786,7 +5813,7 @@ pub fn qa_preview_state() -> Option<PreviewState> {
 }
 
 pub fn qa_is_dark() -> bool {
-    theme::is_dark()
+    is_dark()
 }
 
 /// QA-only: put the sidebar table back in the keyboard loop.

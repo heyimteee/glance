@@ -16,7 +16,7 @@ use objc2_app_kit::NSEventType;
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSBezierPath, NSBitmapImageFileType, NSBitmapImageRep,
     NSBox, NSBoxType, NSButton, NSButtonType, NSColor, NSControlStateValueOff,
-    NSControlStateValueOn, NSEvent, NSFocusRingType, NSFontAttributeName,
+    NSControlStateValueOn, NSEvent, NSFocusRingType, NSFont, NSFontAttributeName,
     NSForegroundColorAttributeName, NSImage, NSImageScaling, NSImageView, NSKernAttributeName,
     NSLayoutAttribute, NSLayoutConstraint, NSLayoutConstraintOrientation,
     NSLayoutPriorityDefaultHigh, NSLayoutPriorityDefaultLow, NSLayoutPriorityRequired,
@@ -45,8 +45,54 @@ use glance_core::settings::{
 };
 use glance_core::settings_geometry::SettingsLayoutMode;
 use glance_core::settings_registry::{self, SettingId};
+use glance_design::tokens::{
+    ACCENT_TINT_ALPHA, BAR_ACCENT_ALPHAS, CHIP_TINT_ALPHA, ColorRole, PRESSED_OVERLAY_ALPHA, Rgba,
+    ThemeMode, TokenTable, TypeRole, radius_card, radius_chip, radius_control, radius_focus_ring,
+    radius_preview_body, radius_preview_feature, radius_tile, type_spec,
+};
 
-use super::theme::{Ink, Palette, RgbColor, font, medium, mono_font, palette, regular, semibold};
+fn token_table() -> TokenTable {
+    TokenTable::for_mode(if super::is_dark() {
+        ThemeMode::Dark
+    } else {
+        ThemeMode::Light
+    })
+}
+
+fn ns_color(rgba: Rgba) -> Retained<NSColor> {
+    let [r, g, b, a] = rgba.components();
+    NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, a)
+}
+
+/// Converts a semantic token role in the current effective appearance to AppKit color.
+pub fn token_color(role: ColorRole) -> Retained<NSColor> {
+    ns_color(token_table().rgba(role))
+}
+
+/// Converts a semantic token role with an authored alpha wash to AppKit color.
+pub fn token_color_alpha(role: ColorRole, alpha: f32) -> Retained<NSColor> {
+    ns_color(token_table().rgba(role).with_alpha(alpha))
+}
+
+/// Resolves a typography token role to the system (or tabular) AppKit font.
+pub fn font_for(role: TypeRole) -> Retained<NSFont> {
+    let spec = type_spec(role);
+    // SAFETY: These are AppKit-linked font-weight constants.
+    let weight = unsafe {
+        match spec.weight {
+            700 => objc2_app_kit::NSFontWeightBold,
+            600 => objc2_app_kit::NSFontWeightSemibold,
+            500 => objc2_app_kit::NSFontWeightMedium,
+            _ => objc2_app_kit::NSFontWeightRegular,
+        }
+    };
+    let size = f64::from(spec.size_pt);
+    if spec.mono {
+        NSFont::monospacedDigitSystemFontOfSize_weight(size, weight)
+    } else {
+        NSFont::systemFontOfSize_weight(size, weight)
+    }
+}
 
 // -------------------------------------------------------------------------------------------------
 // Theme registry
@@ -133,44 +179,44 @@ pub enum ControlRef {
 }
 
 pub fn apply_control_theme(control: &ControlRef) {
-    let palette = palette();
     match control {
         ControlRef::Segmented(control) => {
-            control.setSelectedSegmentBezelColor(Some(&palette.accent.color()));
+            control.setSelectedSegmentBezelColor(Some(&token_color(ColorRole::Accent)));
         }
         ControlRef::Slider(control) => {
-            control.setTrackFillColor(Some(&palette.accent.color()));
+            control.setTrackFillColor(Some(&token_color(ColorRole::Accent)));
         }
         ControlRef::Popup(control) => {
-            control.setBezelColor(Some(&palette.raised.color()));
+            control.setBezelColor(Some(&token_color(ColorRole::SurfaceRaised)));
         }
         ControlRef::PreviewButton(button) => {
-            button.setContentTintColor(Some(&palette.accent_ink.color()));
+            button.setContentTintColor(Some(&token_color(ColorRole::AccentText)));
         }
         ControlRef::PrimaryButton { button, title } => {
-            set_primary_button_title(button, title, &palette);
+            set_primary_button_title(button, title);
         }
     }
 }
 
-pub fn set_primary_button_title(button: &NSButton, title: &str, palette: &Palette) {
-    if let Some(attributed) = attributed_title(title, &palette.on_accent.color(), 12.0) {
+pub fn set_primary_button_title(button: &NSButton, title: &str) {
+    let color = token_color(ColorRole::AccentInk);
+    if let Some(attributed) = attributed_title(title, &color, TypeRole::LabelStrong) {
         button.setAttributedTitle(&attributed);
     }
-    button.setContentTintColor(Some(&palette.on_accent.color()));
+    button.setContentTintColor(Some(&color));
 }
 
 pub fn attributed_title(
     title: &str,
     color: &NSColor,
-    size: f64,
+    role: TypeRole,
 ) -> Option<Retained<NSAttributedString>> {
     // SAFETY: These are AppKit-linked attributed-string key constants.
     let color_key = unsafe { NSForegroundColorAttributeName };
     // SAFETY: AppKit-linked attributed-string key constant.
     let font_key = unsafe { NSFontAttributeName };
     let color_obj: &AnyObject = color;
-    let font = font(size, semibold());
+    let font = font_for(role);
     let font_obj: &AnyObject = &font;
     let attrs = NSDictionary::from_slices(&[color_key, font_key], &[color_obj, font_obj]);
     // SAFETY: Allocating and initializing an attributed string with copied attribute objects.
@@ -245,13 +291,14 @@ define_class!(
         #[unsafe(method(viewDidChangeEffectiveAppearance))]
         fn appearance_changed(&self) {
             crate::objc_guard::guarded_void("appearance_changed", || {
-            self.setNeedsDisplayInRect(self.bounds());
-            if matches!(
-                self.ivars().style.get(),
-                PanelStyle::Canvas | PanelStyle::Sidebar
-            ) {
-                trigger_restyle();
-            }
+                self.setNeedsDisplayInRect(self.bounds());
+                self.apply_layer_style();
+                if matches!(
+                    self.ivars().style.get(),
+                    PanelStyle::Canvas | PanelStyle::Sidebar
+                ) {
+                    trigger_restyle();
+                }
             });
         }
     }
@@ -282,28 +329,58 @@ impl Panel {
         let Some(layer) = self.layer() else {
             return;
         };
-        let palette = palette();
+        let table = token_table();
         let style = self.ivars().style.get();
         let (radius, fill, stroke) = match style {
-            PanelStyle::Canvas => (0.0, palette.canvas, None),
-            PanelStyle::Sidebar => (0.0, palette.sidebar, None),
-            PanelStyle::Card => (12.0, palette.card, Some(palette.hairline)),
-            PanelStyle::Pill => (8.0, palette.raised, Some(palette.hairline)),
-            PanelStyle::Tile => (9.0, palette.raised, Some(palette.hairline)),
-            PanelStyle::Accent => (8.0, palette.accent, None),
-            PanelStyle::ChipSage => (6.0, palette.sage.alpha(0.14), None),
-            PanelStyle::ChipSand => (6.0, palette.sand.alpha(0.14), None),
-            PanelStyle::ChipClay => (6.0, palette.clay.alpha(0.14), None),
-            PanelStyle::ChipAccent => (6.0, palette.accent.alpha(0.12), None),
-            PanelStyle::ChipNeutral => (6.0, palette.raised, None),
-            PanelStyle::Hairline => (0.0, palette.hairline, None),
+            PanelStyle::Canvas => (0.0, table.rgba(ColorRole::Background), None),
+            PanelStyle::Sidebar => (0.0, table.rgba(ColorRole::Sidebar), None),
+            PanelStyle::Card => (
+                radius_card(),
+                table.rgba(ColorRole::Surface),
+                Some(table.rgba(ColorRole::Border)),
+            ),
+            PanelStyle::Pill => (
+                radius_control(),
+                table.rgba(ColorRole::SurfaceRaised),
+                Some(table.rgba(ColorRole::Border)),
+            ),
+            PanelStyle::Tile => (
+                radius_tile(),
+                table.rgba(ColorRole::SurfaceRaised),
+                Some(table.rgba(ColorRole::Border)),
+            ),
+            PanelStyle::Accent => (radius_control(), table.rgba(ColorRole::Accent), None),
+            PanelStyle::ChipSage => (
+                radius_chip(),
+                table.rgba(ColorRole::Success).with_alpha(CHIP_TINT_ALPHA),
+                None,
+            ),
+            PanelStyle::ChipSand => (
+                radius_chip(),
+                table.rgba(ColorRole::Warning).with_alpha(CHIP_TINT_ALPHA),
+                None,
+            ),
+            PanelStyle::ChipClay => (
+                radius_chip(),
+                table.rgba(ColorRole::Danger).with_alpha(CHIP_TINT_ALPHA),
+                None,
+            ),
+            PanelStyle::ChipAccent => (
+                radius_chip(),
+                table.rgba(ColorRole::Accent).with_alpha(ACCENT_TINT_ALPHA),
+                None,
+            ),
+            PanelStyle::ChipNeutral => (radius_chip(), table.rgba(ColorRole::SurfaceRaised), None),
+            PanelStyle::Hairline => (0.0, table.rgba(ColorRole::Border), None),
         };
-        layer.setBackgroundColor(Some(&fill.color().CGColor()));
-        layer.setCornerRadius(radius);
+        let fill_color = ns_color(fill);
+        layer.setBackgroundColor(Some(&fill_color.CGColor()));
+        layer.setCornerRadius(f64::from(radius));
         match stroke {
             Some(stroke) => {
                 layer.setBorderWidth(1.0);
-                layer.setBorderColor(Some(&stroke.color().CGColor()));
+                let stroke_color = ns_color(stroke);
+                layer.setBorderColor(Some(&stroke_color.CGColor()));
             }
             None => {
                 layer.setBorderWidth(0.0);
@@ -316,7 +393,8 @@ impl Panel {
 // Themed label
 
 pub struct LabelIvars {
-    ink: Cell<Ink>,
+    ink: Cell<ColorRole>,
+    role: Cell<TypeRole>,
 }
 
 define_class!(
@@ -359,13 +437,12 @@ impl ThemedLabel {
     pub fn new(
         mtm: MainThreadMarker,
         value: &str,
-        size: f64,
-        weight: objc2_app_kit::NSFontWeight,
-        ink: Ink,
-        mono: bool,
+        role: TypeRole,
+        ink: ColorRole,
     ) -> Retained<Self> {
         let this = mtm.alloc().set_ivars(LabelIvars {
             ink: Cell::new(ink),
+            role: Cell::new(role),
         });
         // SAFETY: Initializing the allocated subclass with its superclass initializer.
         let label: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
@@ -380,16 +457,22 @@ impl ThemedLabel {
             NSLayoutPriorityDefaultLow,
             NSLayoutConstraintOrientation::Horizontal,
         );
-        label.set_font_value(size, weight, mono);
+        label.setFont(Some(&font_for(role)));
         label.setStringValue(&NSString::from_str(value));
         label.apply();
         register_label(&label);
         label
     }
 
-    pub fn set_ink(&self, ink: Ink) {
+    pub fn set_ink(&self, ink: ColorRole) {
         if self.ivars().ink.replace(ink) != ink {
             self.apply();
+        }
+    }
+
+    pub fn set_type_role(&self, role: TypeRole) {
+        if self.ivars().role.replace(role) != role {
+            self.setFont(Some(&font_for(role)));
         }
     }
 
@@ -410,17 +493,8 @@ impl ThemedLabel {
         self.setStringValue(&NSString::from_str(value));
     }
 
-    pub fn set_font_value(&self, size: f64, weight: objc2_app_kit::NSFontWeight, mono: bool) {
-        let font = if mono {
-            mono_font(size, weight)
-        } else {
-            font(size, weight)
-        };
-        self.setFont(Some(&font));
-    }
-
     pub fn apply(&self) {
-        let color = palette().ink(self.ivars().ink.get()).color();
+        let color = token_color(self.ivars().ink.get());
         self.setTextColor(Some(&color));
     }
 }
@@ -462,23 +536,17 @@ pub fn prewarm_text_system() {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
-    for size in [9.5, 10.0, 11.0, 11.5, 12.0, 13.0, 14.0] {
-        for weight in [regular(), medium(), semibold()] {
-            let field = NSTextField::new(mtm);
-            // #184: prewarm probes are throwaway sizing fields, never editable inputs.
-            crate::autofill::disable_autofill_for_text_field(&field);
-            field.setStringValue(&NSString::from_str(
-                "Glance Settings memory footprint and calendar access",
-            ));
-            field.setFont(Some(&font(size, weight)));
-            field.sizeToFit();
-        }
-    }
-    for size in [10.0, 11.0, 12.0] {
+    for role in TypeRole::ALL {
         let field = NSTextField::new(mtm);
+        // #184: prewarm probes are throwaway sizing fields, never editable inputs.
         crate::autofill::disable_autofill_for_text_field(&field);
-        field.setStringValue(&NSString::from_str("173.0 MB 0.05 % 1,234 files"));
-        field.setFont(Some(&mono_font(size, medium())));
+        let sample = if type_spec(role).mono {
+            "173.0 MB 0.05 % 1,234 files"
+        } else {
+            "Glance Settings memory footprint and calendar access"
+        };
+        field.setStringValue(&NSString::from_str(sample));
+        field.setFont(Some(&font_for(role)));
         field.sizeToFit();
     }
     // The Media pane's tile icon comes from CoreUI's symbol catalog; load it once off the
@@ -508,7 +576,7 @@ pub fn prewarm_text_system() {
         .map(|item| NSString::from_str(item))
         .collect();
     popup.addItemsWithTitles(&NSArray::from_retained_slice(&titles));
-    popup.setFont(Some(&font(12.0, regular())));
+    popup.setFont(Some(&font_for(TypeRole::ControlRegular)));
     popup.sizeToFit();
     let row = setting_row(mtm, "Prewarm", "Warm the row layout", &popup);
     row.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(450.0, 44.0)));
@@ -521,7 +589,7 @@ pub fn prewarm_text_system() {
     for (index, label) in motion_labels.iter().enumerate() {
         segmented.setLabel_forSegment(&NSString::from_str(label), index as isize);
     }
-    segmented.setFont(Some(&font(11.5, medium())));
+    segmented.setFont(Some(&font_for(TypeRole::ControlSmall)));
     segmented.sizeToFit();
     let (hover_min, hover_max) = settings_registry::descriptor(SettingId::HoverDelayMs)
         .unsigned_bounds()
@@ -550,7 +618,7 @@ define_class!(
         #[unsafe(method(viewDidChangeEffectiveAppearance))]
         fn appearance_changed(&self) {
             crate::objc_guard::guarded_void("appearance_changed", || {
-            let icon = logo_icon(super::theme::is_dark());
+            let icon = logo_icon(super::is_dark());
             self.setImage(icon.as_deref());
             self.setNeedsDisplayInRect(self.bounds());
             });
@@ -563,7 +631,7 @@ impl LogoView {
         let this = mtm.alloc().set_ivars(());
         // SAFETY: Initializing the allocated subclass with its superclass initializer.
         let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
-        let icon = logo_icon(super::theme::is_dark());
+        let icon = logo_icon(super::is_dark());
         view.setImage(icon.as_deref());
         view.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
         view.widthAnchor()
@@ -580,7 +648,7 @@ impl LogoView {
 // Themed SF Symbol image
 
 pub struct ImageIvars {
-    ink: Cell<Ink>,
+    ink: Cell<ColorRole>,
 }
 
 define_class!(
@@ -611,7 +679,7 @@ define_class!(
 );
 
 impl ThemedImageView {
-    pub fn new(mtm: MainThreadMarker, symbol: &str, ink: Ink) -> Retained<Self> {
+    pub fn new(mtm: MainThreadMarker, symbol: &str, ink: ColorRole) -> Retained<Self> {
         let this = mtm.alloc().set_ivars(ImageIvars {
             ink: Cell::new(ink),
         });
@@ -630,13 +698,13 @@ impl ThemedImageView {
         view
     }
 
-    pub fn set_ink(&self, ink: Ink) {
+    pub fn set_ink(&self, ink: ColorRole) {
         self.ivars().ink.set(ink);
         self.apply();
     }
 
     pub fn apply(&self) {
-        self.setContentTintColor(Some(&palette().ink(self.ivars().ink.get()).color()));
+        self.setContentTintColor(Some(&token_color(self.ivars().ink.get())));
     }
 }
 
@@ -678,7 +746,7 @@ fn update_focus_layer(
     inset: f64,
     corner: f64,
     normal_width: f64,
-    ink: super::theme::Rgb,
+    ink: ColorRole,
 ) {
     let layer = if let Some(layer) = slot.borrow().as_ref() {
         layer.clone()
@@ -702,7 +770,8 @@ fn update_focus_layer(
     layer.setFrame(ring_rect);
     let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(ring_rect, corner, corner);
     layer.setPath(Some(&path.CGPath()));
-    layer.setStrokeColor(Some(&ink.color().CGColor()));
+    let stroke = token_color(ink);
+    layer.setStrokeColor(Some(&stroke.CGColor()));
     layer.setLineWidth(focus_ring_width(normal_width));
     layer.setHidden(!visible);
     CATransaction::commit();
@@ -730,7 +799,6 @@ define_class!(
         fn draw_rect(&self, _dirty: NSRect) {
             crate::objc_guard::guarded_void("draw_rect", || {
             super::ca_trace::count("Toggle");
-            let palette = palette();
             let bounds = self.bounds();
             let on = self.state() == NSControlStateValueOn;
             let track_rect = NSRect::new(
@@ -743,12 +811,12 @@ define_class!(
                 track_rect.size.height / 2.0,
             );
             if on {
-                palette.accent.color().setFill();
+                token_color(ColorRole::Accent).setFill();
                 track.fill();
             } else {
-                palette.well.color().setFill();
+                token_color(ColorRole::Well).setFill();
                 track.fill();
-                palette.ink3.color().setStroke();
+                token_color(ColorRole::InkSubtle).setStroke();
                 track.setLineWidth(1.0);
                 track.stroke();
             }
@@ -768,13 +836,13 @@ define_class!(
                 knob_size / 2.0,
             );
             if on {
-                palette.knob_on.color().setFill();
+                token_color(ColorRole::KnobOn).setFill();
             } else {
-                palette.knob.color().setFill();
+                token_color(ColorRole::Knob).setFill();
             }
             knob.fill();
             if !on {
-                palette.ink3.color().setStroke();
+                token_color(ColorRole::InkSubtle).setStroke();
                 knob.setLineWidth(1.0);
                 knob.stroke();
             }
@@ -783,11 +851,13 @@ define_class!(
                     bounds.origin,
                     NSSize::new(bounds.size.width, bounds.size.height),
                 );
-                let path =
-                    NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(overlay, 11.0, 11.0);
-                NSColor::blackColor()
-                    .colorWithAlphaComponent(0.08)
-                    .setFill();
+                let overlay_radius = bounds.size.height / 2.0;
+                let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                    overlay,
+                    overlay_radius,
+                    overlay_radius,
+                );
+                token_color_alpha(ColorRole::OverlayScrim, PRESSED_OVERLAY_ALPHA).setFill();
                 path.fill();
             }
             });
@@ -916,18 +986,17 @@ impl ToggleView {
     }
 
     fn refresh_focus_ring(&self) {
-        let palette = palette();
         let ink = if self.state() == NSControlStateValueOn {
-            palette.focus_on_track
+            ColorRole::FocusOnTrack
         } else {
-            palette.focus
+            ColorRole::Focus
         };
         update_focus_layer(
             self,
             &self.ivars().ring,
             self.ivars().focused.get(),
             2.0,
-            7.0,
+            f64::from(radius_focus_ring()),
             1.5,
             ink,
         );
@@ -1042,11 +1111,10 @@ define_class!(
             let _: () = unsafe { msg_send![super(self), drawRect: dirty_rect] };
             let bounds = self.bounds();
             if self.isHighlighted() {
+                let radius = f64::from(radius_control());
                 let path =
-                    NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bounds, 8.0, 8.0);
-                NSColor::blackColor()
-                    .colorWithAlphaComponent(0.08)
-                    .setFill();
+                    NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bounds, radius, radius);
+                token_color_alpha(ColorRole::OverlayScrim, PRESSED_OVERLAY_ALPHA).setFill();
                 path.fill();
             }
             });
@@ -1056,18 +1124,17 @@ define_class!(
 
 impl FocusButtonView {
     fn refresh_focus_ring(&self) {
-        let palette = palette();
         update_focus_layer(
             self,
             &self.ivars().ring,
             self.ivars().focused.get(),
             2.5,
-            7.0,
+            f64::from(radius_focus_ring()),
             2.0,
             if self.ivars().on_accent.get() {
-                palette.focus_on_accent
+                ColorRole::FocusOnAccent
             } else {
-                palette.focus
+                ColorRole::Focus
             },
         );
     }
@@ -1241,21 +1308,21 @@ define_class!(
             if !selected && !hovered {
                 return;
             }
-            let palette = palette();
             let bounds = self.bounds();
             let rect = NSRect::new(
                 NSPoint::new(bounds.origin.x + 1.0, bounds.origin.y + 1.0),
                 NSSize::new(bounds.size.width - 2.0, bounds.size.height - 2.0),
             );
-            let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect, 9.0, 9.0);
+            let radius = f64::from(radius_tile());
+            let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect, radius, radius);
             let fill = if selected {
-                palette.accent
+                ColorRole::Accent
             } else {
                 // Neutral hover: the selection accent is reserved for the selected row, so a
                 // stale/real hover can never paint a second blue pill next to it.
-                palette.hover
+                ColorRole::Hover
             };
-            fill.color().setFill();
+            token_color(fill).setFill();
             path.fill();
             });
         }
@@ -1359,17 +1426,15 @@ define_class!(
         #[unsafe(method(setSelected:))]
         fn set_selected(&self, selected: bool) {
             crate::objc_guard::guarded_void("set_selected", || {
-            let palette = palette();
             if selected {
-                self.ivars().label.set_ink(Ink::OnAccent);
-                self.ivars().image.set_ink(Ink::OnAccent);
-                self.ivars().label.set_font_value(12.0, semibold(), false);
+                self.ivars().label.set_ink(ColorRole::AccentInk);
+                self.ivars().image.set_ink(ColorRole::AccentInk);
+                self.ivars().label.set_type_role(TypeRole::LabelStrong);
             } else {
-                self.ivars().label.set_ink(Ink::Primary);
-                self.ivars().image.set_ink(Ink::Tertiary);
-                self.ivars().label.set_font_value(12.0, medium(), false);
+                self.ivars().label.set_ink(ColorRole::Ink);
+                self.ivars().image.set_ink(ColorRole::InkSubtle);
+                self.ivars().label.set_type_role(TypeRole::Label);
             }
-            let _ = palette;
             });
         }
     }
@@ -1377,8 +1442,8 @@ define_class!(
 
 impl NavCell {
     pub fn new(mtm: MainThreadMarker, title: &str, symbol: &str, selected: bool) -> Retained<Self> {
-        let label = text(mtm, title, 12.0, medium(), Ink::Primary);
-        let image = ThemedImageView::new(mtm, symbol, Ink::Tertiary);
+        let label = text(mtm, title, TypeRole::Label, ColorRole::Ink);
+        let image = ThemedImageView::new(mtm, symbol, ColorRole::InkSubtle);
         let this = mtm.alloc().set_ivars(NavCellIvars {
             label: label.clone(),
             image: image.clone(),
@@ -1499,23 +1564,32 @@ impl Bar {
     }
 
     fn apply_palette(&self) {
-        let palette = palette();
+        let table = token_table();
         let ivars = self.ivars();
-        ivars
-            .track
-            .setBackgroundColor(Some(&palette.well.color().CGColor()));
+        let track = ns_color(table.rgba(ColorRole::Well));
+        ivars.track.setBackgroundColor(Some(&track.CGColor()));
         let color = match ivars.role.get() {
-            1 => palette.accent.alpha(0.85),
-            2 => palette.accent.alpha(0.62),
-            3 => palette.accent.alpha(0.42),
-            4 => palette.ink3,
-            5 => palette.sage,
-            6 => palette.clay,
-            _ => palette.accent,
+            1 => ns_color(
+                table
+                    .rgba(ColorRole::Accent)
+                    .with_alpha(BAR_ACCENT_ALPHAS[0]),
+            ),
+            2 => ns_color(
+                table
+                    .rgba(ColorRole::Accent)
+                    .with_alpha(BAR_ACCENT_ALPHAS[1]),
+            ),
+            3 => ns_color(
+                table
+                    .rgba(ColorRole::Accent)
+                    .with_alpha(BAR_ACCENT_ALPHAS[2]),
+            ),
+            4 => ns_color(table.rgba(ColorRole::InkSubtle)),
+            5 => ns_color(table.rgba(ColorRole::Success)),
+            6 => ns_color(table.rgba(ColorRole::Danger)),
+            _ => ns_color(table.rgba(ColorRole::Accent)),
         };
-        ivars
-            .fill
-            .setBackgroundColor(Some(&color.color().CGColor()));
+        ivars.fill.setBackgroundColor(Some(&color.CGColor()));
         self.sync_layers();
     }
 
@@ -1610,12 +1684,10 @@ impl NotchPreview {
     }
 
     fn apply_palette(&self) {
-        let palette = palette();
         let path = silhouette_path();
         self.ivars().silhouette.setPath(Some(&path));
-        self.ivars()
-            .silhouette
-            .setFillColor(Some(&palette.ink.color().CGColor()));
+        let fill = token_color(ColorRole::Ink);
+        self.ivars().silhouette.setFillColor(Some(&fill.CGColor()));
     }
 
     fn set_compact_transform(&self) {
@@ -1655,21 +1727,30 @@ impl NotchPreview {
 }
 
 fn silhouette_path() -> Retained<objc2_core_graphics::CGPath> {
-    let palette = palette();
-    let _ = palette;
     // Expanded silhouette in the 128×26 layer: body plus two shoulders and a centre bump.
+    let body_radius = f64::from(radius_preview_body());
+    let feature_radius = f64::from(radius_preview_feature());
     let body = NSRect::new(NSPoint::new(5.0, 2.0), NSSize::new(118.0, 20.0));
-    let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(body, 10.0, 10.0);
+    let path =
+        NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(body, body_radius, body_radius);
     for side in 0..2 {
         let shoulder = NSRect::new(
             NSPoint::new(if side == 0 { 14.0 } else { 94.0 }, 19.0),
             NSSize::new(20.0, 5.0),
         );
-        let part = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(shoulder, 2.5, 2.5);
+        let part = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+            shoulder,
+            feature_radius,
+            feature_radius,
+        );
         path.appendBezierPath(&part);
     }
     let notch = NSRect::new(NSPoint::new(54.0, 20.0), NSSize::new(20.0, 5.0));
-    let part = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(notch, 2.5, 2.5);
+    let part = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+        notch,
+        feature_radius,
+        feature_radius,
+    );
     path.appendBezierPath(&part);
     path.CGPath()
 }
@@ -2347,21 +2428,19 @@ define_class!(
 pub fn text(
     mtm: MainThreadMarker,
     value: &str,
-    size: f64,
-    weight: objc2_app_kit::NSFontWeight,
-    ink: Ink,
+    role: TypeRole,
+    ink: ColorRole,
 ) -> Retained<ThemedLabel> {
-    ThemedLabel::new(mtm, value, size, weight, ink, false)
+    ThemedLabel::new(mtm, value, role, ink)
 }
 
 pub fn monospaced(
     mtm: MainThreadMarker,
     value: &str,
-    size: f64,
-    weight: objc2_app_kit::NSFontWeight,
-    ink: Ink,
+    role: TypeRole,
+    ink: ColorRole,
 ) -> Retained<ThemedLabel> {
-    ThemedLabel::new(mtm, value, size, weight, ink, true)
+    ThemedLabel::new(mtm, value, role, ink)
 }
 
 pub fn vstack(mtm: MainThreadMarker, spacing: f64) -> Retained<NSStackView> {
@@ -2463,12 +2542,12 @@ pub struct Chip {
     dark: Cell<bool>,
 }
 
-pub fn chip(mtm: MainThreadMarker, label: &str, ink: Ink) -> Chip {
+pub fn chip(mtm: MainThreadMarker, label: &str, ink: ColorRole) -> Chip {
     let style = match ink {
-        Ink::Sand => PanelStyle::ChipSand,
-        Ink::Clay => PanelStyle::ChipClay,
-        Ink::Accent => PanelStyle::ChipAccent,
-        Ink::Sage => PanelStyle::ChipSage,
+        ColorRole::Warning => PanelStyle::ChipSand,
+        ColorRole::Danger => PanelStyle::ChipClay,
+        ColorRole::Accent => PanelStyle::ChipAccent,
+        ColorRole::Success => PanelStyle::ChipSage,
         _ => PanelStyle::ChipNeutral,
     };
     let panel = Panel::new(mtm, style);
@@ -2477,21 +2556,22 @@ pub fn chip(mtm: MainThreadMarker, label: &str, ink: Ink) -> Chip {
     dot.setBoxType(NSBoxType::Custom);
     dot.setTitlePosition(NSTitlePosition::NoTitle);
     dot.setBorderWidth(0.0);
-    dot.setCornerRadius(2.75);
-    dot.setFillColor(&palette().ink(ink).color());
+    let dot_size = 5.5;
+    dot.setCornerRadius(dot_size / 2.0);
+    dot.setFillColor(&token_color(ink));
     dot.setTransparent(false);
     dot.widthAnchor()
-        .constraintEqualToConstant(5.5)
+        .constraintEqualToConstant(dot_size)
         .setActive(true);
     dot.heightAnchor()
-        .constraintEqualToConstant(5.5)
+        .constraintEqualToConstant(dot_size)
         .setActive(true);
-    let label_ink = if ink == Ink::Accent {
-        Ink::Primary
+    let label_ink = if ink == ColorRole::Accent {
+        ColorRole::Ink
     } else {
         ink
     };
-    let text_field = text(mtm, label, 10.5, medium(), label_ink);
+    let text_field = text(mtm, label, TypeRole::Chip, label_ink);
     row.addArrangedSubview(&dot);
     row.addArrangedSubview(&text_field);
     panel.addSubview(&row);
@@ -2501,29 +2581,28 @@ pub fn chip(mtm: MainThreadMarker, label: &str, ink: Ink) -> Chip {
         dot,
         label: text_field,
         tone: Cell::new(None),
-        dark: Cell::new(super::theme::is_dark()),
+        dark: Cell::new(super::is_dark()),
     }
 }
 
 /// Applies a semantic status tone (used when the calendar or media state changes live).
 pub fn set_chip(chip: &Chip, label: &str, tone: StatusTone) {
-    let dark = super::theme::is_dark();
+    let dark = super::is_dark();
     if chip.tone.get() == Some(tone) && chip.dark.get() == dark {
         chip.label.set_text(label);
         return;
     }
     chip.tone.set(Some(tone));
     chip.dark.set(dark);
-    let palette = palette();
     let (style, ink) = match tone {
-        StatusTone::Neutral => (PanelStyle::ChipNeutral, Ink::Secondary),
-        StatusTone::Sage => (PanelStyle::ChipSage, Ink::Sage),
-        StatusTone::Sand => (PanelStyle::ChipSand, Ink::Sand),
-        StatusTone::Clay => (PanelStyle::ChipClay, Ink::Clay),
-        StatusTone::Accent => (PanelStyle::ChipAccent, Ink::Primary),
+        StatusTone::Neutral => (PanelStyle::ChipNeutral, ColorRole::InkMuted),
+        StatusTone::Sage => (PanelStyle::ChipSage, ColorRole::Success),
+        StatusTone::Sand => (PanelStyle::ChipSand, ColorRole::Warning),
+        StatusTone::Clay => (PanelStyle::ChipClay, ColorRole::Danger),
+        StatusTone::Accent => (PanelStyle::ChipAccent, ColorRole::Ink),
     };
     chip.panel.set_style(style);
-    chip.dot.setFillColor(&palette.ink(ink).color());
+    chip.dot.setFillColor(&token_color(ink));
     chip.label.set_ink(ink);
     chip.label.set_text(label);
 }
@@ -2536,7 +2615,7 @@ pub fn icon_tile(mtm: MainThreadMarker, symbol: &str, size: f64, point: f64) -> 
     tile.heightAnchor()
         .constraintEqualToConstant(size)
         .setActive(true);
-    let image = ThemedImageView::new(mtm, symbol, Ink::Primary);
+    let image = ThemedImageView::new(mtm, symbol, ColorRole::Ink);
     tile.addSubview(&image);
     image.setTranslatesAutoresizingMaskIntoConstraints(false);
     image
@@ -2800,8 +2879,8 @@ pub fn observe_scroll_edge(target: &AnyObject, scroll: &NSScrollView) {
 
 pub fn page_header(mtm: MainThreadMarker, title: &str, subtitle: &str) -> Retained<NSStackView> {
     let stack = vstack(mtm, 4.0);
-    let title = text(mtm, title, 26.0, semibold(), Ink::Primary);
-    let subtitle = text(mtm, subtitle, 13.0, regular(), Ink::Secondary);
+    let title = text(mtm, title, TypeRole::PageTitle, ColorRole::Ink);
+    let subtitle = text(mtm, subtitle, TypeRole::PageSubtitle, ColorRole::InkMuted);
     stack.addArrangedSubview(&title);
     stack.addArrangedSubview(&subtitle);
     stack
@@ -2809,8 +2888,8 @@ pub fn page_header(mtm: MainThreadMarker, title: &str, subtitle: &str) -> Retain
 
 pub fn section_header(mtm: MainThreadMarker, title: &str) -> Retained<ThemedLabel> {
     let upper = title.to_uppercase();
-    let label = text(mtm, &upper, 11.0, semibold(), Ink::Tertiary);
-    let kern = NSNumber::new_f64(0.6);
+    let label = text(mtm, &upper, TypeRole::SectionHeader, ColorRole::InkSubtle);
+    let kern = NSNumber::new_f64(f64::from(type_spec(TypeRole::SectionHeader).tracking));
     let kern_obj: &AnyObject = &kern;
     // SAFETY: This is the AppKit-linked `NSKernAttributeName` constant.
     let kern_key = unsafe { NSKernAttributeName };
@@ -2852,7 +2931,7 @@ pub fn setting_row(
     caption: &str,
     control: &NSView,
 ) -> Retained<NSView> {
-    let caption = text(mtm, caption, 11.5, regular(), Ink::Secondary);
+    let caption = text(mtm, caption, TypeRole::RowCaption, ColorRole::InkMuted);
     setting_row_custom(mtm, title, &caption, control)
 }
 
@@ -2864,7 +2943,7 @@ pub fn setting_row_custom(
 ) -> Retained<NSView> {
     let (host, stack) = row_container(mtm);
     let labels = vstack(mtm, 2.0);
-    let title = text(mtm, title, 13.0, medium(), Ink::Primary);
+    let title = text(mtm, title, TypeRole::RowTitle, ColorRole::Ink);
     labels.addArrangedSubview(&title);
     labels.addArrangedSubview(caption);
     control.setContentHuggingPriority_forOrientation(
@@ -2904,7 +2983,7 @@ pub fn segmented(
     control.setSegmentStyle(NSSegmentStyle::Rounded);
     control.setSelectedSegment(selected);
     control.setControlSize(objc2_app_kit::NSControlSize::Regular);
-    control.setFont(Some(&font(11.5, medium())));
+    control.setFont(Some(&font_for(TypeRole::ControlSmall)));
     control
         .heightAnchor()
         .constraintEqualToConstant(28.0)
@@ -2918,7 +2997,7 @@ pub fn segmented(
         control.setTarget(Some(target));
         control.setAction(Some(action));
     }
-    control.setSelectedSegmentBezelColor(Some(&palette().accent.color()));
+    control.setSelectedSegmentBezelColor(Some(&token_color(ColorRole::Accent)));
     register_control(ControlRef::Segmented(control.clone()));
     control
 }
@@ -2936,7 +3015,7 @@ pub fn popup(
     control.addItemsWithTitles(&NSArray::from_retained_slice(&titles));
     control.selectItemAtIndex(selected);
     control.setControlSize(objc2_app_kit::NSControlSize::Regular);
-    control.setFont(Some(&font(12.0, regular())));
+    control.setFont(Some(&font_for(TypeRole::ControlRegular)));
     control
         .heightAnchor()
         .constraintEqualToConstant(28.0)
@@ -2949,7 +3028,7 @@ pub fn popup(
         .widthAnchor()
         .constraintLessThanOrEqualToConstant(204.0)
         .setActive(true);
-    control.setBezelColor(Some(&palette().raised.color()));
+    control.setBezelColor(Some(&token_color(ColorRole::SurfaceRaised)));
     // SAFETY: The target is the live controller and the selector is an `@objc` method.
     unsafe {
         control.setTarget(Some(target));
@@ -2977,7 +3056,7 @@ pub fn push_button(
     button.setTitle(&NSString::from_str(title));
     button.setBezelStyle(objc2_app_kit::NSBezelStyle::Push);
     button.setControlSize(objc2_app_kit::NSControlSize::Regular);
-    button.setFont(Some(&font(12.0, medium())));
+    button.setFont(Some(&font_for(TypeRole::Control)));
     button
         .heightAnchor()
         .constraintEqualToConstant(28.0)
@@ -3009,9 +3088,10 @@ pub fn primary_button(
         .setActive(true);
     let button = FocusButtonView::new_on_accent(mtm, target, action);
     button.setControlSize(objc2_app_kit::NSControlSize::Regular);
-    button.setFont(Some(&font(12.0, semibold())));
+    button.setFont(Some(&font_for(TypeRole::LabelStrong)));
     button.setKeyEquivalent(&NSString::from_str("\r"));
-    if let Some(attributed) = attributed_title(title, &palette().on_accent.color(), 12.0) {
+    let accent_ink = token_color(ColorRole::AccentInk);
+    if let Some(attributed) = attributed_title(title, &accent_ink, TypeRole::LabelStrong) {
         button.setAttributedTitle(&attributed);
     }
     if let Some(symbol) = symbol
@@ -3023,7 +3103,7 @@ pub fn primary_button(
         button.setImage(Some(&image));
         button.setImagePosition(objc2_app_kit::NSCellImagePosition::ImageLeading);
         button.setImageHugsTitle(true);
-        button.setContentTintColor(Some(&palette().on_accent.color()));
+        button.setContentTintColor(Some(&accent_ink));
     }
     let ns_label = NSString::from_str(title);
     let ns_help = NSString::from_str(help);
@@ -3049,7 +3129,7 @@ pub fn preview_button(
 ) -> Retained<NSButton> {
     let button = FocusButtonView::new(mtm, target, action);
     button.setTitle(&NSString::from_str("Preview"));
-    button.setFont(Some(&font(11.5, medium())));
+    button.setFont(Some(&font_for(TypeRole::ControlSmall)));
     button.setImagePosition(objc2_app_kit::NSCellImagePosition::ImageLeading);
     button.setImageHugsTitle(true);
     if let Some(image) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
@@ -3057,7 +3137,7 @@ pub fn preview_button(
         Some(&NSString::from_str("Preview animation speed")),
     ) {
         button.setImage(Some(&image));
-        button.setContentTintColor(Some(&palette().accent_ink.color()));
+        button.setContentTintColor(Some(&token_color(ColorRole::AccentText)));
     }
     let ns_label = NSString::from_str("Preview animation speed");
     let ns_help = NSString::from_str("Preview the selected animation speed");
@@ -3089,7 +3169,7 @@ pub fn step_button(
         .setActive(true);
     let button = FocusButtonView::new(mtm, target, action);
     button.setTitle(&NSString::from_str(title));
-    button.setFont(Some(&font(12.0, semibold())));
+    button.setFont(Some(&font_for(TypeRole::LabelStrong)));
     let ns_label = NSString::from_str(label);
     // SAFETY: NSAccessibility selectors accept `NSString`; the string outlives the call.
     unsafe {
@@ -3118,7 +3198,7 @@ pub fn budget_ledger(mtm: MainThreadMarker) -> BudgetLedger {
     let mut labels = Vec::new();
     for (index, (label, active)) in items.iter().enumerate() {
         if index > 0 {
-            let dot = text(mtm, "·", 9.5, regular(), Ink::Tertiary);
+            let dot = text(mtm, "·", TypeRole::Footnote, ColorRole::InkSubtle);
             row.addArrangedSubview(&dot);
         }
         let item = hstack(mtm, 4.0);
@@ -3126,23 +3206,27 @@ pub fn budget_ledger(mtm: MainThreadMarker) -> BudgetLedger {
         dot.setBoxType(NSBoxType::Custom);
         dot.setTitlePosition(NSTitlePosition::NoTitle);
         dot.setBorderWidth(0.0);
-        dot.setCornerRadius(2.75);
+        let dot_size = 5.5;
+        dot.setCornerRadius(dot_size / 2.0);
         if *active {
-            dot.setFillColor(&palette().accent.color());
+            dot.setFillColor(&token_color(ColorRole::Accent));
         } else {
             dot.setFillColor(&NSColor::clearColor());
         }
         dot.setTransparent(false);
         dot.widthAnchor()
-            .constraintEqualToConstant(5.5)
+            .constraintEqualToConstant(dot_size)
             .setActive(true);
         dot.heightAnchor()
-            .constraintEqualToConstant(5.5)
+            .constraintEqualToConstant(dot_size)
             .setActive(true);
         item.addArrangedSubview(&dot);
-        let ink = if *active { Ink::Primary } else { Ink::Tertiary };
-        let weight = if *active { semibold() } else { regular() };
-        let label = text(mtm, label, 9.5, weight, ink);
+        let (ink, role) = if *active {
+            (ColorRole::Ink, TypeRole::FootnoteStrong)
+        } else {
+            (ColorRole::InkSubtle, TypeRole::Footnote)
+        };
+        let label = text(mtm, label, role, ink);
         item.addArrangedSubview(&label);
         row.addArrangedSubview(&item);
         dots.push(dot);
@@ -3166,16 +3250,15 @@ pub fn set_ledger_active(
     labels: &[Retained<ThemedLabel>],
     active_index: usize,
 ) {
-    let palette = palette();
     for (index, (dot, label)) in dots.iter().zip(labels.iter()).enumerate() {
         if index == active_index {
-            dot.setFillColor(&palette.accent.color());
-            label.set_ink(Ink::Primary);
-            label.set_font_value(9.5, semibold(), false);
+            dot.setFillColor(&token_color(ColorRole::Accent));
+            label.set_ink(ColorRole::Ink);
+            label.set_type_role(TypeRole::FootnoteStrong);
         } else {
             dot.setFillColor(&NSColor::clearColor());
-            label.set_ink(Ink::Tertiary);
-            label.set_font_value(9.5, regular(), false);
+            label.set_ink(ColorRole::InkSubtle);
+            label.set_type_role(TypeRole::Footnote);
         }
     }
 }
