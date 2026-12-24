@@ -397,3 +397,45 @@ fn invariants_report_each_page_completeness_violation() {
         "expected missing row violation, got {violations:?}"
     );
 }
+
+#[test]
+fn native_settings_view_code_has_no_auto_layout_manual_frames_or_forced_layout() {
+    use std::fs;
+    use std::path::PathBuf;
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|path| path.parent())
+        .expect("workspace root")
+        .to_path_buf();
+    let files = [
+        "crates/glance-core/src/ui/settings_view.rs",
+        "crates/glance-core/src/ui/settings_completeness.rs",
+        "crates/glance-ui-native/src/settings_host.rs",
+        "crates/glance-ui-native/src/macos/settings_window_native.rs",
+        "crates/glance-app/src/native_settings.rs",
+    ];
+    let forbidden = [
+        "NSLayoutConstraint",
+        "setTranslatesAutoresizingMaskIntoConstraints",
+        "layoutSubtreeIfNeeded",
+        "displayIfNeeded",
+        "setNeedsLayout",
+        "setNeedsDisplay",
+        "setFrame(",
+        "setFrameSize(",
+        "setFrameOrigin(",
+        "setBoundsSize(",
+    ];
+    for file in files {
+        let path = root.join(file);
+        let source = fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+        for pattern in forbidden {
+            assert!(
+                !source.contains(pattern),
+                "{file} must not contain `{pattern}` on the native Settings path"
+            );
+        }
+    }
+}
