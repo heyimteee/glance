@@ -428,9 +428,9 @@ fn pure_helpers_cover_notch_path_springs_and_token_colors() {
 
     let dark_bg = TokenTable::for_mode(ThemeMode::Dark).rgba(ColorRole::Background);
     let components = color_components(dark_bg);
-    assert!((components[0] - 11.0 / 255.0).abs() < 1e-9);
-    assert!((components[1] - 12.0 / 255.0).abs() < 1e-9);
-    assert!((components[2] - 14.0 / 255.0).abs() < 1e-9);
+    assert!((components[0] - 10.0 / 255.0).abs() < 1e-9);
+    assert!((components[1] - 10.0 / 255.0).abs() < 1e-9);
+    assert!((components[2] - 10.0 / 255.0).abs() < 1e-9);
     assert!((components[3] - 1.0).abs() < 1e-9);
 
     let clamped = color_components(Rgba {
