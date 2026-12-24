@@ -44,6 +44,7 @@ struct PanelState {
     host: NativeSettingsHost<AppKitBackend>,
     model: SettingsModel,
     motion: MotionContext,
+    sync_revision: u64,
     closed: bool,
 }
 
@@ -320,6 +321,7 @@ impl NativeSettingsPanel {
                 host,
                 model: model.clone(),
                 motion: *motion,
+                sync_revision: 0,
                 closed: false,
             }));
             // System appearance changes arrive through the backend root view's AppKit
@@ -397,7 +399,11 @@ impl NativeSettingsPanel {
         if state.host.active_tab() != model.active_tab() {
             state.host.select(model.active_tab(), model, motion)
         } else {
-            state.host.apply(model.revision(), model, motion)
+            // Product sync builds a fresh model whose internal revision can repeat after a
+            // config change; keep a monotonic sync revision so a changed config is never
+            // mistaken for the same no-op revision.
+            state.sync_revision = state.sync_revision.wrapping_add(1).max(1);
+            state.host.apply(state.sync_revision, model, motion)
         }
     }
 
