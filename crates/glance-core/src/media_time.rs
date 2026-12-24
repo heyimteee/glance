@@ -135,9 +135,9 @@ impl Default for MediaTimeStyle {
             duration_color: token_srgb(ColorRole::InkSubtle),
             fill_color: token_srgb(ColorRole::Accent),
             thumb_color: token_srgb(ColorRole::Accent),
-            track_height: 2.0,
-            thumb_size: 6.0,
-            corner_radius: 1.0,
+            track_height: 3.0,
+            thumb_size: 8.0,
+            corner_radius: 1.5,
         }
     }
 }
