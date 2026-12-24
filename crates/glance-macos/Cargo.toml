@@ -13,6 +13,7 @@ harness = ["glance-core/harness"]
 
 [dependencies]
 glance-core = { path = "../glance-core" }
+glance-design = { path = "../glance-design" }
 procwatch = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]

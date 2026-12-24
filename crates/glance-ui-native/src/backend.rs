@@ -179,6 +179,16 @@ pub fn token_color_components(mode: ThemeMode, role: ColorRole) -> [f64; 4] {
     color_components(TokenTable::for_mode(mode).rgba(role))
 }
 
+/// Resolves an AppKit effective-appearance name (for example `NSAppearanceNameDarkAqua`) to the
+/// matching token mode. System dark appearances include `Dark`; everything else uses light.
+pub fn theme_from_appearance_name(name: &str) -> ThemeMode {
+    if name.contains("Dark") {
+        ThemeMode::Dark
+    } else {
+        ThemeMode::Light
+    }
+}
+
 /// Shared handle-table verification: a backend must hold exactly the tree's keyed handles.
 pub(crate) fn handle_violations(
     expected: &[NodeKey],

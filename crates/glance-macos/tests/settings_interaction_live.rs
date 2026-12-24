@@ -1412,11 +1412,12 @@ fn main() {
             .to_rgba8();
         let scale = f64::from(image.width()) / frame.size.width;
         let _ = dark;
-        let palette = if settings_window::qa_is_dark() {
-            glance_core::contrast::Palette::dark()
+        let mode = if settings_window::qa_is_dark() {
+            glance_design::tokens::ThemeMode::Dark
         } else {
-            glance_core::contrast::Palette::light()
+            glance_design::tokens::ThemeMode::Light
         };
+        let table = glance_design::tokens::TokenTable::for_mode(mode);
         let selected = settings_window::qa_selected_row().expect("a selected row");
         let mut accent_rows = Vec::new();
         let mut min_ratio = f64::MAX;
@@ -1444,10 +1445,14 @@ fn main() {
                 .max_by_key(|(_, count)| **count)
                 .expect("pixels");
             let background = glance_core::contrast::Rgb::new(br, bgc, bb);
-            let accent = palette.accent;
-            let sidebar = palette.sidebar;
+            let accent = table.color(glance_design::tokens::ColorRole::Accent);
+            let sidebar = table.color(glance_design::tokens::ColorRole::Sidebar);
             let distance = |c: glance_core::contrast::Rgb| {
-                let (dr, dg, db) = (c.r - background.r, c.g - background.g, c.b - background.b);
+                let (dr, dg, db) = (
+                    f64::from(c.r) - f64::from(background.r),
+                    f64::from(c.g) - f64::from(background.g),
+                    f64::from(c.b) - f64::from(background.b),
+                );
                 (dr * dr + dg * dg + db * db).sqrt()
             };
             if distance(accent) < distance(sidebar)

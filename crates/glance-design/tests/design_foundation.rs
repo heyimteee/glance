@@ -8,7 +8,8 @@ use glance_design::motion::{
 };
 use glance_design::shape::{NotchShapeDims, Shape};
 use glance_design::tokens::{
-    ColorRole, REQUIRED_CONTRAST_PAIRS, Rgb, Rgba, ThemeMode, TokenTable, TypeRole,
+    ColorRole, REQUIRED_CONTRAST_PAIRS, Rgb, Rgba, ThemeMode, TokenTable, TypeRole, radius_card,
+    radius_chip, radius_control, radius_pill, radius_tile, type_spec,
 };
 
 #[test]
@@ -82,6 +83,77 @@ fn token_metrics_are_finite_positive_and_typography_scales_monotonically() {
     let rgba = Rgba::from_rgb(rgb, 0.5);
     assert_eq!(rgba.rgb(), rgb);
     assert!(Rgb::new(0, 0, 0).relative_luminance() <= Rgb::new(255, 255, 255).relative_luminance());
+}
+
+#[test]
+fn every_typography_role_resolves_from_the_one_table_and_radii_are_ordered() {
+    for role in TypeRole::ALL {
+        let spec = type_spec(role);
+        assert!(
+            spec.size_pt.is_finite() && spec.size_pt > 0.0,
+            "{role:?} size"
+        );
+        assert!(
+            spec.line_height_pt.is_finite() && spec.line_height_pt >= spec.size_pt,
+            "{role:?} line height"
+        );
+        assert!(
+            spec.tracking.is_finite(),
+            "{role:?} tracking must be finite"
+        );
+        assert!(
+            matches!(spec.weight, 400 | 500 | 600 | 700),
+            "{role:?} weight {} is not a supported token weight",
+            spec.weight
+        );
+    }
+    // Readout roles are the only tabular/monospaced entries.
+    assert!(type_spec(TypeRole::Metric).mono);
+    assert!(type_spec(TypeRole::StatValue).mono);
+    assert!(type_spec(TypeRole::Value).mono);
+    assert!(!type_spec(TypeRole::RowTitle).mono);
+    assert!(radius_control() > 0.0);
+    assert!(radius_chip() > 0.0);
+    assert!(radius_control() <= radius_tile());
+    assert!(radius_tile() <= radius_card());
+    assert!(radius_card() <= radius_pill());
+}
+
+#[test]
+fn monochrome_studio_palette_anchors_match_the_shipped_settings_tokens() {
+    let dark = TokenTable::dark();
+    assert_eq!(dark.color(ColorRole::Background), Rgb::new(10, 10, 10));
+    assert_eq!(dark.color(ColorRole::Sidebar), Rgb::new(7, 7, 7));
+    assert_eq!(dark.color(ColorRole::Surface), Rgb::new(20, 20, 20));
+    assert_eq!(dark.color(ColorRole::Accent), Rgb::new(169, 199, 220));
+    assert_eq!(dark.color(ColorRole::Ink), Rgb::new(242, 242, 242));
+    // One collapsed tertiary ink value for every dark surface.
+    assert_eq!(dark.color(ColorRole::InkSubtle), Rgb::new(143, 143, 143));
+    let light = TokenTable::light();
+    assert_eq!(light.color(ColorRole::Background), Rgb::new(245, 245, 245));
+    assert_eq!(light.color(ColorRole::Accent), Rgb::new(63, 116, 146));
+    assert_eq!(light.color(ColorRole::Success), Rgb::new(52, 107, 74));
+    assert_eq!(light.color(ColorRole::Warning), Rgb::new(128, 92, 36));
+    for mode in ThemeMode::ALL {
+        assert_eq!(
+            mode.label(),
+            match mode {
+                ThemeMode::Dark => "dark",
+                ThemeMode::Light => "light",
+            }
+        );
+        for role in ColorRole::ALL {
+            let components = TokenTable::for_mode(mode).rgba(role).components();
+            assert!(
+                components
+                    .iter()
+                    .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
+            );
+        }
+    }
+    // Straight-alpha compositing rounds to the opaque sRGB token space.
+    let wash = Rgba::from_rgb(Rgb::new(0, 0, 0), 0.5);
+    assert_eq!(wash.over(Rgb::new(255, 255, 255)), Rgb::new(128, 128, 128));
 }
 
 #[test]

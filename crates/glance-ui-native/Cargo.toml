@@ -32,6 +32,8 @@ objc2-app-kit = { workspace = true, features = [
     "objc2-quartz-core",
     "NSAccessibility",
     "NSAccessibilityProtocols",
+    "NSAppearance",
+    "NSApplication",
     "NSButton",
     "NSButtonCell",
     "NSCell",
@@ -80,3 +82,7 @@ objc2-quartz-core = { workspace = true, features = [
 
 [lints]
 workspace = true
+
+[[test]]
+name = "appkit_appearance_live"
+harness = false

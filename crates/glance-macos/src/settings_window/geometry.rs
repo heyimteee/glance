@@ -96,7 +96,7 @@ pub fn snapshot(ui: &Ui) -> Option<SettingsGeometry> {
     }
     Some(SettingsGeometry {
         active: tab_from_index(ui.pane)?,
-        dark: super::theme::is_dark(),
+        dark: super::is_dark(),
         window: rect(ui.window.frame()),
         content: rect(content.frame()),
         detail: rect(ui.detail.frame()),
