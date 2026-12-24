@@ -16,14 +16,14 @@ use glance_core::settings::SettingsModel;
 use glance_core::shelf::ShelfEntry;
 use glance_core::ui::{
     LiveBindingKey, LiveValue, NotchViewInput, Reconciler, UiTree, ViewKind, check_invariants,
-    general_setting_ids, media_setting_ids, memory_setting_ids, settings_window_view,
+    general_setting_ids, media_setting_ids, memory_setting_ids, settings_tree_geometry,
 };
 use glance_design::geometry::{Point, Size};
 use glance_design::motion::MotionContext;
 use glance_ui_native::backend::UiBackend;
 use glance_ui_native::notch_host::NativeNotchHost;
 use glance_ui_native::recording::RecordingBackend;
-use glance_ui_native::runtime::SurfaceSession;
+use glance_ui_native::settings_host::NativeSettingsHost;
 use serde::Serialize;
 
 #[cfg(target_os = "macos")]
@@ -45,6 +45,7 @@ pub struct UiFoundationProtoReport {
     pub page_switches: usize,
     pub commits: u64,
     pub invariant_violations: usize,
+    pub completeness_violations: usize,
     pub handle_violations: usize,
     pub orphan_handles: usize,
     pub initial_mount_ms: f64,
@@ -57,6 +58,11 @@ pub struct UiFoundationProtoReport {
     pub live_updates_applied: usize,
     pub live_extra_commits: u64,
     pub live_diffs: usize,
+    pub resize_checks: usize,
+    pub appearance_checks: usize,
+    pub first_frame_checks: usize,
+    pub general_fits_without_scrolling: bool,
+    pub two_column_at_1142: bool,
     pub teardown_handles: usize,
     pub teardown_live_handles: usize,
 }
@@ -65,8 +71,14 @@ pub struct UiFoundationProtoReport {
 struct ProtoMetrics {
     page_switches: usize,
     invariant_violations: usize,
+    completeness_violations: usize,
     handle_violations: usize,
     orphan_handles: usize,
+    resize_checks: usize,
+    appearance_checks: usize,
+    first_frame_checks: usize,
+    general_fits_without_scrolling: bool,
+    two_column_at_1142: bool,
 }
 
 fn expected_settings(tab: SettingsTab) -> Vec<glance_core::settings_registry::SettingId> {
@@ -77,38 +89,55 @@ fn expected_settings(tab: SettingsTab) -> Vec<glance_core::settings_registry::Se
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_page<B: UiBackend>(
-    session: &mut SurfaceSession<B>,
+fn inspect_settings_host<B: UiBackend>(
+    host: &NativeSettingsHost<B>,
     model: &SettingsModel,
     motion: &MotionContext,
-    tab: SettingsTab,
-    revision: &mut u64,
     orphan_count: fn(&B, &UiTree) -> usize,
     metrics: &mut ProtoMetrics,
 ) -> Result<(), String> {
-    *revision = revision.wrapping_add(1);
+    let tab = host.active_tab();
+    let tree = host
+        .last_tree()
+        .ok_or_else(|| format!("host for {tab:?} did not store a laid-out tree"))?;
     let expected = expected_settings(tab);
-    let view = settings_window_view(tab, model, motion);
-    let report = session.render(*revision, PROTO_VIEWPORT, view, motion, Some(&expected));
+    let invariants = check_invariants(tree, motion, Some(&expected));
+    let handles = host.backend().verify_handles(tree);
+    let orphans = orphan_count(host.backend(), tree);
+    metrics.invariant_violations += invariants.len();
+    metrics.handle_violations += handles.len();
+    metrics.orphan_handles += orphans;
+    let geometry = settings_tree_geometry(tree, false)
+        .ok_or_else(|| format!("{tab:?} window tree has no page geometry"))?;
+    if geometry.active != tab {
+        return Err(format!(
+            "geometry active tab {:?} does not match host tab {tab:?}",
+            geometry.active
+        ));
+    }
+    let verdict = glance_core::settings_geometry::check(&geometry);
+    metrics.completeness_violations += verdict.violations.len();
+    let _ = model;
+    Ok(())
+}
+
+fn switch_page<B: UiBackend>(
+    host: &mut NativeSettingsHost<B>,
+    model: &SettingsModel,
+    motion: &MotionContext,
+    tab: SettingsTab,
+    orphan_count: fn(&B, &UiTree) -> usize,
+    metrics: &mut ProtoMetrics,
+) -> Result<(), String> {
+    let report = host.select(tab, model, motion);
     if let Some(error) = &report.backend_error {
         return Err(format!(
             "backend error while rendering {tab:?}: {}",
             error.message()
         ));
     }
-    let tree = session
-        .last_tree()
-        .cloned()
-        .ok_or_else(|| format!("render of {tab:?} did not store a laid-out tree"))?;
-    let invariants = check_invariants(&tree, motion, Some(&expected));
-    let handles = session.backend().verify_handles(&tree);
-    let orphans = orphan_count(session.backend(), &tree);
     metrics.page_switches += 1;
-    metrics.invariant_violations += invariants.len();
-    metrics.handle_violations += handles.len();
-    metrics.orphan_handles += orphans;
-    Ok(())
+    inspect_settings_host(host, model, motion, orphan_count, metrics)
 }
 
 fn live_tick_value(initial: &LiveValue, tick: usize) -> LiveValue {
@@ -139,43 +168,28 @@ fn run_with_backend<B: UiBackend>(
 ) -> Result<UiFoundationProtoReport, String> {
     let model = SettingsModel::default();
     let motion = MotionContext::new(false);
-    let mut session = SurfaceSession::new(backend);
-    let mut revision = 0u64;
     let mut metrics = ProtoMetrics::default();
 
     // Warm-up: initial General mount, then one full General -> Media -> Memory -> General pass.
     let mount_started = Instant::now();
-    render_page(
-        &mut session,
-        &model,
-        &motion,
-        SettingsTab::General,
-        &mut revision,
-        orphan_count,
-        &mut metrics,
-    )?;
+    let mut host = NativeSettingsHost::build(backend, PROTO_VIEWPORT, &model, &motion);
     let initial_mount_ms = mount_started.elapsed().as_secs_f64() * 1000.0;
+    metrics.page_switches += 1;
+    inspect_settings_host(&host, &model, &motion, orphan_count, &mut metrics)?;
+
     let switch_started = Instant::now();
-    render_page(
-        &mut session,
-        &model,
-        &motion,
-        SettingsTab::MediaAndCalendar,
-        &mut revision,
-        orphan_count,
-        &mut metrics,
-    )?;
+    let report = host.select(SettingsTab::MediaAndCalendar, &model, &motion);
+    if let Some(error) = &report.backend_error {
+        return Err(format!(
+            "backend error on the first Media switch: {}",
+            error.message()
+        ));
+    }
     let first_switch_ms = switch_started.elapsed().as_secs_f64() * 1000.0;
+    metrics.page_switches += 1;
+    inspect_settings_host(&host, &model, &motion, orphan_count, &mut metrics)?;
     for tab in [SettingsTab::MemoryAndPerformance, SettingsTab::General] {
-        render_page(
-            &mut session,
-            &model,
-            &motion,
-            tab,
-            &mut revision,
-            orphan_count,
-            &mut metrics,
-        )?;
+        switch_page(&mut host, &model, &motion, tab, orphan_count, &mut metrics)?;
     }
 
     // Ten timed cycles starting from the General page:
@@ -188,31 +202,99 @@ fn run_with_backend<B: UiBackend>(
             SettingsTab::MemoryAndPerformance,
             SettingsTab::General,
         ] {
-            render_page(
-                &mut session,
-                &model,
-                &motion,
-                tab,
-                &mut revision,
-                orphan_count,
-                &mut metrics,
-            )?;
+            switch_page(&mut host, &model, &motion, tab, orphan_count, &mut metrics)?;
         }
         timed_cycles_ms.push(cycle_started.elapsed().as_secs_f64() * 1000.0);
     }
 
+    // Layout lifecycle: minimum size, wide two-column breakpoint, appearance change and the
+    // first-frame check all relayout through Taffy and re-run invariants + completeness.
+    let report = host.resize(Size::new(720.0, 500.0), &model, &motion);
+    if let Some(error) = &report.backend_error {
+        return Err(format!(
+            "backend error on 720x500 resize: {}",
+            error.message()
+        ));
+    }
+    metrics.resize_checks += 1;
+    inspect_settings_host(&host, &model, &motion, orphan_count, &mut metrics)?;
+
+    let report = host.resize(Size::new(1142.0, 620.0), &model, &motion);
+    if let Some(error) = &report.backend_error {
+        return Err(format!(
+            "backend error on 1142x620 resize: {}",
+            error.message()
+        ));
+    }
+    metrics.resize_checks += 1;
+    inspect_settings_host(&host, &model, &motion, orphan_count, &mut metrics)?;
+    if let Some(tree) = host.last_tree() {
+        let geometry = settings_tree_geometry(tree, false)
+            .ok_or_else(|| String::from("wide geometry missing"))?;
+        let page = geometry
+            .pages
+            .iter()
+            .find(|page| page.tab == SettingsTab::General)
+            .ok_or_else(|| String::from("wide General page missing"))?;
+        let cols: Vec<f32> = page
+            .rows
+            .iter()
+            .filter(|row| row.id != "settings-general-root-header")
+            .map(|row| row.frame.x)
+            .collect();
+        let min_x = cols.iter().copied().fold(f32::INFINITY, f32::min);
+        let max_x = cols.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        metrics.two_column_at_1142 = !cols.is_empty() && max_x - min_x > 200.0;
+    }
+
+    let report = host.resize(PROTO_VIEWPORT, &model, &motion);
+    if let Some(error) = &report.backend_error {
+        return Err(format!(
+            "backend error restoring 720x620: {}",
+            error.message()
+        ));
+    }
+    metrics.resize_checks += 1;
+    inspect_settings_host(&host, &model, &motion, orphan_count, &mut metrics)?;
+    if let Some(tree) = host.last_tree() {
+        let geometry = settings_tree_geometry(tree, false)
+            .ok_or_else(|| String::from("default geometry missing"))?;
+        let page = geometry
+            .pages
+            .iter()
+            .find(|page| page.tab == SettingsTab::General)
+            .ok_or_else(|| String::from("default General page missing"))?;
+        metrics.general_fits_without_scrolling = page.document.height <= page.clip_height + 0.5;
+    }
+
+    let report = host.appearance_changed(&model, &motion);
+    if let Some(error) = &report.backend_error {
+        return Err(format!(
+            "backend error on appearance change: {}",
+            error.message()
+        ));
+    }
+    metrics.appearance_checks += 1;
+    inspect_settings_host(&host, &model, &motion, orphan_count, &mut metrics)?;
+
+    let report = host.first_frame(&model, &motion);
+    if let Some(error) = &report.backend_error {
+        return Err(format!("backend error on first frame: {}", error.message()));
+    }
+    metrics.first_frame_checks += 1;
+    inspect_settings_host(&host, &model, &motion, orphan_count, &mut metrics)?;
+
     // Switch to Memory and push 100 LiveBinding value updates; none may commit or diff.
-    render_page(
-        &mut session,
+    switch_page(
+        &mut host,
         &model,
         &motion,
         SettingsTab::MemoryAndPerformance,
-        &mut revision,
         orphan_count,
         &mut metrics,
     )?;
-    let commits_before_ticks = session.commit_count();
-    let tree_before = session
+    let commits_before_ticks = host.commit_count();
+    let tree_before = host
         .last_tree()
         .cloned()
         .ok_or_else(|| String::from("memory page did not store a laid-out tree"))?;
@@ -230,22 +312,21 @@ fn run_with_backend<B: UiBackend>(
     let mut live_updates_applied = 0usize;
     for tick in 0..PROTO_LIVE_TICKS {
         let (binding, initial) = &live_nodes[tick % live_nodes.len()];
-        if session.push_live(binding, live_tick_value(initial, tick)) {
+        if host.push_live_value(binding, live_tick_value(initial, tick)) {
             live_updates_applied += 1;
         }
     }
-    let live_updates = session.live_update_count() as usize;
-    let live_extra_commits = session.commit_count().saturating_sub(commits_before_ticks);
-    let tree_after = session
+    let live_updates = host.live_update_count() as usize;
+    let live_extra_commits = host.commit_count().saturating_sub(commits_before_ticks);
+    let tree_after = host
         .last_tree()
         .cloned()
         .ok_or_else(|| String::from("memory page tree missing after live ticks"))?;
     let live_diffs = Reconciler::diff(Some(&tree_before), &tree_after, &motion).len();
-    let commits = session.commit_count();
+    inspect_settings_host(&host, &model, &motion, orphan_count, &mut metrics)?;
+    let commits = host.commit_count();
 
-    session.teardown();
-    let teardown_handles = session.handle_count();
-    let teardown_live_handles = session.live_handle_count();
+    let (teardown_handles, teardown_live_handles) = host.teardown();
     let max_cycle_ms = timed_cycles_ms.iter().copied().fold(0.0_f64, f64::max);
     let mean_cycle_ms = if timed_cycles_ms.is_empty() {
         0.0
@@ -253,8 +334,14 @@ fn run_with_backend<B: UiBackend>(
         timed_cycles_ms.iter().sum::<f64>() / timed_cycles_ms.len() as f64
     };
     let ok = metrics.invariant_violations == 0
+        && metrics.completeness_violations == 0
         && metrics.handle_violations == 0
         && metrics.orphan_handles == 0
+        && metrics.resize_checks == 3
+        && metrics.appearance_checks == 1
+        && metrics.first_frame_checks == 1
+        && metrics.general_fits_without_scrolling
+        && metrics.two_column_at_1142
         && live_updates_applied == PROTO_LIVE_TICKS
         && live_updates == PROTO_LIVE_TICKS
         && live_extra_commits == 0
@@ -269,6 +356,7 @@ fn run_with_backend<B: UiBackend>(
         page_switches: metrics.page_switches,
         commits,
         invariant_violations: metrics.invariant_violations,
+        completeness_violations: metrics.completeness_violations,
         handle_violations: metrics.handle_violations,
         orphan_handles: metrics.orphan_handles,
         initial_mount_ms,
@@ -281,6 +369,11 @@ fn run_with_backend<B: UiBackend>(
         live_updates_applied,
         live_extra_commits,
         live_diffs,
+        resize_checks: metrics.resize_checks,
+        appearance_checks: metrics.appearance_checks,
+        first_frame_checks: metrics.first_frame_checks,
+        general_fits_without_scrolling: metrics.general_fits_without_scrolling,
+        two_column_at_1142: metrics.two_column_at_1142,
         teardown_handles,
         teardown_live_handles,
     })
