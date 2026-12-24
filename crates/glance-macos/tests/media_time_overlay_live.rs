@@ -518,7 +518,12 @@ fn main() {
     );
     assert_rgba(
         snapshot.bar_color,
-        [0.66, 0.78, 0.86, 1.0],
+        [
+            compact_style.bar_color.r,
+            compact_style.bar_color.g,
+            compact_style.bar_color.b,
+            compact_style.bar_color.a,
+        ],
         "playing bar colour",
     );
     assert_eq!(
@@ -601,7 +606,12 @@ fn main() {
     assert_eq!(media_time_overlay_stats().synth_animating, 0);
     assert_rgba(
         snapshot.bar_color,
-        [0.66, 0.78, 0.86, 1.0],
+        [
+            compact_style.bar_color.r,
+            compact_style.bar_color.g,
+            compact_style.bar_color.b,
+            compact_style.bar_color.a,
+        ],
         "a playing track keeps the accent bars under Reduce Motion",
     );
 
@@ -630,8 +640,13 @@ fn main() {
     assert_eq!(snapshot.elapsed, "2:16");
     assert_rgba(
         snapshot.bar_color,
-        [0.49, 0.49, 0.49, 0.70],
-        "paused bars use the dimmed Rune ink_tertiary alpha 0.70",
+        [
+            compact_style.paused_bar_color.r,
+            compact_style.paused_bar_color.g,
+            compact_style.paused_bar_color.b,
+            compact_style.paused_bar_color.a,
+        ],
+        "paused bars use the style's dimmed paused-bar ink",
     );
 
     // Hide detaches the loop and the layer; no animation survives a parked panel.
