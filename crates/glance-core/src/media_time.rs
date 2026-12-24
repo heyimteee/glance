@@ -10,6 +10,8 @@
 //! hands it across, so `glance-macos` never imports the theme and a future restyle only edits
 //! the UI-side theme function.
 
+use glance_design::tokens::{ColorRole, PAUSED_BAR_ALPHA, ThemeMode, TokenTable};
+
 use crate::display::Rect;
 use crate::media::{
     MediaTrack, PlaybackClock, PlaybackState, format_media_time, progress_fraction,
@@ -103,19 +105,39 @@ pub struct MediaTimeStyle {
     pub corner_radius: f32,
 }
 
+/// Resolves a semantic token role for the notch's native media-time layers.
+///
+/// The notch palette is the dark token table; renderers convert the one shared table to their
+/// colour space instead of keeping a second default palette in this module.
+fn token_srgb(role: ColorRole) -> RgbaSrgb {
+    let rgb = TokenTable::for_mode(ThemeMode::Dark).color(role);
+    RgbaSrgb::new(
+        f32::from(rgb.r) / 255.0,
+        f32::from(rgb.g) / 255.0,
+        f32::from(rgb.b) / 255.0,
+        1.0,
+    )
+}
+
+fn token_srgb_alpha(role: ColorRole, alpha: f32) -> RgbaSrgb {
+    let mut color = token_srgb(role);
+    color.a = alpha.clamp(0.0, 1.0);
+    color
+}
+
 impl Default for MediaTimeStyle {
     fn default() -> Self {
         Self {
             font_family: String::from("System Font"),
             font_size: 9.5,
             font_weight: 500.0,
-            elapsed_color: RgbaSrgb::new(0.64, 0.63, 0.61, 1.0),
-            duration_color: RgbaSrgb::new(0.43, 0.42, 0.40, 1.0),
-            fill_color: RgbaSrgb::new(0.95, 0.95, 0.93, 0.84),
-            thumb_color: RgbaSrgb::new(0.95, 0.95, 0.93, 1.0),
-            track_height: 3.0,
-            thumb_size: 8.0,
-            corner_radius: 1.5,
+            elapsed_color: token_srgb(ColorRole::InkMuted),
+            duration_color: token_srgb(ColorRole::InkSubtle),
+            fill_color: token_srgb(ColorRole::Accent),
+            thumb_color: token_srgb(ColorRole::Accent),
+            track_height: 2.0,
+            thumb_size: 6.0,
+            corner_radius: 1.0,
         }
     }
 }
@@ -152,11 +174,11 @@ impl Default for CompactMediaTimeStyle {
             font_family: String::from("System Font"),
             font_size: 9.0,
             font_weight: 500.0,
-            elapsed_color: RgbaSrgb::new(0.64, 0.63, 0.61, 1.0),
-            duration_color: RgbaSrgb::new(0.43, 0.42, 0.40, 1.0),
-            slash_color: RgbaSrgb::new(0.43, 0.42, 0.40, 1.0),
-            bar_color: RgbaSrgb::new(0.66, 0.78, 0.86, 1.0),
-            paused_bar_color: RgbaSrgb::new(0.49, 0.49, 0.49, 0.70),
+            elapsed_color: token_srgb(ColorRole::InkMuted),
+            duration_color: token_srgb(ColorRole::InkSubtle),
+            slash_color: token_srgb(ColorRole::InkSubtle),
+            bar_color: token_srgb(ColorRole::Accent),
+            paused_bar_color: token_srgb_alpha(ColorRole::InkSubtle, PAUSED_BAR_ALPHA),
             bar_width: 2.5,
             bar_stride: 4.5,
             bar_height: COMPACT_SPECTRUM_HEIGHT,

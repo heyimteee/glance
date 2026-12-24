@@ -125,3 +125,34 @@ fn shipped_settings_has_no_second_palette_or_literal_rgb_and_theme_module_is_gon
         "an appearance change must trigger restyle from tokens"
     );
 }
+
+#[test]
+fn duplicate_core_palette_is_gone_and_the_one_table_drives_contrast_and_media_defaults() {
+    let root = repo_root();
+    let contrast = read(&root, "crates/glance-core/src/contrast.rs");
+    for forbidden in [
+        "pub struct Palette",
+        "pub enum Ink",
+        "pub struct Rgb",
+        "pub enum Appearance",
+    ] {
+        assert!(
+            !contrast.contains(forbidden),
+            "glance-core::contrast must not define a second palette: found `{forbidden}`"
+        );
+    }
+    assert!(
+        contrast.contains("glance_design::tokens"),
+        "contrast must derive its pairings from glance_design::tokens"
+    );
+    let media_time = read(&root, "crates/glance-core/src/media_time.rs");
+    assert!(
+        media_time.contains("TokenTable") && media_time.contains("ColorRole::InkSubtle"),
+        "MediaTimeStyle defaults must resolve from the token table"
+    );
+    let rune_theme = read(&root, "crates/glance-ui/src/theme.rs");
+    assert!(
+        rune_theme.contains("pub struct Palette"),
+        "the Rune palette stays only in glance-ui until Phase 6"
+    );
+}
