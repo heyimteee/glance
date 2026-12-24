@@ -18,7 +18,7 @@ use objc2_app_kit::{
     NSView,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_foundation::{NSArray, NSObject, NSObjectProtocol, NSRect, NSString};
+use objc2_foundation::{NSArray, NSObject, NSObjectProtocol, NSString};
 
 use glance_core::ui::{
     ActionId, ActionValue, ControlKind, InvariantViolation, LaidOutNode, LiveBindingKey, LiveValue,
