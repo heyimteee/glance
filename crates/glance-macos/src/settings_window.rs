@@ -4693,6 +4693,11 @@ fn schedule_main(work: impl FnOnce() + Send + 'static) {
 }
 
 /// Last on-screen AppKit origin, reused by the next lazy open.
+/// System Reduce Motion setting, read by the native Settings panel path.
+pub fn reduce_motion_enabled() -> bool {
+    views::reduce_motion_enabled()
+}
+
 pub fn last_position() -> Option<(f64, f64)> {
     LAST_POSITION.with(|position| *position.borrow())
 }

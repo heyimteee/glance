@@ -27,10 +27,7 @@ fn geometry(tree: &UiTree) -> SettingsGeometry {
     settings_tree_geometry(tree, false).expect("Settings window tree has geometry")
 }
 
-fn page<'a>(
-    geometry: &'a SettingsGeometry,
-    tab: SettingsTab,
-) -> &'a settings_geometry::SettingsPageGeometry {
+fn page(geometry: &SettingsGeometry, tab: SettingsTab) -> &settings_geometry::SettingsPageGeometry {
     geometry
         .pages
         .iter()
