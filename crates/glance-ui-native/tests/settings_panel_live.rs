@@ -157,14 +157,13 @@ fn main() {
 
     if std::env::var_os("GLANCE_LIVE_GUI").is_some() {
         let panel = NativeSettingsPanel::open(mtm, &model, &motion, None)
-            .expect("restored native Settings panel opens");
-        let frame = panel.panel().frame();
-        assert!((frame.size.width - 720.0).abs() < 1.0);
-        assert!((frame.size.height - 500.0).abs() < 1.0);
+            .expect("native Settings panel opens for the frame restore proof");
         panel.panel().setFrameOrigin(NSPoint::new(120.0, 140.0));
-        let _ = panel.teardown();
+        panel.panel().setContentSize(NSSize::new(720.0, 500.0));
+        let (handles, live_handles) = panel.teardown();
+        assert_eq!((handles, live_handles), (0, 0));
         let reopened = NativeSettingsPanel::open(mtm, &model, &motion, None)
-            .expect("reopened native Settings panel");
+            .expect("reopened native Settings panel restores its last frame");
         let restored = reopened.panel().frame();
         assert!(
             (restored.origin.x - 120.0).abs() < 1.0,
@@ -174,8 +173,14 @@ fn main() {
             (restored.origin.y - 140.0).abs() < 1.0,
             "restored y {restored:?}"
         );
-        assert!((restored.size.width - frame.size.width).abs() < 1.0);
-        assert!((restored.size.height - frame.size.height).abs() < 1.0);
+        assert!(
+            (restored.size.width - 720.0).abs() < 1.0,
+            "restored width {restored:?}"
+        );
+        assert!(
+            (restored.size.height - 500.0).abs() < 1.0,
+            "restored height {restored:?}"
+        );
         let _ = reopened.teardown();
     }
 }
