@@ -109,16 +109,13 @@ pub fn expected_control_keys(tab: SettingsTab) -> Vec<String> {
 
 /// The Settings tab mounted in `tree`, derived from the page root key.
 pub fn active_tab_from_tree(tree: &UiTree) -> Option<SettingsTab> {
-    for tab in [
+    [
         SettingsTab::General,
         SettingsTab::MediaAndCalendar,
         SettingsTab::MemoryAndPerformance,
-    ] {
-        if tree.node_by_key(&tab_root_key(tab)).is_some() {
-            return Some(tab);
-        }
-    }
-    None
+    ]
+    .into_iter()
+    .find(|tab| tree.node_by_key(&tab_root_key(*tab)).is_some())
 }
 
 fn to_core(rect: Rect) -> CoreRect {

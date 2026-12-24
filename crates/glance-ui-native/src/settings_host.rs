@@ -10,9 +10,9 @@ use glance_core::settings::{MemoryPresentation, SettingsModel, SubsystemTone};
 use glance_core::settings_registry::SettingId;
 use glance_core::ui::{
     InvariantViolation, LiveBindingKey, LiveValue, MEMORY_FOOTPRINT_BINDING,
-    MEMORY_GRAPHICS_BINDING, MEMORY_RSS_BINDING, NodeKey, PatchList, UiActionEvent, UiTree,
-    general_setting_ids, media_setting_ids, memory_setting_ids, settings_apply_action,
-    settings_window_view,
+    MEMORY_GRAPHICS_BINDING, MEMORY_RSS_BINDING, NodeKey, PatchList, SettingsCheckReason,
+    SettingsDiagnostics, UiActionEvent, UiTree, general_setting_ids, media_setting_ids,
+    memory_setting_ids, settings_apply_action, settings_window_view_for_viewport,
 };
 use glance_design::geometry::Size;
 use glance_design::motion::MotionContext;
@@ -31,6 +31,9 @@ pub struct NativeSettingsHost<B: UiBackend> {
     last_applied_revision: Option<u64>,
     last_applied_tab: Option<SettingsTab>,
     last_applied_viewport: Option<Size>,
+    check_count: u64,
+    last_check_reason: Option<SettingsCheckReason>,
+    diagnostics: SettingsDiagnostics,
 }
 
 impl<B: UiBackend> NativeSettingsHost<B> {
@@ -51,8 +54,11 @@ impl<B: UiBackend> NativeSettingsHost<B> {
             last_applied_revision: None,
             last_applied_tab: None,
             last_applied_viewport: None,
+            check_count: 0,
+            last_check_reason: None,
+            diagnostics: SettingsDiagnostics::new(),
         };
-        host.render_active_tab(model, motion);
+        host.render_active_tab(SettingsCheckReason::Build, model, motion);
         host.last_applied_tab = Some(host.active_tab);
         host.last_applied_viewport = Some(host.viewport);
         host
@@ -63,9 +69,20 @@ impl<B: UiBackend> NativeSettingsHost<B> {
         self.active_tab
     }
 
-    /// The host's fixed viewport size.
+    /// The host's current viewport size.
     pub const fn viewport(&self) -> Size {
         self.viewport
+    }
+
+    /// Number of layout + invariants checks run so far (build, switch, revision, resize,
+    /// appearance change and first frame).
+    pub const fn check_count(&self) -> u64 {
+        self.check_count
+    }
+
+    /// Reason for the most recent layout + invariants check.
+    pub const fn last_check_reason(&self) -> Option<SettingsCheckReason> {
+        self.last_check_reason
     }
 
     /// Read-only backend access for handle inspection and action injection in tests.
@@ -143,7 +160,7 @@ impl<B: UiBackend> NativeSettingsHost<B> {
         self.last_applied_revision = Some(revision);
         self.last_applied_tab = Some(self.active_tab);
         self.last_applied_viewport = Some(self.viewport);
-        self.render_active_tab(model, motion)
+        self.render_active_tab(SettingsCheckReason::Revision, model, motion)
     }
 
     /// Switches the mounted tab cleanly, increments the switch counter and verifies zero
@@ -159,7 +176,47 @@ impl<B: UiBackend> NativeSettingsHost<B> {
         self.last_applied_revision = None;
         self.last_applied_tab = Some(tab);
         self.last_applied_viewport = Some(self.viewport);
-        self.render_active_tab(model, motion)
+        self.render_active_tab(SettingsCheckReason::Switch, model, motion)
+    }
+
+    /// Resizes the mounted viewport and relayouts through Taffy only: existing handles receive
+    /// frame patches, and invariants/page completeness run again for the new geometry.
+    pub fn resize(
+        &mut self,
+        viewport: Size,
+        model: &SettingsModel,
+        motion: &MotionContext,
+    ) -> CommitReport {
+        if !viewport.width.is_finite()
+            || !viewport.height.is_finite()
+            || viewport.width <= 0.0
+            || viewport.height <= 0.0
+        {
+            return self.noop_report(self.last_applied_revision.unwrap_or(0));
+        }
+        self.viewport = viewport;
+        self.last_applied_viewport = Some(viewport);
+        self.render_active_tab(SettingsCheckReason::Resize, model, motion)
+    }
+
+    /// Re-renders the active tab after a system appearance change and re-runs invariants.
+    pub fn appearance_changed(
+        &mut self,
+        model: &SettingsModel,
+        motion: &MotionContext,
+    ) -> CommitReport {
+        self.render_active_tab(SettingsCheckReason::Appearance, model, motion)
+    }
+
+    /// Runs the first-frame layout + invariants check once the panel has ordered its view.
+    pub fn first_frame(&mut self, model: &SettingsModel, motion: &MotionContext) -> CommitReport {
+        self.render_active_tab(SettingsCheckReason::FirstFrame, model, motion)
+    }
+
+    /// Pushes one live value through a `LiveBinding` leaf without rebuilding, laying out or
+    /// diffing the view.
+    pub fn push_live_value(&mut self, binding: &LiveBindingKey, value: LiveValue) -> bool {
+        self.session.push_live(binding, value)
     }
 
     /// Pushes live memory strings through `LiveBinding` leaves only.
@@ -217,17 +274,28 @@ impl<B: UiBackend> NativeSettingsHost<B> {
         self.session.teardown();
     }
 
-    fn render_active_tab(&mut self, model: &SettingsModel, motion: &MotionContext) -> CommitReport {
+    fn render_active_tab(
+        &mut self,
+        reason: SettingsCheckReason,
+        model: &SettingsModel,
+        motion: &MotionContext,
+    ) -> CommitReport {
         self.render_revision = self.render_revision.wrapping_add(1).max(1);
         let expected = expected_setting_ids(self.active_tab);
-        let view = settings_window_view(self.active_tab, model, motion);
-        self.session.render(
+        let view = settings_window_view_for_viewport(self.active_tab, model, motion, self.viewport);
+        let report = self.session.render(
             self.render_revision,
             self.viewport,
             view,
             motion,
             Some(&expected),
-        )
+        );
+        self.check_count = self.check_count.wrapping_add(1);
+        self.last_check_reason = Some(reason);
+        // One bounded diagnostic event per distinct violation set; the report still carries
+        // every violation to the caller so harness runs fail on any of them.
+        let _ = self.diagnostics.note(reason.label(), &report.violations);
+        report
     }
 
     fn push_live_text(&mut self, binding: &str, text: &str) -> bool {
