@@ -2,16 +2,20 @@
 //! Metal or `CAMetalLayer` usage. Text and live values update in place; page switches hide or
 //! remove handles without recreating siblings.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
+use objc2::Message;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAccessibility, NSBezelStyle, NSButton, NSButtonType, NSColor, NSControlStateValueOff,
-    NSControlStateValueOn, NSPopUpButton, NSScrollView, NSSegmentedControl, NSSlider, NSTextField,
-    NSUserInterfaceItemIdentification, NSView,
+    NSAccessibility, NSAppearanceCustomization, NSApplication, NSBezelStyle, NSButton,
+    NSButtonType, NSColor, NSControlStateValueOff, NSControlStateValueOn, NSPopUpButton,
+    NSScrollView, NSSegmentedControl, NSSlider, NSTextField, NSUserInterfaceItemIdentification,
+    NSView,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSArray, NSObject, NSObjectProtocol, NSString};
@@ -23,7 +27,9 @@ use glance_core::ui::{
 use glance_design::geometry::Rect;
 use glance_design::tokens::{ColorRole, ThemeMode};
 
-use crate::backend::{BackendError, UiBackend, handle_violations, token_color_components};
+use crate::backend::{
+    BackendError, UiBackend, handle_violations, theme_from_appearance_name, token_color_components,
+};
 use crate::macos::{objc_guard, objc_guard_void};
 
 enum Handle {
@@ -52,6 +58,8 @@ impl Handle {
 
 struct HandleEntry {
     handle: Handle,
+    /// Last applied declarative visual, re-resolved from the token table on appearance change.
+    visual: VisualStyle,
     binding: Option<LiveBindingKey>,
     /// Retained for AppKit's weak target pointer until the handle is removed or torn down.
     _action_target: Option<Retained<ActionTarget>>,
@@ -147,77 +155,181 @@ impl ActionTarget {
     }
 }
 
-/// Real AppKit view/control table keyed by `NodeKey`.
-pub struct AppKitBackend {
-    mtm: MainThreadMarker,
+/// Token-driven handle table shared with the root appearance observer.
+struct BackendState {
     theme: ThemeMode,
     handles: HashMap<NodeKey, HandleEntry>,
     live_bindings: HashMap<LiveBindingKey, NodeKey>,
-    action_events: Arc<Mutex<Vec<UiActionEvent>>>,
     root_key: Option<NodeKey>,
 }
 
+impl BackendState {
+    fn restyle(&mut self, theme: ThemeMode) {
+        self.theme = theme;
+        for (key, entry) in &self.handles {
+            style_handle(&entry.handle, theme, entry.visual);
+            if self.root_key.as_ref() == Some(key) {
+                style_root_background(&entry.handle, theme, entry.visual);
+            }
+        }
+    }
+}
+
+struct AppearanceRootIvars {
+    state: Rc<RefCell<BackendState>>,
+}
+
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "GlanceUiAppearanceRoot"]
+    #[ivars = AppearanceRootIvars]
+    struct AppearanceRootView;
+
+    unsafe impl NSObjectProtocol for AppearanceRootView {}
+
+    impl AppearanceRootView {
+        /// AppKit calls this after the system or window effective appearance changes. Re-resolve
+        /// the system dark/light mode and restyle every live handle from the token table.
+        #[unsafe(method(viewDidChangeEffectiveAppearance))]
+        fn appearance_changed(&self) {
+            crate::macos::objc_guard_void("glance-ui-native.appkit.appearance", || {
+                let theme = theme_from_appearance_name(&self.effectiveAppearance().name().to_string());
+                let Ok(mut state) = self.ivars().state.try_borrow_mut() else {
+                    return;
+                };
+                if state.theme != theme {
+                    state.restyle(theme);
+                }
+            });
+        }
+    }
+);
+
+fn appearance_root_view(
+    mtm: MainThreadMarker,
+    state: Rc<RefCell<BackendState>>,
+) -> Retained<NSView> {
+    let this = mtm.alloc().set_ivars(AppearanceRootIvars { state });
+    // SAFETY: Initializing the allocated NSView subclass with the superclass initializer.
+    let view: Retained<AppearanceRootView> =
+        unsafe { msg_send![super(this), initWithFrame: objc2_foundation::NSRect::ZERO] };
+    Retained::into_super(view)
+}
+
+/// Resolves the system dark/light mode from the application's effective appearance.
+pub fn system_theme(mtm: MainThreadMarker) -> ThemeMode {
+    theme_from_appearance_name(
+        &NSApplication::sharedApplication(mtm)
+            .effectiveAppearance()
+            .name()
+            .to_string(),
+    )
+}
+
+/// Real AppKit view/control table keyed by `NodeKey`.
+pub struct AppKitBackend {
+    mtm: MainThreadMarker,
+    state: Rc<RefCell<BackendState>>,
+    root_view: Option<Retained<NSView>>,
+    action_events: Arc<Mutex<Vec<UiActionEvent>>>,
+}
+
 impl AppKitBackend {
+    /// Creates a backend following the system's current dark/light effective appearance.
     pub fn new(mtm: MainThreadMarker) -> Self {
-        Self::with_theme(mtm, ThemeMode::Dark)
+        Self::with_theme(mtm, system_theme(mtm))
     }
 
     pub fn with_theme(mtm: MainThreadMarker, theme: ThemeMode) -> Self {
         Self {
             mtm,
-            theme,
-            handles: HashMap::new(),
-            live_bindings: HashMap::new(),
+            state: Rc::new(RefCell::new(BackendState {
+                theme,
+                handles: HashMap::new(),
+                live_bindings: HashMap::new(),
+                root_key: None,
+            })),
+            root_view: None,
             action_events: Arc::new(Mutex::new(Vec::new())),
-            root_key: None,
         }
     }
 
+    /// The theme currently resolved for the mounted handles.
+    pub fn theme(&self) -> ThemeMode {
+        self.state.borrow().theme
+    }
+
+    /// Switches theme and restyles every mounted handle from the token table.
+    pub fn set_theme(&mut self, theme: ThemeMode) -> bool {
+        let mut state = self.state.borrow_mut();
+        if state.theme == theme {
+            return false;
+        }
+        state.restyle(theme);
+        true
+    }
+
+    /// Re-resolves the system appearance and restyles if it changed.
+    pub fn refresh_appearance(&mut self) -> bool {
+        self.set_theme(system_theme(self.mtm))
+    }
+
     pub fn root_view(&self) -> Option<&NSView> {
-        self.root_key
-            .as_ref()
-            .and_then(|key| self.handles.get(key))
-            .map(|entry| entry.handle.view())
+        self.root_view.as_deref()
     }
 
     fn apply_inner(&mut self, patches: &PatchList) -> Result<(), BackendError> {
+        let state_rc = Rc::clone(&self.state);
+        let mut state = state_rc.borrow_mut();
         for patch in patches {
             match patch {
                 Patch::Create {
                     key, parent, node, ..
                 } => {
-                    let handle = create_handle(self.mtm, node, self.theme);
+                    let is_root = parent.is_none();
+                    let handle = create_handle(
+                        self.mtm,
+                        node,
+                        state.theme,
+                        is_root.then(|| Rc::clone(&self.state)),
+                    );
                     configure_common(handle.view(), node);
-                    style_handle(&handle, self.theme, node.visual);
+                    style_handle(&handle, state.theme, node.visual);
                     let action_target = self.attach_action_target(&handle, key, node);
                     let binding = match &node.kind {
                         ViewKind::LiveLeaf { binding, .. } => {
-                            self.live_bindings.insert(binding.clone(), key.clone());
+                            state.live_bindings.insert(binding.clone(), key.clone());
                             Some(binding.clone())
                         }
                         _ => None,
                     };
                     if let Some(parent_key) = parent {
-                        let Some(parent_entry) = self.handles.get(parent_key) else {
+                        let Some(parent_entry) = state.handles.get(parent_key) else {
                             return Err(BackendError::new(format!(
                                 "create {key} with unknown parent {parent_key}"
                             )));
                         };
                         parent_entry.handle.view().addSubview(handle.view());
                     } else {
-                        self.root_key = Some(key.clone());
+                        state.root_key = Some(key.clone());
+                        self.root_view = Some(handle.view().retain());
                     }
-                    self.handles.insert(
+                    if is_root {
+                        style_root_background(&handle, state.theme, node.visual);
+                    }
+                    state.handles.insert(
                         key.clone(),
                         HandleEntry {
                             handle,
+                            visual: node.visual,
                             binding,
                             _action_target: action_target,
                         },
                     );
                 }
                 Patch::UpdateFrame { key, rect } => {
-                    let Some(entry) = self.handles.get(key) else {
+                    let Some(entry) = state.handles.get(key) else {
                         return Err(BackendError::new(format!(
                             "frame update for unknown handle {key}"
                         )));
@@ -225,15 +337,21 @@ impl AppKitBackend {
                     entry.handle.view().setFrame(rect_to_cgrect(*rect));
                 }
                 Patch::UpdateStyle { key, visual } => {
-                    let Some(entry) = self.handles.get(key) else {
+                    let theme = state.theme;
+                    let is_root = state.root_key.as_ref() == Some(key);
+                    let Some(entry) = state.handles.get_mut(key) else {
                         return Err(BackendError::new(format!(
                             "style update for unknown handle {key}"
                         )));
                     };
-                    style_handle(&entry.handle, self.theme, *visual);
+                    entry.visual = *visual;
+                    style_handle(&entry.handle, theme, *visual);
+                    if is_root {
+                        style_root_background(&entry.handle, theme, *visual);
+                    }
                 }
                 Patch::UpdateControl { key, control } => {
-                    let Some(entry) = self.handles.get(key) else {
+                    let Some(entry) = state.handles.get(key) else {
                         return Err(BackendError::new(format!(
                             "control update for unknown handle {key}"
                         )));
@@ -241,7 +359,7 @@ impl AppKitBackend {
                     apply_control(&entry.handle, control);
                 }
                 Patch::UpdateText { key, text } => {
-                    let Some(entry) = self.handles.get(key) else {
+                    let Some(entry) = state.handles.get(key) else {
                         return Err(BackendError::new(format!(
                             "text update for unknown handle {key}"
                         )));
@@ -249,7 +367,7 @@ impl AppKitBackend {
                     update_text(&entry.handle, text);
                 }
                 Patch::SetVisibility { key, visible } => {
-                    let Some(entry) = self.handles.get(key) else {
+                    let Some(entry) = state.handles.get(key) else {
                         return Err(BackendError::new(format!(
                             "visibility update for unknown handle {key}"
                         )));
@@ -257,7 +375,7 @@ impl AppKitBackend {
                     entry.handle.view().setHidden(!visible);
                 }
                 Patch::AnimateSpring { key, .. } => {
-                    if !self.handles.contains_key(key) {
+                    if !state.handles.contains_key(key) {
                         return Err(BackendError::new(format!(
                             "animation for unknown handle {key}"
                         )));
@@ -265,14 +383,14 @@ impl AppKitBackend {
                 }
                 Patch::Reorder { parent, keys } => {
                     if let Some(parent_key) = parent
-                        && !self.handles.contains_key(parent_key)
+                        && !state.handles.contains_key(parent_key)
                     {
                         return Err(BackendError::new(format!(
                             "reorder for unknown parent {parent_key}"
                         )));
                     }
                     for key in keys {
-                        if !self.handles.contains_key(key) {
+                        if !state.handles.contains_key(key) {
                             return Err(BackendError::new(format!(
                                 "reorder for unknown handle {key}"
                             )));
@@ -280,18 +398,19 @@ impl AppKitBackend {
                     }
                 }
                 Patch::Remove { key } => {
-                    let Some(entry) = self.handles.remove(key) else {
+                    let Some(entry) = state.handles.remove(key) else {
                         return Err(BackendError::new(format!(
                             "remove for unknown handle {key}"
                         )));
                     };
                     if let Some(binding) = entry.binding {
-                        self.live_bindings.remove(&binding);
+                        state.live_bindings.remove(&binding);
                     }
                     detach_action_target(&entry.handle);
                     entry.handle.view().removeFromSuperview();
-                    if self.root_key.as_ref() == Some(key) {
-                        self.root_key = None;
+                    if state.root_key.as_ref() == Some(key) {
+                        state.root_key = None;
+                        self.root_view = None;
                     }
                 }
             }
@@ -304,10 +423,11 @@ impl AppKitBackend {
         binding: &LiveBindingKey,
         value: &LiveValue,
     ) -> Result<bool, BackendError> {
-        let Some(key) = self.live_bindings.get(binding) else {
+        let state = self.state.borrow();
+        let Some(key) = state.live_bindings.get(binding) else {
             return Ok(false);
         };
-        let Some(entry) = self.handles.get(key) else {
+        let Some(entry) = state.handles.get(key) else {
             return Ok(false);
         };
         match &entry.handle {
@@ -448,16 +568,17 @@ impl UiBackend for AppKitBackend {
     }
 
     fn handle_count(&self) -> usize {
-        self.handles.len()
+        self.state.borrow().handles.len()
     }
 
     fn live_handle_count(&self) -> usize {
-        self.live_bindings.len()
+        self.state.borrow().live_bindings.len()
     }
 
     fn verify_handles(&self, tree: &UiTree) -> Vec<InvariantViolation> {
+        let state = self.state.borrow();
         let expected: Vec<NodeKey> = tree.nodes.iter().map(|node| node.key.clone()).collect();
-        let actual: Vec<NodeKey> = self.handles.keys().cloned().collect();
+        let actual: Vec<NodeKey> = state.handles.keys().cloned().collect();
         let mut violations = handle_violations(&expected, &actual);
         let expected_live: Vec<NodeKey> = tree
             .nodes
@@ -465,7 +586,7 @@ impl UiBackend for AppKitBackend {
             .filter(|node| matches!(node.kind, ViewKind::LiveLeaf { .. }))
             .map(|node| node.key.clone())
             .collect();
-        let actual_live: Vec<NodeKey> = self.live_bindings.values().cloned().collect();
+        let actual_live: Vec<NodeKey> = state.live_bindings.values().cloned().collect();
         violations.extend(handle_violations(&expected_live, &actual_live));
         violations
     }
@@ -479,13 +600,15 @@ impl UiBackend for AppKitBackend {
 
     fn teardown(&mut self) {
         objc_guard_void("glance-ui-native.appkit.teardown", || {
-            for entry in self.handles.values() {
+            let mut state = self.state.borrow_mut();
+            for entry in state.handles.values() {
                 detach_action_target(&entry.handle);
                 entry.handle.view().removeFromSuperview();
             }
-            self.handles.clear();
-            self.live_bindings.clear();
-            self.root_key = None;
+            state.handles.clear();
+            state.live_bindings.clear();
+            state.root_key = None;
+            self.root_view = None;
             if let Ok(mut events) = self.action_events.lock() {
                 events.clear();
             }
@@ -493,7 +616,12 @@ impl UiBackend for AppKitBackend {
     }
 }
 
-fn create_handle(mtm: MainThreadMarker, node: &LaidOutNode, theme: ThemeMode) -> Handle {
+fn create_handle(
+    mtm: MainThreadMarker,
+    node: &LaidOutNode,
+    theme: ThemeMode,
+    root_state: Option<Rc<RefCell<BackendState>>>,
+) -> Handle {
     match &node.kind {
         ViewKind::Scroll => Handle::Scroll(NSScrollView::new(mtm)),
         ViewKind::Text => {
@@ -501,7 +629,13 @@ fn create_handle(mtm: MainThreadMarker, node: &LaidOutNode, theme: ThemeMode) ->
             configure_label(&field, node.content.as_deref().unwrap_or(&node.a11y.label));
             Handle::Text(field)
         }
-        ViewKind::Image | ViewKind::Spacer | ViewKind::Container => Handle::View(NSView::new(mtm)),
+        ViewKind::Image | ViewKind::Spacer | ViewKind::Container => {
+            let view = match root_state {
+                Some(state) => appearance_root_view(mtm, state),
+                None => NSView::new(mtm),
+            };
+            Handle::View(view)
+        }
         ViewKind::LiveLeaf { initial, .. } => {
             let field = NSTextField::new(mtm);
             configure_label(&field, &initial.text());
@@ -644,6 +778,17 @@ fn apply_control(handle: &Handle, control: &ControlKind) {
             field.setStringValue(&NSString::from_str(&format!("{value}{suffix}")))
         }
         _ => {}
+    }
+}
+
+fn style_root_background(handle: &Handle, theme: ThemeMode, visual: VisualStyle) {
+    let Handle::View(view) = handle else {
+        return;
+    };
+    view.setWantsLayer(true);
+    if let Some(layer) = view.layer() {
+        let color = ns_color(theme, visual.bg);
+        layer.setBackgroundColor(Some(&color.CGColor()));
     }
 }
 

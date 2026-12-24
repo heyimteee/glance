@@ -9,7 +9,8 @@ use glance_design::motion::{CaSpringParams, MotionContext, MotionKind};
 use glance_design::shape::{NotchShapeDims, Shape};
 use glance_design::tokens::{ColorRole, Rgba, ThemeMode, TokenTable};
 use glance_ui_native::backend::{
-    UiBackend, ca_spring_values, color_components, notch_cgpath_points,
+    UiBackend, ca_spring_values, color_components, notch_cgpath_points, theme_from_appearance_name,
+    token_color_components,
 };
 use glance_ui_native::recording::RecordingBackend;
 use glance_ui_native::runtime::SurfaceSession;
@@ -596,4 +597,38 @@ fn hundred_memory_live_ticks_do_not_add_commits_or_patches() {
     );
     assert_eq!(session.backend().orphan_keys(tree_after), Vec::new());
     assert_eq!(session.backend().verify_handles(tree_after), Vec::new());
+}
+
+#[test]
+fn system_appearance_names_resolve_to_the_token_table_in_both_modes() {
+    assert_eq!(
+        theme_from_appearance_name("NSAppearanceNameDarkAqua"),
+        ThemeMode::Dark
+    );
+    assert_eq!(
+        theme_from_appearance_name("NSAppearanceNameAccessibilityHighContrastDarkAqua"),
+        ThemeMode::Dark
+    );
+    assert_eq!(
+        theme_from_appearance_name("NSAppearanceNameAqua"),
+        ThemeMode::Light
+    );
+    for role in ColorRole::ALL {
+        for mode in ThemeMode::ALL {
+            let expected = color_components(TokenTable::for_mode(mode).rgba(role));
+            assert_eq!(
+                token_color_components(mode, role),
+                expected,
+                "{mode:?} {role:?} must resolve from the one token table"
+            );
+        }
+    }
+    assert_ne!(
+        token_color_components(ThemeMode::Dark, ColorRole::Ink),
+        token_color_components(ThemeMode::Light, ColorRole::Ink)
+    );
+    assert_ne!(
+        token_color_components(ThemeMode::Dark, ColorRole::Surface),
+        token_color_components(ThemeMode::Light, ColorRole::Surface)
+    );
 }
