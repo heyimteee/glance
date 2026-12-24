@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use glance_design::geometry::Insets;
+use glance_design::geometry::{Insets, Size};
 use glance_design::motion::{MotionContext, MotionKind};
 use glance_design::shape::{NotchShapeDims, Shape};
 use glance_design::tokens::{ColorRole, TypeRole, radius_card, radius_control};
@@ -13,6 +13,9 @@ use crate::settings::{
     CalendarCallToAction, SettingsModel, StatusTone, SubsystemTone, calendar_presentation,
     display_selection, media_helper_presentation, memory_presentation_for_model, tab_from_index,
     tab_header,
+};
+use crate::settings_geometry::{
+    SINGLE_COLUMN_MAX_WIDTH, SettingsLayoutMode, settings_window_layout_mode,
 };
 use crate::settings_registry::{
     SETTING_REGISTRY, SettingControl, SettingDescriptor, SettingId, SettingPage, SettingUiMetadata,
@@ -68,19 +71,31 @@ pub fn memory_setting_ids() -> Vec<SettingId> {
     page_setting_ids(SettingPage::MemoryAndPerformance)
 }
 
+fn single_column() -> SettingsLayoutMode {
+    SettingsLayoutMode::SingleColumn {
+        max_width: SINGLE_COLUMN_MAX_WIDTH,
+    }
+}
+
 /// Pure General Settings page view covering every General registry row, card sections,
 /// display popup, sliders, Deep Dormant popup, Motion Speed segmented control, toggles,
 /// help text and the custom notch preview card with its Preview button.
 pub fn settings_general_view(model: &SettingsModel, motion: &MotionContext) -> View {
+    general_page(model, motion, single_column())
+}
+
+fn general_page(model: &SettingsModel, motion: &MotionContext, mode: SettingsLayoutMode) -> View {
     build_page(
         model,
         motion,
         SettingPage::General,
         "settings-general-root",
         "settings-general-scroll",
+        "settings-general-document",
         "settings-general-content",
         "General Settings",
-        vec![preview_card(motion), schema_metadata_card(model)],
+        vec![preview_card(motion)],
+        mode,
     )
 }
 
@@ -88,12 +103,21 @@ pub fn settings_general_view(model: &SettingsModel, motion: &MotionContext) -> V
 /// the calendar authorization status and CTA, the media helper status readout and the live
 /// media time/synth fixture leaves.
 pub fn settings_media_calendar_view(model: &SettingsModel, motion: &MotionContext) -> View {
+    media_calendar_page(model, motion, single_column())
+}
+
+fn media_calendar_page(
+    model: &SettingsModel,
+    motion: &MotionContext,
+    mode: SettingsLayoutMode,
+) -> View {
     build_page(
         model,
         motion,
         SettingPage::MediaAndCalendar,
         "settings-media-root",
         "settings-media-scroll",
+        "settings-media-document",
         "settings-media-content",
         "Media & Calendar Settings",
         vec![
@@ -101,6 +125,7 @@ pub fn settings_media_calendar_view(model: &SettingsModel, motion: &MotionContex
             media_helper_status_card(model, motion),
             media_fixture_card(motion),
         ],
+        mode,
     )
 }
 
@@ -112,12 +137,17 @@ pub fn settings_media_fixture_view(model: &SettingsModel, motion: &MotionContext
 /// Pure Memory & Performance Settings page view: footprint summary, budget bar, status chips,
 /// subsystem breakdown bars, live footprint/graphics/RSS leaves and the budget ledger.
 pub fn settings_memory_view(model: &SettingsModel, motion: &MotionContext) -> View {
+    memory_page(model, motion, single_column())
+}
+
+fn memory_page(model: &SettingsModel, motion: &MotionContext, mode: SettingsLayoutMode) -> View {
     build_page(
         model,
         motion,
         SettingPage::MemoryAndPerformance,
         "settings-memory-root",
         "settings-memory-scroll",
+        "settings-memory-document",
         "settings-memory-content",
         "Memory & Performance Settings",
         vec![
@@ -125,21 +155,55 @@ pub fn settings_memory_view(model: &SettingsModel, motion: &MotionContext) -> Vi
             memory_subsystems_card(model, motion),
             memory_ledger_card(model, motion),
         ],
+        mode,
     )
 }
 
+fn page_for_mode(
+    active_tab: SettingsTab,
+    model: &SettingsModel,
+    motion: &MotionContext,
+    mode: SettingsLayoutMode,
+) -> View {
+    match active_tab {
+        SettingsTab::General => general_page(model, motion, mode),
+        SettingsTab::MediaAndCalendar => media_calendar_page(model, motion, mode),
+        SettingsTab::MemoryAndPerformance => memory_page(model, motion, mode),
+    }
+}
+
 /// Whole Settings window: the sidebar tab selector plus the active declarative page.
+///
+/// This keeps the existing single-column page for callers that do not know the window width.
+/// Use [`settings_window_view_for_viewport`] for the responsive native Settings panel.
 pub fn settings_window_view(
     active_tab: SettingsTab,
     model: &SettingsModel,
     motion: &MotionContext,
 ) -> View {
+    settings_window_view_for_layout(active_tab, model, motion, single_column())
+}
+
+/// Whole Settings window laid out for the live panel viewport. The page switches to two equal
+/// columns at the approved wide-window breakpoint (about 1142 pt of window width).
+pub fn settings_window_view_for_viewport(
+    active_tab: SettingsTab,
+    model: &SettingsModel,
+    motion: &MotionContext,
+    viewport: Size,
+) -> View {
+    let mode = settings_window_layout_mode(viewport.width);
+    settings_window_view_for_layout(active_tab, model, motion, mode)
+}
+
+fn settings_window_view_for_layout(
+    active_tab: SettingsTab,
+    model: &SettingsModel,
+    motion: &MotionContext,
+    mode: SettingsLayoutMode,
+) -> View {
     let (page_title, _) = tab_header(active_tab);
-    let page = match active_tab {
-        SettingsTab::General => settings_general_view(model, motion),
-        SettingsTab::MediaAndCalendar => settings_media_calendar_view(model, motion),
-        SettingsTab::MemoryAndPerformance => settings_memory_view(model, motion),
-    };
+    let page = page_for_mode(active_tab, model, motion, mode);
     let sidebar = build_sidebar(active_tab, motion);
     let page_host = View::group("settings-window-page", page_title)
         .with_layout(
@@ -174,7 +238,7 @@ fn build_sidebar(active_tab: SettingsTab, motion: &MotionContext) -> View {
             LayoutStyle::column()
                 .gap(6.0)
                 .padding(Insets::uniform(12.0))
-                .width(Dim::Px(200.0))
+                .width(Dim::Px(crate::settings_geometry::SETTINGS_SIDEBAR_WIDTH))
                 .height(Dim::Fill)
                 .shrink(0.0)
                 .clip(true),
@@ -237,10 +301,12 @@ pub fn all_settings_pages_registry_coverage(model: &SettingsModel, motion: &Moti
     ] {
         collect_setting_counts(&view, &mut counts);
     }
-    counts.len() == SETTING_REGISTRY.len()
-        && SETTING_REGISTRY
-            .iter()
-            .all(|row| counts.get(&row.id) == Some(&1))
+    let rendered: Vec<SettingId> = SETTING_REGISTRY
+        .iter()
+        .filter(|row| row.page.is_some() && !row.control.is_internal())
+        .map(|row| row.id)
+        .collect();
+    counts.len() == rendered.len() && rendered.iter().all(|id| counts.get(id) == Some(&1))
 }
 
 fn collect_setting_counts(view: &View, counts: &mut HashMap<SettingId, usize>) {
@@ -394,9 +460,11 @@ fn build_page(
     page: SettingPage,
     root_key: &str,
     scroll_key: &str,
+    document_key: &str,
     content_key: &str,
     aria_label: &str,
     extra_cards: Vec<View>,
+    mode: SettingsLayoutMode,
 ) -> View {
     let rows = page_settings(page);
     let mut cards = Vec::new();
@@ -418,7 +486,7 @@ fn build_page(
         .with_layout(
             LayoutStyle::column()
                 .gap(2.0)
-                .padding(Insets::xy(16.0, 12.0))
+                .padding(Insets::xy(0.0, 0.0))
                 .width(Dim::Fill),
         )
         .with_child(
@@ -436,21 +504,80 @@ fn build_page(
             ),
         );
 
-    let content = View::group(content_key, aria_label)
-        .with_layout(LayoutStyle::column().gap(12.0).width(Dim::Fill))
-        .with_children(cards);
+    let body_id = format!("{root_key}-body");
+    let mut content = View::group(content_key, aria_label).with_layout(
+        LayoutStyle::column()
+            .gap(4.0)
+            .padding(Insets {
+                top: 8.0,
+                right: 16.0,
+                bottom: 0.0,
+                left: 16.0,
+            })
+            .width(Dim::Fill)
+            .max_width(Dim::Px(mode.max_width()))
+            .shrink(0.0),
+    );
+    if mode.is_two_column() {
+        let mut left = View::group(format!("{body_id}-left"), "Left Column").with_layout(
+            LayoutStyle::column()
+                .gap(6.0)
+                .width(Dim::Px(0.0))
+                .grow(1.0)
+                .shrink(1.0)
+                .min_width(Dim::Px(0.0)),
+        );
+        let mut right = View::group(format!("{body_id}-right"), "Right Column").with_layout(
+            LayoutStyle::column()
+                .gap(6.0)
+                .width(Dim::Px(0.0))
+                .grow(1.0)
+                .shrink(1.0)
+                .min_width(Dim::Px(0.0)),
+        );
+        for (index, card) in cards.into_iter().enumerate() {
+            if index % 2 == 0 {
+                left = left.with_child(card);
+            } else {
+                right = right.with_child(card);
+            }
+        }
+        let body = View::group(body_id, "Page Columns")
+            .with_layout(
+                LayoutStyle::row()
+                    .gap(mode.column_gap())
+                    .align(Align::Start)
+                    .width(Dim::Fill),
+            )
+            .with_child(left)
+            .with_child(right);
+        content = content.with_child(header).with_child(body);
+    } else {
+        content = content.with_child(header).with_children(cards);
+    }
+
+    // The document is the scroll view's one Taffy-sized child: it grows with its content and
+    // is never stretched to the clip height, so its height equals the laid-out content height.
+    let document = View::group(document_key, aria_label)
+        .with_layout(
+            LayoutStyle::column()
+                .width(Dim::Fill)
+                .align(Align::Center)
+                .shrink(0.0),
+        )
+        .with_child(content);
 
     let scroll = View::scroll(scroll_key, aria_label)
         .with_layout(
             LayoutStyle::column()
-                .padding(Insets::uniform(16.0))
                 .width(Dim::Fill)
+                .height(Dim::Fill)
                 .grow(1.0)
                 .shrink(1.0)
                 .min_height(Dim::Px(0.0))
                 .clip(true),
         )
-        .with_child(content);
+        .with_child(document);
 
     let root = View::group(root_key, aria_label)
         .with_layout(
@@ -459,8 +586,12 @@ fn build_page(
                 .height(Dim::Fill)
                 .clip(true),
         )
-        .with_child(header)
-        .with_child(scroll);
+        .with_child(scroll)
+        .with_visual(
+            VisualStyle::default()
+                .bg(ColorRole::Background)
+                .fg(ColorRole::Ink),
+        );
     attach_motion(root, MotionKind::SettingsTab, motion)
 }
 
@@ -491,8 +622,8 @@ fn build_card(prefix: &str, section: &str, rows: Vec<View>) -> View {
     View::group(card_key.clone(), section)
         .with_layout(
             LayoutStyle::column()
-                .gap(8.0)
-                .padding(Insets::uniform(12.0))
+                .gap(4.0)
+                .padding(Insets::uniform(5.0))
                 .width(Dim::Fill),
         )
         .with_visual(card_visual())
@@ -527,7 +658,7 @@ fn build_row(
     let copy = View::group(format!("{}-copy", row.ui_id), row.label)
         .with_layout(
             LayoutStyle::column()
-                .gap(2.0)
+                .gap(0.0)
                 .grow(1.0)
                 .shrink(1.0)
                 .min_width(Dim::Px(0.0)),
@@ -682,7 +813,7 @@ fn slider_readout(id: SettingId, value: u64) -> String {
 
 fn preview_card(motion: &MotionContext) -> View {
     let dims = NotchShapeDims {
-        core_width: 140.0,
+        core_width: 110.0,
         height: 64.0,
         top_corner_radius: 12.0,
         bottom_corner_radius: 18.0,
@@ -690,10 +821,11 @@ fn preview_card(motion: &MotionContext) -> View {
     let preview = View::custom("notch-preview", "Notch Preview", "notch-silhouette")
         .with_layout(
             LayoutStyle::row()
-                .width(Dim::Px(220.0))
+                .width(Dim::Px(180.0))
                 .height(Dim::Px(64.0))
                 .align(Align::Center)
-                .justify(Justify::Center),
+                .justify(Justify::Center)
+                .shrink(0.0),
         )
         .with_visual(
             VisualStyle::default()
@@ -708,7 +840,8 @@ fn preview_card(motion: &MotionContext) -> View {
         .with_layout(
             LayoutStyle::default()
                 .width(Dim::Px(120.0))
-                .height(Dim::Px(28.0)),
+                .height(Dim::Px(28.0))
+                .shrink(0.0),
         )
         .with_visual(
             VisualStyle::default()
@@ -722,7 +855,12 @@ fn preview_card(motion: &MotionContext) -> View {
         );
     let button = attach_motion(button, MotionKind::Control, motion);
     let copy = View::text("preview-help", "Preview the notch reveal animation")
-        .with_layout(LayoutStyle::default().grow(1.0).shrink(1.0))
+        .with_layout(
+            LayoutStyle::default()
+                .grow(1.0)
+                .shrink(1.0)
+                .min_width(Dim::Px(0.0)),
+        )
         .with_visual(
             VisualStyle::default()
                 .fg(ColorRole::InkMuted)
@@ -754,40 +892,6 @@ fn preview_card(motion: &MotionContext) -> View {
             ),
         )
         .with_child(row)
-}
-
-fn schema_metadata_card(model: &SettingsModel) -> View {
-    let metadata = descriptor(SettingId::SchemaVersion);
-    let value = format!("v{} · {}", model.config().schema_version, metadata.detail);
-    View::group("card-schema", metadata.section)
-        .with_layout(
-            LayoutStyle::row()
-                .gap(12.0)
-                .align(Align::Center)
-                .padding(Insets::uniform(12.0))
-                .width(Dim::Fill),
-        )
-        .with_visual(card_visual())
-        .with_child(
-            View::group(metadata.ui_id, metadata.label)
-                .with_setting(metadata.id)
-                .with_help(metadata.detail)
-                .with_layout(
-                    LayoutStyle::column()
-                        .gap(2.0)
-                        .grow(1.0)
-                        .shrink(1.0)
-                        .min_width(Dim::Px(0.0)),
-                )
-                .with_child(section_title("schema-version-title", metadata.label))
-                .with_child(
-                    View::text("schema-version-value", value).with_visual(
-                        VisualStyle::default()
-                            .fg(ColorRole::InkMuted)
-                            .type_role(TypeRole::Caption),
-                    ),
-                ),
-        )
 }
 
 fn calendar_status_card(model: &SettingsModel, motion: &MotionContext) -> View {
@@ -833,22 +937,25 @@ fn calendar_status_card(model: &SettingsModel, motion: &MotionContext) -> View {
                         .with_visual(caption_visual()),
                 ),
         );
-    if !matches!(presentation.call_to_action, CalendarCallToAction::Hidden)
-        && !presentation.call_to_action_label.is_empty()
-    {
-        let button = View::button(
-            "calendar-cta",
-            presentation.call_to_action_label,
-            ActionId::new("settings.calendar.cta"),
-        )
-        .with_layout(
-            LayoutStyle::default()
-                .width(Dim::Px(220.0))
-                .height(Dim::Px(28.0)),
-        )
-        .with_visual(primary_button_visual());
-        card = card.with_child(attach_motion(button, MotionKind::Control, motion));
-    }
+    let cta_visible = !matches!(presentation.call_to_action, CalendarCallToAction::Hidden)
+        && !presentation.call_to_action_label.is_empty();
+    let cta_label = if cta_visible {
+        presentation.call_to_action_label
+    } else {
+        "Calendar Access"
+    };
+    let button = View::button(
+        "calendar-cta",
+        cta_label,
+        ActionId::new("settings.calendar.cta"),
+    )
+    .with_layout(
+        LayoutStyle::default()
+            .width(Dim::Px(220.0))
+            .height(Dim::Px(28.0)),
+    )
+    .with_visual(primary_button_visual().visible(cta_visible));
+    card = card.with_child(attach_motion(button, MotionKind::Control, motion));
     card
 }
 

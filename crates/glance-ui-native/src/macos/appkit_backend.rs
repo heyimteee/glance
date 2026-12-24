@@ -12,8 +12,8 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAccessibility, NSAppearanceCustomization, NSApplication, NSBezelStyle, NSButton,
-    NSButtonType, NSColor, NSControlStateValueOff, NSControlStateValueOn, NSPopUpButton,
+    NSAccessibility, NSAppearanceCustomization, NSApplication, NSBezelStyle, NSBorderType,
+    NSButton, NSButtonType, NSColor, NSControlStateValueOff, NSControlStateValueOn, NSPopUpButton,
     NSScrollView, NSSegmentedControl, NSSlider, NSTextField, NSUserInterfaceItemIdentification,
     NSView,
 };
@@ -31,6 +31,8 @@ use crate::backend::{
     BackendError, UiBackend, handle_violations, theme_from_appearance_name, token_color_components,
 };
 use crate::macos::{objc_guard, objc_guard_void};
+
+type AppearanceCallback = Rc<RefCell<Option<Box<dyn Fn()>>>>;
 
 enum Handle {
     View(Retained<NSView>),
@@ -61,6 +63,9 @@ struct HandleEntry {
     /// Last applied declarative visual, re-resolved from the token table on appearance change.
     visual: VisualStyle,
     binding: Option<LiveBindingKey>,
+    /// Absolute tree rect of this handle, used to derive child frames in the parent's space.
+    frame: Rect,
+    parent: Option<NodeKey>,
     /// Retained for AppKit's weak target pointer until the handle is removed or torn down.
     _action_target: Option<Retained<ActionTarget>>,
 }
@@ -161,6 +166,7 @@ struct BackendState {
     handles: HashMap<NodeKey, HandleEntry>,
     live_bindings: HashMap<LiveBindingKey, NodeKey>,
     root_key: Option<NodeKey>,
+    appearance_callback: AppearanceCallback,
 }
 
 impl BackendState {
@@ -189,17 +195,27 @@ define_class!(
     unsafe impl NSObjectProtocol for AppearanceRootView {}
 
     impl AppearanceRootView {
-        /// AppKit calls this after the system or window effective appearance changes. Re-resolve
-        /// the system dark/light mode and restyle every live handle from the token table.
+        /// AppKit calls this after the system or window effective appearance changes. This is the
+        /// one appearance-change path: re-resolve the system dark/light mode, restyle every live
+        /// handle from the token table, then release the backend borrow and fire the host's
+        /// invariants/relayout callback.
         #[unsafe(method(viewDidChangeEffectiveAppearance))]
         fn appearance_changed(&self) {
             crate::macos::objc_guard_void("glance-ui-native.appkit.appearance", || {
                 let theme = theme_from_appearance_name(&self.effectiveAppearance().name().to_string());
-                let Ok(mut state) = self.ivars().state.try_borrow_mut() else {
-                    return;
+                let callback = {
+                    let Ok(mut state) = self.ivars().state.try_borrow_mut() else {
+                        return;
+                    };
+                    if state.theme != theme {
+                        state.restyle(theme);
+                    }
+                    Rc::clone(&state.appearance_callback)
                 };
-                if state.theme != theme {
-                    state.restyle(theme);
+                if let Ok(callback) = callback.try_borrow()
+                    && let Some(callback) = callback.as_ref()
+                {
+                    callback();
                 }
             });
         }
@@ -249,6 +265,7 @@ impl AppKitBackend {
                 handles: HashMap::new(),
                 live_bindings: HashMap::new(),
                 root_key: None,
+                appearance_callback: Rc::new(RefCell::new(None)),
             })),
             root_view: None,
             action_events: Arc::new(Mutex::new(Vec::new())),
@@ -275,6 +292,11 @@ impl AppKitBackend {
         self.set_theme(system_theme(self.mtm))
     }
 
+    /// Installs the callback invoked after an appearance change restyles the handles.
+    pub fn set_appearance_callback(&mut self, callback: Option<Box<dyn Fn()>>) {
+        *self.state.borrow().appearance_callback.borrow_mut() = callback;
+    }
+
     pub fn root_view(&self) -> Option<&NSView> {
         self.root_view.as_deref()
     }
@@ -294,7 +316,16 @@ impl AppKitBackend {
                         state.theme,
                         is_root.then(|| Rc::clone(&self.state)),
                     );
+                    let parent_frame = match parent {
+                        Some(parent_key) => state
+                            .handles
+                            .get(parent_key)
+                            .map(|parent_entry| parent_entry.frame),
+                        None => None,
+                    };
+                    let frame = relative_frame(node.rect, parent_frame);
                     configure_common(handle.view(), node);
+                    apply_view_frame(handle.view(), frame);
                     style_handle(&handle, state.theme, node.visual);
                     let action_target = self.attach_action_target(&handle, key, node);
                     let binding = match &node.kind {
@@ -310,7 +341,12 @@ impl AppKitBackend {
                                 "create {key} with unknown parent {parent_key}"
                             )));
                         };
-                        parent_entry.handle.view().addSubview(handle.view());
+                        match &parent_entry.handle {
+                            Handle::Scroll(scroll) => {
+                                scroll.setDocumentView(Some(handle.view()));
+                            }
+                            other => other.view().addSubview(handle.view()),
+                        }
                     } else {
                         state.root_key = Some(key.clone());
                         self.root_view = Some(handle.view().retain());
@@ -324,17 +360,27 @@ impl AppKitBackend {
                             handle,
                             visual: node.visual,
                             binding,
+                            frame: node.rect,
+                            parent: parent.clone(),
                             _action_target: action_target,
                         },
                     );
                 }
                 Patch::UpdateFrame { key, rect } => {
-                    let Some(entry) = state.handles.get(key) else {
+                    let parent_frame = state.handles.get(key).and_then(|entry| {
+                        entry
+                            .parent
+                            .as_ref()
+                            .and_then(|parent| state.handles.get(parent))
+                            .map(|parent| parent.frame)
+                    });
+                    let Some(entry) = state.handles.get_mut(key) else {
                         return Err(BackendError::new(format!(
                             "frame update for unknown handle {key}"
                         )));
                     };
-                    entry.handle.view().setFrame(rect_to_cgrect(*rect));
+                    entry.frame = *rect;
+                    apply_view_frame(entry.handle.view(), relative_frame(*rect, parent_frame));
                 }
                 Patch::UpdateStyle { key, visual } => {
                     let theme = state.theme;
@@ -407,6 +453,12 @@ impl AppKitBackend {
                         state.live_bindings.remove(&binding);
                     }
                     detach_action_target(&entry.handle);
+                    if let Some(parent) = entry.parent.as_ref()
+                        && let Some(parent_entry) = state.handles.get(parent)
+                        && let Handle::Scroll(scroll) = &parent_entry.handle
+                    {
+                        scroll.setDocumentView(None);
+                    }
                     entry.handle.view().removeFromSuperview();
                     if state.root_key.as_ref() == Some(key) {
                         state.root_key = None;
@@ -623,7 +675,15 @@ fn create_handle(
     root_state: Option<Rc<RefCell<BackendState>>>,
 ) -> Handle {
     match &node.kind {
-        ViewKind::Scroll => Handle::Scroll(NSScrollView::new(mtm)),
+        ViewKind::Scroll => {
+            let scroll = NSScrollView::new(mtm);
+            scroll.setHasVerticalScroller(true);
+            scroll.setHasHorizontalScroller(false);
+            scroll.setBorderType(NSBorderType::NoBorder);
+            scroll.setDrawsBackground(false);
+            scroll.setAutohidesScrollers(true);
+            Handle::Scroll(scroll)
+        }
         ViewKind::Text => {
             let field = NSTextField::new(mtm);
             configure_label(&field, node.content.as_deref().unwrap_or(&node.a11y.label));
@@ -723,7 +783,6 @@ fn configure_label(field: &NSTextField, text: &str) {
 }
 
 fn configure_common(view: &NSView, node: &LaidOutNode) {
-    view.setFrame(rect_to_cgrect(node.rect));
     view.setHidden(!node.visible);
     let label = NSString::from_str(&node.a11y.label);
     let label_ref: &NSString = &label;
@@ -823,6 +882,24 @@ fn ns_color(theme: ThemeMode, role: ColorRole) -> Retained<NSColor> {
         components[2],
         components[3],
     )
+}
+
+/// Converts an absolute tree rect into its parent's coordinate space. This is the one place
+/// the AppKit backend turns Taffy layout into view frames.
+fn relative_frame(rect: Rect, parent: Option<Rect>) -> Rect {
+    match parent {
+        Some(parent) => Rect::new(
+            rect.x - parent.x,
+            rect.y - parent.y,
+            rect.width,
+            rect.height,
+        ),
+        None => rect,
+    }
+}
+
+fn apply_view_frame(view: &NSView, rect: Rect) {
+    view.setFrame(rect_to_cgrect(rect));
 }
 
 fn rect_to_cgrect(rect: Rect) -> CGRect {

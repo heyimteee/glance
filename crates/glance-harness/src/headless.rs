@@ -315,6 +315,7 @@ pub(crate) fn run() {
         live_edge_monitor: std::env::var("GLANCE_LIVE_EDGE_MONITOR").ok().as_deref() == Some("1"),
         host_label: harness_name(),
         bottom_left_settings,
+        native_settings_panel: std::env::var("GLANCE_NATIVE_SETTINGS").ok().as_deref() == Some("1"),
         settings_open_tab: parse_settings_qa_tab(),
         appearance_dark: parse_settings_qa_appearance(),
         deep_dormant_timeout: parse_env_ms("GLANCE_DEEP_DORMANT_MS"),

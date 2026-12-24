@@ -385,3 +385,12 @@ fn notch_product_loop_expands_dispatches_actions_and_tears_down_cleanly() {
     assert_eq!(handles, 0);
     assert_eq!(live_handles, 0);
 }
+
+#[test]
+fn native_settings_panel_switch_defaults_off() {
+    let default = std::hint::black_box(glance_app::native_settings::NATIVE_SETTINGS_PANEL_DEFAULT);
+    assert!(
+        !default,
+        "the old Settings window stays the shipped default until parity (#198/#205)"
+    );
+}

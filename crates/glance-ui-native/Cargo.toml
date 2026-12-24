@@ -42,6 +42,7 @@ objc2-app-kit = { workspace = true, features = [
     "NSGraphics",
     "NSPanel",
     "NSPopUpButton",
+    "NSScreen",
     "NSResponder",
     "NSScrollView",
     "NSSegmentedControl",
@@ -85,4 +86,8 @@ workspace = true
 
 [[test]]
 name = "appkit_appearance_live"
+harness = false
+
+[[test]]
+name = "settings_panel_live"
 harness = false

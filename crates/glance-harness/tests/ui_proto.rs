@@ -20,8 +20,14 @@ fn ui_foundation_proto_runner_reports_clean_foundation() {
     let json: Value = serde_json::from_slice(&output.stdout).expect("valid JSON report");
     assert_eq!(json["ok"], true, "{json}");
     assert_eq!(json["invariant_violations"], 0, "{json}");
+    assert_eq!(json["completeness_violations"], 0, "{json}");
     assert_eq!(json["handle_violations"], 0, "{json}");
     assert_eq!(json["orphan_handles"], 0, "{json}");
+    assert_eq!(json["resize_checks"], 3, "{json}");
+    assert_eq!(json["appearance_checks"], 1, "{json}");
+    assert_eq!(json["first_frame_checks"], 1, "{json}");
+    assert_eq!(json["general_fits_without_scrolling"], true, "{json}");
+    assert_eq!(json["two_column_at_1142"], true, "{json}");
     assert_eq!(json["live_updates"], 100, "{json}");
     assert_eq!(json["live_updates_applied"], 100, "{json}");
     assert_eq!(json["live_extra_commits"], 0, "{json}");

@@ -8,8 +8,11 @@ use glance_design::motion::{MotionContext, MotionKind, REDUCED_MOTION_FEEDBACK_S
 use glance_design::shape::Shape;
 use glance_design::tokens::{ColorRole, ThemeMode, TokenTable};
 
+use crate::platform::SettingsTab;
+use crate::settings_geometry::GeometryViolationKind;
 use crate::settings_registry::{SettingId, try_descriptor};
 use crate::ui::layout::{LaidOutNode, UiTree};
+use crate::ui::settings_completeness::{SETTINGS_WINDOW_ROOT_KEY, check_settings_completeness};
 use crate::ui::view::{NodeKey, Role, ViewKind};
 
 /// One structural invariant failure with enough context to identify the node and rule.
@@ -66,6 +69,13 @@ pub enum InvariantViolation {
         expected: String,
         actual: String,
     },
+    /// The Settings Page Completeness rule failed for the mounted Settings window tree.
+    SettingsCompleteness {
+        tab: SettingsTab,
+        row: Option<String>,
+        kind: GeometryViolationKind,
+        detail: String,
+    },
 }
 
 impl InvariantViolation {
@@ -88,6 +98,7 @@ impl InvariantViolation {
             | Self::DuplicateSetting { .. }
             | Self::SettingKeyMismatch { .. }
             | Self::SettingLabelMismatch { .. } => "settings-coverage",
+            Self::SettingsCompleteness { .. } => "settings-completeness",
         }
     }
 }
@@ -159,6 +170,22 @@ impl fmt::Display for InvariantViolation {
                 "setting {} label mismatch: expected {expected}, got {actual}",
                 id.key()
             ),
+            Self::SettingsCompleteness {
+                tab,
+                row,
+                kind,
+                detail,
+            } => write!(
+                f,
+                "settings completeness {} ({}): {}",
+                crate::settings_geometry::tab_label(*tab),
+                row.as_deref().unwrap_or("page"),
+                kind.label()
+            )
+            .and_then(|_| match detail.is_empty() {
+                true => Ok(()),
+                false => write!(f, " {detail}"),
+            }),
         }
     }
 }
@@ -393,6 +420,21 @@ pub fn check_invariants(
                 }
                 count => violations.push(InvariantViolation::DuplicateSetting { id, count }),
             }
+        }
+    }
+
+    // 9. Settings Page Completeness carried over the whole Settings window tree.
+    if tree
+        .root()
+        .is_some_and(|root| root.key.as_str() == SETTINGS_WINDOW_ROOT_KEY)
+    {
+        for violation in check_settings_completeness(tree) {
+            violations.push(InvariantViolation::SettingsCompleteness {
+                tab: violation.tab,
+                row: violation.row,
+                kind: violation.kind,
+                detail: violation.detail,
+            });
         }
     }
 

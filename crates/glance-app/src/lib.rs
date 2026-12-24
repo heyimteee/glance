@@ -87,6 +87,10 @@ mod runtime {
             pub live_edge_monitor: bool,
             pub host_label: Option<String>,
             pub bottom_left_settings: bool,
+            /// Temporary native Settings panel switch (#198). Default false: the old Settings
+            /// window stays the shipped default. Only the dev harness flips this seam (#205
+            /// removes it after parity).
+            pub native_settings_panel: bool,
             pub settings_open_tab: Option<SettingsTab>,
             pub appearance_dark: Option<bool>,
             pub deep_dormant_timeout: Option<Duration>,
@@ -103,6 +107,7 @@ mod runtime {
                     live_edge_monitor: false,
                     host_label: None,
                     bottom_left_settings: false,
+                    native_settings_panel: crate::native_settings::NATIVE_SETTINGS_PANEL_DEFAULT,
                     settings_open_tab: None,
                     appearance_dark: None,
                     deep_dormant_timeout: None,
@@ -293,6 +298,10 @@ mod runtime {
         }
 
         pub fn close_open_settings(slot: &SettingsSlot) {
+            if crate::native_settings::panel_switch_enabled() {
+                crate::native_settings::close_panel();
+                return;
+            }
             if settings_status(slot).is_some() {
                 glance_macos::settings_window::close_active();
             }
@@ -527,6 +536,29 @@ mod runtime {
         overlay: &OverlayHandle<NotchShellState>,
         settings_slot: &SettingsWindowSlot,
     ) {
+        if host::current_options().native_settings_panel {
+            overlay.update(move |state, _tx| {
+                let machine = state.machine();
+                let surface = machine.surface_state();
+                let motion = glance_design::motion::MotionContext::new(
+                    crate::native_settings::reduce_motion_enabled(),
+                );
+                if let Err(err) = crate::native_settings::sync_panel(
+                    machine.app_config().clone(),
+                    machine.connected_displays().to_vec(),
+                    machine.calendar().auth_status(),
+                    machine.phase(),
+                    surface,
+                    machine.media().helper_info().clone(),
+                    motion,
+                ) {
+                    diag::event(Level::Warn, "settings.sync_failed")
+                        .field("error", err)
+                        .emit();
+                }
+            });
+            return;
+        }
         if settings_status(settings_slot).is_none() {
             return;
         }
@@ -706,6 +738,38 @@ mod runtime {
                     glance_macos::settings_window::gate::trace_mark("notch_focus_exit");
                 });
 
+            if host::current_options().native_settings_panel {
+                let motion = glance_design::motion::MotionContext::new(
+                    crate::native_settings::reduce_motion_enabled(),
+                );
+                let close_handler_native = Arc::clone(&close_handler);
+                let result = crate::native_settings::open_panel(
+                    cfg,
+                    displays,
+                    cal_auth,
+                    phase,
+                    surface,
+                    media_helper,
+                    tab,
+                    motion,
+                    Arc::new(move || close_handler_native()),
+                );
+                match result {
+                    Ok(()) => {
+                        SETTINGS_HOST_CLOSED.store(false, Ordering::Relaxed);
+                    }
+                    Err(err) => {
+                        diag::event(Level::Error, "settings.open_failed")
+                            .field("error", err)
+                            .emit();
+                        SETTINGS_HOST_CLOSED.store(true, Ordering::Relaxed);
+                        open_fail_overlay.update(|state, tx| {
+                            let _ = state.dispatch(PlatformEvent::SettingsClosed, tx);
+                        });
+                    }
+                }
+                return;
+            }
             let is_new_window = settings_status(&slot).is_none();
             if is_new_window {
                 SETTINGS_WINDOW_GENERATION.fetch_add(1, Ordering::Relaxed);

@@ -24,6 +24,14 @@ pub const EDGE_TOLERANCE: f32 = 4.0;
 /// the window's layout on attach and after every resize, and a stale frame is tens of points off.
 pub const SCROLL_TOLERANCE: f32 = 1.0;
 
+/// Window parity constants for the native Settings panel (#198): default and minimum size,
+/// and the sidebar width shared by the old and native layouts.
+pub const SETTINGS_WINDOW_DEFAULT_WIDTH: f32 = 720.0;
+pub const SETTINGS_WINDOW_DEFAULT_HEIGHT: f32 = 620.0;
+pub const SETTINGS_WINDOW_MIN_WIDTH: f32 = 720.0;
+pub const SETTINGS_WINDOW_MIN_HEIGHT: f32 = 500.0;
+pub const SETTINGS_SIDEBAR_WIDTH: f32 = 222.0;
+
 /// The page's inset from the detail panel's sides.
 pub const PAGE_INSET_SIDE: f32 = 24.0;
 /// The page's inset below the content layout guide's top (the titlebar band).
@@ -90,6 +98,60 @@ pub fn page_layout_metrics(detail_width: f32) -> SettingsLayoutMode {
             max_width: SINGLE_COLUMN_MAX_WIDTH,
         }
     }
+}
+
+/// The responsive page policy for a full Settings window width in points. The detail panel is
+/// the window minus the [`SETTINGS_SIDEBAR_WIDTH`] sidebar, so the two-column branch begins at
+/// a window width of about 1142 pt (920 pt of detail).
+pub fn settings_window_layout_mode(window_width: f32) -> SettingsLayoutMode {
+    let detail_width = (window_width - SETTINGS_SIDEBAR_WIDTH).max(0.0);
+    page_layout_metrics(detail_width)
+}
+
+/// Restores the native panel's frame from the last saved frame, or returns the approved
+/// 720x620 default centered in the screen's visible frame. Sizes clamp to the 720x500 minimum
+/// and the frame is pulled back inside the visible frame so a disconnected display cannot
+/// strand the panel offscreen.
+pub fn restored_settings_window_frame(saved: Option<Rect>, visible: Rect) -> Rect {
+    let visible_width = if visible.width.is_finite() && visible.width > 0.0 {
+        visible.width
+    } else {
+        SETTINGS_WINDOW_DEFAULT_WIDTH
+    };
+    let visible_height = if visible.height.is_finite() && visible.height > 0.0 {
+        visible.height
+    } else {
+        SETTINGS_WINDOW_DEFAULT_HEIGHT
+    };
+    let saved = saved.filter(|rect| {
+        rect.x.is_finite()
+            && rect.y.is_finite()
+            && rect.width.is_finite()
+            && rect.height.is_finite()
+    });
+    let width = saved
+        .map_or(SETTINGS_WINDOW_DEFAULT_WIDTH, |rect| rect.width)
+        .max(SETTINGS_WINDOW_MIN_WIDTH)
+        .min(visible_width.max(SETTINGS_WINDOW_MIN_WIDTH));
+    let height = saved
+        .map_or(SETTINGS_WINDOW_DEFAULT_HEIGHT, |rect| rect.height)
+        .max(SETTINGS_WINDOW_MIN_HEIGHT)
+        .min(visible_height.max(SETTINGS_WINDOW_MIN_HEIGHT));
+    let (x, y) = match saved {
+        Some(rect) => (rect.x, rect.y),
+        None => (
+            visible.x + (visible_width - width) / 2.0,
+            visible.y + (visible_height - height) / 2.0,
+        ),
+    };
+    let max_x = (visible.x + visible_width - width).max(visible.x);
+    let max_y = (visible.y + visible_height - height).max(visible.y);
+    Rect::new(
+        x.clamp(visible.x, max_x),
+        y.clamp(visible.y, max_y),
+        width,
+        height,
+    )
 }
 
 /// The one pane rectangle rule, in the detail panel's coordinates: [`PAGE_INSET_SIDE`] from

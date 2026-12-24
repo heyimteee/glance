@@ -10,7 +10,7 @@ use glance_core::telemetry::MemoryTelemetry;
 use glance_core::ui::view::ControlKind;
 use glance_core::ui::{
     ActionValue, LiveBindingKey, LiveValue, MEMORY_FOOTPRINT_BINDING, MEMORY_GRAPHICS_BINDING,
-    MEMORY_RSS_BINDING, NodeKey, UiActionEvent,
+    MEMORY_RSS_BINDING, NodeKey, SettingsCheckReason, UiActionEvent,
 };
 use glance_design::geometry::Size;
 use glance_design::motion::MotionContext;
@@ -362,4 +362,249 @@ fn live_binding_keys_match_memory_leaf_constants() {
     // Pushing live memory outside the Memory tab applies nothing.
     let _ = host.select(SettingsTab::General, &model, &motion);
     assert_eq!(host.push_live_memory(&presentation), 0);
+}
+
+fn window_tree(host: &NativeSettingsHost<RecordingBackend>) -> &glance_core::ui::UiTree {
+    host.last_tree().expect("host has a laid-out tree")
+}
+
+fn assert_complete(host: &NativeSettingsHost<RecordingBackend>, tab: SettingsTab, viewport: Size) {
+    let tree = window_tree(host);
+    assert_eq!(host.viewport(), viewport);
+    assert_eq!(tree.root_size, viewport);
+    let geometry = glance_core::ui::settings_tree_geometry(tree, false)
+        .expect("host mounts the whole Settings window tree");
+    assert_eq!(geometry.active, tab);
+    let verdict = glance_core::settings_geometry::check(&geometry);
+    assert!(
+        verdict.is_ok(),
+        "page completeness violations at {viewport:?}: {}",
+        verdict.summary()
+    );
+}
+
+#[test]
+fn resize_relayouts_through_taffy_without_recreating_handles() {
+    let motion = MotionContext::new(false);
+    let model = SettingsModel::default();
+    let mut host = host(&model, &motion);
+    assert_eq!(host.check_count(), 1);
+    assert_eq!(host.last_check_reason(), Some(SettingsCheckReason::Build));
+    assert_complete(&host, SettingsTab::General, VIEWPORT);
+
+    let created_before = host.backend().created_handles().len();
+    let report = host.resize(Size::new(720.0, 500.0), &model, &motion);
+    assert!(
+        report.is_clean(),
+        "resize violations: {:?}",
+        report.violations
+    );
+    assert_eq!(host.check_count(), 2);
+    assert_eq!(host.last_check_reason(), Some(SettingsCheckReason::Resize));
+    assert!(
+        !report.patches.iter().any(|patch| matches!(
+            patch,
+            glance_core::ui::Patch::Create { .. } | glance_core::ui::Patch::Remove { .. }
+        )),
+        "resize may only update frames, got {:?}",
+        report.patches
+    );
+    assert_eq!(
+        host.backend().created_handles().len(),
+        created_before,
+        "resize must not recreate handles"
+    );
+    assert_eq!(host.backend().orphan_keys(window_tree(&host)), Vec::new());
+    assert_eq!(
+        host.backend().verify_handles(window_tree(&host)),
+        Vec::new()
+    );
+    assert_complete(&host, SettingsTab::General, Size::new(720.0, 500.0));
+
+    // Crossing the wide breakpoint moves cards into two columns; one point below stays one.
+    let report = host.resize(Size::new(1142.0, 620.0), &model, &motion);
+    assert!(
+        report.is_clean(),
+        "wide resize violations: {:?}",
+        report.violations
+    );
+    assert_complete(&host, SettingsTab::General, Size::new(1142.0, 620.0));
+    let wide =
+        glance_core::ui::settings_tree_geometry(window_tree(&host), false).expect("wide geometry");
+    let card_xs: Vec<f32> = wide.pages[0]
+        .rows
+        .iter()
+        .filter(|row| row.id != "settings-general-root-header")
+        .map(|row| row.frame.x)
+        .collect();
+    let min_x = card_xs.iter().copied().fold(f32::INFINITY, f32::min);
+    let max_x = card_xs.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        max_x - min_x > 200.0,
+        "wide layout must use two columns: {card_xs:?}"
+    );
+
+    let report = host.resize(Size::new(1141.0, 620.0), &model, &motion);
+    assert!(
+        report.is_clean(),
+        "narrow resize violations: {:?}",
+        report.violations
+    );
+    assert_complete(&host, SettingsTab::General, Size::new(1141.0, 620.0));
+    let narrow = glance_core::ui::settings_tree_geometry(window_tree(&host), false)
+        .expect("narrow geometry");
+    let card_xs: Vec<f32> = narrow.pages[0]
+        .rows
+        .iter()
+        .filter(|row| row.id != "settings-general-root-header")
+        .map(|row| row.frame.x)
+        .collect();
+    assert!(
+        card_xs.iter().all(|x| (x - card_xs[0]).abs() <= 0.5),
+        "narrow layout must stay single column: {card_xs:?}"
+    );
+    assert!(host.backend().has_handle("preview-button"));
+}
+
+#[test]
+fn invariants_run_after_build_switch_revision_resize_appearance_and_first_frame() {
+    let motion = MotionContext::new(false);
+    let mut model = SettingsModel::default();
+    let mut host = host(&model, &motion);
+    assert_eq!(host.check_count(), 1);
+    assert_eq!(host.last_check_reason(), Some(SettingsCheckReason::Build));
+    let handles = host.handle_count();
+
+    let report = host.select(SettingsTab::MediaAndCalendar, &model, &motion);
+    assert!(report.is_clean(), "media select: {:?}", report.violations);
+    assert_eq!(host.check_count(), 2);
+    assert_eq!(host.last_check_reason(), Some(SettingsCheckReason::Switch));
+    assert_complete(&host, SettingsTab::MediaAndCalendar, VIEWPORT);
+
+    let report = host.select(SettingsTab::MemoryAndPerformance, &model, &motion);
+    assert!(report.is_clean(), "memory select: {:?}", report.violations);
+    assert_eq!(host.check_count(), 3);
+    assert_complete(&host, SettingsTab::MemoryAndPerformance, VIEWPORT);
+
+    let report = host.select(SettingsTab::General, &model, &motion);
+    assert!(report.is_clean(), "general select: {:?}", report.violations);
+    assert_eq!(host.check_count(), 4);
+    assert_eq!(host.handle_count(), handles);
+
+    assert!(model.set_auto_switch_display(false).is_some());
+    let report = host.apply(model.revision(), &model, &motion);
+    assert!(report.is_clean(), "revision apply: {:?}", report.violations);
+    assert_eq!(host.check_count(), 5);
+    assert_eq!(
+        host.last_check_reason(),
+        Some(SettingsCheckReason::Revision)
+    );
+
+    let report = host.resize(Size::new(720.0, 500.0), &model, &motion);
+    assert!(report.is_clean(), "resize: {:?}", report.violations);
+    assert_eq!(host.check_count(), 6);
+    assert_eq!(host.last_check_reason(), Some(SettingsCheckReason::Resize));
+
+    let report = host.appearance_changed(&model, &motion);
+    assert!(
+        report.is_clean(),
+        "appearance change: {:?}",
+        report.violations
+    );
+    assert_eq!(host.check_count(), 7);
+    assert_eq!(
+        host.last_check_reason(),
+        Some(SettingsCheckReason::Appearance)
+    );
+    assert_complete(&host, SettingsTab::General, Size::new(720.0, 500.0));
+
+    let report = host.first_frame(&model, &motion);
+    assert!(report.is_clean(), "first frame: {:?}", report.violations);
+    assert_eq!(host.check_count(), 8);
+    assert_eq!(
+        host.last_check_reason(),
+        Some(SettingsCheckReason::FirstFrame)
+    );
+    assert_eq!(host.backend().orphan_keys(window_tree(&host)), Vec::new());
+    assert_eq!(
+        host.backend().verify_handles(window_tree(&host)),
+        Vec::new()
+    );
+}
+
+#[test]
+fn all_three_pages_stay_complete_across_resize_and_appearance_events() {
+    let motion = MotionContext::new(false);
+    let model = SettingsModel::default();
+    let mut host = host(&model, &motion);
+    for viewport in [
+        Size::new(720.0, 620.0),
+        Size::new(720.0, 500.0),
+        Size::new(1142.0, 620.0),
+        Size::new(1600.0, 900.0),
+        Size::new(720.0, 620.0),
+    ] {
+        let report = host.resize(viewport, &model, &motion);
+        assert!(
+            report.is_clean(),
+            "resize {viewport:?}: {:?}",
+            report.violations
+        );
+        for tab in [
+            SettingsTab::General,
+            SettingsTab::MediaAndCalendar,
+            SettingsTab::MemoryAndPerformance,
+        ] {
+            let report = host.select(tab, &model, &motion);
+            assert!(
+                report.is_clean(),
+                "{tab:?} at {viewport:?}: {:?}",
+                report.violations
+            );
+            assert_complete(&host, tab, viewport);
+        }
+        let report = host.appearance_changed(&model, &motion);
+        assert!(report.is_clean(), "appearance at {viewport:?}");
+        let report = host.first_frame(&model, &motion);
+        assert!(report.is_clean(), "first frame at {viewport:?}");
+    }
+    assert!(
+        host.invariants().is_empty(),
+        "stored invariants: {:?}",
+        host.invariants()
+    );
+}
+
+#[test]
+fn general_fits_without_scrolling_through_the_host_at_the_default_viewport() {
+    let motion = MotionContext::new(false);
+    let model = SettingsModel::default();
+    let host = host(&model, &motion);
+    let geometry =
+        glance_core::ui::settings_tree_geometry(window_tree(&host), false).expect("geometry");
+    let page = &geometry.pages[0];
+    assert!(
+        page.document.height <= page.clip_height + 0.5,
+        "General document {} exceeds clip {}",
+        page.document.height,
+        page.clip_height
+    );
+    assert_eq!(page.rows.len(), page.expected_rows.len());
+    assert_eq!(page.controls.len(), page.expected_controls.len());
+}
+
+#[test]
+fn push_live_value_updates_a_live_leaf_without_a_commit() {
+    let motion = MotionContext::new(false);
+    let model = SettingsModel::default();
+    let mut host = host(&model, &motion);
+    let _ = host.select(SettingsTab::MemoryAndPerformance, &model, &motion);
+    let commits = host.commit_count();
+    let tree = host.last_tree().cloned().expect("memory tree");
+    assert!(host.push_live_value(
+        &LiveBindingKey::new(MEMORY_FOOTPRINT_BINDING),
+        LiveValue::Text("42.0 MB".into())
+    ));
+    assert_eq!(host.commit_count(), commits);
+    assert_eq!(host.last_tree(), Some(&tree));
 }

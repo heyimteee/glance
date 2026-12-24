@@ -827,11 +827,15 @@ fn all_three_declarative_settings_pages_pass_invariants_and_cover_registry_once(
         }
     }
 
-    let registry_ids: Vec<SettingId> = SETTING_REGISTRY.iter().map(|row| row.id).collect();
+    let registry_ids: Vec<SettingId> = SETTING_REGISTRY
+        .iter()
+        .filter(|row| row.page.is_some() && !row.control.is_internal())
+        .map(|row| row.id)
+        .collect();
     assert_eq!(
         counts.len(),
         registry_ids.len(),
-        "every SETTING_REGISTRY entry must be represented across pages: {counts:?}"
+        "every rendered SETTING_REGISTRY entry must be represented across pages: {counts:?}"
     );
     for id in &registry_ids {
         assert_eq!(
